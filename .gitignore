@@ -1,0 +1,19 @@
+/target/
+**/*.rs.bk
+.DS_Store
+
+# ISO conformance inserts and other material whose redistribution is restricted.
+/testdata/restricted/**
+!/testdata/restricted/README.md
+/testdata/oracle-cache/
+/testdata/commercial/
+
+# Local decoder/oracle output.
+/work/
+
+# ESP-IDF and espflash products.
+/platform/esp32p4/target/
+/platform/esp32p4/.embuild/
+/platform/esp32p4/build/
+/platform/esp32p4/sdkconfig
+/platform/esp32p4/sdkconfig.old
