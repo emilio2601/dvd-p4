@@ -1,0 +1,41 @@
+# Testing and vector workflow
+
+## Layers
+
+1. Unit tests for bit boundaries, start-code boundaries, VLC prefix properties,
+   predictors, inverse quantization, mismatch control, IDCT, and motion kernels.
+2. Tiny deterministic generated streams, beginning at 16x16 and 32x32.
+3. Official/applicable MPEG-2 conformance inserts stored locally under
+   `testdata/restricted/`.
+4. Larger generated DVD-resolution streams with pinned commands and oracles.
+5. Malformed/truncated streams and randomized chunking.
+6. Hardware parity and performance runs using the same manifests.
+
+## Frame hash definition
+
+Frames are numbered in display order. Hash only visible samples, row by row: all
+Y rows, then Cb rows, then Cr rows. Exclude stride padding. Record visible size,
+chroma format, bit depth, and SHA-256. Optional per-plane CRC-32 values support a
+lighter embedded diagnostic path.
+
+Exact oracle hashes are regression tests. Standards conformance tests use their
+specified comparison/tolerance procedure; they are not silently converted into
+exact-hash tests.
+
+## Manifest shape
+
+Each manifest records:
+
+```text
+schema version
+stream path and SHA-256
+source kind: generated | conformance | owned-disc
+generator/oracle name, version, binary digest, and exact arguments
+supported-subset expectations
+frame order, dimensions, plane layout, and hashes
+comparison mode: exact | conformance-tolerance | parser-only
+licence/redistribution classification
+```
+
+Generated streams and manifests may run in public CI. Restricted vectors run only
+in a separately provisioned job and must never be uploaded as artifacts.

@@ -1,0 +1,60 @@
+# MPEG-2 milestone subset
+
+This file is the contract for the first pixel-producing decoder. A valid feature
+outside the accepted column must return a typed `UnsupportedFeature`; it must not
+produce approximate pixels.
+
+## Accepted initially
+
+| Area | Accepted value |
+| --- | --- |
+| Stream | MPEG-2 video elementary stream |
+| Profile/level | Main Profile/Main Level |
+| Chroma | 4:2:0 |
+| Sequence | progressive sequence, at most 720x576 |
+| Picture | I picture, frame picture, progressive frame |
+| DCT mode | frame prediction/frame DCT |
+| Quant matrices | MPEG-2 defaults |
+| Quantizer scale | linear |
+| Intra VLC | default table |
+| Scan | zigzag |
+| Intra DC precision | syntax value 0 (8-bit precision) |
+| Motion/concealment | none |
+| Output | planar 8-bit YUV420 |
+
+GOP headers and harmless user data may be present. Known metadata extensions are
+consumed and preserved or reported even when they do not affect pixels.
+
+## Rejected initially
+
+- MPEG-1 sequences and scalable extensions.
+- P/B pictures and all motion compensation.
+- Field pictures, field DCT, 16x8, dual-prime, and interlaced prediction.
+- Custom quantization matrices, alternate scan, alternate intra VLCs, non-linear
+  quantizer scale, other DC precisions, and concealment motion vectors.
+- Repeat-first-field presentation behavior until timing events exist.
+- 4:2:2, 4:4:4, scalable profiles, or dimensions above configured limits.
+
+When rejecting a custom matrix, the parser must still consume its complete syntax
+before returning the unsupported result. This preserves precise diagnostics and
+prevents accidental desynchronization.
+
+## Ordered implementation slices
+
+1. Bounded start-code units and structured stream offsets.
+2. Bit-reader peek/read/skip and a checked VLC primitive.
+3. Sequence, GOP, picture, extension, and slice header parsing.
+4. Strict subset validator and typed error taxonomy.
+5. Checked frame layout plus host allocator.
+6. Slice state, predictor reset, address increment, and I macroblock modes.
+7. Luma/chroma DC decoding and independent predictors.
+8. Default intra AC decoding, EOB, MPEG-2 escape, and zigzag placement.
+9. Inverse quantization, saturation, and mismatch control.
+10. Deterministic scalar IDCT and block placement.
+11. Visible-plane hashing and streaming decoder integration.
+12. Truncation/property/fuzz hardening, then the P4 adapter.
+
+Notable correctness traps include slice DC-predictor resets, the initial
+macroblock address within a slice row, MPEG-2 rather than MPEG-1 escape semantics,
+signed inverse-quantization truncation, coefficient-63 mismatch adjustment,
+macroblock-rounded storage, and excluding padding from hashes.

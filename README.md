@@ -1,0 +1,27 @@
+# dvd-p4
+
+Independent Rust DVD-Video player targeting hosts and ESP32-P4 via ESP-IDF.
+
+Current milestone: decode constrained progressive I-picture MPEG-2 to YUV420
+and reproduce frame hashes on host and hardware.
+
+The decoder and media contracts are `no_std`; platform applications use `std`
+and own I/O, threads, clocks, logging, and frame allocation.
+
+## Host
+
+```sh
+cargo test --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo run -p dvd-p4-host -- inspect-m2v path/to/stream.m2v
+```
+
+The isolated ESP package and commands are in `platform/esp32p4`.
+
+## Project notes
+
+- `docs/PLAN.md`: milestones and acceptance gates
+- `docs/ARCHITECTURE.md`: crate and memory boundaries
+- `docs/TESTING.md`: fixtures, differential tests, and hardware checks
+- `docs/TOOLCHAINS.md`: pinned host and ESP versions
+- `docs/PROVENANCE.md`: mandatory clean-room rules

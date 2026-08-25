@@ -1,0 +1,80 @@
+# Architecture
+
+## Dependency direction
+
+Platform applications own files, SD cards, ESP-IDF services, allocation policy,
+display, audio, and user input. Format and codec crates do not depend on a
+platform crate.
+
+```text
+platform/host ─────┐
+                   ├── player-core ── formats/codecs ── media-io
+platform/esp32p4 ──┘
+```
+
+The MPEG-2 decoder consumes arbitrary byte chunks. It does not open files or
+read sectors. This lets the same decoder receive data from a host file, a VOB
+demuxer, an SD file, an ISO extent, or eventually a USB optical drive.
+
+## `no_std` decoder policy
+
+`mpeg2` and the low-level media contracts compile without `std`. They may use
+`alloc` for bounded dynamic data, while full decoded frames come from an explicit
+allocator supplied by the caller. Platform applications use `std`; ESP32-P4 runs
+Rust `std` on ESP-IDF.
+
+Benefits:
+
+- OS, filesystem, thread, clock, and hardware dependencies cannot leak into the
+  decoder core.
+- The same reconstruction code runs on the host, ESP-IDF, and a possible future
+  bare-metal test harness.
+- Large allocations and PSRAM placement remain explicit at the platform boundary.
+- The core dependency graph stays small and easier to audit for embedded support.
+
+Costs:
+
+- Some otherwise useful crates require `std` or careful feature selection.
+- Error reporting, logging, collections, and test helpers require small adapters.
+- Allocator/frame-pool interfaces add design work and lifetime complexity.
+- Host-only tools must live outside the decoder instead of being convenient
+  methods on decoder types.
+- It does not inherently improve speed, and because the ESP application uses
+  `std`, it does not by itself remove the standard library from firmware.
+
+Revisit this choice if `no_std` begins forcing substantial duplicated code or
+blocking a clearly valuable dependency. Until then, the boundary is inexpensive
+and aligns with the decoder's deterministic streaming design.
+
+## Stable crate boundaries
+
+- `media-io`: sequential, random-access, and block-device contracts.
+- `mpeg2`: MPEG-1/2 video elementary-stream syntax and reconstruction.
+- `mpeg-ps`: program-stream/PES parsing and elementary-stream routing.
+- `dvd-fs`: ISO9660/UDF 1.02 and `VIDEO_TS` file access.
+- `dvd-ifo`: typed VMG/VTS/PGC/cell structures.
+- `dvd-vm`: parsed instructions and explicit register/control state.
+- `dvd-nav`: title, cell, VOBU, menu, still, and stream-selection state.
+- `dvd-spu`: subpicture assembly, control, RLE, palette, and overlays.
+- `ac3`: AC-3 syntax, transforms, channel decode, and stereo downmix.
+- `player-core`: clocks, queues, decode scheduling, and A/V policy.
+
+Only the crates needed by the active milestone should contain implementation
+code. Future boundaries are documented now to avoid a monolithic player crate.
+
+## Memory ownership
+
+Codec metadata, VLC tables, predictors, and macroblock scratch are logically hot.
+Full YUV frames are logically large. The decoder will request frames through a
+`FrameAllocator`; the host can return aligned owned memory while ESP32-P4 can
+return a capability-allocated PSRAM buffer.
+
+Decoded-picture callbacks initially borrow a frame for immediate hashing or
+writing. Before asynchronous display is added, this will evolve into a small
+leased frame pool so reference and display ownership are explicit.
+
+## Error model
+
+Incomplete input is streaming state, not malformed input. Syntax errors carry an
+absolute byte/bit position and context. Unsupported but valid syntax is reported
+separately. Decoder limits bound dimensions, buffered unit size, and frame memory.
