@@ -1,8 +1,9 @@
 use dvd_p4_mpeg2::{
     AspectRatio, DecodeError, DecodeLimits, FrameLayout, FrameRate,
-    IntraMacroblockReconstructionError, IntraSliceDecodeError, MalformedError, MalformedKind,
-    SequenceParameters, StartCode, StartCodeUnit, StreamPosition, SyntaxContext, SyntaxField,
-    decode_intra_slice, parse_slice_header,
+    IntraMacroblockReconstructionError, IntraQuantizerMatrix, IntraSliceDecodeError,
+    MalformedError, MalformedKind, SequenceParameters, StartCode, StartCodeUnit, StreamPosition,
+    SyntaxContext, SyntaxField, decode_intra_slice, decode_intra_slice_with_matrix,
+    parse_slice_header,
 };
 
 #[derive(Debug, Default)]
@@ -169,6 +170,40 @@ fn decodes_two_macroblocks_with_predictor_and_quantizer_continuation() {
     assert_eq!(&frame[520..528], &[110; 8]);
     assert_eq!(&frame[640..648], &[120; 8]);
     assert_eq!(&frame[648..656], &[120; 8]);
+}
+
+#[test]
+fn applies_a_custom_matrix_through_slice_reconstruction() {
+    let mut bits = FixtureBits::default();
+    push_slice_header(&mut bits, 8);
+    push_intra_header(&mut bits, 1, 1);
+    push_first_macroblock_with_component_differentials(&mut bits);
+    push_intra_quant_header(&mut bits, 1, 1, 1);
+    push_carried_blocks_with_horizontal_ac(&mut bits);
+    let payload = bits.into_padded_bytes();
+    let unit = unit(0x01, &payload);
+    let slice = parse_slice_header(unit, 16).expect("independent slice header is valid");
+    let layout = layout(32, 16);
+
+    let mut weights = [16_u8; 64];
+    weights[0] = 8;
+    weights[1] = 32;
+    let matrix = IntraQuantizerMatrix::from_raster_order(weights)
+        .expect("independent matrix obeys the intra constraints");
+    let mut frame = vec![0; layout.allocation_len()];
+    decode_intra_slice_with_matrix(unit, slice, layout, &matrix, &mut frame)
+        .expect("custom weights must reach all reconstructed blocks");
+
+    assert_eq!(
+        &frame[16..32],
+        &[
+            169, 159, 139, 114, 86, 61, 41, 31, 100, 100, 100, 100, 100, 100, 100, 100,
+        ]
+    );
+    assert_eq!(&frame[..16], &[100; 16]);
+    assert_eq!(&frame[256..288], &[100; 32]);
+    assert_eq!(&frame[512..528], &[110; 16]);
+    assert_eq!(&frame[640..656], &[120; 16]);
 }
 
 #[test]

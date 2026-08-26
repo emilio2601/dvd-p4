@@ -103,7 +103,7 @@ fn parsed_fixture() -> (SequenceHeader, SequenceExtension) {
     (header, extension)
 }
 
-fn custom_intra_matrix_header_payload() -> Vec<u8> {
+fn matrix_header_payload(intra: Option<[u8; 64]>, non_intra: Option<[u8; 64]>) -> Vec<u8> {
     let mut bits = FixtureBits::default();
     bits.push(720, 12);
     bits.push(576, 12);
@@ -113,12 +113,28 @@ fn custom_intra_matrix_header_payload() -> Vec<u8> {
     bits.push(1, 1);
     bits.push(112, 10);
     bits.push(0, 1);
-    bits.push(1, 1);
-    for value in 1..=64 {
-        bits.push(value, 8);
+    bits.push(u32::from(intra.is_some()), 1);
+    if let Some(matrix) = intra {
+        for value in matrix {
+            bits.push(u32::from(value), 8);
+        }
     }
-    bits.push(0, 1);
+    bits.push(u32::from(non_intra.is_some()), 1);
+    if let Some(matrix) = non_intra {
+        for value in matrix {
+            bits.push(u32::from(value), 8);
+        }
+    }
     bits.finish()
+}
+
+fn ordered_intra_matrix() -> [u8; 64] {
+    let mut matrix = [0_u8; 64];
+    matrix[0] = 8;
+    for (index, value) in matrix.iter_mut().enumerate().skip(1) {
+        *value = u8::try_from(index).expect("matrix index fits one byte");
+    }
+    matrix
 }
 
 #[test]
@@ -154,6 +170,10 @@ fn parses_and_validates_the_independent_pal_fixture() {
     assert_eq!(parameters.bit_rate_value, 15_000);
     assert_eq!(parameters.vbv_buffer_size_value, 112);
     assert_eq!(parameters.frame_rate.ratio(), (25, 1));
+    assert_eq!(
+        parameters.intra_quantizer_matrix,
+        dvd_p4_mpeg2::IntraQuantizerMatrix::DEFAULT
+    );
 
     assert_eq!(
         events[2],
@@ -250,33 +270,142 @@ fn classifies_another_extension_without_parsing_it_as_a_sequence_extension() {
 }
 
 #[test]
-fn consumes_a_complete_custom_matrix_before_subset_rejection() {
-    let payload = custom_intra_matrix_header_payload();
+fn validates_and_inverse_scans_a_complete_custom_intra_matrix() {
+    let payload = matrix_header_payload(Some(ordered_intra_matrix()), None);
     let header = parse_sequence_header(direct_unit(0xb3, 100, &payload))
         .expect("custom matrix is valid header syntax");
     let matrix = header
         .intra_quantizer_matrix
         .expect("fixture signals an intra matrix");
-    assert_eq!((matrix[0], matrix[63]), (1, 64));
+    assert_eq!((matrix[0], matrix[63]), (8, 63));
     assert!(header.non_intra_quantizer_matrix.is_none());
 
     let (_, extension) = parsed_fixture();
+    let parameters = validate_sequence_subset(&header, &extension, DecodeLimits::default())
+        .expect("a valid sequence-header intra matrix is supported");
+    let expected_raster = [
+        8, 1, 5, 6, 14, 15, 27, 28, 2, 4, 7, 13, 16, 26, 29, 42, 3, 8, 12, 17, 25, 30, 41, 43, 9,
+        11, 18, 24, 31, 40, 44, 53, 10, 19, 23, 32, 39, 45, 52, 54, 20, 22, 33, 38, 46, 51, 55, 60,
+        21, 34, 37, 47, 50, 56, 59, 61, 35, 36, 48, 49, 57, 58, 62, 63,
+    ];
+    assert_eq!(
+        parameters.intra_quantizer_matrix.raster_order(),
+        &expected_raster
+    );
+
+    for length in 8..payload.len() {
+        assert!(
+            matches!(
+                parse_sequence_header(direct_unit(0xb3, 100, &payload[..length])),
+                Err(DecodeError::Incomplete(IncompleteError { .. }))
+            ),
+            "matrix truncation at payload byte {length} must be incomplete"
+        );
+    }
+}
+
+#[test]
+fn rejects_forbidden_intra_matrix_weights_at_transmitted_positions() {
+    let (_, extension) = parsed_fixture();
+
+    let mut reserved_dc = ordered_intra_matrix();
+    reserved_dc[0] = 9;
+    let header = parse_sequence_header(direct_unit(
+        0xb3,
+        100,
+        &matrix_header_payload(Some(reserved_dc), None),
+    ))
+    .expect("reserved weights remain complete header syntax");
     assert_eq!(
         validate_sequence_subset(&header, &extension, DecodeLimits::default()),
-        Err(DecodeError::Unsupported(UnsupportedError {
+        Err(DecodeError::Malformed(MalformedError {
             position: StreamPosition {
                 byte_offset: 107,
-                bit_offset: 6,
+                bit_offset: 7,
             },
             context: SyntaxContext::SequenceSubset,
-            kind: UnsupportedKind::CustomQuantizerMatrix,
+            kind: MalformedKind::ReservedValue {
+                field: SyntaxField::QuantizerMatrix,
+                value: 9,
+            },
         }))
     );
 
-    assert!(matches!(
-        parse_sequence_header(direct_unit(0xb3, 100, &payload[..payload.len() - 1])),
-        Err(DecodeError::Incomplete(IncompleteError { .. }))
-    ));
+    let mut zero_weight = ordered_intra_matrix();
+    zero_weight[11] = 0;
+    let header = parse_sequence_header(direct_unit(
+        0xb3,
+        100,
+        &matrix_header_payload(Some(zero_weight), None),
+    ))
+    .expect("zero weights remain complete header syntax");
+    assert_eq!(
+        validate_sequence_subset(&header, &extension, DecodeLimits::default()),
+        Err(DecodeError::Malformed(MalformedError {
+            position: StreamPosition {
+                byte_offset: 118,
+                bit_offset: 7,
+            },
+            context: SyntaxContext::SequenceSubset,
+            kind: MalformedKind::ZeroValue {
+                field: SyntaxField::QuantizerMatrix,
+            },
+        }))
+    );
+}
+
+#[test]
+fn rejects_valid_custom_non_intra_matrices_after_complete_validation() {
+    let (_, extension) = parsed_fixture();
+    let non_intra = [16_u8; 64];
+
+    for (intra, expected_position) in [
+        (
+            None,
+            StreamPosition {
+                byte_offset: 107,
+                bit_offset: 7,
+            },
+        ),
+        (
+            Some(ordered_intra_matrix()),
+            StreamPosition {
+                byte_offset: 171,
+                bit_offset: 7,
+            },
+        ),
+    ] {
+        let payload = matrix_header_payload(intra, Some(non_intra));
+        let header = parse_sequence_header(direct_unit(0xb3, 100, &payload))
+            .expect("both matrix forms are complete header syntax");
+        assert_eq!(
+            validate_sequence_subset(&header, &extension, DecodeLimits::default()),
+            Err(DecodeError::Unsupported(UnsupportedError {
+                position: expected_position,
+                context: SyntaxContext::SequenceSubset,
+                kind: UnsupportedKind::CustomQuantizerMatrix,
+            }))
+        );
+    }
+
+    let mut invalid_non_intra = non_intra;
+    invalid_non_intra[3] = 0;
+    let header = parse_sequence_header(direct_unit(
+        0xb3,
+        100,
+        &matrix_header_payload(None, Some(invalid_non_intra)),
+    ))
+    .expect("a zero weight remains complete header syntax");
+    assert_eq!(
+        validate_sequence_subset(&header, &extension, DecodeLimits::default()),
+        Err(DecodeError::Malformed(MalformedError {
+            position: StreamPosition::byte(111),
+            context: SyntaxContext::SequenceSubset,
+            kind: MalformedKind::ZeroValue {
+                field: SyntaxField::QuantizerMatrix,
+            },
+        }))
+    );
 }
 
 #[test]

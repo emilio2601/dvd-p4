@@ -7,6 +7,8 @@ use dvd_p4_mpeg2::{
 };
 
 const GRAY_16_HEX: &str = include_str!("../../../testdata/generated/streams/intra-16x16-gray.hex");
+const CUSTOM_MATRIX_16_HEX: &str =
+    include_str!("../../../testdata/generated/streams/intra-16x16-custom-matrix.hex");
 const MULTISLICE_32_HEX: &str =
     include_str!("../../../testdata/generated/streams/intra-32x32-multislice.hex");
 const TRUNCATED_LATER_SLICE_HEX: &str =
@@ -105,6 +107,51 @@ fn reconstructs_the_complete_16_by_16_picture() {
     );
     assert_eq!(picture.frame.len(), 384);
     assert!(picture.frame.iter().all(|sample| *sample == 128));
+}
+
+#[test]
+fn streams_a_custom_matrix_picture_at_arbitrary_chunk_boundaries() {
+    let bytes = fixture_bytes(CUSTOM_MATRIX_16_HEX);
+    let (expected, result) = decode_chunks(&[&bytes]);
+    result.expect("independent custom-matrix stream is complete");
+    assert_eq!(expected.len(), 1);
+
+    let picture = &expected[0];
+    assert_eq!(picture.slice_count, 1);
+    let shaped_row = [197, 187, 167, 142, 114, 89, 69, 59];
+    for row in picture.frame[..128].as_chunks::<16>().0 {
+        assert_eq!(&row[..8], &shaped_row);
+        assert_eq!(&row[8..], &[128; 8]);
+    }
+    assert!(picture.frame[128..].iter().all(|sample| *sample == 128));
+
+    for split in 0..=bytes.len() {
+        let (actual, result) = decode_chunks(&[&bytes[..split], &bytes[split..]]);
+        result.unwrap_or_else(|error| panic!("split {split} changed validity: {error:?}"));
+        assert_eq!(actual, expected, "split at byte {split}");
+    }
+
+    let byte_chunks: Vec<&[u8]> = bytes.chunks(1).collect();
+    let (actual, result) = decode_chunks(&byte_chunks);
+    result.expect("single-byte custom-matrix chunks are valid");
+    assert_eq!(actual, expected);
+
+    for seed in 0..32_u32 {
+        let mut state = seed.wrapping_add(1);
+        let mut position = 0_usize;
+        let mut chunks = Vec::new();
+        while position < bytes.len() {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            let end = position
+                .saturating_add((state as usize % 13) + 1)
+                .min(bytes.len());
+            chunks.push(&bytes[position..end]);
+            position = end;
+        }
+        let (actual, result) = decode_chunks(&chunks);
+        result.unwrap_or_else(|error| panic!("seed {seed} changed validity: {error:?}"));
+        assert_eq!(actual, expected, "seed {seed}");
+    }
 }
 
 #[test]

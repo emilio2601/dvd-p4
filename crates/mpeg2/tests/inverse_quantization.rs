@@ -1,6 +1,7 @@
 use dvd_p4_mpeg2::{
-    IntraBlock, IntraDcCoefficient, IntraDcComponent, InverseQuantizationError, StreamPosition,
-    inverse_quantize_intra_block,
+    IntraBlock, IntraDcCoefficient, IntraDcComponent, IntraQuantizerMatrix,
+    InverseQuantizationError, StreamPosition, inverse_quantize_intra_block,
+    inverse_quantize_intra_block_with_matrix,
 };
 
 fn fixture_block(coefficients: [i16; 64]) -> IntraBlock {
@@ -161,5 +162,45 @@ fn matches_an_independent_dense_default_matrix_fixture() {
             .map(|&value| i32::from(value))
             .sum::<i32>(),
         247
+    );
+}
+
+#[test]
+fn custom_raster_weights_change_only_corresponding_ac_coefficients() {
+    let mut weights = [16_u8; 64];
+    weights[0] = 8;
+    weights[1] = 32;
+    weights[8] = 64;
+    let matrix = IntraQuantizerMatrix::from_raster_order(weights)
+        .expect("independent non-zero matrix with DC weight eight is valid");
+
+    let mut quantized = [0_i16; 64];
+    quantized[0] = 128;
+    quantized[1] = 2;
+    quantized[8] = -1;
+    let block = fixture_block(quantized);
+    let reconstructed = inverse_quantize_intra_block_with_matrix(&block, 3, &matrix)
+        .expect("scale code three is valid");
+
+    let mut expected = [0_i16; 64];
+    expected[0] = 1_024;
+    expected[1] = 24;
+    expected[8] = -24;
+    expected[63] = 1;
+    assert_eq!(reconstructed.coefficients, expected);
+}
+
+#[test]
+fn default_wrapper_matches_the_explicit_default_matrix_path() {
+    let mut quantized = [0_i16; 64];
+    quantized[0] = 91;
+    quantized[1] = -17;
+    quantized[7] = 23;
+    quantized[63] = -4;
+    let block = fixture_block(quantized);
+
+    assert_eq!(
+        inverse_quantize_intra_block(&block, 11),
+        inverse_quantize_intra_block_with_matrix(&block, 11, &IntraQuantizerMatrix::DEFAULT)
     );
 }
