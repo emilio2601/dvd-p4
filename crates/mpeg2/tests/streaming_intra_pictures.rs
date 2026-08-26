@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use dvd_p4_mpeg2::{
     DecodeError, DecodeLimits, DecodedPicture, ExactFrameRate, FrameLayout, FrameStore,
-    IntraSliceDecodeError, MalformedError, MalformedKind, Mpeg2Decoder, PictureDuration,
-    PresentationCadence, StreamingDecodeError, SyntaxContext, VideoEvent,
+    IntraDcPrecision, IntraSliceDecodeError, MalformedError, MalformedKind, Mpeg2Decoder,
+    PictureDuration, PresentationCadence, StreamingDecodeError, SyntaxContext, VideoEvent,
 };
 
 const GRAY_16_HEX: &str = include_str!("../../../testdata/generated/streams/intra-16x16-gray.hex");
@@ -22,6 +22,16 @@ const COVERAGE_GAP_HEX: &str =
     include_str!("../../../testdata/generated/malformed/intra-32x32-coverage-gap.hex");
 const OVERLAP_HEX: &str =
     include_str!("../../../testdata/generated/malformed/intra-32x32-overlap.hex");
+const ALTERNATE_SCAN_32: &[u8] =
+    include_bytes!("../../../testdata/generated/streams/intra-32x32-alternate-scan.m2v");
+const ALTERNATE_VLC_32: &[u8] =
+    include_bytes!("../../../testdata/generated/streams/intra-32x32-alternate-vlc.m2v");
+const DC_PRECISION_9_32: &[u8] =
+    include_bytes!("../../../testdata/generated/streams/intra-32x32-dc-precision-9.m2v");
+const DC_PRECISION_10_32: &[u8] =
+    include_bytes!("../../../testdata/generated/streams/intra-32x32-dc-precision-10.m2v");
+const DC_PRECISION_11_32: &[u8] =
+    include_bytes!("../../../testdata/generated/streams/intra-32x32-dc-precision-11.m2v");
 
 #[derive(Clone, Copy, Debug, Default)]
 struct VecAllocator;
@@ -90,6 +100,52 @@ impl OwnedPicture {
 fn record_picture(event: VideoEvent<Vec<u8>>, pictures: &mut Vec<OwnedPicture>) {
     if let VideoEvent::Picture(picture) = event {
         pictures.push(OwnedPicture::from_decoded(picture));
+    }
+}
+
+#[test]
+fn streams_all_progressive_intra_coding_variants() {
+    for (fixture, precision, alternate_vlc, alternate_scan) in [
+        (ALTERNATE_SCAN_32, IntraDcPrecision::EightBit, false, true),
+        (ALTERNATE_VLC_32, IntraDcPrecision::EightBit, true, false),
+        (DC_PRECISION_9_32, IntraDcPrecision::NineBit, false, false),
+        (DC_PRECISION_10_32, IntraDcPrecision::TenBit, false, false),
+        (
+            DC_PRECISION_11_32,
+            IntraDcPrecision::ElevenBit,
+            false,
+            false,
+        ),
+    ] {
+        let events = decode_events(fixture);
+        let picture = events
+            .iter()
+            .find_map(|event| match event {
+                VideoEvent::Picture(picture) => Some(picture),
+                _ => None,
+            })
+            .expect("complete variant fixture emits a picture");
+
+        assert_eq!(picture.coding.intra_dc_precision, precision);
+        assert_eq!(picture.coding.flags.intra_vlc_format(), alternate_vlc);
+        assert_eq!(picture.coding.flags.alternate_scan(), alternate_scan);
+        assert_eq!(
+            (picture.layout.visible_width, picture.layout.visible_height),
+            (32, 32)
+        );
+        assert_eq!(picture.slice_count, 2);
+
+        if precision == IntraDcPrecision::EightBit {
+            assert!(picture.frame.iter().any(|sample| *sample != 128));
+        } else {
+            assert!(picture.frame[..1_024].iter().all(|sample| *sample == 100));
+            assert!(
+                picture.frame[1_024..1_280]
+                    .iter()
+                    .all(|sample| *sample == 110)
+            );
+            assert!(picture.frame[1_280..].iter().all(|sample| *sample == 120));
+        }
     }
 }
 
