@@ -148,6 +148,21 @@ pub enum SyntaxField {
     SlicePictureId,
 }
 
+/// Unit required next by the elementary-stream grammar or supported subset.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StreamExpectation {
+    /// A sequence header must begin a sequence.
+    SequenceHeader,
+    /// An MPEG-2 sequence extension must follow its sequence header.
+    SequenceExtension,
+    /// A picture-coding extension must follow its picture header.
+    PictureCodingExtension,
+    /// At least one slice must complete the current picture.
+    Slice,
+    /// No units may follow a sequence-end code.
+    EndOfStream,
+}
+
 /// Input ended before a complete syntax element was available.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct IncompleteError {
@@ -193,6 +208,13 @@ pub enum MalformedKind {
     UnexpectedStartCode {
         /// Expected start-code byte.
         expected: u8,
+        /// Observed start-code byte.
+        actual: u8,
+    },
+    /// A start-code unit appeared where another unit was required.
+    UnexpectedUnit {
+        /// Unit required by the current stream state.
+        expected: StreamExpectation,
         /// Observed start-code byte.
         actual: u8,
     },
@@ -282,6 +304,11 @@ pub enum UnsupportedKind {
     Extension {
         /// Raw four-bit extension identifier.
         identifier: u8,
+    },
+    /// A start-code kind is outside the current parser subset.
+    StartCode {
+        /// Observed start-code byte.
+        code: u8,
     },
     /// A picture field is valid MPEG-2 syntax but outside the initial subset.
     PictureValue {

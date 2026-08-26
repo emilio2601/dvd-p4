@@ -8,12 +8,14 @@ mod error;
 mod picture;
 mod sequence;
 mod start_code;
+mod stream;
 mod unit;
 
 pub use bitreader::{BitReader, BitReaderError};
 pub use error::{
     DecodeError, IncompleteError, LimitError, LimitKind, MalformedError, MalformedKind,
-    StreamPosition, SyntaxContext, SyntaxField, UnsupportedError, UnsupportedKind,
+    StreamExpectation, StreamPosition, SyntaxContext, SyntaxField, UnsupportedError,
+    UnsupportedKind,
 };
 pub use picture::{
     CompositeDisplay, GroupHeader, IntraDcPrecision, PictureCodingExtension, PictureCodingFlags,
@@ -25,6 +27,7 @@ pub use sequence::{
     parse_sequence_extension, parse_sequence_header, validate_sequence_subset,
 };
 pub use start_code::{StartCode, StartCodeKind, StartCodeScanner};
+pub use stream::{HeaderTraceEvent, Mpeg2HeaderParser};
 pub use unit::{StartCodeUnit, StartCodeUnitAssembler};
 
 /// Limits applied before allocating or decoding sequence-controlled data.

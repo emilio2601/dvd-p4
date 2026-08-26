@@ -1,0 +1,15 @@
+schema_version=1
+stream_path=testdata/generated/streams/header-trace-progressive-intra.hex
+stream_encoding=lowercase hexadecimal bytes with ASCII whitespace ignored
+decoded_stream_sha256=f2ee903df5c447f03545a9bfc5fa20bf4423bc858917c11a413401cd1a64b2c2
+source_kind=generated
+generator_name=independent manual bit packing from ITU-T H.262 (02/2000)
+generator_version=not applicable
+generator_binary_digest=not applicable
+generator_arguments=not applicable
+input_digest=not applicable
+output_layout=MPEG-2 video elementary-stream parser-only header units and one unread macroblock sentinel bit
+supported_subset_expectation=Main Profile/Main Level progressive 720x576 4:2:0 default matrices; one intra frame header and slice header
+expected_trace=testdata/expected/header-trace-progressive-intra.trace
+comparison_mode=parser-only
+redistribution_classification=project-authored redistributable fixture

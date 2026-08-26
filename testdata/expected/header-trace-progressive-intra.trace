@@ -1,0 +1,7 @@
+sequence_header prefix=0 payload=4 width=720 height=576 aspect=16:9 frame_rate=25 bit_rate_value=15000 vbv_buffer_size_value=112 custom_matrices=none
+sequence_extension prefix=12 payload=16 profile_level=0x48 progressive=true chroma=4:2:0 size_extension=0x0 bit_rate_extension=0 vbv_extension=0 low_delay=false frame_rate_extension=0/0
+group prefix=22 payload=26 time_code=00:00:00:00 drop_frame=false closed=true broken=false
+picture prefix=30 payload=34 temporal_reference=0 coding_type=I vbv_delay=0xffff extra_information_bytes=0
+picture_coding_extension prefix=38 payload=42 f_code=15,15,15,15 intra_dc_precision=0 picture_structure=frame frame_pred_frame_dct=true chroma_420_type=true progressive_frame=true
+slice prefix=47 payload=51 row=0 quantizer_scale_code=8 intra_slice=false picture_id=none extra_information_bytes=0 macroblock_bit_offset=6
+sequence_end prefix=52 payload=56
