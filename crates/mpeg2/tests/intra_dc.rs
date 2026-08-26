@@ -1,7 +1,8 @@
 use dvd_p4_mpeg2::{
-    AspectRatio, DecodeError, FrameRate, IncompleteError, IntraDcComponent, MalformedError,
-    MalformedKind, SequenceParameters, StartCode, StartCodeUnit, StreamPosition, SyntaxContext,
-    SyntaxField, decode_intra_dc_block, parse_intra_slice_start, parse_slice_header,
+    AspectRatio, DecodeError, FrameRate, IncompleteError, IntraDcComponent, IntraDcPrecision,
+    MalformedError, MalformedKind, SequenceParameters, StartCode, StartCodeUnit, StreamPosition,
+    SyntaxContext, SyntaxField, decode_intra_dc_block, decode_intra_dc_block_with_precision,
+    intra_dc_predictor_reset_value, parse_intra_slice_start, parse_slice_header,
 };
 
 #[derive(Debug, Default)]
@@ -112,16 +113,13 @@ fn matches_every_independently_transcribed_dc_size_code() {
             };
             let expected_value = 128_i16 + expected_differential;
 
-            if let Ok(expected_value) = u8::try_from(expected_value) {
+            if (0..=255).contains(&expected_value) {
                 let coefficient = result.expect("in-range independent fixture must decode");
                 assert_eq!(coefficient.size, size);
                 assert_eq!(coefficient.differential, expected_differential);
                 assert_eq!(coefficient.value, expected_value);
                 assert_eq!(coefficient.next_bit_offset, usize::from(code_len + size));
-                assert_eq!(
-                    predictors[component_index(component)],
-                    i16::from(expected_value)
-                );
+                assert_eq!(predictors[component_index(component)], expected_value);
             } else {
                 assert!(matches!(
                     result,
@@ -158,7 +156,7 @@ fn decodes_both_signed_differential_branches_at_their_boundaries() {
         )
         .expect("signed boundary fixture remains in range");
         assert_eq!(coefficient.differential, expected);
-        assert_eq!(coefficient.value, u8::try_from(128 + expected).unwrap());
+        assert_eq!(coefficient.value, 128 + expected);
     }
 }
 
@@ -350,6 +348,128 @@ fn rejects_out_of_range_dc_values_without_updating_predictors() {
         );
         assert_eq!(predictors, [128; 3]);
     }
+}
+
+#[test]
+fn reconstructs_both_legal_boundaries_at_every_precision() {
+    let fixtures = [
+        (IntraDcPrecision::EightBit, 128_i16, 255_i16, 8_u8),
+        (IntraDcPrecision::NineBit, 256, 511, 9),
+        (IntraDcPrecision::TenBit, 512, 1_023, 10),
+        (IntraDcPrecision::ElevenBit, 1_024, 2_047, 11),
+    ];
+
+    for (precision, reset, maximum, zero_size) in fixtures {
+        assert_eq!(intra_dc_predictor_reset_value(precision), reset);
+
+        let zero_payload = luma_dc_fixture(zero_size, -reset);
+        let mut predictors = [reset; 3];
+        let zero = decode_intra_dc_block_with_precision(
+            direct_unit(&zero_payload),
+            0,
+            IntraDcComponent::Luma,
+            &mut predictors,
+            precision,
+        )
+        .expect("lower coefficient boundary must be legal");
+        assert_eq!(zero.value, 0);
+        assert_eq!(predictors, [0, reset, reset]);
+
+        let maximum_payload = luma_dc_fixture(zero_size - 1, reset - 1);
+        let mut predictors = [reset; 3];
+        let upper = decode_intra_dc_block_with_precision(
+            direct_unit(&maximum_payload),
+            0,
+            IntraDcComponent::Luma,
+            &mut predictors,
+            precision,
+        )
+        .expect("upper coefficient boundary must be legal");
+        assert_eq!(upper.value, maximum);
+        assert_eq!(predictors, [maximum, reset, reset]);
+    }
+}
+
+#[test]
+fn rejects_each_precision_boundary_overflow_transactionally() {
+    let fixtures = [
+        (IntraDcPrecision::EightBit, 128_i16, 255_i32, 8_u8),
+        (IntraDcPrecision::NineBit, 256, 511, 9),
+        (IntraDcPrecision::TenBit, 512, 1_023, 10),
+        (IntraDcPrecision::ElevenBit, 1_024, 2_047, 11),
+    ];
+
+    for (precision, reset, maximum, size) in fixtures {
+        for (differential, actual) in [(reset, maximum + 1), (-reset - 1, -1)] {
+            let payload = luma_dc_fixture(size, differential);
+            let mut predictors = [reset, reset + 1, reset + 2];
+            let original = predictors;
+
+            assert_eq!(
+                decode_intra_dc_block_with_precision(
+                    direct_unit(&payload),
+                    0,
+                    IntraDcComponent::Luma,
+                    &mut predictors,
+                    precision,
+                ),
+                Err(DecodeError::Malformed(MalformedError {
+                    position: StreamPosition::byte(100),
+                    context: SyntaxContext::Block,
+                    kind: MalformedKind::SignedValueOutOfRange {
+                        field: SyntaxField::IntraDcCoefficient,
+                        minimum: 0,
+                        maximum,
+                        actual,
+                    },
+                }))
+            );
+            assert_eq!(predictors, original);
+        }
+    }
+}
+
+#[test]
+fn preserves_all_precision_predictors_when_a_differential_is_truncated() {
+    let payload = [0b1110_0000]; // Luma size 5 followed by only four bits.
+    for precision in [
+        IntraDcPrecision::EightBit,
+        IntraDcPrecision::NineBit,
+        IntraDcPrecision::TenBit,
+        IntraDcPrecision::ElevenBit,
+    ] {
+        let reset = intra_dc_predictor_reset_value(precision);
+        let mut predictors = [reset, reset + 1, reset + 2];
+        let original = predictors;
+        assert!(matches!(
+            decode_intra_dc_block_with_precision(
+                direct_unit(&payload),
+                0,
+                IntraDcComponent::Luma,
+                &mut predictors,
+                precision,
+            ),
+            Err(DecodeError::Incomplete(_))
+        ));
+        assert_eq!(predictors, original);
+    }
+}
+
+fn luma_dc_fixture(size: u8, differential: i16) -> Vec<u8> {
+    let &(code, code_len, _) = LUMA_SIZE_FIXTURES
+        .iter()
+        .find(|&&(_, _, fixture_size)| fixture_size == size)
+        .expect("fixture requests a valid luma DC size");
+    let raw = if differential >= 0 {
+        u32::try_from(differential).expect("non-negative differential fits u32")
+    } else {
+        u32::try_from(i32::from(differential) + (1_i32 << size) - 1)
+            .expect("negative differential has a valid fixed-width representation")
+    };
+    let mut bits = FixtureBits::default();
+    bits.push(code, code_len);
+    bits.push(raw, size);
+    bits.finish_padded()
 }
 
 const fn component_index(component: IntraDcComponent) -> usize {

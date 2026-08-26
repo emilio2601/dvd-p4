@@ -1,6 +1,7 @@
 use dvd_p4_mpeg2::{
-    DecodeError, IncompleteError, IntraDcComponent, MalformedError, MalformedKind, StartCode,
-    StartCodeUnit, StreamPosition, SyntaxContext, SyntaxField, decode_intra_block,
+    CoefficientScan, DecodeError, IncompleteError, IntraCodingOptions, IntraDcComponent,
+    IntraVlcFormat, MalformedError, MalformedKind, StartCode, StartCodeUnit, StreamPosition,
+    SyntaxContext, SyntaxField, decode_intra_block, decode_intra_block_with_options,
 };
 
 #[derive(Debug, Default)]
@@ -157,11 +158,135 @@ const NORMAL_AC_FIXTURES: &[(u32, u8, u8, i16)] = &[
     (0b0000_0000_0001_1011, 16, 31, 1),
 ];
 
+// Independently transcribed from H.262 (02/2000), second edition, Annex B,
+// Table B.15. Codes exclude the trailing sign bit.
+const ALTERNATE_AC_FIXTURES: &[(u32, u8, u8, i16)] = &[
+    (0b10, 2, 0, 1),
+    (0b010, 3, 1, 1),
+    (0b110, 3, 0, 2),
+    (0b0_0101, 5, 2, 1),
+    (0b0111, 4, 0, 3),
+    (0b0_0111, 5, 3, 1),
+    (0b00_0110, 6, 4, 1),
+    (0b0_0110, 5, 1, 2),
+    (0b00_0111, 6, 5, 1),
+    (0b000_0110, 7, 6, 1),
+    (0b000_0100, 7, 7, 1),
+    (0b1_1100, 5, 0, 4),
+    (0b000_0111, 7, 2, 2),
+    (0b000_0101, 7, 8, 1),
+    (0b111_1000, 7, 9, 1),
+    (0b1_1101, 5, 0, 5),
+    (0b00_0101, 6, 0, 6),
+    (0b111_1001, 7, 1, 3),
+    (0b0010_0110, 8, 3, 2),
+    (0b111_1010, 7, 10, 1),
+    (0b0010_0001, 8, 11, 1),
+    (0b0010_0101, 8, 12, 1),
+    (0b0010_0100, 8, 13, 1),
+    (0b00_0100, 6, 0, 7),
+    (0b0010_0111, 8, 1, 4),
+    (0b1111_1100, 8, 2, 3),
+    (0b1111_1101, 8, 4, 2),
+    (0b0_0000_0100, 9, 5, 2),
+    (0b0_0000_0101, 9, 14, 1),
+    (0b0_0000_0111, 9, 15, 1),
+    (0b00_0000_1101, 10, 16, 1),
+    (0b111_1011, 7, 0, 8),
+    (0b111_1100, 7, 0, 9),
+    (0b0010_0011, 8, 0, 10),
+    (0b0010_0010, 8, 0, 11),
+    (0b0010_0000, 8, 1, 5),
+    (0b00_0000_1100, 10, 2, 4),
+    (0b0000_0001_1100, 12, 3, 3),
+    (0b0000_0001_0010, 12, 4, 3),
+    (0b0000_0001_1110, 12, 6, 2),
+    (0b0000_0001_0101, 12, 7, 2),
+    (0b0000_0001_0001, 12, 8, 2),
+    (0b0000_0001_1111, 12, 17, 1),
+    (0b0000_0001_1010, 12, 18, 1),
+    (0b0000_0001_1001, 12, 19, 1),
+    (0b0000_0001_0111, 12, 20, 1),
+    (0b0000_0001_0110, 12, 21, 1),
+    (0b1111_1010, 8, 0, 12),
+    (0b1111_1011, 8, 0, 13),
+    (0b1111_1110, 8, 0, 14),
+    (0b1111_1111, 8, 0, 15),
+    (0b0_0000_0001_0110, 13, 1, 6),
+    (0b0_0000_0001_0101, 13, 1, 7),
+    (0b0_0000_0001_0100, 13, 2, 5),
+    (0b0_0000_0001_0011, 13, 3, 4),
+    (0b0_0000_0001_0010, 13, 5, 3),
+    (0b0_0000_0001_0001, 13, 9, 2),
+    (0b0_0000_0001_0000, 13, 10, 2),
+    (0b0_0000_0001_1111, 13, 22, 1),
+    (0b0_0000_0001_1110, 13, 23, 1),
+    (0b0_0000_0001_1101, 13, 24, 1),
+    (0b0_0000_0001_1100, 13, 25, 1),
+    (0b0_0000_0001_1011, 13, 26, 1),
+    (0b00_0000_0001_1111, 14, 0, 16),
+    (0b00_0000_0001_1110, 14, 0, 17),
+    (0b00_0000_0001_1101, 14, 0, 18),
+    (0b00_0000_0001_1100, 14, 0, 19),
+    (0b00_0000_0001_1011, 14, 0, 20),
+    (0b00_0000_0001_1010, 14, 0, 21),
+    (0b00_0000_0001_1001, 14, 0, 22),
+    (0b00_0000_0001_1000, 14, 0, 23),
+    (0b00_0000_0001_0111, 14, 0, 24),
+    (0b00_0000_0001_0110, 14, 0, 25),
+    (0b00_0000_0001_0101, 14, 0, 26),
+    (0b00_0000_0001_0100, 14, 0, 27),
+    (0b00_0000_0001_0011, 14, 0, 28),
+    (0b00_0000_0001_0010, 14, 0, 29),
+    (0b00_0000_0001_0001, 14, 0, 30),
+    (0b00_0000_0001_0000, 14, 0, 31),
+    (0b000_0000_0001_1000, 15, 0, 32),
+    (0b000_0000_0001_0111, 15, 0, 33),
+    (0b000_0000_0001_0110, 15, 0, 34),
+    (0b000_0000_0001_0101, 15, 0, 35),
+    (0b000_0000_0001_0100, 15, 0, 36),
+    (0b000_0000_0001_0011, 15, 0, 37),
+    (0b000_0000_0001_0010, 15, 0, 38),
+    (0b000_0000_0001_0001, 15, 0, 39),
+    (0b000_0000_0001_0000, 15, 0, 40),
+    (0b000_0000_0001_1111, 15, 1, 8),
+    (0b000_0000_0001_1110, 15, 1, 9),
+    (0b000_0000_0001_1101, 15, 1, 10),
+    (0b000_0000_0001_1100, 15, 1, 11),
+    (0b000_0000_0001_1011, 15, 1, 12),
+    (0b000_0000_0001_1010, 15, 1, 13),
+    (0b000_0000_0001_1001, 15, 1, 14),
+    (0b0000_0000_0001_0011, 16, 1, 15),
+    (0b0000_0000_0001_0010, 16, 1, 16),
+    (0b0000_0000_0001_0001, 16, 1, 17),
+    (0b0000_0000_0001_0000, 16, 1, 18),
+    (0b0000_0000_0001_0100, 16, 6, 3),
+    (0b0000_0000_0001_1010, 16, 11, 2),
+    (0b0000_0000_0001_1001, 16, 12, 2),
+    (0b0000_0000_0001_1000, 16, 13, 2),
+    (0b0000_0000_0001_0111, 16, 14, 2),
+    (0b0000_0000_0001_0110, 16, 15, 2),
+    (0b0000_0000_0001_0101, 16, 16, 2),
+    (0b0000_0000_0001_1111, 16, 27, 1),
+    (0b0000_0000_0001_1110, 16, 28, 1),
+    (0b0000_0000_0001_1101, 16, 29, 1),
+    (0b0000_0000_0001_1100, 16, 30, 1),
+    (0b0000_0000_0001_1011, 16, 31, 1),
+];
+
 // Independently transcribed from H.262 (02/2000), Figure 7-2.
 const ZIGZAG_TO_RASTER_FIXTURE: [usize; 64] = [
     0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20,
     13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59,
     52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+];
+
+// Independently transcribed in the raster-indexed representation printed by
+// H.262 (02/2000), second edition, Figure 7-3: scan[1][v][u].
+const ALTERNATE_SCAN_AT_RASTER_FIXTURE: [usize; 64] = [
+    0, 4, 6, 20, 22, 36, 38, 52, 1, 5, 7, 21, 23, 37, 39, 53, 2, 8, 19, 24, 34, 40, 50, 54, 3, 9,
+    18, 25, 35, 41, 51, 55, 10, 17, 26, 30, 42, 46, 56, 60, 11, 16, 27, 31, 43, 47, 57, 61, 12, 15,
+    28, 32, 44, 48, 58, 62, 13, 14, 29, 33, 45, 49, 59, 63,
 ];
 
 #[test]
@@ -200,6 +325,164 @@ fn matches_every_independently_transcribed_normal_ac_code_and_sign() {
             );
         }
     }
+}
+
+#[test]
+fn matches_every_independently_transcribed_alternate_ac_code_and_sign() {
+    assert_eq!(ALTERNATE_AC_FIXTURES.len(), 111);
+    let options = IntraCodingOptions {
+        vlc_format: IntraVlcFormat::Alternate,
+        ..IntraCodingOptions::DEFAULT
+    };
+    for &(code, code_len, run, level) in ALTERNATE_AC_FIXTURES {
+        for sign in [0_u32, 1] {
+            let mut bits = FixtureBits::default();
+            bits.push(0b100, 3); // Luma DC size 0.
+            bits.push(code, code_len);
+            bits.push(sign, 1);
+            bits.push(0b0110, 4); // Table B.15 end of block.
+            let payload = bits.finish_padded();
+            let mut predictors = [128; 3];
+            let block = decode_intra_block_with_options(
+                direct_unit(&payload),
+                0,
+                IntraDcComponent::Luma,
+                &mut predictors,
+                options,
+            )
+            .expect("independent alternate AC fixture must decode");
+
+            let scan_index = 1 + usize::from(run);
+            let raster_index = ZIGZAG_TO_RASTER_FIXTURE[scan_index];
+            let expected_level = if sign == 0 { level } else { -level };
+            assert_eq!(block.coefficients[0], 128);
+            assert_eq!(block.coefficients[raster_index], expected_level);
+            assert_eq!(block.non_zero_count, 2);
+            assert_eq!(block.next_bit_offset, 3 + usize::from(code_len) + 1 + 4);
+            assert!(
+                block
+                    .coefficients
+                    .iter()
+                    .enumerate()
+                    .all(|(index, &value)| index == 0 || index == raster_index || value == 0)
+            );
+        }
+    }
+}
+
+#[test]
+fn applies_every_entry_of_both_inverse_scan_patterns() {
+    for scan in [CoefficientScan::ZigZag, CoefficientScan::Alternate] {
+        let options = IntraCodingOptions {
+            scan,
+            ..IntraCodingOptions::DEFAULT
+        };
+        for scan_index in 1_u8..64 {
+            let mut bits = FixtureBits::default();
+            bits.push(0b100, 3); // Luma DC size 0.
+            bits.push(0b00_0001, 6); // Table B.14 Escape.
+            bits.push(u32::from(scan_index - 1), 6);
+            bits.push(u32::from(scan_index), 12);
+            bits.push(0b10, 2); // Table B.14 end of block.
+            let payload = bits.finish_padded();
+            let mut predictors = [128; 3];
+            let block = decode_intra_block_with_options(
+                direct_unit(&payload),
+                0,
+                IntraDcComponent::Luma,
+                &mut predictors,
+                options,
+            )
+            .expect("independent inverse-scan fixture must decode");
+
+            let raster_index = match scan {
+                CoefficientScan::ZigZag => ZIGZAG_TO_RASTER_FIXTURE[usize::from(scan_index)],
+                CoefficientScan::Alternate => ALTERNATE_SCAN_AT_RASTER_FIXTURE
+                    .iter()
+                    .position(|&entry| entry == usize::from(scan_index))
+                    .expect("Figure 7-3 scan indexes form a permutation"),
+            };
+            assert_eq!(block.coefficients[0], 128);
+            assert_eq!(block.coefficients[raster_index], i16::from(scan_index));
+            assert_eq!(block.non_zero_count, 2);
+            assert!(
+                block
+                    .coefficients
+                    .iter()
+                    .enumerate()
+                    .all(|(index, &value)| index == 0 || index == raster_index || value == 0)
+            );
+        }
+    }
+}
+
+#[test]
+fn alternate_vlc_truncations_are_positional_and_transactional() {
+    let options = IntraCodingOptions {
+        vlc_format: IntraVlcFormat::Alternate,
+        ..IntraCodingOptions::DEFAULT
+    };
+    let fixtures = [
+        // Three leading bits + DC + Table B.15 (0, 1), missing its sign.
+        (3, vec![0b0001_0010], StreamPosition::byte(101), 1, 0),
+        // Seven leading bits + DC + Escape, missing its six-bit run.
+        (7, vec![0, 0b0100_0001], StreamPosition::byte(102), 6, 0),
+        // Two leading bits + DC + one coefficient, missing the next VLC.
+        (2, vec![0b0010_0100], StreamPosition::byte(101), 2, 0),
+    ];
+
+    for (bit_offset, payload, position, needed_bits, remaining_bits) in fixtures {
+        let mut predictors = [128; 3];
+        assert_eq!(
+            decode_intra_block_with_options(
+                direct_unit(&payload),
+                bit_offset,
+                IntraDcComponent::Luma,
+                &mut predictors,
+                options,
+            ),
+            Err(DecodeError::Incomplete(IncompleteError {
+                position,
+                context: SyntaxContext::Block,
+                needed_bits,
+                remaining_bits,
+            }))
+        );
+        assert_eq!(predictors, [128; 3]);
+    }
+}
+
+#[test]
+fn rejects_invalid_alternate_ac_vlc_and_rolls_back_the_dc_predictor() {
+    let mut bits = FixtureBits::default();
+    bits.push(0b001, 3); // Luma DC +1.
+    bits.push(0, 16); // No Table B.15 code has this prefix.
+    let payload = bits.finish_padded();
+    let mut predictors = [128; 3];
+    assert_eq!(
+        decode_intra_block_with_options(
+            direct_unit(&payload),
+            0,
+            IntraDcComponent::Luma,
+            &mut predictors,
+            IntraCodingOptions {
+                vlc_format: IntraVlcFormat::Alternate,
+                ..IntraCodingOptions::DEFAULT
+            },
+        ),
+        Err(DecodeError::Malformed(MalformedError {
+            position: StreamPosition {
+                byte_offset: 100,
+                bit_offset: 3,
+            },
+            context: SyntaxContext::Block,
+            kind: MalformedKind::InvalidVlc {
+                field: SyntaxField::DctCoefficient,
+                examined_bits: 16,
+            },
+        }))
+    );
+    assert_eq!(predictors, [128; 3]);
 }
 
 #[test]

@@ -1,11 +1,12 @@
 use dvd_p4_mpeg2::{
-    IntraBlock, IntraDcCoefficient, IntraDcComponent, IntraQuantizerMatrix,
+    IntraBlock, IntraDcCoefficient, IntraDcComponent, IntraDcPrecision, IntraQuantizerMatrix,
     InverseQuantizationError, QuantizerScaleType, StreamPosition, inverse_quantize_intra_block,
-    inverse_quantize_intra_block_with_matrix, inverse_quantize_intra_block_with_quantization,
+    inverse_quantize_intra_block_with_matrix,
+    inverse_quantize_intra_block_with_precision_and_quantization,
+    inverse_quantize_intra_block_with_quantization,
 };
 
 fn fixture_block(coefficients: [i16; 64]) -> IntraBlock {
-    let dc_value = u8::try_from(coefficients[0]).expect("fixture DC must be in the accepted range");
     let non_zero_count = coefficients.iter().filter(|&&value| value != 0).count();
     IntraBlock {
         dc: IntraDcCoefficient {
@@ -13,7 +14,7 @@ fn fixture_block(coefficients: [i16; 64]) -> IntraBlock {
             component: IntraDcComponent::Luma,
             size: 0,
             differential: 0,
-            value: dc_value,
+            value: coefficients[0],
             next_bit_offset: 3,
         },
         coefficients,
@@ -264,5 +265,92 @@ fn non_linear_path_preserves_scale_code_validation_and_input() {
             })
         );
         assert_eq!(block, original);
+    }
+}
+
+#[test]
+fn applies_every_intra_dc_precision_multiplier() {
+    // Independently transcribed from ITU-T H.262 (02/2000), second edition,
+    // Table 7-4. Each precision's predictor reset value represents the same
+    // nominal sample level and therefore reconstructs to 1024.
+    let fixtures = [
+        (IntraDcPrecision::EightBit, 128_i16, 8_i16),
+        (IntraDcPrecision::NineBit, 256, 4),
+        (IntraDcPrecision::TenBit, 512, 2),
+        (IntraDcPrecision::ElevenBit, 1_024, 1),
+    ];
+
+    for (precision, quantized_dc, multiplier) in fixtures {
+        let mut quantized = [0_i16; 64];
+        quantized[0] = quantized_dc;
+        let block = fixture_block(quantized);
+        let reconstructed = inverse_quantize_intra_block_with_precision_and_quantization(
+            &block,
+            1,
+            &IntraQuantizerMatrix::DEFAULT,
+            QuantizerScaleType::Linear,
+            precision,
+        )
+        .expect("minimum scale code is valid");
+        assert_eq!(reconstructed.coefficients[0], quantized_dc * multiplier);
+        assert_eq!(reconstructed.coefficients[0], 1_024);
+        assert_eq!(reconstructed.coefficients[63], 1);
+    }
+}
+
+#[test]
+fn precision_dc_boundaries_obey_saturation_and_mismatch_control() {
+    let fixtures = [
+        (IntraDcPrecision::EightBit, 255_i16, 2_040_i16, 1_i16),
+        (IntraDcPrecision::NineBit, 511, 2_044, 1),
+        (IntraDcPrecision::TenBit, 1_023, 2_046, 1),
+        (IntraDcPrecision::ElevenBit, 2_047, 2_047, 0),
+    ];
+
+    for (precision, quantized_dc, expected_dc, expected_mismatch) in fixtures {
+        let mut quantized = [0_i16; 64];
+        quantized[0] = quantized_dc;
+        let block = fixture_block(quantized);
+        let reconstructed = inverse_quantize_intra_block_with_precision_and_quantization(
+            &block,
+            31,
+            &IntraQuantizerMatrix::DEFAULT,
+            QuantizerScaleType::NonLinear,
+            precision,
+        )
+        .expect("maximum scale code is valid");
+        assert_eq!(reconstructed.coefficients[0], expected_dc);
+        assert_eq!(reconstructed.coefficients[63], expected_mismatch);
+        let sum = reconstructed
+            .coefficients
+            .iter()
+            .map(|&value| i32::from(value))
+            .sum::<i32>();
+        assert_eq!(sum & 1, 1);
+    }
+}
+
+#[test]
+fn precision_path_saturates_dc_before_mismatch_control() {
+    let mut quantized = [0_i16; 64];
+    quantized[0] = i16::MAX;
+    let block = fixture_block(quantized);
+
+    for precision in [
+        IntraDcPrecision::EightBit,
+        IntraDcPrecision::NineBit,
+        IntraDcPrecision::TenBit,
+        IntraDcPrecision::ElevenBit,
+    ] {
+        let reconstructed = inverse_quantize_intra_block_with_precision_and_quantization(
+            &block,
+            1,
+            &IntraQuantizerMatrix::DEFAULT,
+            QuantizerScaleType::Linear,
+            precision,
+        )
+        .expect("minimum scale code is valid");
+        assert_eq!(reconstructed.coefficients[0], 2_047);
+        assert_eq!(reconstructed.coefficients[63], 0);
     }
 }

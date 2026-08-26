@@ -10,6 +10,7 @@ mod decoder;
 mod error;
 mod frame_hash;
 mod idct;
+mod intra_options;
 mod intra_slice;
 mod inverse_quantization;
 mod macroblock;
@@ -23,8 +24,11 @@ mod unit;
 mod vlc;
 
 pub use bitreader::{BitReader, BitReaderError};
-pub use block::{IntraBlock, decode_intra_block};
-pub use dc::{IntraDcCoefficient, IntraDcComponent, decode_intra_dc_block};
+pub use block::{IntraBlock, decode_intra_block, decode_intra_block_with_options};
+pub use dc::{
+    IntraDcCoefficient, IntraDcComponent, decode_intra_dc_block,
+    decode_intra_dc_block_with_precision, intra_dc_predictor_reset_value,
+};
 pub use decoder::{DecodedPicture, Mpeg2Decoder, StreamingDecodeError, VideoEvent};
 pub use error::{
     DecodeError, IncompleteError, LimitError, LimitKind, MalformedError, MalformedKind,
@@ -33,6 +37,7 @@ pub use error::{
 };
 pub use frame_hash::{VisibleFrameHash, VisibleFrameHashError, hash_visible_frame};
 pub use idct::{SpatialBlock, inverse_dct};
+pub use intra_options::{CoefficientScan, IntraCodingOptions, IntraVlcFormat};
 pub use intra_slice::{
     DecodedIntraSlice, IntraSliceDecodeError, decode_intra_slice, decode_intra_slice_with_matrix,
     decode_intra_slice_with_quantization,
@@ -40,6 +45,7 @@ pub use intra_slice::{
 pub use inverse_quantization::{
     InverseQuantizationError, InverseQuantizedIntraBlock, QuantizerScaleType,
     inverse_quantize_intra_block, inverse_quantize_intra_block_with_matrix,
+    inverse_quantize_intra_block_with_precision_and_quantization,
     inverse_quantize_intra_block_with_quantization,
 };
 pub use macroblock::{IntraMacroblockHeader, IntraSliceStart, parse_intra_slice_start};

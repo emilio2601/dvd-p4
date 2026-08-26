@@ -1,11 +1,12 @@
-//! Default-table intra block decoding from ITU-T H.262 (02/2000),
-//! clauses 6.2.6, 7.2.2, and 7.3, Table 7-3, Figure 7-2, and Annex B
-//! Tables B.14 and B.16.
+//! Intra block decoding from ITU-T H.262 (02/2000), second edition,
+//! clauses 6.2.6, 7.2.2, and 7.3, Table 7-3, Figures 7-2 and 7-3, and
+//! Annex B Tables B.14 to B.16.
 
 use crate::{
-    BitReader, DecodeError, IncompleteError, IntraDcCoefficient, IntraDcComponent, MalformedError,
-    MalformedKind, StartCodeUnit, StreamPosition, SyntaxContext, SyntaxField, VlcEntry,
-    VlcReadError, VlcTable, dc::decode_intra_dc_block, sequence::read_bits,
+    BitReader, CoefficientScan, DecodeError, IncompleteError, IntraCodingOptions,
+    IntraDcCoefficient, IntraDcComponent, IntraVlcFormat, MalformedError, MalformedKind,
+    StartCodeUnit, StreamPosition, SyntaxContext, SyntaxField, VlcEntry, VlcReadError, VlcTable,
+    dc::decode_intra_dc_block_with_precision, sequence::read_bits,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -19,7 +20,7 @@ const fn run_level(run: u8, level: u8) -> AcCode {
     AcCode::RunLevel { run, level }
 }
 
-const AC_CODES: &[VlcEntry<AcCode>] = &[
+const DEFAULT_AC_CODES: &[VlcEntry<AcCode>] = &[
     VlcEntry::new(0b10, 2, AcCode::EndOfBlock),
     VlcEntry::new(0b11, 2, run_level(0, 1)),
     VlcEntry::new(0b011, 3, run_level(1, 1)),
@@ -135,15 +136,142 @@ const AC_CODES: &[VlcEntry<AcCode>] = &[
     VlcEntry::new(0b0000_0000_0001_1011, 16, run_level(31, 1)),
 ];
 
-const AC_TABLE: VlcTable<'static, AcCode> = match VlcTable::new(AC_CODES) {
+const DEFAULT_AC_TABLE: VlcTable<'static, AcCode> = match VlcTable::new(DEFAULT_AC_CODES) {
     Ok(table) => table,
     Err(_) => panic!("Table B.14 declaration must be prefix-free"),
+};
+
+const ALTERNATE_AC_CODES: &[VlcEntry<AcCode>] = &[
+    VlcEntry::new(0b0110, 4, AcCode::EndOfBlock),
+    VlcEntry::new(0b10, 2, run_level(0, 1)),
+    VlcEntry::new(0b010, 3, run_level(1, 1)),
+    VlcEntry::new(0b110, 3, run_level(0, 2)),
+    VlcEntry::new(0b0_0101, 5, run_level(2, 1)),
+    VlcEntry::new(0b0111, 4, run_level(0, 3)),
+    VlcEntry::new(0b0_0111, 5, run_level(3, 1)),
+    VlcEntry::new(0b00_0110, 6, run_level(4, 1)),
+    VlcEntry::new(0b0_0110, 5, run_level(1, 2)),
+    VlcEntry::new(0b00_0111, 6, run_level(5, 1)),
+    VlcEntry::new(0b000_0110, 7, run_level(6, 1)),
+    VlcEntry::new(0b000_0100, 7, run_level(7, 1)),
+    VlcEntry::new(0b1_1100, 5, run_level(0, 4)),
+    VlcEntry::new(0b000_0111, 7, run_level(2, 2)),
+    VlcEntry::new(0b000_0101, 7, run_level(8, 1)),
+    VlcEntry::new(0b111_1000, 7, run_level(9, 1)),
+    VlcEntry::new(0b00_0001, 6, AcCode::Escape),
+    VlcEntry::new(0b1_1101, 5, run_level(0, 5)),
+    VlcEntry::new(0b00_0101, 6, run_level(0, 6)),
+    VlcEntry::new(0b111_1001, 7, run_level(1, 3)),
+    VlcEntry::new(0b0010_0110, 8, run_level(3, 2)),
+    VlcEntry::new(0b111_1010, 7, run_level(10, 1)),
+    VlcEntry::new(0b0010_0001, 8, run_level(11, 1)),
+    VlcEntry::new(0b0010_0101, 8, run_level(12, 1)),
+    VlcEntry::new(0b0010_0100, 8, run_level(13, 1)),
+    VlcEntry::new(0b00_0100, 6, run_level(0, 7)),
+    VlcEntry::new(0b0010_0111, 8, run_level(1, 4)),
+    VlcEntry::new(0b1111_1100, 8, run_level(2, 3)),
+    VlcEntry::new(0b1111_1101, 8, run_level(4, 2)),
+    VlcEntry::new(0b0_0000_0100, 9, run_level(5, 2)),
+    VlcEntry::new(0b0_0000_0101, 9, run_level(14, 1)),
+    VlcEntry::new(0b0_0000_0111, 9, run_level(15, 1)),
+    VlcEntry::new(0b00_0000_1101, 10, run_level(16, 1)),
+    VlcEntry::new(0b111_1011, 7, run_level(0, 8)),
+    VlcEntry::new(0b111_1100, 7, run_level(0, 9)),
+    VlcEntry::new(0b0010_0011, 8, run_level(0, 10)),
+    VlcEntry::new(0b0010_0010, 8, run_level(0, 11)),
+    VlcEntry::new(0b0010_0000, 8, run_level(1, 5)),
+    VlcEntry::new(0b00_0000_1100, 10, run_level(2, 4)),
+    VlcEntry::new(0b0000_0001_1100, 12, run_level(3, 3)),
+    VlcEntry::new(0b0000_0001_0010, 12, run_level(4, 3)),
+    VlcEntry::new(0b0000_0001_1110, 12, run_level(6, 2)),
+    VlcEntry::new(0b0000_0001_0101, 12, run_level(7, 2)),
+    VlcEntry::new(0b0000_0001_0001, 12, run_level(8, 2)),
+    VlcEntry::new(0b0000_0001_1111, 12, run_level(17, 1)),
+    VlcEntry::new(0b0000_0001_1010, 12, run_level(18, 1)),
+    VlcEntry::new(0b0000_0001_1001, 12, run_level(19, 1)),
+    VlcEntry::new(0b0000_0001_0111, 12, run_level(20, 1)),
+    VlcEntry::new(0b0000_0001_0110, 12, run_level(21, 1)),
+    VlcEntry::new(0b1111_1010, 8, run_level(0, 12)),
+    VlcEntry::new(0b1111_1011, 8, run_level(0, 13)),
+    VlcEntry::new(0b1111_1110, 8, run_level(0, 14)),
+    VlcEntry::new(0b1111_1111, 8, run_level(0, 15)),
+    VlcEntry::new(0b0_0000_0001_0110, 13, run_level(1, 6)),
+    VlcEntry::new(0b0_0000_0001_0101, 13, run_level(1, 7)),
+    VlcEntry::new(0b0_0000_0001_0100, 13, run_level(2, 5)),
+    VlcEntry::new(0b0_0000_0001_0011, 13, run_level(3, 4)),
+    VlcEntry::new(0b0_0000_0001_0010, 13, run_level(5, 3)),
+    VlcEntry::new(0b0_0000_0001_0001, 13, run_level(9, 2)),
+    VlcEntry::new(0b0_0000_0001_0000, 13, run_level(10, 2)),
+    VlcEntry::new(0b0_0000_0001_1111, 13, run_level(22, 1)),
+    VlcEntry::new(0b0_0000_0001_1110, 13, run_level(23, 1)),
+    VlcEntry::new(0b0_0000_0001_1101, 13, run_level(24, 1)),
+    VlcEntry::new(0b0_0000_0001_1100, 13, run_level(25, 1)),
+    VlcEntry::new(0b0_0000_0001_1011, 13, run_level(26, 1)),
+    VlcEntry::new(0b00_0000_0001_1111, 14, run_level(0, 16)),
+    VlcEntry::new(0b00_0000_0001_1110, 14, run_level(0, 17)),
+    VlcEntry::new(0b00_0000_0001_1101, 14, run_level(0, 18)),
+    VlcEntry::new(0b00_0000_0001_1100, 14, run_level(0, 19)),
+    VlcEntry::new(0b00_0000_0001_1011, 14, run_level(0, 20)),
+    VlcEntry::new(0b00_0000_0001_1010, 14, run_level(0, 21)),
+    VlcEntry::new(0b00_0000_0001_1001, 14, run_level(0, 22)),
+    VlcEntry::new(0b00_0000_0001_1000, 14, run_level(0, 23)),
+    VlcEntry::new(0b00_0000_0001_0111, 14, run_level(0, 24)),
+    VlcEntry::new(0b00_0000_0001_0110, 14, run_level(0, 25)),
+    VlcEntry::new(0b00_0000_0001_0101, 14, run_level(0, 26)),
+    VlcEntry::new(0b00_0000_0001_0100, 14, run_level(0, 27)),
+    VlcEntry::new(0b00_0000_0001_0011, 14, run_level(0, 28)),
+    VlcEntry::new(0b00_0000_0001_0010, 14, run_level(0, 29)),
+    VlcEntry::new(0b00_0000_0001_0001, 14, run_level(0, 30)),
+    VlcEntry::new(0b00_0000_0001_0000, 14, run_level(0, 31)),
+    VlcEntry::new(0b000_0000_0001_1000, 15, run_level(0, 32)),
+    VlcEntry::new(0b000_0000_0001_0111, 15, run_level(0, 33)),
+    VlcEntry::new(0b000_0000_0001_0110, 15, run_level(0, 34)),
+    VlcEntry::new(0b000_0000_0001_0101, 15, run_level(0, 35)),
+    VlcEntry::new(0b000_0000_0001_0100, 15, run_level(0, 36)),
+    VlcEntry::new(0b000_0000_0001_0011, 15, run_level(0, 37)),
+    VlcEntry::new(0b000_0000_0001_0010, 15, run_level(0, 38)),
+    VlcEntry::new(0b000_0000_0001_0001, 15, run_level(0, 39)),
+    VlcEntry::new(0b000_0000_0001_0000, 15, run_level(0, 40)),
+    VlcEntry::new(0b000_0000_0001_1111, 15, run_level(1, 8)),
+    VlcEntry::new(0b000_0000_0001_1110, 15, run_level(1, 9)),
+    VlcEntry::new(0b000_0000_0001_1101, 15, run_level(1, 10)),
+    VlcEntry::new(0b000_0000_0001_1100, 15, run_level(1, 11)),
+    VlcEntry::new(0b000_0000_0001_1011, 15, run_level(1, 12)),
+    VlcEntry::new(0b000_0000_0001_1010, 15, run_level(1, 13)),
+    VlcEntry::new(0b000_0000_0001_1001, 15, run_level(1, 14)),
+    VlcEntry::new(0b0000_0000_0001_0011, 16, run_level(1, 15)),
+    VlcEntry::new(0b0000_0000_0001_0010, 16, run_level(1, 16)),
+    VlcEntry::new(0b0000_0000_0001_0001, 16, run_level(1, 17)),
+    VlcEntry::new(0b0000_0000_0001_0000, 16, run_level(1, 18)),
+    VlcEntry::new(0b0000_0000_0001_0100, 16, run_level(6, 3)),
+    VlcEntry::new(0b0000_0000_0001_1010, 16, run_level(11, 2)),
+    VlcEntry::new(0b0000_0000_0001_1001, 16, run_level(12, 2)),
+    VlcEntry::new(0b0000_0000_0001_1000, 16, run_level(13, 2)),
+    VlcEntry::new(0b0000_0000_0001_0111, 16, run_level(14, 2)),
+    VlcEntry::new(0b0000_0000_0001_0110, 16, run_level(15, 2)),
+    VlcEntry::new(0b0000_0000_0001_0101, 16, run_level(16, 2)),
+    VlcEntry::new(0b0000_0000_0001_1111, 16, run_level(27, 1)),
+    VlcEntry::new(0b0000_0000_0001_1110, 16, run_level(28, 1)),
+    VlcEntry::new(0b0000_0000_0001_1101, 16, run_level(29, 1)),
+    VlcEntry::new(0b0000_0000_0001_1100, 16, run_level(30, 1)),
+    VlcEntry::new(0b0000_0000_0001_1011, 16, run_level(31, 1)),
+];
+
+const ALTERNATE_AC_TABLE: VlcTable<'static, AcCode> = match VlcTable::new(ALTERNATE_AC_CODES) {
+    Ok(table) => table,
+    Err(_) => panic!("Table B.15 declaration must be prefix-free"),
 };
 
 const ZIGZAG_TO_RASTER: [usize; 64] = [
     0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20,
     13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59,
     52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+];
+
+const ALTERNATE_TO_RASTER: [usize; 64] = [
+    0, 8, 16, 24, 1, 9, 2, 10, 17, 25, 32, 40, 48, 56, 57, 49, 41, 33, 26, 18, 3, 11, 4, 12, 19,
+    27, 34, 42, 50, 58, 35, 43, 51, 59, 20, 28, 5, 13, 6, 14, 21, 29, 36, 44, 52, 60, 37, 45, 53,
+    61, 22, 30, 7, 15, 23, 31, 38, 46, 54, 62, 39, 47, 55, 63,
 ];
 
 /// One completely variable-length-decoded intra block before inverse quantization.
@@ -177,9 +305,43 @@ pub fn decode_intra_block(
     component: IntraDcComponent,
     predictors: &mut [i16; 3],
 ) -> Result<IntraBlock, DecodeError> {
+    decode_intra_block_with_options(
+        unit,
+        bit_offset,
+        component,
+        predictors,
+        IntraCodingOptions::DEFAULT,
+    )
+}
+
+/// Decodes one complete intra block with picture-signalled coding options.
+///
+/// The selected DC predictor is committed only after valid end-of-block syntax.
+/// Every error leaves all three predictors unchanged. Coefficients remain
+/// quantized; this function does not perform inverse quantization, mismatch
+/// control, IDCT, or pixel reconstruction.
+///
+/// # Errors
+///
+/// Returns positional incomplete or malformed errors for truncated/invalid VLCs,
+/// signs and escape fields, forbidden escape levels, and runs beyond coefficient
+/// 63.
+pub fn decode_intra_block_with_options(
+    unit: StartCodeUnit<'_>,
+    bit_offset: usize,
+    component: IntraDcComponent,
+    predictors: &mut [i16; 3],
+    options: IntraCodingOptions,
+) -> Result<IntraBlock, DecodeError> {
     let saved_predictors = *predictors;
-    let dc = decode_intra_dc_block(unit, bit_offset, component, predictors)?;
-    match decode_ac_coefficients(unit, dc) {
+    let dc = decode_intra_dc_block_with_precision(
+        unit,
+        bit_offset,
+        component,
+        predictors,
+        options.dc_precision,
+    )?;
+    match decode_ac_coefficients(unit, dc, options.vlc_format, options.scan) {
         Ok(block) => Ok(block),
         Err(error) => {
             *predictors = saved_predictors;
@@ -191,18 +353,20 @@ pub fn decode_intra_block(
 fn decode_ac_coefficients(
     unit: StartCodeUnit<'_>,
     dc: IntraDcCoefficient,
+    vlc_format: IntraVlcFormat,
+    scan: CoefficientScan,
 ) -> Result<IntraBlock, DecodeError> {
     let base_offset = unit.start_code.payload_offset;
     let mut reader = BitReader::new(unit.payload);
     skip_to_ac(&mut reader, dc.next_bit_offset, base_offset)?;
     let mut coefficients = [0_i16; 64];
-    coefficients[0] = i16::from(dc.value);
+    coefficients[0] = dc.value;
     let mut non_zero_count = u8::from(dc.value != 0);
     let mut scan_index = 1_usize;
 
     loop {
         let code_position = reader.position();
-        match read_ac_code(&mut reader, base_offset)? {
+        match read_ac_code(&mut reader, base_offset, vlc_format)? {
             AcCode::EndOfBlock => {
                 return Ok(IntraBlock {
                     dc,
@@ -221,6 +385,7 @@ fn decode_ac_coefficients(
                     &mut scan_index,
                     u8::try_from(run).expect("six-bit run fits u8"),
                     level,
+                    scan,
                     base_offset,
                     code_position,
                 )?;
@@ -238,6 +403,7 @@ fn decode_ac_coefficients(
                     &mut scan_index,
                     run,
                     signed_level,
+                    scan,
                     base_offset,
                     code_position,
                 )?;
@@ -247,8 +413,16 @@ fn decode_ac_coefficients(
     }
 }
 
-fn read_ac_code(reader: &mut BitReader<'_>, base_offset: u64) -> Result<AcCode, DecodeError> {
-    AC_TABLE.read(reader).map_err(|error| match error {
+fn read_ac_code(
+    reader: &mut BitReader<'_>,
+    base_offset: u64,
+    vlc_format: IntraVlcFormat,
+) -> Result<AcCode, DecodeError> {
+    let table = match vlc_format {
+        IntraVlcFormat::Default => &DEFAULT_AC_TABLE,
+        IntraVlcFormat::Alternate => &ALTERNATE_AC_TABLE,
+    };
+    table.read(reader).map_err(|error| match error {
         VlcReadError::EndOfInput {
             position,
             needed_bits,
@@ -316,6 +490,7 @@ fn place_coefficient(
     scan_index: &mut usize,
     run: u8,
     level: i16,
+    scan: CoefficientScan,
     base_offset: u64,
     code_position: usize,
 ) -> Result<(), DecodeError> {
@@ -333,7 +508,11 @@ fn place_coefficient(
         }
         .into());
     }
-    coefficients[ZIGZAG_TO_RASTER[coefficient_index]] = level;
+    let raster_index = match scan {
+        CoefficientScan::ZigZag => ZIGZAG_TO_RASTER[coefficient_index],
+        CoefficientScan::Alternate => ALTERNATE_TO_RASTER[coefficient_index],
+    };
+    coefficients[raster_index] = level;
     *scan_index = coefficient_index + 1;
     Ok(())
 }

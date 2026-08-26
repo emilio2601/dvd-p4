@@ -1,9 +1,10 @@
 //! Intra-block DC decoding from ITU-T H.262 (02/2000), clauses
-//! 6.2.6, 6.3.18, and 7.2.1, Table 7-1, and Annex B Tables B.12–B.13.
+//! 6.2.6, 6.3.18, and 7.2.1, Tables 7-1–7-2, and Annex B Tables B.12–B.13.
 
 use crate::{
-    BitReader, BitReaderError, DecodeError, IncompleteError, MalformedError, MalformedKind,
-    StartCodeUnit, StreamPosition, SyntaxContext, SyntaxField, VlcEntry, VlcReadError, VlcTable,
+    BitReader, BitReaderError, DecodeError, IncompleteError, IntraDcPrecision, MalformedError,
+    MalformedKind, StartCodeUnit, StreamPosition, SyntaxContext, SyntaxField, VlcEntry,
+    VlcReadError, VlcTable,
 };
 
 const LUMA_DC_SIZE_CODES: &[VlcEntry<u8>] = &[
@@ -71,7 +72,7 @@ impl IntraDcComponent {
     }
 }
 
-/// Decoded DC syntax for one intra block in the supported 8-bit-precision subset.
+/// Decoded DC syntax for one intra block.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct IntraDcCoefficient {
     /// Absolute position of the DC-size VLC.
@@ -83,7 +84,7 @@ pub struct IntraDcCoefficient {
     /// Signed differential recovered from those bits.
     pub differential: i16,
     /// Reconstructed coefficient and new predictor value.
-    pub value: u8,
+    pub value: i16,
     /// Payload-relative bit position immediately after the DC differential.
     pub next_bit_offset: usize,
 }
@@ -94,9 +95,9 @@ pub struct IntraDcCoefficient {
 /// predictor selected by `component` is updated. Predictor mutation is
 /// transactional: every error leaves all three predictors unchanged.
 ///
-/// This function implements the currently validated 8-bit intra-DC-precision
-/// subset, whose legal reconstructed coefficient range is 0 through 255. It
-/// stops before the block's AC coefficient syntax.
+/// This compatibility entry point uses eight-bit intra DC precision. See
+/// [`decode_intra_dc_block_with_precision`] for picture-signalled precision.
+/// It stops before the block's AC coefficient syntax.
 ///
 /// # Errors
 ///
@@ -109,6 +110,39 @@ pub fn decode_intra_dc_block(
     component: IntraDcComponent,
     predictors: &mut [i16; 3],
 ) -> Result<IntraDcCoefficient, DecodeError> {
+    decode_intra_dc_block_with_precision(
+        unit,
+        bit_offset,
+        component,
+        predictors,
+        IntraDcPrecision::EightBit,
+    )
+}
+
+/// Decodes one intra block's DC-size VLC at the selected precision.
+///
+/// `bit_offset` identifies the DC-size VLC within `unit.payload`. Only the
+/// predictor selected by `component` is updated. Predictor mutation is
+/// transactional: every error leaves all three predictors unchanged. Callers
+/// reset predictors to [`intra_dc_predictor_reset_value`] at slice starts and
+/// other predictor-reset points specified by H.262 clause 7.2.1.
+///
+/// The reconstructed coefficient range is zero through 2^(8 +
+/// `intra_dc_precision`) - 1, inclusive. The function stops before the block's
+/// AC coefficient syntax.
+///
+/// # Errors
+///
+/// Returns a positional incomplete error when either the VLC or its fixed-width
+/// differential is truncated. Returns a positional malformed error when the
+/// reconstructed coefficient is outside the selected precision's range.
+pub fn decode_intra_dc_block_with_precision(
+    unit: StartCodeUnit<'_>,
+    bit_offset: usize,
+    component: IntraDcComponent,
+    predictors: &mut [i16; 3],
+    precision: IntraDcPrecision,
+) -> Result<IntraDcCoefficient, DecodeError> {
     let base_offset = unit.start_code.payload_offset;
     let mut reader = BitReader::new(unit.payload);
     skip_to_dc(&mut reader, bit_offset, base_offset)?;
@@ -119,21 +153,23 @@ pub fn decode_intra_dc_block(
     let differential = read_dc_differential(&mut reader, base_offset, size)?;
     let predictor_index = component.predictor_index();
     let coefficient = i32::from(predictors[predictor_index]) + i32::from(differential);
-    let Ok(value) = u8::try_from(coefficient) else {
+    let maximum = intra_dc_coefficient_maximum(precision);
+    if !(0..=i32::from(maximum)).contains(&coefficient) {
         return Err(MalformedError {
             position,
             context: SyntaxContext::Block,
             kind: MalformedKind::SignedValueOutOfRange {
                 field: SyntaxField::IntraDcCoefficient,
                 minimum: 0,
-                maximum: 255,
+                maximum: i32::from(maximum),
                 actual: coefficient,
             },
         }
         .into());
-    };
+    }
+    let value = i16::try_from(coefficient).unwrap_or_default();
 
-    predictors[predictor_index] = i16::from(value);
+    predictors[predictor_index] = value;
     Ok(IntraDcCoefficient {
         position,
         component,
@@ -142,6 +178,19 @@ pub fn decode_intra_dc_block(
         value,
         next_bit_offset: reader.position(),
     })
+}
+
+/// Predictor reset value for the selected intra DC precision.
+///
+/// ITU-T H.262 (02/2000), second edition, clause 7.2.1 specifies 2^(7 +
+/// `intra_dc_precision`).
+#[must_use]
+pub const fn intra_dc_predictor_reset_value(precision: IntraDcPrecision) -> i16 {
+    128_i16 << precision.syntax_value()
+}
+
+const fn intra_dc_coefficient_maximum(precision: IntraDcPrecision) -> i16 {
+    (256_i16 << precision.syntax_value()) - 1
 }
 
 fn read_dc_size(
