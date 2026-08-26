@@ -36,6 +36,7 @@ Main Profile/Main Level subset unless a design note explicitly adds them.
 | Intra inverse quantization | 4.1; 6.3.10–6.3.11; 7.4.1–7.4.5; Tables 6-13 and 7-4–7-6; Figure 7-4 | Default intra matrix, 8-bit DC multiplier, linear quantizer scale, signed truncation toward zero, coefficient saturation, and coefficient-63 mismatch control |
 | Scalar 8-by-8 inverse DCT | 7.5; normative Annex A; IEEE Std 1180-1990 as incorporated by Annex A | Normalized transform, signed nearest-integer rounding, output saturation, accumulator bounds, and accuracy requirements; see `docs/MPEG2_IDCT.md` |
 | Progressive 4:2:0 intra reconstruction | 6.1.3; 6.3.17; Figure 6-10; 7.6 and 7.6.8 | Six-block Y/Cb/Cr order, absolute macroblock addressing, zero intra prediction, sample saturation, and caller-owned planar placement; see `docs/MPEG2_RECONSTRUCTION.md` |
+| Progressive intra-slice integration | 5.2.2–5.2.3; 6.2.4–6.2.6; 6.3.16–6.3.18; 7.1–7.6; Annex B Tables B.1–B.2, B.12–B.14, and B.16 | Slice termination lookahead, zero alignment, address and quantizer continuation, DC predictor state, six-block decoding, and reconstruction pipeline; see `docs/MPEG2_INTRA_SLICE.md` |
 | Profile and level validation | Clause 8, Tables 8-1 through 8-3, 8-5, and 8-8; Annex E, Table E-23 | Main Profile/Main Level identification, syntax availability, and parameter ceilings |
 | Initial decoder subset | Annex A plus `docs/MPEG2_SUBSET.md` | Normative parameter context plus stricter project limits |
 

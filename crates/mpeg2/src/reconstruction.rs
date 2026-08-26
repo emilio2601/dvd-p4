@@ -63,12 +63,7 @@ pub fn reconstruct_intra_macroblock(
             macroblock_count,
         });
     }
-    if frame.len() < layout.allocation_len() {
-        return Err(IntraMacroblockReconstructionError::FrameTooShort {
-            required: layout.allocation_len(),
-            actual: frame.len(),
-        });
-    }
+    validate_frame_len(layout, frame.len())?;
 
     let macroblock_row = address_index / macroblock_width;
     let macroblock_column = address_index % macroblock_width;
@@ -97,6 +92,19 @@ pub fn reconstruct_intra_macroblock(
         &blocks[5],
     );
 
+    Ok(())
+}
+
+pub(crate) fn validate_frame_len(
+    layout: FrameLayout,
+    frame_len: usize,
+) -> Result<(), IntraMacroblockReconstructionError> {
+    if frame_len < layout.allocation_len() {
+        return Err(IntraMacroblockReconstructionError::FrameTooShort {
+            required: layout.allocation_len(),
+            actual: frame_len,
+        });
+    }
     Ok(())
 }
 

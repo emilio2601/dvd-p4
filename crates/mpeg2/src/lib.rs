@@ -8,6 +8,7 @@ mod block;
 mod dc;
 mod error;
 mod idct;
+mod intra_slice;
 mod inverse_quantization;
 mod macroblock;
 mod picture;
@@ -27,6 +28,7 @@ pub use error::{
     UnsupportedKind,
 };
 pub use idct::{SpatialBlock, inverse_dct};
+pub use intra_slice::{DecodedIntraSlice, IntraSliceDecodeError, decode_intra_slice};
 pub use inverse_quantization::{
     InverseQuantizationError, InverseQuantizedIntraBlock, inverse_quantize_intra_block,
 };

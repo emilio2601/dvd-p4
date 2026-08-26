@@ -108,6 +108,20 @@ pub fn parse_intra_slice_start(
     slice: SliceHeader,
     sequence: SequenceParameters,
 ) -> Result<IntraSliceStart, DecodeError> {
+    parse_intra_slice_start_with_dimensions(
+        unit,
+        slice,
+        sequence.width.div_ceil(16),
+        sequence.height.div_ceil(16),
+    )
+}
+
+pub(crate) fn parse_intra_slice_start_with_dimensions(
+    unit: StartCodeUnit<'_>,
+    slice: SliceHeader,
+    macroblock_width: u16,
+    macroblock_height: u16,
+) -> Result<IntraSliceStart, DecodeError> {
     let base_offset = unit.start_code.payload_offset;
     if slice.position != StreamPosition::byte(base_offset) {
         return Err(MalformedError {
@@ -121,8 +135,6 @@ pub fn parse_intra_slice_start(
         .into());
     }
 
-    let macroblock_width = sequence.width.div_ceil(16);
-    let macroblock_height = sequence.height.div_ceil(16);
     if slice.macroblock_row >= macroblock_height {
         return Err(address_range_error(
             slice.position,
@@ -150,30 +162,8 @@ pub fn parse_intra_slice_start(
         ));
     };
 
-    let mode = read_vlc(
-        &mut reader,
-        base_offset,
-        SyntaxField::MacroblockType,
-        INTRA_MODES,
-    )?;
-    let quantizer_updated = mode == IntraMode::IntraQuant;
-    let quantizer_scale_code = if quantizer_updated {
-        let relative_bits = reader.position();
-        let value = read_u8(&mut reader, 5, base_offset, SyntaxContext::Macroblock)?;
-        if value == 0 {
-            return Err(MalformedError {
-                position: StreamPosition::from_relative_bits(base_offset, relative_bits),
-                context: SyntaxContext::Macroblock,
-                kind: MalformedKind::ZeroValue {
-                    field: SyntaxField::QuantizerScaleCode,
-                },
-            }
-            .into());
-        }
-        value
-    } else {
-        slice.quantizer_scale_code
-    };
+    let (quantizer_scale_code, quantizer_updated) =
+        read_intra_mode(&mut reader, base_offset, slice.quantizer_scale_code)?;
 
     Ok(IntraSliceStart {
         macroblock: IntraMacroblockHeader {
@@ -190,6 +180,95 @@ pub fn parse_intra_slice_start(
         previous_macroblock_address: address,
         dc_predictors: [128; 3],
     })
+}
+
+pub(crate) fn parse_next_intra_macroblock(
+    unit: StartCodeUnit<'_>,
+    bit_offset: usize,
+    previous_macroblock_address: u16,
+    quantizer_scale_code: u8,
+    macroblock_width: u16,
+    macroblock_row: u16,
+) -> Result<IntraMacroblockHeader, DecodeError> {
+    let base_offset = unit.start_code.payload_offset;
+    let mut reader = BitReader::new(unit.payload);
+    skip_to_macroblock(&mut reader, bit_offset, base_offset)?;
+    let position = StreamPosition::from_relative_bits(base_offset, reader.position());
+    let address_increment = read_address_increment(&mut reader, base_offset, macroblock_width)?;
+    if address_increment != 1 {
+        return Err(address_range_error(
+            position,
+            1,
+            1,
+            u32::from(address_increment),
+            SyntaxField::MacroblockAddressIncrement,
+        ));
+    }
+
+    let address = u32::from(previous_macroblock_address) + u32::from(address_increment);
+    let row_start = u32::from(macroblock_row) * u32::from(macroblock_width);
+    let row_end = row_start + u32::from(macroblock_width) - 1;
+    if !(row_start..=row_end).contains(&address) {
+        return Err(address_range_error(
+            position,
+            row_start,
+            row_end,
+            address,
+            SyntaxField::MacroblockAddress,
+        ));
+    }
+    let address = u16::try_from(address).map_err(|_| {
+        address_range_error(
+            position,
+            row_start,
+            row_end,
+            address,
+            SyntaxField::MacroblockAddress,
+        )
+    })?;
+    let (quantizer_scale_code, quantizer_updated) =
+        read_intra_mode(&mut reader, base_offset, quantizer_scale_code)?;
+
+    Ok(IntraMacroblockHeader {
+        position,
+        address_increment,
+        address,
+        column: address % macroblock_width,
+        quantizer_scale_code,
+        quantizer_updated,
+        block_bit_offset: reader.position(),
+    })
+}
+
+fn read_intra_mode(
+    reader: &mut BitReader<'_>,
+    base_offset: u64,
+    quantizer_scale_code: u8,
+) -> Result<(u8, bool), DecodeError> {
+    let mode = read_vlc(
+        reader,
+        base_offset,
+        SyntaxField::MacroblockType,
+        INTRA_MODES,
+    )?;
+    let quantizer_updated = mode == IntraMode::IntraQuant;
+    if !quantizer_updated {
+        return Ok((quantizer_scale_code, false));
+    }
+
+    let relative_bits = reader.position();
+    let value = read_u8(reader, 5, base_offset, SyntaxContext::Macroblock)?;
+    if value == 0 {
+        return Err(MalformedError {
+            position: StreamPosition::from_relative_bits(base_offset, relative_bits),
+            context: SyntaxContext::Macroblock,
+            kind: MalformedKind::ZeroValue {
+                field: SyntaxField::QuantizerScaleCode,
+            },
+        }
+        .into());
+    }
+    Ok((value, true))
 }
 
 fn read_address_increment(
