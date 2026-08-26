@@ -160,20 +160,10 @@ fn rejects_forbidden_intra_weights_at_their_transmitted_positions() {
 }
 
 #[test]
-fn validates_then_rejects_non_intra_updates() {
+fn accepts_valid_non_intra_updates_that_cannot_affect_i_pixels() {
     let payload = extension_payload(None, Some([16; 64]), None, None);
     let extension = parse_quant_matrix_extension(direct_unit(&payload)).expect("complete syntax");
-    assert_eq!(
-        validate_quant_matrix_extension_subset(&extension),
-        Err(DecodeError::Unsupported(UnsupportedError {
-            position: StreamPosition {
-                byte_offset: 100,
-                bit_offset: 5,
-            },
-            context: SyntaxContext::QuantMatrixExtension,
-            kind: UnsupportedKind::CustomQuantizerMatrix,
-        }))
-    );
+    assert_eq!(validate_quant_matrix_extension_subset(&extension), Ok(None));
 
     let mut zero = [16_u8; 64];
     zero[3] = 0;

@@ -381,7 +381,7 @@ pub enum UnsupportedKind {
         /// Raw `chroma_format` value.
         value: u8,
     },
-    /// A sequence or matrix extension carries a custom non-intra matrix.
+    /// A sequence or matrix extension carries an unsupported matrix mode.
     CustomQuantizerMatrix,
     /// The extension identifier names syntax not handled by this parser.
     Extension {

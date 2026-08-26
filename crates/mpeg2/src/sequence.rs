@@ -536,12 +536,6 @@ fn validate_sequence_features(
         let flag_offset = INTRA_MATRIX_DATA_OFFSET_BITS
             + usize::from(header.intra_quantizer_matrix.is_some()) * MATRIX_VALUE_COUNT * 8;
         validate_non_intra_quantizer_matrix(header.position, flag_offset + 1, &non_intra)?;
-        return Err(UnsupportedError {
-            position: position_from(header.position, flag_offset),
-            context: SyntaxContext::SequenceSubset,
-            kind: UnsupportedKind::CustomQuantizerMatrix,
-        }
-        .into());
     }
     if extension.profile_and_level_indication != MAIN_PROFILE_MAIN_LEVEL {
         return Err(UnsupportedError {

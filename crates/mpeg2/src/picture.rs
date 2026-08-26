@@ -481,7 +481,8 @@ pub fn parse_quant_matrix_extension(
 /// # Errors
 ///
 /// Returns positional malformed errors for forbidden matrix values or 4:2:0
-/// chroma-only flags, and unsupported errors for non-intra matrix updates.
+/// chroma-only flags. Common non-intra updates are validated and ignored until
+/// inter-picture prediction is supported because they cannot affect I pixels.
 pub fn validate_quant_matrix_extension_subset(
     extension: &QuantMatrixExtension,
 ) -> Result<Option<IntraQuantizerMatrix>, DecodeError> {
@@ -505,12 +506,6 @@ pub fn validate_quant_matrix_extension_subset(
             position_from(extension.position, flag_offset + 1),
             SyntaxContext::QuantMatrixExtension,
         )?;
-        return Err(UnsupportedError {
-            position: position_from(extension.position, flag_offset),
-            context: SyntaxContext::QuantMatrixExtension,
-            kind: UnsupportedKind::CustomQuantizerMatrix,
-        }
-        .into());
     }
     flag_offset += 1;
 

@@ -355,37 +355,16 @@ fn rejects_forbidden_intra_matrix_weights_at_transmitted_positions() {
 }
 
 #[test]
-fn rejects_valid_custom_non_intra_matrices_after_complete_validation() {
+fn accepts_valid_custom_non_intra_matrices_that_cannot_affect_i_pixels() {
     let (_, extension) = parsed_fixture();
     let non_intra = [16_u8; 64];
 
-    for (intra, expected_position) in [
-        (
-            None,
-            StreamPosition {
-                byte_offset: 107,
-                bit_offset: 7,
-            },
-        ),
-        (
-            Some(ordered_intra_matrix()),
-            StreamPosition {
-                byte_offset: 171,
-                bit_offset: 7,
-            },
-        ),
-    ] {
+    for intra in [None, Some(ordered_intra_matrix())] {
         let payload = matrix_header_payload(intra, Some(non_intra));
         let header = parse_sequence_header(direct_unit(0xb3, 100, &payload))
             .expect("both matrix forms are complete header syntax");
-        assert_eq!(
-            validate_sequence_subset(&header, &extension, DecodeLimits::default()),
-            Err(DecodeError::Unsupported(UnsupportedError {
-                position: expected_position,
-                context: SyntaxContext::SequenceSubset,
-                kind: UnsupportedKind::CustomQuantizerMatrix,
-            }))
-        );
+        validate_sequence_subset(&header, &extension, DecodeLimits::default())
+            .expect("non-intra weights cannot affect an accepted I-picture");
     }
 
     let mut invalid_non_intra = non_intra;

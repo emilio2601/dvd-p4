@@ -23,10 +23,11 @@ until another download or sequence-header reset. Repeated extensions before the
 first slice are bounded state replacements, so the final signalled common intra
 matrix is effective.
 
-This bounded subset still reads and validates a signalled non-intra matrix
-before returning the existing typed unsupported result. Separate chroma load
-flags are rejected as malformed for the accepted 4:2:0 sequence, as required
-by clause 6.3.11.
+This bounded subset still reads and validates a signalled common non-intra
+matrix. It then ignores those weights because they cannot affect an I picture;
+future inter-picture support will need to retain and apply them. Separate
+chroma load flags are rejected as malformed for the accepted 4:2:0 sequence,
+as required by clause 6.3.11.
 
 ## Decode-state and kernel boundary
 

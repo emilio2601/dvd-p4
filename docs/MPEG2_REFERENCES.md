@@ -27,8 +27,8 @@ Main Profile/Main Level subset unless a design note explicitly adds them.
 | --- | --- | --- |
 | Start-code scanning and units | 6.2.1, Table 6-1; 6.3.2 | Prefix recognition, code classification, and unit boundaries |
 | Sequence header | 6.2.2.1; 6.3.3 | Field order, marker bit, dimensions, rates, buffer parameters, and matrix presence flags |
-| Sequence-header intra matrix | 6.2.2.1; 6.3.3; 6.3.11; 7.3.1; Figure 7-2 | Presence flags, complete 64-byte reads, DC/non-zero constraints, default-zigzag download order, reset-to-default behavior, and rejection of custom non-intra data; see `docs/MPEG2_QUANTIZER_MATRICES.md` |
-| Picture-level intra matrix update | 6.2.3.2; 6.3.11; 7.3.1; Figure 7-2; Annex E Table E.9 | Extension ordering, complete optional matrix reads, common 4:2:0 intra replacement and persistence, chroma-flag constraints, and rejection of non-intra updates; see `docs/MPEG2_QUANTIZER_MATRICES.md` |
+| Sequence-header intra matrix | 6.2.2.1; 6.3.3; 6.3.11; 7.3.1; Figure 7-2 | Presence flags, complete 64-byte reads, DC/non-zero constraints, default-zigzag download order, reset-to-default behavior, and validation of unused common non-intra data; see `docs/MPEG2_QUANTIZER_MATRICES.md` |
+| Picture-level intra matrix update | 6.2.3.2; 6.3.11; 7.3.1; Figure 7-2; Annex E Table E.9 | Extension ordering, complete optional matrix reads, common 4:2:0 intra replacement and persistence, chroma-flag constraints, and validation of unused non-intra updates; see `docs/MPEG2_QUANTIZER_MATRICES.md` |
 | Sequence extension | 6.2.2.3; 6.3.5; Table 6-2 | Extension identifier, profile/level byte, size and rate extensions, chroma format, and progressive flag |
 | Group and picture headers | 6.2.2.6, 6.2.3; 6.3.8 through 6.3.10; Tables 6-11 through 6-14 | Time code, picture type, VBV delay, and picture-coding controls |
 | Slice header | 6.2.4; 6.3.16 | Vertical position, quantizer scale, optional slice identity, and first-macroblock bit position |
