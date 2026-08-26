@@ -1,0 +1,275 @@
+/// Absolute position in an elementary stream.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StreamPosition {
+    /// Absolute byte offset from the beginning of the stream.
+    pub byte_offset: u64,
+    /// Bit offset within `byte_offset`, from the most-significant bit.
+    pub bit_offset: u8,
+}
+
+impl StreamPosition {
+    /// Creates a byte-aligned stream position.
+    #[must_use]
+    pub const fn byte(byte_offset: u64) -> Self {
+        Self {
+            byte_offset,
+            bit_offset: 0,
+        }
+    }
+
+    /// Adds a relative bit position to a byte-aligned base offset.
+    #[must_use]
+    pub const fn from_relative_bits(byte_offset: u64, relative_bits: usize) -> Self {
+        Self {
+            byte_offset: byte_offset.saturating_add((relative_bits / 8) as u64),
+            bit_offset: match relative_bits % 8 {
+                0 => 0,
+                1 => 1,
+                2 => 2,
+                3 => 3,
+                4 => 4,
+                5 => 5,
+                6 => 6,
+                _ => 7,
+            },
+        }
+    }
+}
+
+/// Syntax area being processed when an error was detected.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SyntaxContext {
+    /// Start-code prefix or code byte.
+    StartCode,
+    /// Bytes retained for one start-code unit.
+    StartCodeUnit,
+    /// Sequence header syntax.
+    SequenceHeader,
+    /// Sequence extension syntax.
+    SequenceExtension,
+    /// Initial supported-subset validation.
+    SequenceSubset,
+}
+
+/// Named syntax fields used by diagnostics.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SyntaxField {
+    /// `horizontal_size_value`.
+    HorizontalSizeValue,
+    /// `vertical_size_value`.
+    VerticalSizeValue,
+    /// `aspect_ratio_information`.
+    AspectRatioInformation,
+    /// `frame_rate_code`.
+    FrameRateCode,
+    /// `marker_bit`.
+    MarkerBit,
+    /// `extension_start_code_identifier`.
+    ExtensionIdentifier,
+    /// `profile_and_level_indication`.
+    ProfileAndLevelIndication,
+    /// `progressive_sequence`.
+    ProgressiveSequence,
+    /// `chroma_format`.
+    ChromaFormat,
+    /// Sequence quantizer-matrix flags and data.
+    QuantizerMatrix,
+}
+
+/// Input ended before a complete syntax element was available.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct IncompleteError {
+    /// First position at which more input was required.
+    pub position: StreamPosition,
+    /// Syntax area that was incomplete.
+    pub context: SyntaxContext,
+    /// Total bits requested by the failed operation.
+    pub needed_bits: usize,
+    /// Bits still available at `position`.
+    pub remaining_bits: usize,
+}
+
+/// Reason valid syntax rules were violated.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MalformedKind {
+    /// A required one-bit marker was zero.
+    ExpectedMarkerBit,
+    /// A field used a reserved value.
+    ReservedValue {
+        /// Field containing the reserved value.
+        field: SyntaxField,
+        /// Observed raw value.
+        value: u32,
+    },
+    /// A field that must be non-zero was zero.
+    ZeroValue {
+        /// Field containing zero.
+        field: SyntaxField,
+    },
+    /// The unit had a different start-code kind than the parser requires.
+    UnexpectedStartCode {
+        /// Expected start-code byte.
+        expected: u8,
+        /// Observed start-code byte.
+        actual: u8,
+    },
+}
+
+/// Complete input that violates MPEG-2 syntax constraints.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MalformedError {
+    /// Position of the violating field or bit.
+    pub position: StreamPosition,
+    /// Syntax area containing the violation.
+    pub context: SyntaxContext,
+    /// Specific violation.
+    pub kind: MalformedKind,
+}
+
+/// Configured or representational bound that was exceeded.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LimitKind {
+    /// A start-code unit retained more payload bytes than allowed.
+    UnitBytes {
+        /// Configured maximum payload length.
+        limit: usize,
+        /// Length that the assembler attempted to retain.
+        attempted: usize,
+    },
+    /// Combined sequence dimensions exceeded configured limits.
+    Dimensions {
+        /// Parsed horizontal size.
+        width: u16,
+        /// Parsed vertical size.
+        height: u16,
+        /// Configured maximum horizontal size.
+        max_width: u16,
+        /// Configured maximum vertical size.
+        max_height: u16,
+    },
+}
+
+/// Input or output exceeded an explicit decoder limit.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LimitError {
+    /// Position of the field or byte that exceeded the limit.
+    pub position: StreamPosition,
+    /// Syntax area where the limit applies.
+    pub context: SyntaxContext,
+    /// Specific bound and observed value.
+    pub kind: LimitKind,
+}
+
+/// Valid MPEG syntax outside the current decoder subset.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UnsupportedKind {
+    /// An MPEG-1 sequence has no MPEG-2 sequence extension.
+    Mpeg1Sequence,
+    /// Profile or level differs from Main Profile/Main Level.
+    ProfileAndLevel {
+        /// Raw `profile_and_level_indication` byte.
+        indication: u8,
+    },
+    /// Interlaced sequences are not yet decoded.
+    InterlacedSequence,
+    /// Chroma format differs from 4:2:0.
+    ChromaFormat {
+        /// Raw `chroma_format` value.
+        value: u8,
+    },
+    /// A sequence header carries at least one custom quantizer matrix.
+    CustomQuantizerMatrix,
+    /// The extension identifier names syntax not handled by this parser.
+    Extension {
+        /// Raw four-bit extension identifier.
+        identifier: u8,
+    },
+}
+
+/// Valid input that the current milestone deliberately does not decode.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct UnsupportedError {
+    /// Position of the unsupported signalling field.
+    pub position: StreamPosition,
+    /// Syntax area containing the unsupported feature.
+    pub context: SyntaxContext,
+    /// Feature outside the accepted subset.
+    pub kind: UnsupportedKind,
+}
+
+/// Top-level typed MPEG-2 failure.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DecodeError {
+    /// More bytes are required to complete the syntax.
+    Incomplete(IncompleteError),
+    /// Complete bytes violate MPEG-2 syntax.
+    Malformed(MalformedError),
+    /// An explicit decoder bound was exceeded.
+    Limit(LimitError),
+    /// Valid syntax is outside the current supported subset.
+    Unsupported(UnsupportedError),
+}
+
+impl DecodeError {
+    /// Absolute position associated with the failure.
+    #[must_use]
+    pub const fn position(self) -> StreamPosition {
+        match self {
+            Self::Incomplete(error) => error.position,
+            Self::Malformed(error) => error.position,
+            Self::Limit(error) => error.position,
+            Self::Unsupported(error) => error.position,
+        }
+    }
+}
+
+impl From<IncompleteError> for DecodeError {
+    fn from(error: IncompleteError) -> Self {
+        Self::Incomplete(error)
+    }
+}
+
+impl From<MalformedError> for DecodeError {
+    fn from(error: MalformedError) -> Self {
+        Self::Malformed(error)
+    }
+}
+
+impl From<LimitError> for DecodeError {
+    fn from(error: LimitError) -> Self {
+        Self::Limit(error)
+    }
+}
+
+impl From<UnsupportedError> for DecodeError {
+    fn from(error: UnsupportedError) -> Self {
+        Self::Unsupported(error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DecodeError, IncompleteError, StreamPosition, SyntaxContext};
+
+    #[test]
+    fn relative_bit_positions_normalize_to_byte_and_bit() {
+        assert_eq!(
+            StreamPosition::from_relative_bits(100, 19),
+            StreamPosition {
+                byte_offset: 102,
+                bit_offset: 3,
+            }
+        );
+    }
+
+    #[test]
+    fn aggregate_error_preserves_position() {
+        let error = DecodeError::from(IncompleteError {
+            position: StreamPosition::byte(7),
+            context: SyntaxContext::StartCode,
+            needed_bits: 8,
+            remaining_bits: 0,
+        });
+        assert_eq!(error.position(), StreamPosition::byte(7));
+    }
+}

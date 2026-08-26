@@ -2,9 +2,14 @@
 #![doc = "Incremental MPEG-1/2 video elementary-stream decoding."]
 
 mod bitreader;
+mod error;
 mod start_code;
 
 pub use bitreader::{BitReader, BitReaderError};
+pub use error::{
+    DecodeError, IncompleteError, LimitError, LimitKind, MalformedError, MalformedKind,
+    StreamPosition, SyntaxContext, SyntaxField, UnsupportedError, UnsupportedKind,
+};
 pub use start_code::{StartCode, StartCodeKind, StartCodeScanner};
 
 /// Limits applied before allocating or decoding sequence-controlled data.
