@@ -65,6 +65,8 @@ pub enum SyntaxContext {
     PictureData,
     /// Macroblock addressing and mode syntax before block data.
     Macroblock,
+    /// Motion-vector codes, residuals, predictors, and marker bits.
+    MotionVector,
     /// Transform block coefficient syntax.
     Block,
     /// Elementary-stream unit ordering.
@@ -160,6 +162,10 @@ pub enum SyntaxField {
     MacroblockAddress,
     /// `macroblock_type`.
     MacroblockType,
+    /// One signed `motion_code` VLC and sign bit.
+    MotionCode,
+    /// One fixed-width `motion_residual`.
+    MotionResidual,
     /// `dct_dc_size_luminance`.
     DctDcSizeLuminance,
     /// `dct_dc_size_chrominance`.

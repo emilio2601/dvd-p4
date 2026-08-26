@@ -10,6 +10,7 @@ use crate::{
     decode_intra_block_with_options, inverse_dct,
     inverse_quantize_intra_block_with_precision_and_quantization,
     macroblock::{parse_intra_slice_start_with_dimensions, parse_next_intra_macroblock},
+    motion::{FrameMotionFCode, PmvState, consume_concealment_motion_vector},
     reconstruct_intra_macroblock,
     reconstruction::validate_frame_len,
     sequence::{read_bits, require_zero_tail},
@@ -170,6 +171,28 @@ pub fn decode_intra_slice_with_options(
     options: IntraCodingOptions,
     frame: &mut [u8],
 ) -> Result<DecodedIntraSlice, IntraSliceDecodeError> {
+    decode_intra_slice_with_picture_options(
+        unit,
+        slice,
+        layout,
+        intra_quantizer_matrix,
+        quantizer_scale_type,
+        options,
+        None,
+        frame,
+    )
+}
+
+pub(crate) fn decode_intra_slice_with_picture_options(
+    unit: StartCodeUnit<'_>,
+    slice: SliceHeader,
+    layout: FrameLayout,
+    intra_quantizer_matrix: &IntraQuantizerMatrix,
+    quantizer_scale_type: QuantizerScaleType,
+    options: IntraCodingOptions,
+    concealment_f_code: Option<FrameMotionFCode>,
+    frame: &mut [u8],
+) -> Result<DecodedIntraSlice, IntraSliceDecodeError> {
     validate_frame_len(layout, frame.len())?;
 
     let macroblock_width = layout.coded_width / 16;
@@ -179,11 +202,15 @@ pub fn decode_intra_slice_with_options(
     let first_macroblock_address = start.macroblock.address;
     let mut header = start.macroblock;
     let mut predictors = [intra_dc_predictor_reset_value(options.dc_precision); 3];
+    let mut pmv = PmvState::default();
     let mut macroblock_count = 0_u16;
 
     loop {
         let mut spatial_blocks = [SpatialBlock { samples: [0; 64] }; 6];
         let mut bit_offset = header.block_bit_offset;
+        if let Some(f_code) = concealment_f_code {
+            bit_offset = consume_concealment_motion_vector(unit, bit_offset, f_code, &mut pmv)?;
+        }
         for (component, spatial) in BLOCK_COMPONENTS.iter().zip(spatial_blocks.iter_mut()) {
             let block = decode_intra_block_with_options(
                 unit,

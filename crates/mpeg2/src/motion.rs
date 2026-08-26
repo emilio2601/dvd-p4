@@ -1,0 +1,456 @@
+//! Progressive frame motion-vector syntax and predictor reconstruction from
+//! ITU-T H.262 (02/2000), clauses 6.2.5.2.1, 7.6.3.1, 7.6.3.3,
+//! 7.6.3.4, and Annex B Table B.10.
+
+use crate::{
+    BitReader, DecodeError, IncompleteError, MalformedError, MalformedKind, StartCodeUnit,
+    StreamPosition, SyntaxContext, SyntaxField, VlcEntry, VlcReadError, VlcTable,
+    sequence::{read_bits, read_bool, read_marker},
+};
+
+const FORWARD_DIRECTION: usize = 0;
+const PRIMARY_VECTOR: usize = 0;
+
+// H.262 (02/2000), Annex B Table B.10. The non-zero sign bit is read
+// separately by motion_vector().
+const MOTION_CODE_MAGNITUDES: &[VlcEntry<u8>] = &[
+    VlcEntry::new(0b1, 1, 0),
+    VlcEntry::new(0b01, 2, 1),
+    VlcEntry::new(0b001, 3, 2),
+    VlcEntry::new(0b0001, 4, 3),
+    VlcEntry::new(0b000011, 6, 4),
+    VlcEntry::new(0b0000101, 7, 5),
+    VlcEntry::new(0b0000100, 7, 6),
+    VlcEntry::new(0b0000011, 7, 7),
+    VlcEntry::new(0b000001011, 9, 8),
+    VlcEntry::new(0b000001010, 9, 9),
+    VlcEntry::new(0b000001001, 9, 10),
+    VlcEntry::new(0b0000010001, 10, 11),
+    VlcEntry::new(0b0000010000, 10, 12),
+    VlcEntry::new(0b0000001111, 10, 13),
+    VlcEntry::new(0b0000001110, 10, 14),
+    VlcEntry::new(0b0000001101, 10, 15),
+    VlcEntry::new(0b0000001100, 10, 16),
+];
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct MotionVector {
+    horizontal: i16,
+    vertical: i16,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct FrameMotionFCode {
+    horizontal: u8,
+    vertical: u8,
+}
+
+impl FrameMotionFCode {
+    pub(crate) const fn new(horizontal: u8, vertical: u8) -> Option<Self> {
+        if matches!(horizontal, 1..=9) && matches!(vertical, 1..=9) {
+            Some(Self {
+                horizontal,
+                vertical,
+            })
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct PmvState {
+    // Indexed as [direction][frame-vector slot]. The initial consumers use the
+    // forward direction, but resets deliberately cover both directions.
+    vectors: [[MotionVector; 2]; 2],
+}
+
+impl PmvState {
+    const fn primary_forward(self) -> MotionVector {
+        self.vectors[FORWARD_DIRECTION][PRIMARY_VECTOR]
+    }
+
+    fn update_forward_frame(&mut self, vector: MotionVector) {
+        self.vectors[FORWARD_DIRECTION] = [vector; 2];
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct CodedMotionComponent {
+    motion_code: i8,
+    residual: u16,
+}
+
+/// Consumes one intra concealment vector and its marker as a single
+/// transaction. The reconstructed vector is intentionally discarded.
+pub(crate) fn consume_concealment_motion_vector(
+    unit: StartCodeUnit<'_>,
+    bit_offset: usize,
+    f_code: FrameMotionFCode,
+    pmv: &mut PmvState,
+) -> Result<usize, DecodeError> {
+    let base_offset = unit.start_code.payload_offset;
+    let mut reader = BitReader::new(unit.payload);
+    skip_to_offset(&mut reader, bit_offset, base_offset)?;
+
+    let mut draft = *pmv;
+    let vector =
+        decode_frame_motion_vector(&mut reader, base_offset, f_code, draft.primary_forward())?;
+    draft.update_forward_frame(vector);
+    read_marker(&mut reader, base_offset, SyntaxContext::MotionVector)?;
+
+    *pmv = draft;
+    Ok(reader.position())
+}
+
+fn decode_frame_motion_vector(
+    reader: &mut BitReader<'_>,
+    base_offset: u64,
+    f_code: FrameMotionFCode,
+    predictor: MotionVector,
+) -> Result<MotionVector, DecodeError> {
+    let horizontal = read_motion_component(reader, base_offset, f_code.horizontal)?;
+    let vertical = read_motion_component(reader, base_offset, f_code.vertical)?;
+    Ok(MotionVector {
+        horizontal: reconstruct_component(horizontal, f_code.horizontal, predictor.horizontal),
+        vertical: reconstruct_component(vertical, f_code.vertical, predictor.vertical),
+    })
+}
+
+fn read_motion_component(
+    reader: &mut BitReader<'_>,
+    base_offset: u64,
+    f_code: u8,
+) -> Result<CodedMotionComponent, DecodeError> {
+    let magnitude = read_motion_code_magnitude(reader, base_offset)?;
+    let motion_code = if magnitude == 0 {
+        0
+    } else {
+        let negative = read_bool(reader, base_offset, SyntaxContext::MotionVector)?;
+        let magnitude = i8::try_from(magnitude).expect("Table B.10 magnitude fits i8");
+        if negative { -magnitude } else { magnitude }
+    };
+
+    let residual_bits = f_code - 1;
+    let residual = if motion_code == 0 || residual_bits == 0 {
+        0
+    } else {
+        u16::try_from(read_bits(
+            reader,
+            residual_bits,
+            base_offset,
+            SyntaxContext::MotionVector,
+        )?)
+        .expect("motion residual is at most eight bits")
+    };
+    Ok(CodedMotionComponent {
+        motion_code,
+        residual,
+    })
+}
+
+fn read_motion_code_magnitude(
+    reader: &mut BitReader<'_>,
+    base_offset: u64,
+) -> Result<u8, DecodeError> {
+    let Ok(table) = VlcTable::new(MOTION_CODE_MAGNITUDES) else {
+        unreachable!("the literal Table B.10 declaration is prefix-free");
+    };
+    table.read(reader).map_err(|error| match error {
+        VlcReadError::EndOfInput {
+            position,
+            needed_bits,
+            remaining_bits,
+        } => IncompleteError {
+            position: StreamPosition::from_relative_bits(base_offset, position),
+            context: SyntaxContext::MotionVector,
+            needed_bits: usize::from(needed_bits),
+            remaining_bits,
+        }
+        .into(),
+        VlcReadError::InvalidCode {
+            position,
+            examined_bits,
+        } => MalformedError {
+            position: StreamPosition::from_relative_bits(base_offset, position),
+            context: SyntaxContext::MotionVector,
+            kind: MalformedKind::InvalidVlc {
+                field: SyntaxField::MotionCode,
+                examined_bits,
+            },
+        }
+        .into(),
+    })
+}
+
+fn reconstruct_component(coded: CodedMotionComponent, f_code: u8, predictor: i16) -> i16 {
+    let scale = 1_i32 << (f_code - 1);
+    let magnitude = i32::from(coded.motion_code.unsigned_abs());
+    let delta = if magnitude == 0 {
+        0
+    } else {
+        let magnitude = (magnitude - 1) * scale + i32::from(coded.residual) + 1;
+        if coded.motion_code < 0 {
+            -magnitude
+        } else {
+            magnitude
+        }
+    };
+
+    let low = -16 * scale;
+    let high = 16 * scale - 1;
+    let range = 32 * scale;
+    let mut reconstructed = i32::from(predictor) + delta;
+    if reconstructed < low {
+        reconstructed += range;
+    } else if reconstructed > high {
+        reconstructed -= range;
+    }
+    i16::try_from(reconstructed).expect("f_code 1 through 9 fits an i16 PMV")
+}
+
+fn skip_to_offset(
+    reader: &mut BitReader<'_>,
+    mut bit_count: usize,
+    base_offset: u64,
+) -> Result<(), DecodeError> {
+    while bit_count != 0 {
+        let chunk = u8::try_from(bit_count.min(32)).unwrap_or(32);
+        read_bits(reader, chunk, base_offset, SyntaxContext::MotionVector)?;
+        bit_count -= usize::from(chunk);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        CodedMotionComponent, FrameMotionFCode, MotionVector, PmvState,
+        consume_concealment_motion_vector, read_motion_component, reconstruct_component,
+    };
+    use crate::{
+        BitReader, DecodeError, MalformedError, MalformedKind, StartCode, StartCodeUnit,
+        StreamPosition, SyntaxContext,
+    };
+
+    #[derive(Default)]
+    struct FixtureBits {
+        bytes: [u8; 8],
+        bit_len: usize,
+    }
+
+    impl FixtureBits {
+        fn push(&mut self, value: u32, width: u8) {
+            for shift in (0..width).rev() {
+                if ((value >> shift) & 1) != 0 {
+                    self.bytes[self.bit_len / 8] |= 1 << (7 - self.bit_len % 8);
+                }
+                self.bit_len += 1;
+            }
+        }
+
+        fn as_bytes(&self) -> &[u8] {
+            &self.bytes[..self.bit_len.div_ceil(8)]
+        }
+    }
+
+    // Independently transcribed H.262 (02/2000) Table B.10 magnitudes. This
+    // fixture deliberately does not read the production VLC declaration.
+    const LITERAL_CODES: &[(u32, u8)] = &[
+        (0b1, 1),
+        (0b01, 2),
+        (0b001, 3),
+        (0b0001, 4),
+        (0b000011, 6),
+        (0b0000101, 7),
+        (0b0000100, 7),
+        (0b0000011, 7),
+        (0b000001011, 9),
+        (0b000001010, 9),
+        (0b000001001, 9),
+        (0b0000010001, 10),
+        (0b0000010000, 10),
+        (0b0000001111, 10),
+        (0b0000001110, 10),
+        (0b0000001101, 10),
+        (0b0000001100, 10),
+    ];
+
+    #[test]
+    fn decodes_every_literal_motion_code_and_sign() {
+        for (magnitude, &(code, width)) in LITERAL_CODES.iter().enumerate() {
+            for negative in [false, true] {
+                if magnitude == 0 && negative {
+                    continue;
+                }
+                let mut bits = FixtureBits::default();
+                bits.push(code, width);
+                if magnitude != 0 {
+                    bits.push(u32::from(negative), 1);
+                }
+                let mut reader = BitReader::new(bits.as_bytes());
+                let decoded = read_motion_component(&mut reader, 100, 1)
+                    .expect("independent Table B.10 code is valid");
+                let signed = i8::try_from(magnitude).expect("fixture magnitude fits i8");
+                assert_eq!(decoded.motion_code, if negative { -signed } else { signed });
+                assert_eq!(decoded.residual, 0);
+                assert_eq!(
+                    reader.position(),
+                    usize::from(width) + usize::from(magnitude != 0)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn reads_conditional_residuals_and_reconstructs_signed_differentials() {
+        let mut positive = FixtureBits::default();
+        positive.push(0b001, 3); // magnitude two
+        positive.push(0, 1); // positive
+        positive.push(0b11, 2); // f_code three residual
+        let mut reader = BitReader::new(positive.as_bytes());
+        let coded = read_motion_component(&mut reader, 0, 3).expect("complete component");
+        assert_eq!(
+            coded,
+            CodedMotionComponent {
+                motion_code: 2,
+                residual: 3
+            }
+        );
+        assert_eq!(reconstruct_component(coded, 3, 0), 8);
+
+        let mut negative = FixtureBits::default();
+        negative.push(0b001, 3);
+        negative.push(1, 1);
+        negative.push(0, 2);
+        let mut reader = BitReader::new(negative.as_bytes());
+        let coded = read_motion_component(&mut reader, 0, 3).expect("complete component");
+        assert_eq!(reconstruct_component(coded, 3, 0), -5);
+    }
+
+    #[test]
+    fn wraps_reconstructed_components_at_both_range_edges() {
+        assert_eq!(
+            reconstruct_component(
+                CodedMotionComponent {
+                    motion_code: 1,
+                    residual: 0
+                },
+                1,
+                15
+            ),
+            -16
+        );
+        assert_eq!(
+            reconstruct_component(
+                CodedMotionComponent {
+                    motion_code: -1,
+                    residual: 0
+                },
+                1,
+                -16
+            ),
+            15
+        );
+    }
+
+    #[test]
+    fn concealment_marker_failure_does_not_commit_pmv_state() {
+        let payload = [0b0101_0000]; // +1 horizontal, zero vertical, marker zero
+        let unit = StartCodeUnit {
+            start_code: StartCode {
+                prefix_offset: 96,
+                code: 1,
+                payload_offset: 100,
+            },
+            payload: &payload,
+        };
+        let mut pmv = PmvState::default();
+        pmv.update_forward_frame(MotionVector {
+            horizontal: 7,
+            vertical: -3,
+        });
+        let original = pmv;
+        assert_eq!(
+            consume_concealment_motion_vector(
+                unit,
+                0,
+                FrameMotionFCode::new(1, 1).expect("usable f_code"),
+                &mut pmv,
+            ),
+            Err(DecodeError::Malformed(MalformedError {
+                position: StreamPosition {
+                    byte_offset: 100,
+                    bit_offset: 4
+                },
+                context: SyntaxContext::MotionVector,
+                kind: MalformedKind::ExpectedMarkerBit,
+            }))
+        );
+        assert_eq!(pmv, original);
+    }
+
+    #[test]
+    fn concealment_vectors_commit_and_carry_the_forward_predictor() {
+        // First vector is (+1, 0), then the second has two zero differentials.
+        // Both independently transcribed marker bits are one.
+        let payload = [0b0101_1111];
+        let unit = StartCodeUnit {
+            start_code: StartCode {
+                prefix_offset: 96,
+                code: 1,
+                payload_offset: 100,
+            },
+            payload: &payload,
+        };
+        let f_code = FrameMotionFCode::new(1, 1).expect("usable f_code");
+        let mut pmv = PmvState::default();
+
+        let next = consume_concealment_motion_vector(unit, 0, f_code, &mut pmv)
+            .expect("first concealment vector and marker are complete");
+        assert_eq!(next, 5);
+        assert_eq!(
+            pmv.primary_forward(),
+            MotionVector {
+                horizontal: 1,
+                vertical: 0,
+            }
+        );
+
+        let next = consume_concealment_motion_vector(unit, next, f_code, &mut pmv)
+            .expect("second concealment vector and marker are complete");
+        assert_eq!(next, 8);
+        assert_eq!(
+            pmv.primary_forward(),
+            MotionVector {
+                horizontal: 1,
+                vertical: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn truncated_residual_does_not_commit_pmv_state() {
+        let payload = [0b0100_0000]; // +1 horizontal with only five residual bits left
+        let unit = StartCodeUnit {
+            start_code: StartCode {
+                prefix_offset: 96,
+                code: 1,
+                payload_offset: 100,
+            },
+            payload: &payload,
+        };
+        let mut pmv = PmvState::default();
+        let original = pmv;
+        assert!(matches!(
+            consume_concealment_motion_vector(
+                unit,
+                0,
+                FrameMotionFCode::new(9, 1).expect("usable f_code"),
+                &mut pmv,
+            ),
+            Err(DecodeError::Incomplete(_))
+        ));
+        assert_eq!(pmv, original);
+    }
+}

@@ -14,6 +14,7 @@ mod intra_options;
 mod intra_slice;
 mod inverse_quantization;
 mod macroblock;
+mod motion;
 mod output;
 mod picture;
 mod reconstruction;

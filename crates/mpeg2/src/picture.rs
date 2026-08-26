@@ -676,17 +676,7 @@ pub fn validate_picture_subset(
         ));
     }
     validate_progressive_picture_flags(coding)?;
-    for (index, value) in coding.f_code.iter().flatten().enumerate() {
-        if *value != 15 {
-            return Err(expected_value_error(
-                position_from(coding.position, 4 + index * 4),
-                SyntaxContext::PictureSubset,
-                SyntaxField::FCode,
-                15,
-                u32::from(*value),
-            ));
-        }
-    }
+    validate_intra_f_codes(coding)?;
     Ok(())
 }
 
@@ -809,13 +799,6 @@ fn validate_progressive_picture_flags(coding: &PictureCodingExtension) -> Result
             0,
         ));
     }
-    if coding.flags.concealment_motion_vectors() {
-        return Err(unsupported_picture_flag(
-            coding,
-            26,
-            SyntaxField::ConcealmentMotionVectors,
-        ));
-    }
     if !coding.flags.progressive_frame() {
         return Err(unsupported_picture_value(
             position_from(coding.position, 32),
@@ -831,6 +814,51 @@ fn validate_progressive_picture_flags(coding: &PictureCodingExtension) -> Result
             1,
             0,
         ));
+    }
+    Ok(())
+}
+
+fn validate_intra_f_codes(coding: &PictureCodingExtension) -> Result<(), DecodeError> {
+    if coding.flags.concealment_motion_vectors() {
+        for (axis, value) in coding.f_code[0].iter().enumerate() {
+            if *value == 15 {
+                return Err(MalformedError {
+                    position: position_from(coding.position, 4 + axis * 4),
+                    context: SyntaxContext::PictureSubset,
+                    kind: MalformedKind::ValueOutOfRange {
+                        field: SyntaxField::FCode,
+                        minimum: 1,
+                        maximum: 9,
+                        actual: 15,
+                    },
+                }
+                .into());
+            }
+        }
+        for (axis, value) in coding.f_code[1].iter().enumerate() {
+            if *value != 15 {
+                return Err(expected_value_error(
+                    position_from(coding.position, 12 + axis * 4),
+                    SyntaxContext::PictureSubset,
+                    SyntaxField::FCode,
+                    15,
+                    u32::from(*value),
+                ));
+            }
+        }
+        return Ok(());
+    }
+
+    for (index, value) in coding.f_code.iter().flatten().enumerate() {
+        if *value != 15 {
+            return Err(expected_value_error(
+                position_from(coding.position, 4 + index * 4),
+                SyntaxContext::PictureSubset,
+                SyntaxField::FCode,
+                15,
+                u32::from(*value),
+            ));
+        }
     }
     Ok(())
 }
@@ -921,14 +949,6 @@ fn expected_value_error(
         },
     }
     .into()
-}
-
-fn unsupported_picture_flag(
-    coding: &PictureCodingExtension,
-    relative_bits: usize,
-    field: SyntaxField,
-) -> DecodeError {
-    unsupported_picture_value(position_from(coding.position, relative_bits), field, 1)
 }
 
 fn unsupported_picture_value(

@@ -107,6 +107,7 @@ impl CodingOptions {
     const NON_LINEAR_SCALE: u8 = 1 << 1;
     const TOP_FIELD_FIRST: u8 = 1 << 2;
     const REPEAT_FIRST_FIELD: u8 = 1 << 3;
+    const CONCEALMENT: u8 = 1 << 4;
 
     fn scale(composite: bool, non_linear_scale: bool) -> Self {
         Self(
@@ -122,15 +123,23 @@ impl CodingOptions {
         )
     }
 
+    const fn concealment() -> Self {
+        Self(Self::CONCEALMENT)
+    }
+
     const fn contains(self, flag: u8) -> bool {
         self.0 & flag != 0
     }
 }
 
 fn coding_payload_with_options(first_f_code: u8, options: CodingOptions) -> Vec<u8> {
+    coding_payload_with_f_codes_and_options([first_f_code, 15, 15, 15], options)
+}
+
+fn coding_payload_with_f_codes_and_options(f_codes: [u8; 4], options: CodingOptions) -> Vec<u8> {
     let mut bits = FixtureBits::default();
     bits.push(8, 4);
-    for value in [first_f_code, 15, 15, 15] {
+    for value in f_codes {
         bits.push(u32::from(value), 4);
     }
     bits.push(0, 2);
@@ -138,7 +147,7 @@ fn coding_payload_with_options(first_f_code: u8, options: CodingOptions) -> Vec<
     for flag in [
         u32::from(options.contains(CodingOptions::TOP_FIELD_FIRST)),
         1,
-        0,
+        u32::from(options.contains(CodingOptions::CONCEALMENT)),
         u32::from(options.contains(CodingOptions::NON_LINEAR_SCALE)),
         0,
         0,
@@ -157,6 +166,69 @@ fn coding_payload_with_options(first_f_code: u8, options: CodingOptions) -> Vec<
         bits.push(201, 8);
     }
     bits.finish_padded()
+}
+
+#[test]
+fn accepts_usable_forward_f_codes_for_intra_concealment_vectors() {
+    let picture_bytes = picture_payload(1);
+    let picture =
+        parse_picture_header(direct_unit(0x00, 12, &picture_bytes)).expect("valid I-picture");
+    let payload =
+        coding_payload_with_f_codes_and_options([1, 9, 15, 15], CodingOptions::concealment());
+    let coding = parse_picture_coding_extension(direct_unit(0xb5, 20, &payload))
+        .expect("valid picture-coding extension");
+
+    assert!(coding.flags.concealment_motion_vectors());
+    validate_picture_subset(&picture, &coding)
+        .expect("usable forward concealment f_code values are accepted");
+}
+
+#[test]
+fn rejects_unused_or_backward_f_codes_for_intra_concealment() {
+    let picture_bytes = picture_payload(1);
+    let picture =
+        parse_picture_header(direct_unit(0x00, 12, &picture_bytes)).expect("valid I-picture");
+
+    let unused_forward =
+        coding_payload_with_f_codes_and_options([15, 1, 15, 15], CodingOptions::concealment());
+    let coding = parse_picture_coding_extension(direct_unit(0xb5, 20, &unused_forward))
+        .expect("f_code 15 is legal extension syntax");
+    assert_eq!(
+        validate_picture_subset(&picture, &coding),
+        Err(DecodeError::Malformed(MalformedError {
+            position: StreamPosition {
+                byte_offset: 20,
+                bit_offset: 4,
+            },
+            context: SyntaxContext::PictureSubset,
+            kind: MalformedKind::ValueOutOfRange {
+                field: SyntaxField::FCode,
+                minimum: 1,
+                maximum: 9,
+                actual: 15,
+            },
+        }))
+    );
+
+    let used_backward =
+        coding_payload_with_f_codes_and_options([1, 1, 2, 15], CodingOptions::concealment());
+    let coding = parse_picture_coding_extension(direct_unit(0xb5, 20, &used_backward))
+        .expect("backward f_code is legal extension syntax");
+    assert_eq!(
+        validate_picture_subset(&picture, &coding),
+        Err(DecodeError::Malformed(MalformedError {
+            position: StreamPosition {
+                byte_offset: 21,
+                bit_offset: 4,
+            },
+            context: SyntaxContext::PictureSubset,
+            kind: MalformedKind::ExpectedValue {
+                field: SyntaxField::FCode,
+                expected: 15,
+                actual: 2,
+            },
+        }))
+    );
 }
 
 #[test]

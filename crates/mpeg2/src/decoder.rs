@@ -8,8 +8,9 @@ use crate::{
     IntraQuantizerMatrix, IntraSliceDecodeError, MalformedError, MalformedKind,
     PictureCodingExtension, PictureHeader, PresentationInfo, QuantizerScaleType,
     SequenceParameters, StartCode, StartCodeUnit, StartCodeUnitAssembler, StreamPosition,
-    SyntaxContext, VideoFormat, decode_intra_slice_with_options, output::progressive_presentation,
-    parse_intra_slice_start, stream::HeaderState,
+    SyntaxContext, VideoFormat, intra_slice::decode_intra_slice_with_picture_options,
+    motion::FrameMotionFCode, output::progressive_presentation, parse_intra_slice_start,
+    stream::HeaderState,
 };
 
 /// Failure while incrementally reconstructing supported pictures.
@@ -315,13 +316,18 @@ where
             ));
         }
 
-        let decoded = decode_intra_slice_with_options(
+        let concealment_f_code = active.coding.flags.concealment_motion_vectors().then(|| {
+            FrameMotionFCode::new(active.coding.f_code[0][0], active.coding.f_code[0][1])
+                .expect("validated concealment motion f_code values are usable")
+        });
+        let decoded = decode_intra_slice_with_picture_options(
             unit,
             slice,
             active.layout,
             &active.intra_quantizer_matrix,
             active.quantizer_scale_type,
             active.intra_coding_options,
+            concealment_f_code,
             active.frame.as_mut(),
         )?;
         active.next_uncovered_address = decoded.last_macroblock_address.saturating_add(1);

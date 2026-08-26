@@ -268,6 +268,57 @@ fn with_progressive_repetition(
     bytes
 }
 
+fn with_zero_concealment_vector(mut bytes: Vec<u8>, marker: bool) -> Vec<u8> {
+    let extension = bytes
+        .windows(5)
+        .position(|window| window[..4] == [0, 0, 1, 0xb5] && window[4] >> 4 == 8)
+        .expect("fixture contains a picture-coding extension");
+    let extension_payload = extension + 4;
+    assert_eq!(
+        &bytes[extension_payload..extension_payload + 5],
+        &[0x8f, 0xff, 0xf3, 0x41, 0x80]
+    );
+    bytes[extension_payload] = 0x81; // identifier 8, forward horizontal f_code 1
+    bytes[extension_payload + 1] = 0x1f; // forward vertical 1, backward horizontal 15
+    bytes[extension_payload + 3] |= 0x20; // concealment_motion_vectors
+
+    let slice = bytes
+        .windows(4)
+        .position(|window| window == [0, 0, 1, 0x01])
+        .expect("fixture contains its one-row slice");
+    let sequence_end = bytes
+        .windows(4)
+        .position(|window| window == [0, 0, 1, 0xb7])
+        .expect("fixture contains sequence_end_code");
+    let payload_start = slice + 4;
+    let original = bytes[payload_start..sequence_end].to_vec();
+    assert_eq!(original, [0x43, 0x94, 0xa5, 0x22, 0x20]);
+
+    // The generated gray fixture has eight header/macroblock bits followed by
+    // 28 independently specified neutral intra-block bits and four zero pad
+    // bits. Insert Table B.10 zero codes 1, 1 and the concealment marker before
+    // those blocks. The new syntax occupies 39 bits and retains one zero pad.
+    let mut rebuilt = [0_u8; 5];
+    let mut output_bit = 0_usize;
+    for input_bit in 0..36_usize {
+        if input_bit == 8 {
+            for value in [true, true, marker] {
+                if value {
+                    rebuilt[output_bit / 8] |= 1 << (7 - output_bit % 8);
+                }
+                output_bit += 1;
+            }
+        }
+        if original[input_bit / 8] & (1 << (7 - input_bit % 8)) != 0 {
+            rebuilt[output_bit / 8] |= 1 << (7 - output_bit % 8);
+        }
+        output_bit += 1;
+    }
+    assert_eq!(output_bit, 39);
+    bytes[payload_start..sequence_end].copy_from_slice(&rebuilt);
+    bytes
+}
+
 fn decode_events(bytes: &[u8]) -> Vec<VideoEvent<Vec<u8>>> {
     let mut decoder = Mpeg2Decoder::new(DecodeLimits::default(), VecAllocator);
     let mut events = Vec::new();
@@ -278,6 +329,52 @@ fn decode_events(bytes: &[u8]) -> Vec<VideoEvent<Vec<u8>>> {
         .finish(|event| events.push(event))
         .expect("fixture stream is complete");
     events
+}
+
+#[test]
+fn streams_and_discards_syntax_only_intra_concealment_vectors() {
+    let bytes = with_zero_concealment_vector(fixture_bytes(GRAY_16_HEX), true);
+    let events = decode_events(&bytes);
+    let picture = events
+        .iter()
+        .find_map(|event| match event {
+            VideoEvent::Picture(picture) => Some(picture),
+            VideoEvent::FormatChanged(_) | VideoEvent::EndOfSequence(_) => None,
+        })
+        .expect("complete concealment syntax still emits the intact I-picture");
+
+    assert!(picture.coding.flags.concealment_motion_vectors());
+    assert_eq!(picture.coding.f_code, [[1, 1], [15, 15]]);
+    assert!(picture.frame.iter().all(|sample| *sample == 128));
+
+    let (expected, result) = decode_chunks(&[&bytes]);
+    result.expect("complete concealment fixture is valid");
+    for split in 0..=bytes.len() {
+        let (actual, result) = decode_chunks(&[&bytes[..split], &bytes[split..]]);
+        result.unwrap_or_else(|error| panic!("split {split} changed validity: {error:?}"));
+        assert_eq!(actual, expected, "split at byte {split}");
+    }
+}
+
+#[test]
+fn rejects_a_zero_concealment_marker_at_its_exact_bit() {
+    let bytes = with_zero_concealment_vector(fixture_bytes(GRAY_16_HEX), false);
+    let (pictures, result) = decode_chunks(&[&bytes]);
+
+    assert!(pictures.is_empty());
+    assert!(matches!(
+        result,
+        Err(StreamingDecodeError::Slice(IntraSliceDecodeError::Syntax(
+            DecodeError::Malformed(MalformedError {
+                position: dvd_p4_mpeg2::StreamPosition {
+                    byte_offset: 44,
+                    bit_offset: 2,
+                },
+                context: SyntaxContext::MotionVector,
+                kind: MalformedKind::ExpectedMarkerBit,
+            })
+        )))
+    ));
 }
 
 #[test]
