@@ -12,6 +12,10 @@ Read `docs/PROVENANCE.md` before media-format, codec, filesystem, or DVD work.
 - Never commit restricted standards, commercial media, or decoded derivatives.
 - Keep codec and media crates `no_std`; platform crates own I/O, threads, clocks,
   logging, and allocation policy.
+- Keep portable scalar codec kernels as correctness references. Preserve clean
+  kernel boundaries for future platform-specific SIMD/DSP implementations,
+  validate optimized paths against the reference, and isolate architecture-
+  specific or unsafe code.
 - Keep independent fixtures independent of production tables and algorithms.
 - Give agents non-overlapping ownership; serialize shared API and decode-path edits.
 - Preserve unrelated user changes and avoid broad rewrites.
