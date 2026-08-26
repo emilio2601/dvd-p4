@@ -1,0 +1,58 @@
+# MPEG-2 streaming progressive-picture reconstruction
+
+## Normative basis
+
+The integration is derived from **ITU-T Recommendation H.262 (02/2000),
+second edition**, clauses 6.1.1.4, 6.1.2 through 6.1.2.2, 6.2.3.7,
+6.2.4 through 6.2.6, 6.3.16 through 6.3.18, and 7.1, plus Table 8-5.
+The official publication remains external:
+<https://www.itu.int/rec/T-REC-H.262-200002-S/en>.
+
+Clause 6.1.2 defines a slice as one or more consecutive macroblocks, forbids
+slice overlap, confines the first and last macroblocks to one row, and orders
+slices in raster-scan order. Clause 6.1.2.2 requires complete macroblock
+coverage for restricted slice structure, and Table 8-5 applies that structure
+to the accepted Main Profile bitstream. Clause 6.2.3.7 defines picture data as
+one or more slices and ends it when the next start code is not a slice start
+code.
+
+## Streaming state and coverage
+
+The start-code assembler reports the start code that closes each retained unit.
+The decoder therefore knows whether another slice follows as soon as the prior
+slice is complete; it does not need to retain the following unit's payload.
+Header parsing and supported-subset validation use the same ordered state as the
+header tracer.
+
+After a validated picture-coding extension, the decoder derives `FrameLayout`
+from the current sequence and requests exactly one frame through the caller's
+`FrameAllocator`. Each slice is independently initialized, including its DC
+predictor reset, and is reconstructed into that same frame by
+`decode_intra_slice`.
+
+Because accepted slices are consecutive, non-overlapping, raster ordered, and
+must cover the picture, coverage is represented by one bounded
+`next_uncovered_address` value:
+
+- a slice beginning below that address overlaps reconstructed macroblocks;
+- a slice beginning above it leaves an irreversible missing region;
+- a slice beginning at it extends contiguous coverage through its final
+  macroblock;
+- a non-slice boundary completes the picture only when the value equals the
+  macroblock-rounded frame area.
+
+This representation has no picture-sized allocation and is independent of
+platform, chunking, or slice partitioning.
+
+## Completion and failure boundary
+
+A fully covered picture is emitted only when the following non-slice start code
+is observed. Complete coverage alone is insufficient because another slice
+could still violate overlap or ordering rules. The callback borrows the
+allocator-owned Y, Cb, and Cr storage only for the duration of the call.
+
+An invalid header, allocation failure, malformed or truncated slice, overlap,
+or missing region prevents emission of the current picture. Macroblocks
+completed before a later slice failure may have modified the private current
+frame, but that frame is discarded and never exposed as a completed picture.
+Pictures emitted before a failure in later stream syntax remain valid.

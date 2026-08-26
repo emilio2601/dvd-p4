@@ -59,6 +59,8 @@ pub enum SyntaxContext {
     SliceHeader,
     /// Initial picture supported-subset validation.
     PictureSubset,
+    /// Slice coverage across one complete picture.
+    PictureData,
     /// Macroblock addressing and mode syntax before block data.
     Macroblock,
     /// Transform block coefficient syntax.
@@ -246,6 +248,20 @@ pub enum MalformedKind {
         expected: StreamExpectation,
         /// Observed start-code byte.
         actual: u8,
+    },
+    /// A slice begins in macroblocks already reconstructed for this picture.
+    OverlappingSlice {
+        /// First macroblock address named by the new slice.
+        first_address: u16,
+        /// First address not yet reconstructed before the new slice.
+        next_uncovered_address: u16,
+    },
+    /// Restricted slice structure left a macroblock region uncovered.
+    MissingMacroblocks {
+        /// First uncovered macroblock address.
+        first_address: u16,
+        /// Number of consecutive uncovered macroblocks.
+        count: u16,
     },
     /// A VLC prefix cannot name a value in its selected syntax table.
     InvalidVlc {

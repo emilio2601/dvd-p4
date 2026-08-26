@@ -81,10 +81,11 @@ impl Mpeg2HeaderParser {
         let state = &mut self.state;
         let mut parse_error = None;
         let assembly_result = self.assembler.push(bytes, |unit| {
-            if parse_error.is_none()
-                && let Err(error) = state.process_unit(unit, &mut emit)
-            {
-                parse_error = Some(error);
+            if parse_error.is_none() {
+                match state.process_unit(unit) {
+                    Ok(event) => emit(event),
+                    Err(error) => parse_error = Some(error),
+                }
             }
         });
         if let Some(error) = parse_error {
@@ -104,10 +105,11 @@ impl Mpeg2HeaderParser {
         let mut state = self.state;
         let mut parse_error = None;
         let assembly_result = self.assembler.finish(|unit| {
-            if parse_error.is_none()
-                && let Err(error) = state.process_unit(unit, &mut emit)
-            {
-                parse_error = Some(error);
+            if parse_error.is_none() {
+                match state.process_unit(unit) {
+                    Ok(event) => emit(event),
+                    Err(error) => parse_error = Some(error),
+                }
             }
         });
         if let Some(error) = parse_error {
@@ -119,7 +121,7 @@ impl Mpeg2HeaderParser {
 }
 
 #[derive(Debug)]
-struct HeaderState {
+pub(crate) struct HeaderState {
     limits: DecodeLimits,
     pending_sequence: Option<SequenceHeader>,
     sequence: Option<SequenceParameters>,
@@ -130,7 +132,7 @@ struct HeaderState {
 }
 
 impl HeaderState {
-    const fn new(limits: DecodeLimits) -> Self {
+    pub(crate) const fn new(limits: DecodeLimits) -> Self {
         Self {
             limits,
             pending_sequence: None,
@@ -142,11 +144,10 @@ impl HeaderState {
         }
     }
 
-    fn process_unit(
+    pub(crate) fn process_unit(
         &mut self,
         unit: StartCodeUnit<'_>,
-        emit: &mut impl FnMut(HeaderTraceEvent),
-    ) -> Result<(), DecodeError> {
+    ) -> Result<HeaderTraceEvent, DecodeError> {
         if self.ended {
             return Err(unexpected_unit(unit, StreamExpectation::EndOfStream));
         }
@@ -161,13 +162,13 @@ impl HeaderState {
         }
 
         match unit.start_code.code {
-            0x00 => self.process_picture(unit, emit),
-            0x01..=0xaf => self.process_slice(unit, emit),
-            0xb2 => self.process_user_data(unit, emit),
-            0xb3 => self.process_sequence_header(unit, emit),
-            0xb5 => self.process_extension(unit, emit),
-            0xb7 => self.process_sequence_end(unit, emit),
-            0xb8 => self.process_group(unit, emit),
+            0x00 => self.process_picture(unit),
+            0x01..=0xaf => self.process_slice(unit),
+            0xb2 => self.process_user_data(unit),
+            0xb3 => self.process_sequence_header(unit),
+            0xb5 => self.process_extension(unit),
+            0xb7 => self.process_sequence_end(unit),
+            0xb8 => self.process_group(unit),
             code => Err(UnsupportedError {
                 position: StreamPosition::byte(unit.start_code.prefix_offset),
                 context: SyntaxContext::Stream,
@@ -180,41 +181,36 @@ impl HeaderState {
     fn process_sequence_header(
         &mut self,
         unit: StartCodeUnit<'_>,
-        emit: &mut impl FnMut(HeaderTraceEvent),
-    ) -> Result<(), DecodeError> {
+    ) -> Result<HeaderTraceEvent, DecodeError> {
         self.require_picture_complete(unit)?;
         let header = parse_sequence_header(unit)?;
         self.pending_sequence = Some(header);
         self.sequence = None;
         self.picture_coding = false;
         self.saw_slice = false;
-        emit(HeaderTraceEvent::SequenceHeader(header));
-        Ok(())
+        Ok(HeaderTraceEvent::SequenceHeader(header))
     }
 
     fn process_extension(
         &mut self,
         unit: StartCodeUnit<'_>,
-        emit: &mut impl FnMut(HeaderTraceEvent),
-    ) -> Result<(), DecodeError> {
+    ) -> Result<HeaderTraceEvent, DecodeError> {
         if let Some(header) = self.pending_sequence {
             let extension = parse_sequence_extension(unit)?;
             let parameters = validate_sequence_subset(&header, &extension, self.limits)?;
             self.pending_sequence = None;
             self.sequence = Some(parameters);
-            emit(HeaderTraceEvent::SequenceExtension {
+            return Ok(HeaderTraceEvent::SequenceExtension {
                 extension,
                 parameters,
             });
-            return Ok(());
         }
         if let Some(picture) = self.pending_picture {
             let coding = parse_picture_coding_extension(unit)?;
             validate_picture_subset(&picture, &coding)?;
             self.pending_picture = None;
             self.picture_coding = true;
-            emit(HeaderTraceEvent::PictureCodingExtension(coding));
-            return Ok(());
+            return Ok(HeaderTraceEvent::PictureCodingExtension(coding));
         }
 
         let identifier = extension_identifier(unit)?;
@@ -226,41 +222,30 @@ impl HeaderState {
         .into())
     }
 
-    fn process_group(
-        &mut self,
-        unit: StartCodeUnit<'_>,
-        emit: &mut impl FnMut(HeaderTraceEvent),
-    ) -> Result<(), DecodeError> {
+    fn process_group(&mut self, unit: StartCodeUnit<'_>) -> Result<HeaderTraceEvent, DecodeError> {
         let sequence = self.require_sequence(unit)?;
         self.require_picture_complete(unit)?;
         let group = parse_group_header(unit)?;
         validate_group_header(&group, sequence.frame_rate)?;
         self.picture_coding = false;
         self.saw_slice = false;
-        emit(HeaderTraceEvent::Group(group));
-        Ok(())
+        Ok(HeaderTraceEvent::Group(group))
     }
 
     fn process_picture(
         &mut self,
         unit: StartCodeUnit<'_>,
-        emit: &mut impl FnMut(HeaderTraceEvent),
-    ) -> Result<(), DecodeError> {
+    ) -> Result<HeaderTraceEvent, DecodeError> {
         self.require_sequence(unit)?;
         self.require_picture_complete(unit)?;
         let picture = parse_picture_header(unit)?;
         self.pending_picture = Some(picture);
         self.picture_coding = false;
         self.saw_slice = false;
-        emit(HeaderTraceEvent::Picture(picture));
-        Ok(())
+        Ok(HeaderTraceEvent::Picture(picture))
     }
 
-    fn process_slice(
-        &mut self,
-        unit: StartCodeUnit<'_>,
-        emit: &mut impl FnMut(HeaderTraceEvent),
-    ) -> Result<(), DecodeError> {
+    fn process_slice(&mut self, unit: StartCodeUnit<'_>) -> Result<HeaderTraceEvent, DecodeError> {
         let sequence = self.require_sequence(unit)?;
         if !self.picture_coding {
             return Err(unexpected_unit(
@@ -270,28 +255,21 @@ impl HeaderState {
         }
         let slice = parse_slice_header(unit, sequence.height)?;
         self.saw_slice = true;
-        emit(HeaderTraceEvent::Slice(slice));
-        Ok(())
+        Ok(HeaderTraceEvent::Slice(slice))
     }
 
-    fn process_user_data(
-        &self,
-        unit: StartCodeUnit<'_>,
-        emit: &mut impl FnMut(HeaderTraceEvent),
-    ) -> Result<(), DecodeError> {
+    fn process_user_data(&self, unit: StartCodeUnit<'_>) -> Result<HeaderTraceEvent, DecodeError> {
         self.require_sequence(unit)?;
-        emit(HeaderTraceEvent::UserData {
+        Ok(HeaderTraceEvent::UserData {
             start_code: unit.start_code,
             payload_len: unit.payload.len(),
-        });
-        Ok(())
+        })
     }
 
     fn process_sequence_end(
         &mut self,
         unit: StartCodeUnit<'_>,
-        emit: &mut impl FnMut(HeaderTraceEvent),
-    ) -> Result<(), DecodeError> {
+    ) -> Result<HeaderTraceEvent, DecodeError> {
         self.require_sequence(unit)?;
         self.require_picture_complete(unit)?;
         if let Some(index) = unit.payload.iter().position(|byte| *byte != 0) {
@@ -305,8 +283,7 @@ impl HeaderState {
             .into());
         }
         self.ended = true;
-        emit(HeaderTraceEvent::SequenceEnd(unit.start_code));
-        Ok(())
+        Ok(HeaderTraceEvent::SequenceEnd(unit.start_code))
     }
 
     fn require_sequence(&self, unit: StartCodeUnit<'_>) -> Result<SequenceParameters, DecodeError> {
@@ -334,7 +311,7 @@ impl HeaderState {
         .into()
     }
 
-    fn finish(&self, position: u64) -> Result<(), DecodeError> {
+    pub(crate) fn finish(&self, position: u64) -> Result<(), DecodeError> {
         if self.pending_sequence.is_some() {
             return Err(incomplete_stream(
                 position,

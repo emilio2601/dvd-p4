@@ -72,24 +72,36 @@ impl StartCodeUnitAssembler {
         bytes: &[u8],
         mut emit: impl FnMut(StartCodeUnit<'_>),
     ) -> Result<(), DecodeError> {
+        self.push_with_boundary(bytes, |unit, _| emit(unit))
+    }
+
+    pub(crate) fn push_with_boundary(
+        &mut self,
+        bytes: &[u8],
+        mut emit: impl FnMut(StartCodeUnit<'_>, StartCode),
+    ) -> Result<(), DecodeError> {
         for &byte in bytes {
             let offset = self.absolute_offset;
             self.absolute_offset = self.absolute_offset.saturating_add(1);
 
             if let Some(prefix_offset) = self.pending_prefix.take() {
-                if let Some(start_code) = self.current_start_code {
-                    emit(StartCodeUnit {
-                        start_code,
-                        payload: &self.payload,
-                    });
-                    self.payload.clear();
-                }
-
-                self.current_start_code = Some(StartCode {
+                let next_start_code = StartCode {
                     prefix_offset,
                     code: byte,
                     payload_offset: offset.saturating_add(1),
-                });
+                };
+                if let Some(start_code) = self.current_start_code {
+                    emit(
+                        StartCodeUnit {
+                            start_code,
+                            payload: &self.payload,
+                        },
+                        next_start_code,
+                    );
+                    self.payload.clear();
+                }
+
+                self.current_start_code = Some(next_start_code);
                 self.zero_count = 0;
                 continue;
             }

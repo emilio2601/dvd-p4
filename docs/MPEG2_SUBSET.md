@@ -51,8 +51,9 @@ prevents accidental desynchronization.
 8. Default intra AC decoding, EOB, MPEG-2 escape, and zigzag placement.
 9. Inverse quantization, saturation, and mismatch control.
 10. Deterministic scalar IDCT and block placement.
-11. Visible-plane hashing and streaming decoder integration.
-12. Truncation/property/fuzz hardening, then the P4 adapter.
+11. Streaming decoder integration and complete progressive I-picture emission.
+12. Visible-plane hashing, Y then Cb then Cr, excluding coded padding.
+13. Truncation/property/fuzz hardening, then the P4 adapter.
 
 Notable correctness traps include slice DC-predictor resets, the initial
 macroblock address within a slice row, MPEG-2 rather than MPEG-1 escape semantics,
