@@ -2,6 +2,7 @@
 members = [
     "crates/media-io",
     "crates/mpeg2",
+    "platform/host",
 ]
 resolver = "3"
 

@@ -1,0 +1,13 @@
+[package]
+name = "dvd-p4-host"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+dvd-p4-media-io = { path = "../../crates/media-io" }
+dvd-p4-mpeg2 = { path = "../../crates/mpeg2" }
+
+[lints]
+workspace = true
