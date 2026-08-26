@@ -11,5 +11,6 @@ input_digest=not applicable
 output_layout=no completed frame
 supported_subset_expectation=address 0 is followed by a row-1 slice beginning at address 2, leaving address 1 uncovered
 expected_result=typed missing-macroblock coverage error and no picture emission
-comparison_mode=exact typed error class and coverage interval
+comparison_mode=exact
+comparison_details=exact typed error class and coverage interval
 redistribution_classification=project-authored redistributable fixture

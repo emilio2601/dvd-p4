@@ -11,5 +11,6 @@ input_digest=not applicable
 output_layout=no completed frame
 supported_subset_expectation=first slice completes address 0; later address-1 slice ends during its first luma AC VLC
 expected_result=typed incomplete slice error and no picture emission
-comparison_mode=exact typed error class
+comparison_mode=exact
+comparison_details=exact typed error class
 redistribution_classification=project-authored redistributable fixture

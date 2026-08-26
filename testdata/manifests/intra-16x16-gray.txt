@@ -14,5 +14,6 @@ expected_result=all 384 allocated Y Cb and Cr samples equal 128
 expected_frame_sha256=f83545d43c6939ec393b6b8310959b6174fd764b08a12fc22d908408a7e6a43e
 hash_oracle=OpenSSL 3.6.2 /opt/homebrew/bin/openssl binary sha256 eeda83433814f804ccf24e07056a583be0c2b177a8aff655bb11b889a23812f6
 hash_oracle_command=perl -e 'print chr(128) x 384' | openssl dgst -sha256
-comparison_mode=exact reconstructed samples and visible-frame SHA-256
+comparison_mode=exact
+comparison_details=exact reconstructed samples and visible-frame SHA-256
 redistribution_classification=project-authored redistributable fixture

@@ -9,5 +9,8 @@ publish.workspace = true
 dvd-p4-media-io = { path = "../../crates/media-io" }
 dvd-p4-mpeg2 = { path = "../../crates/mpeg2" }
 
+[dev-dependencies]
+sha2 = { version = "0.11.0", default-features = false }
+
 [lints]
 workspace = true
