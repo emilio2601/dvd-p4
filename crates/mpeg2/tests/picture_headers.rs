@@ -1,0 +1,312 @@
+use dvd_p4_mpeg2::{
+    DecodeError, FrameRate, MalformedError, MalformedKind, PictureCodingType, PictureStructure,
+    StartCode, StartCodeUnit, StreamPosition, SyntaxContext, SyntaxField, UnsupportedError,
+    UnsupportedKind, parse_group_header, parse_picture_coding_extension, parse_picture_header,
+    parse_slice_header, validate_group_header, validate_picture_subset,
+};
+
+#[derive(Debug, Default)]
+struct FixtureBits {
+    bytes: Vec<u8>,
+    bit_len: usize,
+}
+
+impl FixtureBits {
+    fn push(&mut self, value: u32, width: u8) {
+        assert!(width <= 32);
+        if width < 32 {
+            assert!(value < (1_u32 << width));
+        }
+        for shift in (0..width).rev() {
+            if self.bit_len.is_multiple_of(8) {
+                self.bytes.push(0);
+            }
+            if ((value >> shift) & 1) != 0 {
+                self.bytes[self.bit_len / 8] |= 1_u8 << (7 - self.bit_len % 8);
+            }
+            self.bit_len += 1;
+        }
+    }
+
+    fn finish_padded(mut self) -> Vec<u8> {
+        while !self.bit_len.is_multiple_of(8) {
+            self.push(0, 1);
+        }
+        self.bytes
+    }
+}
+
+fn direct_unit(code: u8, payload_offset: u64, payload: &[u8]) -> StartCodeUnit<'_> {
+    StartCodeUnit {
+        start_code: StartCode {
+            prefix_offset: payload_offset - 4,
+            code,
+            payload_offset,
+        },
+        payload,
+    }
+}
+
+fn group_payload(drop_frame: bool, hours: u8) -> Vec<u8> {
+    let mut bits = FixtureBits::default();
+    bits.push(u32::from(drop_frame), 1);
+    bits.push(u32::from(hours), 5);
+    bits.push(34, 6);
+    bits.push(1, 1);
+    bits.push(56, 6);
+    bits.push(20, 6);
+    bits.push(1, 1);
+    bits.push(0, 1);
+    bits.finish_padded()
+}
+
+fn picture_payload(coding_type: u8) -> Vec<u8> {
+    let mut bits = FixtureBits::default();
+    bits.push(7, 10);
+    bits.push(u32::from(coding_type), 3);
+    bits.push(0xffff, 16);
+    if matches!(coding_type, 2 | 3) {
+        bits.push(0, 1);
+        bits.push(7, 3);
+    }
+    if coding_type == 3 {
+        bits.push(0, 1);
+        bits.push(7, 3);
+    }
+    bits.push(0, 1);
+    bits.finish_padded()
+}
+
+fn coding_payload(first_f_code: u8, composite: bool) -> Vec<u8> {
+    let mut bits = FixtureBits::default();
+    bits.push(8, 4);
+    for value in [first_f_code, 15, 15, 15] {
+        bits.push(u32::from(value), 4);
+    }
+    bits.push(0, 2);
+    bits.push(3, 2);
+    for flag in [0, 1, 0, 0, 0, 0, 0, 1, 1] {
+        bits.push(flag, 1);
+    }
+    bits.push(u32::from(composite), 1);
+    if composite {
+        bits.push(1, 1);
+        bits.push(5, 3);
+        bits.push(1, 1);
+        bits.push(73, 7);
+        bits.push(201, 8);
+    }
+    bits.finish_padded()
+}
+
+fn slice_payload(quantizer_scale_code: u8, with_extension: bool) -> Vec<u8> {
+    let mut bits = FixtureBits::default();
+    bits.push(u32::from(quantizer_scale_code), 5);
+    bits.push(u32::from(with_extension), 1);
+    if with_extension {
+        bits.push(1, 1);
+        bits.push(1, 1);
+        bits.push(42, 6);
+        bits.push(1, 1);
+        bits.push(0xaa, 8);
+        bits.push(0, 1);
+    }
+    bits.push(1, 1);
+    bits.finish_padded()
+}
+
+#[test]
+fn parses_and_validates_independent_progressive_intra_headers() {
+    let group_bytes = group_payload(false, 12);
+    let group = parse_group_header(direct_unit(0xb8, 4, &group_bytes)).expect("valid group");
+    assert_eq!(group.time_code.hours, 12);
+    assert_eq!(group.time_code.minutes, 34);
+    assert_eq!(group.time_code.seconds, 56);
+    assert_eq!(group.time_code.pictures, 20);
+    assert!(group.closed_gop);
+    assert!(!group.broken_link);
+    validate_group_header(&group, FrameRate::Fps25).expect("non-drop PAL time code");
+
+    let picture_bytes = picture_payload(1);
+    let picture =
+        parse_picture_header(direct_unit(0x00, 12, &picture_bytes)).expect("valid picture");
+    assert_eq!(picture.temporal_reference, 7);
+    assert_eq!(picture.coding_type, PictureCodingType::I);
+    assert_eq!(picture.vbv_delay, 0xffff);
+    assert_eq!(picture.extra_information_bytes, 0);
+
+    let coding_bytes = coding_payload(15, false);
+    let coding = parse_picture_coding_extension(direct_unit(0xb5, 20, &coding_bytes))
+        .expect("valid picture-coding extension");
+    assert_eq!(coding.f_code, [[15, 15], [15, 15]]);
+    assert_eq!(coding.picture_structure, PictureStructure::Frame);
+    assert!(coding.flags.frame_pred_frame_dct());
+    assert!(coding.flags.chroma_420_type());
+    assert!(coding.flags.progressive_frame());
+    assert!(!coding.flags.alternate_scan());
+    validate_picture_subset(&picture, &coding).expect("initial picture subset");
+
+    let slice_bytes = slice_payload(8, false);
+    let slice =
+        parse_slice_header(direct_unit(0x01, 29, &slice_bytes), 576).expect("valid slice header");
+    assert_eq!(slice.macroblock_row, 0);
+    assert_eq!(slice.quantizer_scale_code, 8);
+    assert_eq!(slice.macroblock_bit_offset, 6);
+}
+
+#[test]
+fn consumes_optional_composite_and_slice_extension_metadata() {
+    let coding_bytes = coding_payload(15, true);
+    let coding = parse_picture_coding_extension(direct_unit(0xb5, 40, &coding_bytes))
+        .expect("valid composite metadata");
+    let composite = coding
+        .composite_display
+        .expect("composite metadata present");
+    assert!(composite.v_axis);
+    assert_eq!(composite.field_sequence, 5);
+    assert!(composite.sub_carrier);
+    assert_eq!(composite.burst_amplitude, 73);
+    assert_eq!(composite.sub_carrier_phase, 201);
+
+    let slice_bytes = slice_payload(12, true);
+    let slice = parse_slice_header(direct_unit(0x03, 60, &slice_bytes), 576)
+        .expect("valid slice extension metadata");
+    assert_eq!(slice.macroblock_row, 2);
+    assert!(slice.intra_slice);
+    assert_eq!(slice.slice_picture_id, Some(42));
+    assert_eq!(slice.extra_information_bytes, 1);
+    assert_eq!(slice.macroblock_bit_offset, 24);
+}
+
+#[test]
+fn reports_group_constraints_at_the_signalled_bits() {
+    let bad_hours = group_payload(false, 24);
+    assert_eq!(
+        parse_group_header(direct_unit(0xb8, 100, &bad_hours)),
+        Err(DecodeError::Malformed(MalformedError {
+            position: StreamPosition {
+                byte_offset: 100,
+                bit_offset: 1,
+            },
+            context: SyntaxContext::GroupHeader,
+            kind: MalformedKind::ReservedValue {
+                field: SyntaxField::TimeCodeHours,
+                value: 24,
+            },
+        }))
+    );
+
+    let drop_frame = group_payload(true, 12);
+    let group = parse_group_header(direct_unit(0xb8, 100, &drop_frame)).expect("valid syntax");
+    assert_eq!(
+        validate_group_header(&group, FrameRate::Fps25),
+        Err(DecodeError::Malformed(MalformedError {
+            position: StreamPosition::byte(100),
+            context: SyntaxContext::GroupHeader,
+            kind: MalformedKind::ExpectedValue {
+                field: SyntaxField::DropFrameFlag,
+                expected: 0,
+                actual: 1,
+            },
+        }))
+    );
+}
+
+#[test]
+fn distinguishes_malformed_picture_syntax_from_unsupported_subset_values() {
+    let reserved_type = picture_payload(0);
+    assert_eq!(
+        parse_picture_header(direct_unit(0x00, 200, &reserved_type)),
+        Err(DecodeError::Malformed(MalformedError {
+            position: StreamPosition {
+                byte_offset: 201,
+                bit_offset: 2,
+            },
+            context: SyntaxContext::PictureHeader,
+            kind: MalformedKind::ReservedValue {
+                field: SyntaxField::PictureCodingType,
+                value: 0,
+            },
+        }))
+    );
+
+    let p_bytes = picture_payload(2);
+    let p_picture = parse_picture_header(direct_unit(0x00, 200, &p_bytes)).expect("valid P header");
+    let coding_bytes = coding_payload(15, false);
+    let coding = parse_picture_coding_extension(direct_unit(0xb5, 210, &coding_bytes))
+        .expect("valid extension");
+    assert_eq!(
+        validate_picture_subset(&p_picture, &coding),
+        Err(DecodeError::Unsupported(UnsupportedError {
+            position: StreamPosition {
+                byte_offset: 201,
+                bit_offset: 2,
+            },
+            context: SyntaxContext::PictureSubset,
+            kind: UnsupportedKind::PictureValue {
+                field: SyntaxField::PictureCodingType,
+                value: 2,
+            },
+        }))
+    );
+}
+
+#[test]
+fn rejects_reserved_motion_range_and_zero_slice_quantizer() {
+    let coding_bytes = coding_payload(0, false);
+    assert_eq!(
+        parse_picture_coding_extension(direct_unit(0xb5, 300, &coding_bytes)),
+        Err(DecodeError::Malformed(MalformedError {
+            position: StreamPosition {
+                byte_offset: 300,
+                bit_offset: 4,
+            },
+            context: SyntaxContext::PictureCodingExtension,
+            kind: MalformedKind::ReservedValue {
+                field: SyntaxField::FCode,
+                value: 0,
+            },
+        }))
+    );
+
+    let slice_bytes = slice_payload(0, false);
+    assert_eq!(
+        parse_slice_header(direct_unit(0x01, 320, &slice_bytes), 576),
+        Err(DecodeError::Malformed(MalformedError {
+            position: StreamPosition::byte(320),
+            context: SyntaxContext::SliceHeader,
+            kind: MalformedKind::ZeroValue {
+                field: SyntaxField::QuantizerScaleCode,
+            },
+        }))
+    );
+}
+
+#[test]
+fn every_truncated_fixed_header_is_incomplete() {
+    let cases = [
+        (0xb8, group_payload(false, 12)),
+        (0x00, picture_payload(1)),
+        (0xb5, coding_payload(15, false)),
+        (0x01, slice_payload(8, false)),
+    ];
+    for (code, payload) in cases {
+        for length in 0..payload.len() {
+            let result = match code {
+                0xb8 => parse_group_header(direct_unit(code, 400, &payload[..length])).map(|_| ()),
+                0x00 => {
+                    parse_picture_header(direct_unit(code, 400, &payload[..length])).map(|_| ())
+                }
+                0xb5 => parse_picture_coding_extension(direct_unit(code, 400, &payload[..length]))
+                    .map(|_| ()),
+                _ => {
+                    parse_slice_header(direct_unit(code, 400, &payload[..length]), 576).map(|_| ())
+                }
+            };
+            assert!(
+                matches!(result, Err(DecodeError::Incomplete(_))),
+                "code {code:#04x}, length {length}: {result:?}"
+            );
+        }
+    }
+}

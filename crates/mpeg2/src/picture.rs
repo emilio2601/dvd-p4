@@ -1,0 +1,844 @@
+//! Group, picture, picture-coding-extension, and slice syntax from ITU-T
+//! H.262 (02/2000), clauses 6.2.2.6, 6.2.3, 6.2.3.1, 6.2.4, 6.3.8,
+//! 6.3.9, 6.3.10, and 6.3.16.
+
+use crate::{
+    BitReader, DecodeError, FrameRate, MalformedError, MalformedKind, PictureCodingType,
+    PictureStructure, StartCodeUnit, StreamPosition, SyntaxContext, SyntaxField, UnsupportedError,
+    UnsupportedKind,
+    sequence::{
+        malformed_reserved, malformed_zero, position_from, read_bits, read_bool, read_marker,
+        read_u8, read_u16, require_start_code, require_zero_tail,
+    },
+};
+
+const PICTURE_START_CODE: u8 = 0x00;
+const EXTENSION_START_CODE: u8 = 0xb5;
+const GROUP_START_CODE: u8 = 0xb8;
+const PICTURE_CODING_EXTENSION_IDENTIFIER: u8 = 8;
+
+/// Group-of-pictures time code.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TimeCode {
+    /// Drop-frame counting is enabled.
+    pub drop_frame: bool,
+    /// Hours in the range 0 through 23.
+    pub hours: u8,
+    /// Minutes in the range 0 through 59.
+    pub minutes: u8,
+    /// Seconds in the range 0 through 59.
+    pub seconds: u8,
+    /// Picture count in the range 0 through 59.
+    pub pictures: u8,
+}
+
+/// Parsed group-of-pictures header.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GroupHeader {
+    /// Absolute position of `time_code`.
+    pub position: StreamPosition,
+    /// Group time code.
+    pub time_code: TimeCode,
+    /// Whether leading B-pictures avoid prediction from the previous group.
+    pub closed_gop: bool,
+    /// Whether editing removed a prediction reference.
+    pub broken_link: bool,
+}
+
+/// Parsed picture header.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PictureHeader {
+    /// Absolute position of `temporal_reference`.
+    pub position: StreamPosition,
+    /// Ten-bit display-order reference.
+    pub temporal_reference: u16,
+    /// I, P, or B picture coding type.
+    pub coding_type: PictureCodingType,
+    /// VBV delay in 90 kHz periods, or `0xffff`.
+    pub vbv_delay: u16,
+    /// Reserved extra-information bytes consumed and ignored.
+    pub extra_information_bytes: usize,
+}
+
+/// Intra DC coefficient precision.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IntraDcPrecision {
+    /// Eight-bit precision, syntax value zero.
+    EightBit,
+    /// Nine-bit precision, syntax value one.
+    NineBit,
+    /// Ten-bit precision, syntax value two.
+    TenBit,
+    /// Eleven-bit precision, syntax value three.
+    ElevenBit,
+}
+
+impl IntraDcPrecision {
+    /// Raw two-bit syntax value.
+    #[must_use]
+    pub const fn syntax_value(self) -> u8 {
+        match self {
+            Self::EightBit => 0,
+            Self::NineBit => 1,
+            Self::TenBit => 2,
+            Self::ElevenBit => 3,
+        }
+    }
+}
+
+/// Optional analogue composite-display metadata.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CompositeDisplay {
+    /// PAL `v_axis` sign.
+    pub v_axis: bool,
+    /// Field number in a PAL or NTSC field sequence.
+    pub field_sequence: u8,
+    /// Whether the sub-carrier/line relationship is incorrect.
+    pub sub_carrier: bool,
+    /// Seven-bit burst amplitude.
+    pub burst_amplitude: u8,
+    /// Eight-bit sub-carrier phase.
+    pub sub_carrier_phase: u8,
+}
+
+/// Packed boolean fields from a picture-coding extension.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PictureCodingFlags(u16);
+
+impl PictureCodingFlags {
+    const TOP_FIELD_FIRST: u16 = 1 << 0;
+    const FRAME_PRED_FRAME_DCT: u16 = 1 << 1;
+    const CONCEALMENT_MOTION_VECTORS: u16 = 1 << 2;
+    const Q_SCALE_TYPE: u16 = 1 << 3;
+    const INTRA_VLC_FORMAT: u16 = 1 << 4;
+    const ALTERNATE_SCAN: u16 = 1 << 5;
+    const REPEAT_FIRST_FIELD: u16 = 1 << 6;
+    const CHROMA_420_TYPE: u16 = 1 << 7;
+    const PROGRESSIVE_FRAME: u16 = 1 << 8;
+
+    const fn contains(self, mask: u16) -> bool {
+        self.0 & mask != 0
+    }
+
+    /// Top field is output first.
+    #[must_use]
+    pub const fn top_field_first(self) -> bool {
+        self.contains(Self::TOP_FIELD_FIRST)
+    }
+
+    /// Only frame prediction and frame DCT are used.
+    #[must_use]
+    pub const fn frame_pred_frame_dct(self) -> bool {
+        self.contains(Self::FRAME_PRED_FRAME_DCT)
+    }
+
+    /// Intra macroblocks carry concealment motion vectors.
+    #[must_use]
+    pub const fn concealment_motion_vectors(self) -> bool {
+        self.contains(Self::CONCEALMENT_MOTION_VECTORS)
+    }
+
+    /// Non-linear quantizer scale mapping is selected.
+    #[must_use]
+    pub const fn q_scale_type(self) -> bool {
+        self.contains(Self::Q_SCALE_TYPE)
+    }
+
+    /// Alternate intra coefficient VLC table is selected.
+    #[must_use]
+    pub const fn intra_vlc_format(self) -> bool {
+        self.contains(Self::INTRA_VLC_FORMAT)
+    }
+
+    /// Alternate vertical scan is selected.
+    #[must_use]
+    pub const fn alternate_scan(self) -> bool {
+        self.contains(Self::ALTERNATE_SCAN)
+    }
+
+    /// A field or progressive frame is repeated for presentation.
+    #[must_use]
+    pub const fn repeat_first_field(self) -> bool {
+        self.contains(Self::REPEAT_FIRST_FIELD)
+    }
+
+    /// Historical 4:2:0 progressive chroma flag.
+    #[must_use]
+    pub const fn chroma_420_type(self) -> bool {
+        self.contains(Self::CHROMA_420_TYPE)
+    }
+
+    /// The reconstructed frame is progressive.
+    #[must_use]
+    pub const fn progressive_frame(self) -> bool {
+        self.contains(Self::PROGRESSIVE_FRAME)
+    }
+}
+
+/// Parsed picture-coding extension.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PictureCodingExtension {
+    /// Absolute position of the extension identifier.
+    pub position: StreamPosition,
+    /// Motion-vector range codes indexed as `[direction][axis]`.
+    pub f_code: [[u8; 2]; 2],
+    /// Intra DC precision.
+    pub intra_dc_precision: IntraDcPrecision,
+    /// Field or frame picture structure.
+    pub picture_structure: PictureStructure,
+    /// Packed boolean syntax fields.
+    pub flags: PictureCodingFlags,
+    /// Optional analogue composite-display metadata.
+    pub composite_display: Option<CompositeDisplay>,
+}
+
+/// Parsed slice syntax before the first macroblock.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SliceHeader {
+    /// Absolute position of the first payload bit.
+    pub position: StreamPosition,
+    /// Zero-based macroblock row containing the first macroblock.
+    pub macroblock_row: u16,
+    /// Initial five-bit quantizer scale code.
+    pub quantizer_scale_code: u8,
+    /// Whether every macroblock in the slice may be intra-coded.
+    pub intra_slice: bool,
+    /// Optional application-defined picture identifier.
+    pub slice_picture_id: Option<u8>,
+    /// Reserved extra-information bytes consumed and ignored.
+    pub extra_information_bytes: usize,
+    /// Bit position, relative to the payload, of the first macroblock.
+    pub macroblock_bit_offset: usize,
+}
+
+/// Parses a group-of-pictures header.
+///
+/// # Errors
+///
+/// Returns positional incomplete or malformed syntax errors.
+pub fn parse_group_header(unit: StartCodeUnit<'_>) -> Result<GroupHeader, DecodeError> {
+    require_start_code(unit, GROUP_START_CODE, SyntaxContext::GroupHeader)?;
+    let base_offset = unit.start_code.payload_offset;
+    let mut reader = BitReader::new(unit.payload);
+
+    let drop_frame = read_bool(&mut reader, base_offset, SyntaxContext::GroupHeader)?;
+    let hours = read_u8(&mut reader, 5, base_offset, SyntaxContext::GroupHeader)?;
+    validate_range(
+        hours,
+        23,
+        base_offset,
+        1,
+        SyntaxContext::GroupHeader,
+        SyntaxField::TimeCodeHours,
+    )?;
+    let minutes = read_u8(&mut reader, 6, base_offset, SyntaxContext::GroupHeader)?;
+    validate_range(
+        minutes,
+        59,
+        base_offset,
+        6,
+        SyntaxContext::GroupHeader,
+        SyntaxField::TimeCodeMinutes,
+    )?;
+    read_marker(&mut reader, base_offset, SyntaxContext::GroupHeader)?;
+    let seconds = read_u8(&mut reader, 6, base_offset, SyntaxContext::GroupHeader)?;
+    validate_range(
+        seconds,
+        59,
+        base_offset,
+        13,
+        SyntaxContext::GroupHeader,
+        SyntaxField::TimeCodeSeconds,
+    )?;
+    let pictures = read_u8(&mut reader, 6, base_offset, SyntaxContext::GroupHeader)?;
+    validate_range(
+        pictures,
+        59,
+        base_offset,
+        19,
+        SyntaxContext::GroupHeader,
+        SyntaxField::TimeCodePictures,
+    )?;
+    let closed_gop = read_bool(&mut reader, base_offset, SyntaxContext::GroupHeader)?;
+    let broken_link = read_bool(&mut reader, base_offset, SyntaxContext::GroupHeader)?;
+    require_zero_tail(&mut reader, base_offset, SyntaxContext::GroupHeader)?;
+
+    Ok(GroupHeader {
+        position: StreamPosition::byte(base_offset),
+        time_code: TimeCode {
+            drop_frame,
+            hours,
+            minutes,
+            seconds,
+            pictures,
+        },
+        closed_gop,
+        broken_link,
+    })
+}
+
+/// Validates group metadata that depends on the active sequence frame rate.
+///
+/// # Errors
+///
+/// Returns a malformed error when drop-frame counting is used at a frame rate
+/// other than 30 000 / 1001 Hz.
+pub fn validate_group_header(
+    group: &GroupHeader,
+    frame_rate: FrameRate,
+) -> Result<(), DecodeError> {
+    if group.time_code.drop_frame && frame_rate != FrameRate::Fps29_97 {
+        return Err(MalformedError {
+            position: group.position,
+            context: SyntaxContext::GroupHeader,
+            kind: MalformedKind::ExpectedValue {
+                field: SyntaxField::DropFrameFlag,
+                expected: 0,
+                actual: 1,
+            },
+        }
+        .into());
+    }
+    Ok(())
+}
+
+/// Parses a picture header while consuming reserved extra-information bytes.
+///
+/// # Errors
+///
+/// Returns positional incomplete or malformed syntax errors.
+pub fn parse_picture_header(unit: StartCodeUnit<'_>) -> Result<PictureHeader, DecodeError> {
+    require_start_code(unit, PICTURE_START_CODE, SyntaxContext::PictureHeader)?;
+    let base_offset = unit.start_code.payload_offset;
+    let mut reader = BitReader::new(unit.payload);
+
+    let temporal_reference = read_u16(&mut reader, 10, base_offset, SyntaxContext::PictureHeader)?;
+    let coding_value = read_u8(&mut reader, 3, base_offset, SyntaxContext::PictureHeader)?;
+    let coding_type = match coding_value {
+        1 => PictureCodingType::I,
+        2 => PictureCodingType::P,
+        3 => PictureCodingType::B,
+        value => {
+            return Err(malformed_reserved(
+                base_offset,
+                10,
+                SyntaxContext::PictureHeader,
+                SyntaxField::PictureCodingType,
+                u32::from(value),
+            ));
+        }
+    };
+    let vbv_delay = read_u16(&mut reader, 16, base_offset, SyntaxContext::PictureHeader)?;
+
+    if matches!(coding_type, PictureCodingType::P | PictureCodingType::B) {
+        read_legacy_vector_code(&mut reader, base_offset, 29, SyntaxField::ForwardVectorCode)?;
+    }
+    if coding_type == PictureCodingType::B {
+        read_legacy_vector_code(
+            &mut reader,
+            base_offset,
+            33,
+            SyntaxField::BackwardVectorCode,
+        )?;
+    }
+    let extra_information_bytes =
+        read_extra_information(&mut reader, base_offset, SyntaxContext::PictureHeader)?;
+    require_zero_tail(&mut reader, base_offset, SyntaxContext::PictureHeader)?;
+
+    Ok(PictureHeader {
+        position: StreamPosition::byte(base_offset),
+        temporal_reference,
+        coding_type,
+        vbv_delay,
+        extra_information_bytes,
+    })
+}
+
+/// Parses a picture-coding extension.
+///
+/// # Errors
+///
+/// Returns positional incomplete, malformed, or unsupported-extension errors.
+pub fn parse_picture_coding_extension(
+    unit: StartCodeUnit<'_>,
+) -> Result<PictureCodingExtension, DecodeError> {
+    require_start_code(
+        unit,
+        EXTENSION_START_CODE,
+        SyntaxContext::PictureCodingExtension,
+    )?;
+    let base_offset = unit.start_code.payload_offset;
+    let mut reader = BitReader::new(unit.payload);
+    let identifier = read_u8(
+        &mut reader,
+        4,
+        base_offset,
+        SyntaxContext::PictureCodingExtension,
+    )?;
+    if identifier != PICTURE_CODING_EXTENSION_IDENTIFIER {
+        return Err(UnsupportedError {
+            position: StreamPosition::byte(base_offset),
+            context: SyntaxContext::PictureCodingExtension,
+            kind: UnsupportedKind::Extension { identifier },
+        }
+        .into());
+    }
+
+    let (f_code, intra_dc_precision, picture_structure) =
+        read_picture_coding_fields(&mut reader, base_offset)?;
+    let (flags, composite_display) = read_picture_coding_flags(&mut reader, base_offset)?;
+    require_zero_tail(
+        &mut reader,
+        base_offset,
+        SyntaxContext::PictureCodingExtension,
+    )?;
+
+    Ok(PictureCodingExtension {
+        position: StreamPosition::byte(base_offset),
+        f_code,
+        intra_dc_precision,
+        picture_structure,
+        flags,
+        composite_display,
+    })
+}
+
+fn read_picture_coding_fields(
+    reader: &mut BitReader<'_>,
+    base_offset: u64,
+) -> Result<([[u8; 2]; 2], IntraDcPrecision, PictureStructure), DecodeError> {
+    let mut f_code = [[0_u8; 2]; 2];
+    for (index, value) in f_code.iter_mut().flatten().enumerate() {
+        let relative_bits = 4 + index * 4;
+        *value = read_u8(
+            reader,
+            4,
+            base_offset,
+            SyntaxContext::PictureCodingExtension,
+        )?;
+        validate_f_code(*value, base_offset, relative_bits)?;
+    }
+    let intra_dc_precision = match read_u8(
+        reader,
+        2,
+        base_offset,
+        SyntaxContext::PictureCodingExtension,
+    )? {
+        0 => IntraDcPrecision::EightBit,
+        1 => IntraDcPrecision::NineBit,
+        2 => IntraDcPrecision::TenBit,
+        _ => IntraDcPrecision::ElevenBit,
+    };
+    let picture_structure = match read_u8(
+        reader,
+        2,
+        base_offset,
+        SyntaxContext::PictureCodingExtension,
+    )? {
+        1 => PictureStructure::TopField,
+        2 => PictureStructure::BottomField,
+        3 => PictureStructure::Frame,
+        value => {
+            return Err(malformed_reserved(
+                base_offset,
+                22,
+                SyntaxContext::PictureCodingExtension,
+                SyntaxField::PictureStructure,
+                u32::from(value),
+            ));
+        }
+    };
+    Ok((f_code, intra_dc_precision, picture_structure))
+}
+
+fn read_picture_coding_flags(
+    reader: &mut BitReader<'_>,
+    base_offset: u64,
+) -> Result<(PictureCodingFlags, Option<CompositeDisplay>), DecodeError> {
+    let mut bits = 0_u16;
+    for index in 0..9 {
+        if read_bool(reader, base_offset, SyntaxContext::PictureCodingExtension)? {
+            bits |= 1 << index;
+        }
+    }
+    let flags = PictureCodingFlags(bits);
+    let composite_display =
+        if read_bool(reader, base_offset, SyntaxContext::PictureCodingExtension)? {
+            Some(read_composite_display(reader, base_offset)?)
+        } else {
+            None
+        };
+    Ok((flags, composite_display))
+}
+
+fn read_composite_display(
+    reader: &mut BitReader<'_>,
+    base_offset: u64,
+) -> Result<CompositeDisplay, DecodeError> {
+    Ok(CompositeDisplay {
+        v_axis: read_bool(reader, base_offset, SyntaxContext::PictureCodingExtension)?,
+        field_sequence: read_u8(
+            reader,
+            3,
+            base_offset,
+            SyntaxContext::PictureCodingExtension,
+        )?,
+        sub_carrier: read_bool(reader, base_offset, SyntaxContext::PictureCodingExtension)?,
+        burst_amplitude: read_u8(
+            reader,
+            7,
+            base_offset,
+            SyntaxContext::PictureCodingExtension,
+        )?,
+        sub_carrier_phase: read_u8(
+            reader,
+            8,
+            base_offset,
+            SyntaxContext::PictureCodingExtension,
+        )?,
+    })
+}
+
+/// Validates picture fields accepted by the initial progressive intra subset.
+///
+/// # Errors
+///
+/// Returns positional malformed errors for contradictory MPEG-2 signalling and
+/// unsupported errors for valid features outside the initial subset.
+pub fn validate_picture_subset(
+    picture: &PictureHeader,
+    coding: &PictureCodingExtension,
+) -> Result<(), DecodeError> {
+    if picture.coding_type != PictureCodingType::I {
+        return Err(unsupported_picture_value(
+            position_from(picture.position, 10),
+            SyntaxField::PictureCodingType,
+            picture_coding_type_value(picture.coding_type),
+        ));
+    }
+    if coding.intra_dc_precision != IntraDcPrecision::EightBit {
+        return Err(unsupported_picture_value(
+            position_from(coding.position, 20),
+            SyntaxField::IntraDcPrecision,
+            u32::from(coding.intra_dc_precision.syntax_value()),
+        ));
+    }
+    if coding.picture_structure != PictureStructure::Frame {
+        return Err(unsupported_picture_value(
+            position_from(coding.position, 22),
+            SyntaxField::PictureStructure,
+            picture_structure_value(coding.picture_structure),
+        ));
+    }
+    validate_progressive_picture_flags(coding)?;
+    for (index, value) in coding.f_code.iter().flatten().enumerate() {
+        if *value != 15 {
+            return Err(expected_value_error(
+                position_from(coding.position, 4 + index * 4),
+                SyntaxContext::PictureSubset,
+                SyntaxField::FCode,
+                15,
+                u32::from(*value),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Parses slice fields through the terminating `extra_bit_slice` zero.
+///
+/// Macroblock data is deliberately left unread. `vertical_size` controls the
+/// large-picture vertical-position extension defined by H.262.
+///
+/// # Errors
+///
+/// Returns positional incomplete or malformed syntax errors.
+pub fn parse_slice_header(
+    unit: StartCodeUnit<'_>,
+    vertical_size: u16,
+) -> Result<SliceHeader, DecodeError> {
+    if !(0x01..=0xaf).contains(&unit.start_code.code) {
+        return Err(MalformedError {
+            position: StreamPosition::byte(unit.start_code.prefix_offset.saturating_add(3)),
+            context: SyntaxContext::SliceHeader,
+            kind: MalformedKind::UnexpectedStartCode {
+                expected: 0x01,
+                actual: unit.start_code.code,
+            },
+        }
+        .into());
+    }
+    let base_offset = unit.start_code.payload_offset;
+    let mut reader = BitReader::new(unit.payload);
+    let vertical_extension = if vertical_size > 2_800 {
+        Some(read_u8(
+            &mut reader,
+            3,
+            base_offset,
+            SyntaxContext::SliceHeader,
+        )?)
+    } else {
+        None
+    };
+    if vertical_extension.is_some() && unit.start_code.code > 0x80 {
+        return Err(malformed_reserved(
+            unit.start_code.prefix_offset.saturating_add(3),
+            0,
+            SyntaxContext::SliceHeader,
+            SyntaxField::VerticalSizeValue,
+            u32::from(unit.start_code.code),
+        ));
+    }
+    let quantizer_scale_code = read_u8(&mut reader, 5, base_offset, SyntaxContext::SliceHeader)?;
+    if quantizer_scale_code == 0 {
+        return Err(malformed_zero(
+            base_offset,
+            usize::from(vertical_extension.is_some()) * 3,
+            SyntaxContext::SliceHeader,
+            SyntaxField::QuantizerScaleCode,
+        ));
+    }
+
+    let mut intra_slice = false;
+    let mut slice_picture_id = None;
+    let mut extra_information_bytes = 0_usize;
+    if read_bool(&mut reader, base_offset, SyntaxContext::SliceHeader)? {
+        intra_slice = read_bool(&mut reader, base_offset, SyntaxContext::SliceHeader)?;
+        let picture_id_enable = read_bool(&mut reader, base_offset, SyntaxContext::SliceHeader)?;
+        let picture_id = read_u8(&mut reader, 6, base_offset, SyntaxContext::SliceHeader)?;
+        if picture_id_enable {
+            slice_picture_id = Some(picture_id);
+        } else if picture_id != 0 {
+            return Err(expected_value_error(
+                position_from(StreamPosition::byte(base_offset), reader.position() - 6),
+                SyntaxContext::SliceHeader,
+                SyntaxField::SlicePictureId,
+                0,
+                u32::from(picture_id),
+            ));
+        }
+        extra_information_bytes =
+            read_extra_information(&mut reader, base_offset, SyntaxContext::SliceHeader)?;
+    }
+    if reader.is_empty() {
+        return Err(crate::IncompleteError {
+            position: StreamPosition::from_relative_bits(base_offset, reader.position()),
+            context: SyntaxContext::SliceHeader,
+            needed_bits: 1,
+            remaining_bits: 0,
+        }
+        .into());
+    }
+
+    let vertical_position = match vertical_extension {
+        Some(extension) => (u16::from(extension) << 7) + u16::from(unit.start_code.code),
+        None => u16::from(unit.start_code.code),
+    };
+    Ok(SliceHeader {
+        position: StreamPosition::byte(base_offset),
+        macroblock_row: vertical_position - 1,
+        quantizer_scale_code,
+        intra_slice,
+        slice_picture_id,
+        extra_information_bytes,
+        macroblock_bit_offset: reader.position(),
+    })
+}
+
+fn validate_progressive_picture_flags(coding: &PictureCodingExtension) -> Result<(), DecodeError> {
+    if coding.flags.repeat_first_field() {
+        return Err(unsupported_picture_flag(
+            coding,
+            30,
+            SyntaxField::RepeatFirstField,
+        ));
+    }
+    if coding.flags.top_field_first() {
+        return Err(expected_value_error(
+            position_from(coding.position, 24),
+            SyntaxContext::PictureSubset,
+            SyntaxField::TopFieldFirst,
+            0,
+            1,
+        ));
+    }
+    if !coding.flags.frame_pred_frame_dct() {
+        return Err(expected_value_error(
+            position_from(coding.position, 25),
+            SyntaxContext::PictureSubset,
+            SyntaxField::FramePredFrameDct,
+            1,
+            0,
+        ));
+    }
+    if coding.flags.concealment_motion_vectors() {
+        return Err(unsupported_picture_flag(
+            coding,
+            26,
+            SyntaxField::ConcealmentMotionVectors,
+        ));
+    }
+    if coding.flags.q_scale_type() {
+        return Err(unsupported_picture_flag(
+            coding,
+            27,
+            SyntaxField::QuantizerScaleType,
+        ));
+    }
+    if coding.flags.intra_vlc_format() {
+        return Err(unsupported_picture_flag(
+            coding,
+            28,
+            SyntaxField::IntraVlcFormat,
+        ));
+    }
+    if coding.flags.alternate_scan() {
+        return Err(unsupported_picture_flag(
+            coding,
+            29,
+            SyntaxField::AlternateScan,
+        ));
+    }
+    if !coding.flags.progressive_frame() {
+        return Err(unsupported_picture_value(
+            position_from(coding.position, 32),
+            SyntaxField::ProgressiveFrame,
+            0,
+        ));
+    }
+    if !coding.flags.chroma_420_type() {
+        return Err(expected_value_error(
+            position_from(coding.position, 31),
+            SyntaxContext::PictureSubset,
+            SyntaxField::Chroma420Type,
+            1,
+            0,
+        ));
+    }
+    Ok(())
+}
+
+fn read_legacy_vector_code(
+    reader: &mut BitReader<'_>,
+    base_offset: u64,
+    relative_bits: usize,
+    field: SyntaxField,
+) -> Result<(), DecodeError> {
+    let full_pel = read_bool(reader, base_offset, SyntaxContext::PictureHeader)?;
+    let f_code = read_u8(reader, 3, base_offset, SyntaxContext::PictureHeader)?;
+    if full_pel || f_code != 7 {
+        let actual = (u32::from(full_pel) << 3) | u32::from(f_code);
+        return Err(expected_value_error(
+            StreamPosition::from_relative_bits(base_offset, relative_bits),
+            SyntaxContext::PictureHeader,
+            field,
+            7,
+            actual,
+        ));
+    }
+    Ok(())
+}
+
+fn read_extra_information(
+    reader: &mut BitReader<'_>,
+    base_offset: u64,
+    context: SyntaxContext,
+) -> Result<usize, DecodeError> {
+    let mut count = 0_usize;
+    while read_bool(reader, base_offset, context)? {
+        read_bits(reader, 8, base_offset, context)?;
+        count = count.saturating_add(1);
+    }
+    Ok(count)
+}
+
+fn validate_f_code(value: u8, base_offset: u64, relative_bits: usize) -> Result<(), DecodeError> {
+    if matches!(value, 1..=9 | 15) {
+        Ok(())
+    } else {
+        Err(malformed_reserved(
+            base_offset,
+            relative_bits,
+            SyntaxContext::PictureCodingExtension,
+            SyntaxField::FCode,
+            u32::from(value),
+        ))
+    }
+}
+
+fn validate_range(
+    value: u8,
+    maximum: u8,
+    base_offset: u64,
+    relative_bits: usize,
+    context: SyntaxContext,
+    field: SyntaxField,
+) -> Result<(), DecodeError> {
+    if value <= maximum {
+        Ok(())
+    } else {
+        Err(malformed_reserved(
+            base_offset,
+            relative_bits,
+            context,
+            field,
+            u32::from(value),
+        ))
+    }
+}
+
+fn expected_value_error(
+    position: StreamPosition,
+    context: SyntaxContext,
+    field: SyntaxField,
+    expected: u32,
+    actual: u32,
+) -> DecodeError {
+    MalformedError {
+        position,
+        context,
+        kind: MalformedKind::ExpectedValue {
+            field,
+            expected,
+            actual,
+        },
+    }
+    .into()
+}
+
+fn unsupported_picture_flag(
+    coding: &PictureCodingExtension,
+    relative_bits: usize,
+    field: SyntaxField,
+) -> DecodeError {
+    unsupported_picture_value(position_from(coding.position, relative_bits), field, 1)
+}
+
+fn unsupported_picture_value(
+    position: StreamPosition,
+    field: SyntaxField,
+    value: u32,
+) -> DecodeError {
+    UnsupportedError {
+        position,
+        context: SyntaxContext::PictureSubset,
+        kind: UnsupportedKind::PictureValue { field, value },
+    }
+    .into()
+}
+
+const fn picture_coding_type_value(coding_type: PictureCodingType) -> u32 {
+    match coding_type {
+        PictureCodingType::I => 1,
+        PictureCodingType::P => 2,
+        PictureCodingType::B => 3,
+    }
+}
+
+const fn picture_structure_value(picture_structure: PictureStructure) -> u32 {
+    match picture_structure {
+        PictureStructure::TopField => 1,
+        PictureStructure::BottomField => 2,
+        PictureStructure::Frame => 3,
+    }
+}

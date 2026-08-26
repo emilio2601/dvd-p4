@@ -597,7 +597,7 @@ fn validate_mpml_parameters(
     Ok(())
 }
 
-fn require_start_code(
+pub(crate) fn require_start_code(
     unit: StartCodeUnit<'_>,
     expected: u8,
     context: SyntaxContext,
@@ -629,7 +629,7 @@ fn read_matrix(
     Ok(matrix)
 }
 
-fn require_zero_tail(
+pub(crate) fn require_zero_tail(
     reader: &mut BitReader<'_>,
     base_offset: u64,
     context: SyntaxContext,
@@ -648,7 +648,7 @@ fn require_zero_tail(
     Ok(())
 }
 
-fn read_bool(
+pub(crate) fn read_bool(
     reader: &mut BitReader<'_>,
     base_offset: u64,
     context: SyntaxContext,
@@ -658,7 +658,7 @@ fn read_bool(
         .map_err(|error| map_reader_error(error, base_offset, context))
 }
 
-fn read_bits(
+pub(crate) fn read_bits(
     reader: &mut BitReader<'_>,
     count: u8,
     base_offset: u64,
@@ -669,7 +669,7 @@ fn read_bits(
         .map_err(|error| map_reader_error(error, base_offset, context))
 }
 
-fn read_u8(
+pub(crate) fn read_u8(
     reader: &mut BitReader<'_>,
     count: u8,
     base_offset: u64,
@@ -682,7 +682,7 @@ fn read_u8(
     Ok(value)
 }
 
-fn read_u16(
+pub(crate) fn read_u16(
     reader: &mut BitReader<'_>,
     count: u8,
     base_offset: u64,
@@ -695,7 +695,7 @@ fn read_u16(
     Ok(value)
 }
 
-fn read_marker(
+pub(crate) fn read_marker(
     reader: &mut BitReader<'_>,
     base_offset: u64,
     context: SyntaxContext,
@@ -734,7 +734,7 @@ fn map_reader_error(
     }
 }
 
-fn malformed_zero(
+pub(crate) fn malformed_zero(
     base_offset: u64,
     relative_bits: usize,
     context: SyntaxContext,
@@ -748,7 +748,7 @@ fn malformed_zero(
     .into()
 }
 
-fn malformed_reserved(
+pub(crate) fn malformed_reserved(
     base_offset: u64,
     relative_bits: usize,
     context: SyntaxContext,
@@ -790,7 +790,7 @@ fn profile_limit_error(
     .into()
 }
 
-fn position_from(base: StreamPosition, relative_bits: usize) -> StreamPosition {
+pub(crate) fn position_from(base: StreamPosition, relative_bits: usize) -> StreamPosition {
     let absolute_bits = usize::from(base.bit_offset).saturating_add(relative_bits);
     StreamPosition::from_relative_bits(base.byte_offset, absolute_bits)
 }

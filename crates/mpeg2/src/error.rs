@@ -49,6 +49,18 @@ pub enum SyntaxContext {
     SequenceExtension,
     /// Initial supported-subset validation.
     SequenceSubset,
+    /// Group-of-pictures header syntax.
+    GroupHeader,
+    /// Picture header syntax.
+    PictureHeader,
+    /// Picture-coding extension syntax.
+    PictureCodingExtension,
+    /// Slice header syntax before the first macroblock.
+    SliceHeader,
+    /// Initial picture supported-subset validation.
+    PictureSubset,
+    /// Elementary-stream unit ordering.
+    Stream,
 }
 
 /// Named syntax fields used by diagnostics.
@@ -90,6 +102,50 @@ pub enum SyntaxField {
     ChromaFormat,
     /// Sequence quantizer-matrix flags and data.
     QuantizerMatrix,
+    /// Group time-code hours.
+    TimeCodeHours,
+    /// Group time-code minutes.
+    TimeCodeMinutes,
+    /// Group time-code seconds.
+    TimeCodeSeconds,
+    /// Group time-code picture count.
+    TimeCodePictures,
+    /// Group drop-frame flag.
+    DropFrameFlag,
+    /// `picture_coding_type`.
+    PictureCodingType,
+    /// MPEG-1 compatibility forward-vector fields.
+    ForwardVectorCode,
+    /// MPEG-1 compatibility backward-vector fields.
+    BackwardVectorCode,
+    /// One `f_code[s][t]` value.
+    FCode,
+    /// `intra_dc_precision`.
+    IntraDcPrecision,
+    /// `picture_structure`.
+    PictureStructure,
+    /// `top_field_first`.
+    TopFieldFirst,
+    /// `frame_pred_frame_dct`.
+    FramePredFrameDct,
+    /// `concealment_motion_vectors`.
+    ConcealmentMotionVectors,
+    /// `q_scale_type`.
+    QuantizerScaleType,
+    /// `intra_vlc_format`.
+    IntraVlcFormat,
+    /// `alternate_scan`.
+    AlternateScan,
+    /// `repeat_first_field`.
+    RepeatFirstField,
+    /// `chroma_420_type`.
+    Chroma420Type,
+    /// `progressive_frame`.
+    ProgressiveFrame,
+    /// `quantiser_scale_code`.
+    QuantizerScaleCode,
+    /// `slice_picture_id`.
+    SlicePictureId,
 }
 
 /// Input ended before a complete syntax element was available.
@@ -123,6 +179,15 @@ pub enum MalformedKind {
     ZeroValue {
         /// Field containing zero.
         field: SyntaxField,
+    },
+    /// A field differs from the value required by MPEG-2 semantics.
+    ExpectedValue {
+        /// Field containing the unexpected value.
+        field: SyntaxField,
+        /// Required raw value.
+        expected: u32,
+        /// Observed raw value.
+        actual: u32,
     },
     /// The unit had a different start-code kind than the parser requires.
     UnexpectedStartCode {
@@ -217,6 +282,13 @@ pub enum UnsupportedKind {
     Extension {
         /// Raw four-bit extension identifier.
         identifier: u8,
+    },
+    /// A picture field is valid MPEG-2 syntax but outside the initial subset.
+    PictureValue {
+        /// Unsupported picture field.
+        field: SyntaxField,
+        /// Observed raw value.
+        value: u32,
     },
 }
 

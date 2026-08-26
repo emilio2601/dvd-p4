@@ -5,6 +5,7 @@ extern crate alloc;
 
 mod bitreader;
 mod error;
+mod picture;
 mod sequence;
 mod start_code;
 mod unit;
@@ -13,6 +14,11 @@ pub use bitreader::{BitReader, BitReaderError};
 pub use error::{
     DecodeError, IncompleteError, LimitError, LimitKind, MalformedError, MalformedKind,
     StreamPosition, SyntaxContext, SyntaxField, UnsupportedError, UnsupportedKind,
+};
+pub use picture::{
+    CompositeDisplay, GroupHeader, IntraDcPrecision, PictureCodingExtension, PictureCodingFlags,
+    PictureHeader, SliceHeader, TimeCode, parse_group_header, parse_picture_coding_extension,
+    parse_picture_header, parse_slice_header, validate_group_header, validate_picture_subset,
 };
 pub use sequence::{
     AspectRatio, ChromaFormat, FrameRate, SequenceExtension, SequenceHeader, SequenceParameters,
