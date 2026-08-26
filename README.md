@@ -23,5 +23,6 @@ The isolated ESP package and commands are in `platform/esp32p4`.
 - `docs/PLAN.md`: milestones and acceptance gates
 - `docs/ARCHITECTURE.md`: crate and memory boundaries
 - `docs/TESTING.md`: fixtures, differential tests, and hardware checks
+- `docs/MPEG2_REFERENCES.md`: authorized specification and clause index
 - `docs/TOOLCHAINS.md`: pinned host and ESP versions
 - `docs/PROVENANCE.md`: mandatory clean-room rules

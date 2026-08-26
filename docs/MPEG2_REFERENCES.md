@@ -1,0 +1,49 @@
+# MPEG-2 video reference index
+
+This index records the authorized specification material used to design the
+`mpeg2` crate. It is a clause map, not a copy of the specification. Do not add
+standards documents or electronic inserts to the repository.
+
+## Normative reference
+
+**ITU-T Recommendation H.262 (02/2000), second edition**, *Information
+technology — Generic coding of moving pictures and associated audio
+information: Video*. The ITU records this edition as identical to ISO/IEC
+13818-2:2000 and makes the English publication freely available from its
+official recommendation page.
+
+- Publisher record: <https://www.itu.int/rec/T-REC-H.262-200002-S/en>
+- Persistent catalogue record: <https://handle.itu.int/11.1002/1000/5143>
+- Approval date: 2000-02-17
+- Repository status: referenced externally; never checked in
+
+The 2000 edition is used because it consolidates the 1995 text, Corrigenda 1
+and 2, and Amendments 1 through 6. Later additions are outside the initial
+Main Profile/Main Level subset unless a design note explicitly adds them.
+
+## Implementation clause map
+
+| Repository area | H.262 (02/2000) clauses and tables | Use |
+| --- | --- | --- |
+| Start-code scanning and units | 6.2.1, Table 6-1; 6.3.2 | Prefix recognition, code classification, and unit boundaries |
+| Sequence header | 6.2.2.1; 6.3.3 | Field order, marker bit, quantizer-matrix presence, and field semantics |
+| Sequence extension | 6.2.2.3; 6.3.5; Table 6-2 | Extension identifier, profile/level byte, size and rate extensions, chroma format, and progressive flag |
+| Profile and level validation | Clause 8, Tables 8-1 through 8-3; Annex E | Main Profile/Main Level identification and syntax availability |
+| Initial decoder subset | Annex A plus `docs/MPEG2_SUBSET.md` | Normative parameter context plus stricter project limits |
+
+Bit offsets and fixture values in tests are independently transcribed from the
+syntax descriptions named above. Fixtures are assembled by test-only helpers
+that do not call production parsers or reuse production tables.
+
+## Non-normative project references
+
+- `docs/MPEG2_SUBSET.md` defines the deliberately smaller first pixel-decoding
+  subset and rejection policy.
+- `docs/ARCHITECTURE.md` defines streaming, allocation, and `no_std` boundaries.
+- `docs/TESTING.md` defines independent fixture and oracle records.
+- `docs/PROVENANCE.md` controls all permitted implementation inputs.
+
+Existing codec or player source is not an implementation reference. When an
+executable is later used as a black-box generator or oracle, its version,
+command, binary or input digest, output layout, and outcome belong in the test
+manifest described by `docs/TESTING.md`.
