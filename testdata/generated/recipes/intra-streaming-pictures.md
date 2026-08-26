@@ -34,6 +34,30 @@ remaining blocks and through address 3. Slice 2 starts a new slice at address 1
 and uses zero differentials, proving that all three predictors reset to 128
 rather than carrying values from slice 1.
 
+## Valid 18x18 picture with coded padding
+
+`intra-18x18-padded.hex` changes only the sequence dimensions of the valid
+32x32 stream. Reconstruction still occupies four complete macroblocks in 32x32
+Y and 16x16 Cb/Cr storage. The visible hash includes 18x18 Y and 9x9 samples
+from each chroma plane; reconstructed samples in every remaining coded column
+and row are excluded.
+
+## Independent visible-hash oracle
+
+Expected SHA-256 values were computed from the sample runs documented above,
+without decoder output, using OpenSSL 3.6.2 (`/opt/homebrew/bin/openssl`, binary
+SHA-256 `eeda83433814f804ccf24e07056a583be0c2b177a8aff655bb11b889a23812f6`).
+The exact commands were:
+
+```sh
+perl -e 'print chr(128) x 384' | openssl dgst -sha256
+perl -e 'for $r (0..31) { print chr(100) x 16, chr($r < 16 ? 128 : 100) x 16 } for $r (0..15) { print chr(110) x 8, chr($r < 8 ? 128 : 110) x 8 } for $r (0..15) { print chr(120) x 8, chr($r < 8 ? 128 : 120) x 8 }' | openssl dgst -sha256
+perl -e 'for $r (0..17) { print chr(100) x 16, chr($r < 16 ? 128 : 100) x 2 } for $r (0..8) { print chr(110) x 8, chr($r < 8 ? 128 : 110) } for $r (0..8) { print chr(120) x 8, chr($r < 8 ? 128 : 120) }' | openssl dgst -sha256
+```
+
+They correspond respectively to the 16x16, 32x32, and visible 18x18 byte
+sequences recorded in `testdata/expected/intra-visible.sha256`.
+
 ## Negative variants
 
 - `intra-32x32-truncated-later-slice.hex` retains complete address 0, then ends
