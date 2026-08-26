@@ -1,9 +1,12 @@
 #![no_std]
 #![doc = "Incremental MPEG-1/2 video elementary-stream decoding."]
 
+extern crate alloc;
+
 mod bitreader;
 mod error;
 mod start_code;
+mod unit;
 
 pub use bitreader::{BitReader, BitReaderError};
 pub use error::{
@@ -11,6 +14,7 @@ pub use error::{
     StreamPosition, SyntaxContext, SyntaxField, UnsupportedError, UnsupportedKind,
 };
 pub use start_code::{StartCode, StartCodeKind, StartCodeScanner};
+pub use unit::{StartCodeUnit, StartCodeUnitAssembler};
 
 /// Limits applied before allocating or decoding sequence-controlled data.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
