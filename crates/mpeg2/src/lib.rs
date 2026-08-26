@@ -10,6 +10,7 @@ mod sequence;
 mod start_code;
 mod stream;
 mod unit;
+mod vlc;
 
 pub use bitreader::{BitReader, BitReaderError};
 pub use error::{
@@ -29,6 +30,7 @@ pub use sequence::{
 pub use start_code::{StartCode, StartCodeKind, StartCodeScanner};
 pub use stream::{HeaderTraceEvent, Mpeg2HeaderParser};
 pub use unit::{StartCodeUnit, StartCodeUnitAssembler};
+pub use vlc::{VlcEntry, VlcReadError, VlcTable, VlcTableError};
 
 /// Limits applied before allocating or decoding sequence-controlled data.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
