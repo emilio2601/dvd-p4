@@ -1,0 +1,5 @@
+frames=3
+plane=Y samples=1244160 differing=1948 differing_percent=0.156572 max_abs=1 mae=0.001565715 rmse=0.039569117 psnr_db=76.183676
+plane=Cb samples=311040 differing=1046 differing_percent=0.336291 max_abs=1 mae=0.003362912 rmse=0.057990616 psnr_db=72.863649
+plane=Cr samples=311040 differing=885 differing_percent=0.284529 max_abs=1 mae=0.002845293 rmse=0.053341290 psnr_db=73.589533
+plane=all samples=1866240 differing=3879 differing_percent=0.207851 max_abs=1 mae=0.002078511 rmse=0.045590688 psnr_db=74.953281

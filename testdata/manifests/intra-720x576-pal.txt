@@ -1,0 +1,25 @@
+schema_version=1
+stream_path=testdata/generated/streams/intra-720x576-pal.m2v
+stream_encoding=binary MPEG-2 video elementary stream
+decoded_stream_sha256=df3f55f1a57b3f33d9ae7ea3283c4426c58b521142c309b95d7f4eb7d150e4d4
+source_kind=generated
+generator_name=FFmpeg lavfi testsrc2 and mpeg2video encoder used only as a black-box generator
+generator_version=8.1.1
+generator_binary_digest=29a7b15655bd9dfe03c924700291acea7237802b93881b471fd4d715190fdc33
+generator_arguments=/opt/homebrew/bin/ffmpeg -hide_banner -loglevel error -f lavfi -i testsrc2=size=720x576:rate=25 -frames:v 3 -an -pix_fmt yuv420p -c:v mpeg2video -profile:v main -level:v main -g 1 -bf 0 -b:v 6000k -maxrate:v 9000k -bufsize:v 1835008 -f mpeg2video -y testdata/generated/streams/intra-720x576-pal.m2v; append hexadecimal bytes 00 00 01 b7
+input_digest=not applicable; deterministic lavfi source has no file input
+output_layout=three progressive 720x576 MPEG-2 Main Profile/Main Level I frames, one slice per macroblock row, followed by sequence_end_code
+supported_subset_expectation=three complete progressive 4:2:0 frame I pictures; frame DCT; normal scan and intra VLC; 8-bit DC precision; linear quantizer scale
+comparison_mode=oracle-pixel-metrics
+comparison_details=portable decoder output compared sample by sample with FFmpeg black-box decoder output; all observed differences are at most one sample value
+oracle_name=FFmpeg MPEG-2 decoder used only as a black-box oracle
+oracle_version=8.1.1
+oracle_binary_digest=29a7b15655bd9dfe03c924700291acea7237802b93881b471fd4d715190fdc33
+oracle_command=/opt/homebrew/bin/ffmpeg -hide_banner -loglevel error -i testdata/generated/streams/intra-720x576-pal.m2v -an -pix_fmt yuv420p -f rawvideo -y testdata/oracle-cache/intra-720x576-pal-ffmpeg-8.1.1.yuv
+oracle_output_sha256=51c4ceea484d3e57a7ef9a4be4e6c3c8d6bdb97fba9797299c590a38434ad544
+oracle_output_layout=three tightly packed visible planar 8-bit YUV420 frames, Y then Cb then Cr, 1866240 bytes
+oracle_metrics=testdata/expected/intra-720x576-pal.metrics
+decoder_output_sha256=7142e8847ac59ecdba23cba100cb1fe7ba77e1a9602a4734b27d8f5633da9d23
+frame_count=3
+visible_dimensions=720x576
+redistribution_classification=synthetic black-box-generated redistributable fixture
