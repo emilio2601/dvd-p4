@@ -4,6 +4,7 @@
 extern crate alloc;
 
 mod bitreader;
+mod dc;
 mod error;
 mod macroblock;
 mod picture;
@@ -14,6 +15,7 @@ mod unit;
 mod vlc;
 
 pub use bitreader::{BitReader, BitReaderError};
+pub use dc::{IntraDcCoefficient, IntraDcComponent, decode_intra_dc_block};
 pub use error::{
     DecodeError, IncompleteError, LimitError, LimitKind, MalformedError, MalformedKind,
     StreamExpectation, StreamPosition, SyntaxContext, SyntaxField, UnsupportedError,

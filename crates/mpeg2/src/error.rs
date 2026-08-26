@@ -61,6 +61,8 @@ pub enum SyntaxContext {
     PictureSubset,
     /// Macroblock addressing and mode syntax before block data.
     Macroblock,
+    /// Transform block coefficient syntax.
+    Block,
     /// Elementary-stream unit ordering.
     Stream,
 }
@@ -154,6 +156,12 @@ pub enum SyntaxField {
     MacroblockAddress,
     /// `macroblock_type`.
     MacroblockType,
+    /// `dct_dc_size_luminance`.
+    DctDcSizeLuminance,
+    /// `dct_dc_size_chrominance`.
+    DctDcSizeChrominance,
+    /// Derived intra DC coefficient `QFS[0]`.
+    IntraDcCoefficient,
 }
 
 /// Unit required next by the elementary-stream grammar or supported subset.
@@ -250,6 +258,17 @@ pub enum MalformedKind {
         maximum: u32,
         /// Observed value.
         actual: u32,
+    },
+    /// A signed decoded or derived value lies outside its permitted interval.
+    SignedValueOutOfRange {
+        /// Field containing the out-of-range value.
+        field: SyntaxField,
+        /// Inclusive minimum value.
+        minimum: i32,
+        /// Inclusive maximum value.
+        maximum: i32,
+        /// Observed value.
+        actual: i32,
     },
 }
 
