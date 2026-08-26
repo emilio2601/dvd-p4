@@ -2,13 +2,13 @@
 
 use crate::{
     DecodeError, DecodeLimits, GroupHeader, IncompleteError, IntraQuantizerMatrix, MalformedError,
-    MalformedKind, PictureCodingExtension, PictureHeader, QuantMatrixExtension, SequenceExtension,
-    SequenceHeader, SequenceParameters, SliceHeader, StartCode, StartCodeUnit,
-    StartCodeUnitAssembler, StreamExpectation, StreamPosition, SyntaxContext, UnsupportedError,
-    UnsupportedKind, parse_group_header, parse_picture_coding_extension, parse_picture_header,
-    parse_quant_matrix_extension, parse_sequence_extension, parse_sequence_header,
-    parse_slice_header, validate_group_header, validate_picture_subset,
-    validate_quant_matrix_extension_subset, validate_sequence_subset,
+    MalformedKind, NonIntraQuantizerMatrix, PictureCodingExtension, PictureHeader,
+    QuantMatrixExtension, SequenceExtension, SequenceHeader, SequenceParameters, SliceHeader,
+    StartCode, StartCodeUnit, StartCodeUnitAssembler, StreamExpectation, StreamPosition,
+    SyntaxContext, UnsupportedError, UnsupportedKind, parse_group_header,
+    parse_picture_coding_extension, parse_picture_header, parse_quant_matrix_extension,
+    parse_sequence_extension, parse_sequence_header, parse_slice_header, validate_group_header,
+    validate_picture_subset, validate_quant_matrix_extension_subset, validate_sequence_subset,
 };
 
 /// One validated event in elementary-stream order.
@@ -35,6 +35,8 @@ pub enum HeaderTraceEvent {
         extension: QuantMatrixExtension,
         /// Validated common intra matrix when the extension replaces it.
         intra_quantizer_matrix: Option<IntraQuantizerMatrix>,
+        /// Validated common non-intra matrix when the extension replaces it.
+        non_intra_quantizer_matrix: Option<NonIntraQuantizerMatrix>,
     },
     /// Parsed slice fields through the first macroblock bit.
     Slice(SliceHeader),
@@ -224,16 +226,21 @@ impl HeaderState {
         let identifier = extension_identifier(unit)?;
         if self.picture_coding && !self.saw_slice && identifier == 3 {
             let extension = parse_quant_matrix_extension(unit)?;
-            let intra_quantizer_matrix = validate_quant_matrix_extension_subset(&extension)?;
-            if let Some(matrix) = intra_quantizer_matrix {
-                self.sequence
-                    .as_mut()
-                    .expect("picture coding requires validated sequence state")
-                    .intra_quantizer_matrix = matrix;
+            let updates = validate_quant_matrix_extension_subset(&extension)?;
+            let sequence = self
+                .sequence
+                .as_mut()
+                .expect("picture coding requires validated sequence state");
+            if let Some(matrix) = updates.intra {
+                sequence.intra_quantizer_matrix = matrix;
+            }
+            if let Some(matrix) = updates.non_intra {
+                sequence.non_intra_quantizer_matrix = matrix;
             }
             return Ok(HeaderTraceEvent::QuantMatrixExtension {
                 extension,
-                intra_quantizer_matrix,
+                intra_quantizer_matrix: updates.intra,
+                non_intra_quantizer_matrix: updates.non_intra,
             });
         }
         Err(UnsupportedError {

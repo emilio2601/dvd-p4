@@ -133,6 +133,7 @@ mod tests {
             bit_rate_value: 1,
             vbv_buffer_size_value: 1,
             intra_quantizer_matrix: IntraQuantizerMatrix::DEFAULT,
+            non_intra_quantizer_matrix: crate::NonIntraQuantizerMatrix::DEFAULT,
             aspect_ratio: AspectRatio::Ratio4By3,
             frame_rate: FrameRate::Fps29_97,
             frame_rate_extension_n: 1,

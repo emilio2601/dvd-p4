@@ -85,6 +85,52 @@ pub struct IntraQuantizerMatrixError {
     pub value: u8,
 }
 
+/// Validated non-intra weighting matrix in row-major 8-by-8 raster order.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NonIntraQuantizerMatrix {
+    weights: [u8; MATRIX_VALUE_COUNT],
+}
+
+impl NonIntraQuantizerMatrix {
+    /// Default non-intra weighting matrix from H.262 clause 6.3.11.
+    pub const DEFAULT: Self = Self {
+        weights: [16; MATRIX_VALUE_COUNT],
+    };
+
+    /// Creates a matrix from row-major non-zero weights.
+    ///
+    /// # Errors
+    ///
+    /// Returns the offending raster index when a weight is zero.
+    pub const fn from_raster_order(
+        weights: [u8; MATRIX_VALUE_COUNT],
+    ) -> Result<Self, NonIntraQuantizerMatrixError> {
+        let mut index = 0;
+        while index < MATRIX_VALUE_COUNT {
+            if weights[index] == 0 {
+                return Err(NonIntraQuantizerMatrixError {
+                    raster_index: index,
+                });
+            }
+            index += 1;
+        }
+        Ok(Self { weights })
+    }
+
+    /// Returns the weights in the same raster order as decoded coefficients.
+    #[must_use]
+    pub const fn raster_order(&self) -> &[u8; MATRIX_VALUE_COUNT] {
+        &self.weights
+    }
+}
+
+/// Invalid caller-supplied non-intra weighting matrix.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NonIntraQuantizerMatrixError {
+    /// Row-major coefficient index containing a zero weight.
+    pub raster_index: usize,
+}
+
 /// Display aspect ratio signalled by a sequence header.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AspectRatio {
@@ -214,6 +260,8 @@ pub struct SequenceParameters {
     pub vbv_buffer_size_value: u32,
     /// Validated intra weighting matrix in coefficient raster order.
     pub intra_quantizer_matrix: IntraQuantizerMatrix,
+    /// Validated non-intra weighting matrix in coefficient raster order.
+    pub non_intra_quantizer_matrix: NonIntraQuantizerMatrix,
     /// Display aspect ratio.
     pub aspect_ratio: AspectRatio,
     /// Base frame rate before extension scaling.
@@ -467,7 +515,8 @@ pub fn validate_sequence_subset(
     extension: &SequenceExtension,
     limits: DecodeLimits,
 ) -> Result<SequenceParameters, DecodeError> {
-    let intra_quantizer_matrix = validate_sequence_features(header, extension)?;
+    let (intra_quantizer_matrix, non_intra_quantizer_matrix) =
+        validate_sequence_features(header, extension)?;
 
     let bit_rate_value = (u32::from(extension.bit_rate_extension) << 18) | header.bit_rate_value;
     if bit_rate_value == 0 {
@@ -508,6 +557,7 @@ pub fn validate_sequence_subset(
         bit_rate_value,
         vbv_buffer_size_value,
         intra_quantizer_matrix,
+        non_intra_quantizer_matrix,
         aspect_ratio: header.aspect_ratio,
         frame_rate: header.frame_rate,
         frame_rate_extension_n: extension.frame_rate_extension_n,
@@ -519,7 +569,7 @@ pub fn validate_sequence_subset(
 fn validate_sequence_features(
     header: &SequenceHeader,
     extension: &SequenceExtension,
-) -> Result<IntraQuantizerMatrix, DecodeError> {
+) -> Result<(IntraQuantizerMatrix, NonIntraQuantizerMatrix), DecodeError> {
     if header.constrained_parameters {
         return Err(MalformedError {
             position: position_from(header.position, 61),
@@ -532,11 +582,17 @@ fn validate_sequence_features(
         .into());
     }
     let intra_quantizer_matrix = validate_intra_quantizer_matrix(header)?;
-    if let Some(non_intra) = header.non_intra_quantizer_matrix {
+    let non_intra_quantizer_matrix = if let Some(non_intra) = header.non_intra_quantizer_matrix {
         let flag_offset = INTRA_MATRIX_DATA_OFFSET_BITS
             + usize::from(header.intra_quantizer_matrix.is_some()) * MATRIX_VALUE_COUNT * 8;
-        validate_non_intra_quantizer_matrix(header.position, flag_offset + 1, &non_intra)?;
-    }
+        validate_non_intra_matrix_download(
+            &non_intra,
+            position_from(header.position, flag_offset + 1),
+            SyntaxContext::SequenceSubset,
+        )?
+    } else {
+        NonIntraQuantizerMatrix::DEFAULT
+    };
     if extension.profile_and_level_indication != MAIN_PROFILE_MAIN_LEVEL {
         return Err(UnsupportedError {
             position: position_from(extension.position, 4),
@@ -590,7 +646,7 @@ fn validate_sequence_features(
             u64::from(extension.frame_rate_extension_d),
         ));
     }
-    Ok(intra_quantizer_matrix)
+    Ok((intra_quantizer_matrix, non_intra_quantizer_matrix))
 }
 
 fn validate_intra_quantizer_matrix(
@@ -632,16 +688,18 @@ pub(crate) fn validate_intra_matrix_download(
         .map_err(|_| unreachable!("validated transmitted matrix must remain valid after scan"))
 }
 
-fn validate_non_intra_quantizer_matrix(
-    position: StreamPosition,
-    data_offset: usize,
+pub(crate) fn validate_non_intra_matrix_download(
     transmitted: &[u8; MATRIX_VALUE_COUNT],
-) -> Result<(), DecodeError> {
-    validate_nonzero_matrix_download(
-        transmitted,
-        position_from(position, data_offset),
-        SyntaxContext::SequenceSubset,
-    )
+    data_position: StreamPosition,
+    context: SyntaxContext,
+) -> Result<NonIntraQuantizerMatrix, DecodeError> {
+    validate_nonzero_matrix_download(transmitted, data_position, context)?;
+    let mut raster = [0_u8; MATRIX_VALUE_COUNT];
+    for (scan_index, &value) in transmitted.iter().enumerate() {
+        raster[ZIGZAG_TO_RASTER[scan_index]] = value;
+    }
+    NonIntraQuantizerMatrix::from_raster_order(raster)
+        .map_err(|_| unreachable!("validated transmitted matrix must remain non-zero after scan"))
 }
 
 pub(crate) fn validate_nonzero_matrix_download(

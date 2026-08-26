@@ -4,12 +4,12 @@
 
 use crate::{
     BitReader, DecodeError, FrameRate, IntraQuantizerMatrix, MalformedError, MalformedKind,
-    PictureCodingType, PictureStructure, StartCodeUnit, StreamPosition, SyntaxContext, SyntaxField,
-    UnsupportedError, UnsupportedKind,
+    NonIntraQuantizerMatrix, PictureCodingType, PictureStructure, StartCodeUnit, StreamPosition,
+    SyntaxContext, SyntaxField, UnsupportedError, UnsupportedKind,
     sequence::{
         malformed_reserved, malformed_zero, position_from, read_bits, read_bool, read_marker,
         read_matrix, read_u8, read_u16, require_start_code, require_zero_tail,
-        validate_intra_matrix_download, validate_nonzero_matrix_download,
+        validate_intra_matrix_download, validate_non_intra_matrix_download,
     },
 };
 
@@ -212,6 +212,15 @@ pub struct QuantMatrixExtension {
     pub chroma_intra_quantizer_matrix: Option<[u8; 64]>,
     /// Optional separate chroma non-intra matrix in transmitted order.
     pub chroma_non_intra_quantizer_matrix: Option<[u8; 64]>,
+}
+
+/// Validated common 4:2:0 quantizer-matrix replacements.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct QuantizerMatrixUpdates {
+    /// Replacement intra matrix, when downloaded.
+    pub intra: Option<IntraQuantizerMatrix>,
+    /// Replacement non-intra matrix, when downloaded.
+    pub non_intra: Option<NonIntraQuantizerMatrix>,
 }
 
 /// Parsed slice syntax before the first macroblock.
@@ -485,7 +494,7 @@ pub fn parse_quant_matrix_extension(
 /// inter-picture prediction is supported because they cannot affect I pixels.
 pub fn validate_quant_matrix_extension_subset(
     extension: &QuantMatrixExtension,
-) -> Result<Option<IntraQuantizerMatrix>, DecodeError> {
+) -> Result<QuantizerMatrixUpdates, DecodeError> {
     let mut flag_offset = 4_usize;
     let intra_quantizer_matrix = if let Some(transmitted) = extension.intra_quantizer_matrix {
         let matrix = validate_intra_matrix_download(
@@ -500,13 +509,16 @@ pub fn validate_quant_matrix_extension_subset(
         None
     };
 
-    if let Some(transmitted) = extension.non_intra_quantizer_matrix {
-        validate_nonzero_matrix_download(
+    let non_intra_quantizer_matrix = if let Some(transmitted) = extension.non_intra_quantizer_matrix
+    {
+        Some(validate_non_intra_matrix_download(
             &transmitted,
             position_from(extension.position, flag_offset + 1),
             SyntaxContext::QuantMatrixExtension,
-        )?;
-    }
+        )?)
+    } else {
+        None
+    };
     flag_offset += 1;
 
     if let Some(transmitted) = extension.chroma_intra_quantizer_matrix {
@@ -520,7 +532,7 @@ pub fn validate_quant_matrix_extension_subset(
     flag_offset += 1;
 
     if let Some(transmitted) = extension.chroma_non_intra_quantizer_matrix {
-        validate_nonzero_matrix_download(
+        validate_non_intra_matrix_download(
             &transmitted,
             position_from(extension.position, flag_offset + 1),
             SyntaxContext::QuantMatrixExtension,
@@ -528,7 +540,10 @@ pub fn validate_quant_matrix_extension_subset(
         return Err(expected_quant_matrix_flag(extension.position, flag_offset));
     }
 
-    Ok(intra_quantizer_matrix)
+    Ok(QuantizerMatrixUpdates {
+        intra: intra_quantizer_matrix,
+        non_intra: non_intra_quantizer_matrix,
+    })
 }
 
 fn read_optional_matrix(

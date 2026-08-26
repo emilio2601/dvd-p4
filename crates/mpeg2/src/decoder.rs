@@ -216,6 +216,7 @@ where
             }
             HeaderTraceEvent::QuantMatrixExtension {
                 intra_quantizer_matrix,
+                non_intra_quantizer_matrix,
                 ..
             } => {
                 if let Some(matrix) = intra_quantizer_matrix {
@@ -227,6 +228,16 @@ where
                         .as_mut()
                         .expect("matrix extension follows picture coding")
                         .intra_quantizer_matrix = matrix;
+                }
+                if let Some(matrix) = non_intra_quantizer_matrix {
+                    self.sequence
+                        .as_mut()
+                        .expect("matrix extension requires sequence state")
+                        .non_intra_quantizer_matrix = matrix;
+                    self.active_picture
+                        .as_mut()
+                        .expect("matrix extension follows picture coding")
+                        .non_intra_quantizer_matrix = matrix;
                 }
             }
             HeaderTraceEvent::Slice(slice) => {
@@ -269,6 +280,7 @@ where
             coding,
             layout,
             intra_quantizer_matrix: sequence.intra_quantizer_matrix,
+            non_intra_quantizer_matrix: sequence.non_intra_quantizer_matrix,
             quantizer_scale_type: if coding.flags.q_scale_type() {
                 QuantizerScaleType::NonLinear
             } else {
@@ -374,6 +386,7 @@ struct ActivePicture<Frame> {
     coding: PictureCodingExtension,
     layout: FrameLayout,
     intra_quantizer_matrix: IntraQuantizerMatrix,
+    non_intra_quantizer_matrix: crate::NonIntraQuantizerMatrix,
     quantizer_scale_type: QuantizerScaleType,
     intra_coding_options: IntraCodingOptions,
     frame: Frame,

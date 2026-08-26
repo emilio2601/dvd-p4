@@ -355,7 +355,7 @@ fn rejects_forbidden_intra_matrix_weights_at_transmitted_positions() {
 }
 
 #[test]
-fn accepts_valid_custom_non_intra_matrices_that_cannot_affect_i_pixels() {
+fn accepts_and_retains_valid_custom_non_intra_matrices() {
     let (_, extension) = parsed_fixture();
     let non_intra = [16_u8; 64];
 
@@ -363,8 +363,12 @@ fn accepts_valid_custom_non_intra_matrices_that_cannot_affect_i_pixels() {
         let payload = matrix_header_payload(intra, Some(non_intra));
         let header = parse_sequence_header(direct_unit(0xb3, 100, &payload))
             .expect("both matrix forms are complete header syntax");
-        validate_sequence_subset(&header, &extension, DecodeLimits::default())
-            .expect("non-intra weights cannot affect an accepted I-picture");
+        let parameters = validate_sequence_subset(&header, &extension, DecodeLimits::default())
+            .expect("valid common non-intra weights are accepted");
+        assert_eq!(
+            parameters.non_intra_quantizer_matrix,
+            dvd_p4_mpeg2::NonIntraQuantizerMatrix::DEFAULT
+        );
     }
 
     let mut invalid_non_intra = non_intra;

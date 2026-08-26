@@ -55,16 +55,16 @@ pub use output::{
 };
 pub use picture::{
     CompositeDisplay, GroupHeader, IntraDcPrecision, PictureCodingExtension, PictureCodingFlags,
-    PictureHeader, QuantMatrixExtension, SliceHeader, TimeCode, parse_group_header,
-    parse_picture_coding_extension, parse_picture_header, parse_quant_matrix_extension,
-    parse_slice_header, validate_group_header, validate_picture_subset,
-    validate_quant_matrix_extension_subset,
+    PictureHeader, QuantMatrixExtension, QuantizerMatrixUpdates, SliceHeader, TimeCode,
+    parse_group_header, parse_picture_coding_extension, parse_picture_header,
+    parse_quant_matrix_extension, parse_slice_header, validate_group_header,
+    validate_picture_subset, validate_quant_matrix_extension_subset,
 };
 pub use reconstruction::{IntraMacroblockReconstructionError, reconstruct_intra_macroblock};
 pub use sequence::{
     AspectRatio, ChromaFormat, FrameRate, IntraQuantizerMatrix, IntraQuantizerMatrixError,
-    SequenceExtension, SequenceHeader, SequenceParameters, parse_sequence_extension,
-    parse_sequence_header, validate_sequence_subset,
+    NonIntraQuantizerMatrix, NonIntraQuantizerMatrixError, SequenceExtension, SequenceHeader,
+    SequenceParameters, parse_sequence_extension, parse_sequence_header, validate_sequence_subset,
 };
 pub use start_code::{StartCode, StartCodeKind, StartCodeScanner};
 pub use stream::{HeaderTraceEvent, Mpeg2HeaderParser};
@@ -246,6 +246,7 @@ mod tests {
             bit_rate_value: 1,
             vbv_buffer_size_value: 1,
             intra_quantizer_matrix: super::IntraQuantizerMatrix::DEFAULT,
+            non_intra_quantizer_matrix: super::NonIntraQuantizerMatrix::DEFAULT,
             aspect_ratio: AspectRatio::Ratio4By3,
             frame_rate: FrameRate::Fps25,
             frame_rate_extension_n: 0,

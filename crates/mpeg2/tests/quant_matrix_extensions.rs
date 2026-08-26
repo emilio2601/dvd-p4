@@ -1,7 +1,8 @@
 use dvd_p4_mpeg2::{
-    DecodeError, IncompleteError, MalformedError, MalformedKind, StartCode, StartCodeUnit,
-    StreamPosition, SyntaxContext, SyntaxField, UnsupportedError, UnsupportedKind,
-    parse_quant_matrix_extension, validate_quant_matrix_extension_subset,
+    DecodeError, IncompleteError, MalformedError, MalformedKind, NonIntraQuantizerMatrix,
+    QuantizerMatrixUpdates, StartCode, StartCodeUnit, StreamPosition, SyntaxContext, SyntaxField,
+    UnsupportedError, UnsupportedKind, parse_quant_matrix_extension,
+    validate_quant_matrix_extension_subset,
 };
 
 #[derive(Debug, Default)]
@@ -88,6 +89,7 @@ fn parses_validates_and_inverse_scans_a_common_intra_update() {
 
     let matrix = validate_quant_matrix_extension_subset(&extension)
         .expect("common 4:2:0 intra update is supported")
+        .intra
         .expect("fixture replaces the intra matrix");
     let expected_raster = [
         8, 1, 5, 6, 14, 15, 27, 28, 2, 4, 7, 13, 16, 26, 29, 42, 3, 8, 12, 17, 25, 30, 41, 43, 9,
@@ -102,7 +104,13 @@ fn accepts_an_extension_with_no_matrix_updates() {
     let payload = extension_payload(None, None, None, None);
     let extension = parse_quant_matrix_extension(direct_unit(&payload))
         .expect("four cleared load flags are valid syntax");
-    assert_eq!(validate_quant_matrix_extension_subset(&extension), Ok(None));
+    assert_eq!(
+        validate_quant_matrix_extension_subset(&extension),
+        Ok(QuantizerMatrixUpdates {
+            intra: None,
+            non_intra: None,
+        })
+    );
 }
 
 #[test]
@@ -160,10 +168,16 @@ fn rejects_forbidden_intra_weights_at_their_transmitted_positions() {
 }
 
 #[test]
-fn accepts_valid_non_intra_updates_that_cannot_affect_i_pixels() {
+fn accepts_and_retains_valid_non_intra_updates() {
     let payload = extension_payload(None, Some([16; 64]), None, None);
     let extension = parse_quant_matrix_extension(direct_unit(&payload)).expect("complete syntax");
-    assert_eq!(validate_quant_matrix_extension_subset(&extension), Ok(None));
+    assert_eq!(
+        validate_quant_matrix_extension_subset(&extension),
+        Ok(QuantizerMatrixUpdates {
+            intra: None,
+            non_intra: Some(NonIntraQuantizerMatrix::DEFAULT),
+        })
+    );
 
     let mut zero = [16_u8; 64];
     zero[3] = 0;
