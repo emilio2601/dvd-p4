@@ -2,12 +2,27 @@ use dvd_p4_mpeg2::{
     CoefficientScan, DecodeError, IncompleteError, IntraCodingOptions, IntraDcComponent,
     IntraVlcFormat, MalformedError, MalformedKind, StartCode, StartCodeUnit, StreamPosition,
     SyntaxContext, SyntaxField, decode_intra_block, decode_intra_block_with_options,
+    decode_non_intra_block,
 };
 
 #[derive(Debug, Default)]
 struct FixtureBits {
     bytes: Vec<u8>,
     bit_len: usize,
+}
+
+#[test]
+fn decodes_non_intra_first_coefficient_and_following_eob() {
+    let mut bits = FixtureBits::default();
+    bits.push(0b10, 2); // dct_coeff_first: run zero, level +1
+    bits.push(0b10, 2); // dct_coeff_next: end_of_block
+    let payload = bits.finish_padded();
+    let block = decode_non_intra_block(direct_unit(&payload), 0, CoefficientScan::ZigZag)
+        .expect("independent non-intra first coefficient is complete");
+    assert_eq!(block.coefficients[0], 1);
+    assert!(block.coefficients[1..].iter().all(|value| *value == 0));
+    assert_eq!(block.non_zero_count, 1);
+    assert_eq!(block.next_bit_offset, 4);
 }
 
 impl FixtureBits {

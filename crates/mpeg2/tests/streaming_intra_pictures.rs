@@ -219,6 +219,92 @@ fn fixture_bytes(hex: &str) -> Vec<u8> {
         .collect()
 }
 
+#[derive(Default)]
+struct GeneratedBits {
+    bytes: Vec<u8>,
+    bit_len: usize,
+}
+
+impl GeneratedBits {
+    fn push(&mut self, value: u32, width: u8) {
+        for shift in (0..width).rev() {
+            if self.bit_len.is_multiple_of(8) {
+                self.bytes.push(0);
+            }
+            if value & (1 << shift) != 0 {
+                self.bytes[self.bit_len / 8] |= 1 << (7 - self.bit_len % 8);
+            }
+            self.bit_len += 1;
+        }
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        while !self.bit_len.is_multiple_of(8) {
+            self.push(0, 1);
+        }
+        self.bytes
+    }
+}
+
+fn append_start_code(bytes: &mut Vec<u8>, code: u8, payload: &[u8]) {
+    bytes.extend_from_slice(&[0, 0, 1, code]);
+    bytes.extend_from_slice(payload);
+}
+
+fn append_zero_motion_p_picture(bytes: &mut Vec<u8>, with_pattern: bool) {
+    let mut picture = GeneratedBits::default();
+    picture.push(1, 10); // temporal_reference
+    picture.push(2, 3); // P picture
+    picture.push(0xffff, 16);
+    picture.push(0, 1); // full_pel_forward_vector
+    picture.push(7, 3); // MPEG-2 compatibility forward_f_code
+    picture.push(0, 1); // extra_bit_picture
+    append_start_code(bytes, 0x00, &picture.finish());
+    append_start_code(bytes, 0xb5, &[0x81, 0x1f, 0xf3, 0x41, 0x80]);
+
+    let mut slice = GeneratedBits::default();
+    slice.push(8, 5); // quantizer_scale_code
+    slice.push(0, 1); // extra_bit_slice
+    slice.push(1, 1); // macroblock_address_increment one
+    if with_pattern {
+        slice.push(0b01, 2); // P macroblock: pattern, implicit zero vector
+        slice.push(0b111, 3); // Table B.9 pattern 60: four luma blocks
+        for _ in 0..4 {
+            slice.push(0b10, 2); // dct_coeff_first: run zero, level +1
+            slice.push(0b10, 2); // dct_coeff_next: end_of_block
+        }
+    } else {
+        slice.push(0b001, 3); // P macroblock: explicit forward vector, no pattern
+        slice.push(1, 1); // zero horizontal motion_code
+        slice.push(1, 1); // zero vertical motion_code
+    }
+    append_start_code(bytes, 0x01, &slice.finish());
+}
+
+fn intra_then_p_stream(with_pattern: bool) -> Vec<u8> {
+    let mut bytes = fixture_bytes(GRAY_16_HEX);
+    let sequence_end = bytes
+        .windows(4)
+        .position(|window| window == [0, 0, 1, 0xb7])
+        .expect("fixture contains sequence_end_code");
+    bytes.truncate(sequence_end);
+    append_zero_motion_p_picture(&mut bytes, with_pattern);
+    append_start_code(&mut bytes, 0xb7, &[]);
+    bytes
+}
+
+fn p_without_reference_stream() -> Vec<u8> {
+    let source = fixture_bytes(GRAY_16_HEX);
+    let first_picture = source
+        .windows(4)
+        .position(|window| window == [0, 0, 1, 0x00])
+        .expect("fixture contains its I picture");
+    let mut bytes = source[..first_picture].to_vec();
+    append_zero_motion_p_picture(&mut bytes, false);
+    append_start_code(&mut bytes, 0xb7, &[]);
+    bytes
+}
+
 fn decode_chunks(
     chunks: &[&[u8]],
 ) -> (
@@ -354,6 +440,51 @@ fn streams_and_discards_syntax_only_intra_concealment_vectors() {
         result.unwrap_or_else(|error| panic!("split {split} changed validity: {error:?}"));
         assert_eq!(actual, expected, "split at byte {split}");
     }
+}
+
+#[test]
+fn retains_the_i_reference_for_a_zero_motion_p_picture() {
+    for with_pattern in [false, true] {
+        let bytes = intra_then_p_stream(with_pattern);
+        let events = decode_events(&bytes);
+        let pictures: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                VideoEvent::Picture(picture) => Some(picture),
+                VideoEvent::FormatChanged(_) | VideoEvent::EndOfSequence(_) => None,
+            })
+            .collect();
+        assert_eq!(pictures.len(), 2);
+        assert_eq!(
+            pictures[1].picture.coding_type,
+            dvd_p4_mpeg2::PictureCodingType::P
+        );
+        if with_pattern {
+            assert!(pictures[1].frame[..256].iter().any(|sample| *sample != 128));
+            assert!(pictures[1].frame[256..].iter().all(|sample| *sample == 128));
+        } else {
+            assert_eq!(pictures[1].frame, pictures[0].frame);
+        }
+
+        let (expected, result) = decode_chunks(&[&bytes]);
+        result.expect("I-to-P stream is complete");
+        for split in 0..=bytes.len() {
+            let (actual, result) = decode_chunks(&[&bytes[..split], &bytes[split..]]);
+            result.unwrap_or_else(|error| panic!("split {split} changed validity: {error:?}"));
+            assert_eq!(actual, expected, "split at byte {split}");
+        }
+    }
+}
+
+#[test]
+fn reports_a_p_picture_without_a_reference_before_allocation() {
+    let bytes = p_without_reference_stream();
+    let (pictures, result) = decode_chunks(&[&bytes]);
+    assert!(pictures.is_empty());
+    assert!(matches!(
+        result,
+        Err(StreamingDecodeError::ReferenceUnavailable { .. })
+    ));
 }
 
 #[test]

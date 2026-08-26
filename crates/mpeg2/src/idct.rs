@@ -1,7 +1,7 @@
 //! Scalar 8-by-8 inverse DCT from ITU-T H.262 (02/2000), clause 7.5
 //! and normative Annex A.
 
-use crate::InverseQuantizedIntraBlock;
+use crate::{InverseQuantizedIntraBlock, InverseQuantizedNonIntraBlock};
 
 const BLOCK_WIDTH: usize = 8;
 const BASIS_BITS: u32 = 22;
@@ -55,8 +55,18 @@ pub struct SpatialBlock {
 /// deterministic, allocation-free, and uses only integer arithmetic.
 #[must_use]
 pub fn inverse_dct(block: &InverseQuantizedIntraBlock) -> SpatialBlock {
+    inverse_dct_coefficients(&block.coefficients)
+}
+
+/// Applies the scalar inverse DCT to a reconstructed non-intra block.
+#[must_use]
+pub fn inverse_dct_non_intra(block: &InverseQuantizedNonIntraBlock) -> SpatialBlock {
+    inverse_dct_coefficients(&block.coefficients)
+}
+
+fn inverse_dct_coefficients(coefficients: &[i16; 64]) -> SpatialBlock {
     let mut horizontal = [0_i64; 64];
-    let source_rows = block.coefficients.as_chunks::<BLOCK_WIDTH>().0;
+    let source_rows = coefficients.as_chunks::<BLOCK_WIDTH>().0;
     let horizontal_rows = horizontal.as_chunks_mut::<BLOCK_WIDTH>().0;
     for (source_row, horizontal_row) in source_rows.iter().zip(horizontal_rows.iter_mut()) {
         for (x, output) in horizontal_row.iter_mut().enumerate() {

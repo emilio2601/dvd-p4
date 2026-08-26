@@ -3,12 +3,12 @@
 use crate::{
     DecodeError, DecodeLimits, GroupHeader, IncompleteError, IntraQuantizerMatrix, MalformedError,
     MalformedKind, NonIntraQuantizerMatrix, PictureCodingExtension, PictureHeader,
-    QuantMatrixExtension, SequenceExtension, SequenceHeader, SequenceParameters, SliceHeader,
-    StartCode, StartCodeUnit, StartCodeUnitAssembler, StreamExpectation, StreamPosition,
-    SyntaxContext, UnsupportedError, UnsupportedKind, parse_group_header,
-    parse_picture_coding_extension, parse_picture_header, parse_quant_matrix_extension,
-    parse_sequence_extension, parse_sequence_header, parse_slice_header, validate_group_header,
-    validate_picture_subset, validate_quant_matrix_extension_subset, validate_sequence_subset,
+    SequenceExtension, SequenceHeader, SequenceParameters, SliceHeader, StartCode, StartCodeUnit,
+    StartCodeUnitAssembler, StreamExpectation, StreamPosition, SyntaxContext, UnsupportedError,
+    UnsupportedKind, parse_group_header, parse_picture_coding_extension, parse_picture_header,
+    parse_quant_matrix_extension, parse_sequence_extension, parse_sequence_header,
+    parse_slice_header, validate_group_header, validate_picture_subset,
+    validate_quant_matrix_extension_subset, validate_sequence_subset,
 };
 
 /// One validated event in elementary-stream order.
@@ -31,8 +31,8 @@ pub enum HeaderTraceEvent {
     PictureCodingExtension(PictureCodingExtension),
     /// Parsed picture-level matrix extension and optional supported intra update.
     QuantMatrixExtension {
-        /// Raw transmitted matrix-extension fields.
-        extension: QuantMatrixExtension,
+        /// Absolute position of the parsed matrix extension.
+        position: StreamPosition,
         /// Validated common intra matrix when the extension replaces it.
         intra_quantizer_matrix: Option<IntraQuantizerMatrix>,
         /// Validated common non-intra matrix when the extension replaces it.
@@ -238,7 +238,7 @@ impl HeaderState {
                 sequence.non_intra_quantizer_matrix = matrix;
             }
             return Ok(HeaderTraceEvent::QuantMatrixExtension {
-                extension,
+                position: extension.position,
                 intra_quantizer_matrix: updates.intra,
                 non_intra_quantizer_matrix: updates.non_intra,
             });

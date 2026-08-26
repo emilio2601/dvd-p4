@@ -1,9 +1,9 @@
 use dvd_p4_mpeg2::{
     IntraBlock, IntraDcCoefficient, IntraDcComponent, IntraDcPrecision, IntraQuantizerMatrix,
-    InverseQuantizationError, QuantizerScaleType, StreamPosition, inverse_quantize_intra_block,
-    inverse_quantize_intra_block_with_matrix,
+    InverseQuantizationError, NonIntraBlock, NonIntraQuantizerMatrix, QuantizerScaleType,
+    StreamPosition, inverse_quantize_intra_block, inverse_quantize_intra_block_with_matrix,
     inverse_quantize_intra_block_with_precision_and_quantization,
-    inverse_quantize_intra_block_with_quantization,
+    inverse_quantize_intra_block_with_quantization, inverse_quantize_non_intra_block,
 };
 
 fn fixture_block(coefficients: [i16; 64]) -> IntraBlock {
@@ -21,6 +21,28 @@ fn fixture_block(coefficients: [i16; 64]) -> IntraBlock {
         non_zero_count: u8::try_from(non_zero_count).expect("an 8x8 block has at most 64 values"),
         next_bit_offset: 5,
     }
+}
+
+#[test]
+fn applies_non_intra_sign_term_matrix_and_mismatch_control() {
+    let mut coefficients = [0_i16; 64];
+    coefficients[0] = 1;
+    coefficients[1] = -1;
+    let block = NonIntraBlock {
+        coefficients,
+        non_zero_count: 2,
+        next_bit_offset: 4,
+    };
+    let reconstructed = inverse_quantize_non_intra_block(
+        &block,
+        1,
+        &NonIntraQuantizerMatrix::DEFAULT,
+        QuantizerScaleType::Linear,
+    )
+    .expect("minimum quantizer scale is valid");
+    assert_eq!(reconstructed.coefficients[0], 3);
+    assert_eq!(reconstructed.coefficients[1], -3);
+    assert_eq!(reconstructed.coefficients[63], 1);
 }
 
 #[test]

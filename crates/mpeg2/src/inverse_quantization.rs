@@ -2,7 +2,9 @@
 //! clauses 4.1, 6.3.11, and 7.4.1 through 7.4.5, including Tables 7-4
 //! and 7-6.
 
-use crate::{IntraBlock, IntraDcPrecision, IntraQuantizerMatrix};
+use crate::{
+    IntraBlock, IntraDcPrecision, IntraQuantizerMatrix, NonIntraBlock, NonIntraQuantizerMatrix,
+};
 
 const MIN_RECONSTRUCTED_COEFFICIENT: i32 = -2048;
 const MAX_RECONSTRUCTED_COEFFICIENT: i32 = 2047;
@@ -23,6 +25,13 @@ pub enum QuantizerScaleType {
 /// One reconstructed intra block after inverse quantisation and mismatch control.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct InverseQuantizedIntraBlock {
+    /// Reconstructed coefficients in row-major 8-by-8 raster order.
+    pub coefficients: [i16; 64],
+}
+
+/// One reconstructed non-intra block after inverse quantisation and mismatch control.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InverseQuantizedNonIntraBlock {
     /// Reconstructed coefficients in row-major 8-by-8 raster order.
     pub coefficients: [i16; 64],
 }
@@ -168,4 +177,52 @@ pub fn inverse_quantize_intra_block_with_precision_and_quantization(
     }
 
     Ok(InverseQuantizedIntraBlock { coefficients })
+}
+
+/// Inverse-quantizes one non-intra block with its validated matrix and scale.
+///
+/// # Errors
+///
+/// Returns [`InverseQuantizationError`] for a scale code outside 1 through 31.
+pub fn inverse_quantize_non_intra_block(
+    block: &NonIntraBlock,
+    quantizer_scale_code: u8,
+    matrix: &NonIntraQuantizerMatrix,
+    scale_type: QuantizerScaleType,
+) -> Result<InverseQuantizedNonIntraBlock, InverseQuantizationError> {
+    if !(1..=31).contains(&quantizer_scale_code) {
+        return Err(InverseQuantizationError {
+            quantizer_scale_code,
+        });
+    }
+    let quantizer_scale = match scale_type {
+        QuantizerScaleType::Linear => i32::from(quantizer_scale_code) * 2,
+        QuantizerScaleType::NonLinear => {
+            NON_LINEAR_QUANTIZER_SCALE[usize::from(quantizer_scale_code)]
+        }
+    };
+    let weights = matrix.raster_order();
+    let mut coefficients = [0_i16; 64];
+    for (index, output) in coefficients.iter_mut().enumerate() {
+        let quantized = i32::from(block.coefficients[index]);
+        let sign = quantized.signum();
+        let reconstructed =
+            (2 * quantized + sign) * i32::from(weights[index]) * quantizer_scale / 32;
+        let saturated =
+            reconstructed.clamp(MIN_RECONSTRUCTED_COEFFICIENT, MAX_RECONSTRUCTED_COEFFICIENT);
+        *output = i16::try_from(saturated).unwrap_or_default();
+    }
+    let sum = coefficients
+        .iter()
+        .map(|&value| i32::from(value))
+        .sum::<i32>();
+    if sum & 1 == 0 {
+        let coefficient_63 = coefficients[63];
+        coefficients[63] = if coefficient_63 & 1 == 0 {
+            coefficient_63 + 1
+        } else {
+            coefficient_63 - 1
+        };
+    }
+    Ok(InverseQuantizedNonIntraBlock { coefficients })
 }

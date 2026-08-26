@@ -162,6 +162,8 @@ pub enum SyntaxField {
     MacroblockAddress,
     /// `macroblock_type`.
     MacroblockType,
+    /// Six-bit `coded_block_pattern`.
+    CodedBlockPattern,
     /// One signed `motion_code` VLC and sign bit.
     MotionCode,
     /// One fixed-width `motion_residual`.

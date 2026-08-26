@@ -237,10 +237,12 @@ fn observe_error(error: &StreamingDecodeError<Infallible>) -> ErrorObservation {
             Some(error.position().byte_offset)
         }
         StreamingDecodeError::Allocation { .. }
+        | StreamingDecodeError::PredictedSlice(_)
         | StreamingDecodeError::Slice(
             IntraSliceDecodeError::InverseQuantization(_)
             | IntraSliceDecodeError::Reconstruction(_),
         ) => None,
+        StreamingDecodeError::ReferenceUnavailable { position } => Some(position.byte_offset),
     };
     ErrorObservation {
         debug: format!("{error:?}"),

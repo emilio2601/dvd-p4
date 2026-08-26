@@ -411,7 +411,7 @@ fn reports_group_constraints_at_the_signalled_bits() {
 }
 
 #[test]
-fn distinguishes_malformed_picture_syntax_from_unsupported_subset_values() {
+fn distinguishes_malformed_picture_syntax_from_unsupported_b_pictures() {
     let reserved_type = picture_payload(0);
     assert_eq!(
         parse_picture_header(direct_unit(0x00, 200, &reserved_type)),
@@ -428,13 +428,13 @@ fn distinguishes_malformed_picture_syntax_from_unsupported_subset_values() {
         }))
     );
 
-    let p_bytes = picture_payload(2);
-    let p_picture = parse_picture_header(direct_unit(0x00, 200, &p_bytes)).expect("valid P header");
+    let b_bytes = picture_payload(3);
+    let b_picture = parse_picture_header(direct_unit(0x00, 200, &b_bytes)).expect("valid B header");
     let coding_bytes = coding_payload(15, false);
     let coding = parse_picture_coding_extension(direct_unit(0xb5, 210, &coding_bytes))
         .expect("valid extension");
     assert_eq!(
-        validate_picture_subset(&p_picture, &coding),
+        validate_picture_subset(&b_picture, &coding),
         Err(DecodeError::Unsupported(UnsupportedError {
             position: StreamPosition {
                 byte_offset: 201,
@@ -443,7 +443,7 @@ fn distinguishes_malformed_picture_syntax_from_unsupported_subset_values() {
             context: SyntaxContext::PictureSubset,
             kind: UnsupportedKind::PictureValue {
                 field: SyntaxField::PictureCodingType,
-                value: 2,
+                value: 3,
             },
         }))
     );

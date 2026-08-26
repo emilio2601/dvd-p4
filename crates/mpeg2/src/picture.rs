@@ -485,13 +485,13 @@ pub fn parse_quant_matrix_extension(
     })
 }
 
-/// Validates matrix-extension fields accepted by progressive 4:2:0 I pictures.
+/// Validates matrix-extension fields accepted by progressive 4:2:0 I/P pictures.
 ///
 /// # Errors
 ///
 /// Returns positional malformed errors for forbidden matrix values or 4:2:0
-/// chroma-only flags. Common non-intra updates are validated and ignored until
-/// inter-picture prediction is supported because they cannot affect I pixels.
+/// chroma-only flags. Common intra and non-intra replacements are returned in
+/// coefficient raster order for persistent sequence and picture state.
 pub fn validate_quant_matrix_extension_subset(
     extension: &QuantMatrixExtension,
 ) -> Result<QuantizerMatrixUpdates, DecodeError> {
@@ -676,7 +676,7 @@ pub fn validate_picture_subset(
     picture: &PictureHeader,
     coding: &PictureCodingExtension,
 ) -> Result<(), DecodeError> {
-    if picture.coding_type != PictureCodingType::I {
+    if picture.coding_type == PictureCodingType::B {
         return Err(unsupported_picture_value(
             position_from(picture.position, 10),
             SyntaxField::PictureCodingType,
@@ -691,7 +691,11 @@ pub fn validate_picture_subset(
         ));
     }
     validate_progressive_picture_flags(coding)?;
-    validate_intra_f_codes(coding)?;
+    match picture.coding_type {
+        PictureCodingType::I => validate_intra_f_codes(coding)?,
+        PictureCodingType::P => validate_predicted_f_codes(coding)?,
+        PictureCodingType::B => unreachable!("B pictures returned above"),
+    }
     Ok(())
 }
 
@@ -868,6 +872,21 @@ fn validate_intra_f_codes(coding: &PictureCodingExtension) -> Result<(), DecodeE
         if *value != 15 {
             return Err(expected_value_error(
                 position_from(coding.position, 4 + index * 4),
+                SyntaxContext::PictureSubset,
+                SyntaxField::FCode,
+                15,
+                u32::from(*value),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_predicted_f_codes(coding: &PictureCodingExtension) -> Result<(), DecodeError> {
+    for (axis, value) in coding.f_code[1].iter().enumerate() {
+        if *value != 15 {
+            return Err(expected_value_error(
+                position_from(coding.position, 12 + axis * 4),
                 SyntaxContext::PictureSubset,
                 SyntaxField::FCode,
                 15,

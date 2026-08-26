@@ -13,6 +13,7 @@ const PRIMARY_VECTOR: usize = 0;
 
 // H.262 (02/2000), Annex B Table B.10. The non-zero sign bit is read
 // separately by motion_vector().
+#[allow(clippy::unreadable_literal)]
 const MOTION_CODE_MAGNITUDES: &[VlcEntry<u8>] = &[
     VlcEntry::new(0b1, 1, 0),
     VlcEntry::new(0b01, 2, 1),
@@ -35,8 +36,8 @@ const MOTION_CODE_MAGNITUDES: &[VlcEntry<u8>] = &[
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct MotionVector {
-    horizontal: i16,
-    vertical: i16,
+    pub(crate) horizontal: i16,
+    pub(crate) vertical: i16,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -73,6 +74,10 @@ impl PmvState {
     fn update_forward_frame(&mut self, vector: MotionVector) {
         self.vectors[FORWARD_DIRECTION] = [vector; 2];
     }
+
+    pub(crate) fn reset(&mut self) {
+        *self = Self::default();
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -101,6 +106,24 @@ pub(crate) fn consume_concealment_motion_vector(
 
     *pmv = draft;
     Ok(reader.position())
+}
+
+/// Parses, reconstructs, and commits one progressive forward frame vector.
+pub(crate) fn consume_forward_motion_vector(
+    unit: StartCodeUnit<'_>,
+    bit_offset: usize,
+    f_code: FrameMotionFCode,
+    pmv: &mut PmvState,
+) -> Result<(MotionVector, usize), DecodeError> {
+    let base_offset = unit.start_code.payload_offset;
+    let mut reader = BitReader::new(unit.payload);
+    skip_to_offset(&mut reader, bit_offset, base_offset)?;
+    let mut draft = *pmv;
+    let vector =
+        decode_frame_motion_vector(&mut reader, base_offset, f_code, draft.primary_forward())?;
+    draft.update_forward_frame(vector);
+    *pmv = draft;
+    Ok((vector, reader.position()))
 }
 
 fn decode_frame_motion_vector(
@@ -256,6 +279,7 @@ mod tests {
 
     // Independently transcribed H.262 (02/2000) Table B.10 magnitudes. This
     // fixture deliberately does not read the production VLC declaration.
+    #[allow(clippy::unreadable_literal)]
     const LITERAL_CODES: &[(u32, u8)] = &[
         (0b1, 1),
         (0b01, 2),

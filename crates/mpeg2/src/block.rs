@@ -287,6 +287,17 @@ pub struct IntraBlock {
     pub next_bit_offset: usize,
 }
 
+/// One completely variable-length-decoded non-intra block.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NonIntraBlock {
+    /// Quantized coefficients in row-major 8-by-8 raster order after inverse scan.
+    pub coefficients: [i16; 64],
+    /// Number of non-zero coefficients.
+    pub non_zero_count: u8,
+    /// Payload-relative bit position immediately after end-of-block.
+    pub next_bit_offset: usize,
+}
+
 /// Decodes one complete intra block using the default AC VLC and normal zigzag scan.
 ///
 /// The selected DC predictor is committed only after valid end-of-block syntax.
@@ -350,6 +361,135 @@ pub fn decode_intra_block_with_options(
     }
 }
 
+/// Decodes one coded non-intra block using `dct_coeff_first` followed by the
+/// default `dct_coeff_next` VLC and the selected inverse scan.
+///
+/// # Errors
+///
+/// Returns positional incomplete or malformed errors without exposing partial
+/// coefficient state.
+pub fn decode_non_intra_block(
+    unit: StartCodeUnit<'_>,
+    bit_offset: usize,
+    scan: CoefficientScan,
+) -> Result<NonIntraBlock, DecodeError> {
+    let base_offset = unit.start_code.payload_offset;
+    let mut reader = BitReader::new(unit.payload);
+    skip_to_ac(&mut reader, bit_offset, base_offset)?;
+    let mut coefficients = [0_i16; 64];
+    let mut scan_index = 0_usize;
+    let mut non_zero_count = 0_u8;
+
+    let code_position = reader.position();
+    let saved = reader;
+    if read_bits(&mut reader, 1, base_offset, SyntaxContext::Block)? != 0 {
+        let negative = read_bits(&mut reader, 1, base_offset, SyntaxContext::Block)? != 0;
+        place_coefficient(
+            &mut coefficients,
+            &mut scan_index,
+            0,
+            if negative { -1 } else { 1 },
+            scan,
+            0,
+            base_offset,
+            code_position,
+        )?;
+        non_zero_count = 1;
+    } else {
+        reader = saved;
+        let code = read_ac_code(&mut reader, base_offset, IntraVlcFormat::Default)?;
+        decode_non_intra_ac_code(
+            code,
+            &mut reader,
+            &mut coefficients,
+            &mut scan_index,
+            &mut non_zero_count,
+            scan,
+            base_offset,
+            code_position,
+        )?;
+    }
+
+    loop {
+        let code_position = reader.position();
+        let code = read_ac_code(&mut reader, base_offset, IntraVlcFormat::Default)?;
+        if code == AcCode::EndOfBlock {
+            return Ok(NonIntraBlock {
+                coefficients,
+                non_zero_count,
+                next_bit_offset: reader.position(),
+            });
+        }
+        decode_non_intra_ac_code(
+            code,
+            &mut reader,
+            &mut coefficients,
+            &mut scan_index,
+            &mut non_zero_count,
+            scan,
+            base_offset,
+            code_position,
+        )?;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_non_intra_ac_code(
+    code: AcCode,
+    reader: &mut BitReader<'_>,
+    coefficients: &mut [i16; 64],
+    scan_index: &mut usize,
+    non_zero_count: &mut u8,
+    scan: CoefficientScan,
+    base_offset: u64,
+    code_position: usize,
+) -> Result<(), DecodeError> {
+    let (run, level) = match code {
+        AcCode::EndOfBlock => {
+            return Err(MalformedError {
+                position: StreamPosition::from_relative_bits(base_offset, code_position),
+                context: SyntaxContext::Block,
+                kind: MalformedKind::ZeroValue {
+                    field: SyntaxField::DctCoefficient,
+                },
+            }
+            .into());
+        }
+        AcCode::Escape => {
+            let run = read_bits(reader, 6, base_offset, SyntaxContext::Block)?;
+            let level_position = reader.position();
+            let raw_level = read_bits(reader, 12, base_offset, SyntaxContext::Block)?;
+            (
+                u8::try_from(run).expect("six-bit run fits u8"),
+                decode_escape_level(raw_level, base_offset, level_position)?,
+            )
+        }
+        AcCode::RunLevel { run, level } => {
+            let negative = read_bits(reader, 1, base_offset, SyntaxContext::Block)? != 0;
+            (
+                run,
+                if negative {
+                    -i16::from(level)
+                } else {
+                    i16::from(level)
+                },
+            )
+        }
+    };
+    place_coefficient(
+        coefficients,
+        scan_index,
+        run,
+        level,
+        scan,
+        0,
+        base_offset,
+        code_position,
+    )?;
+    *non_zero_count += 1;
+    Ok(())
+}
+
 fn decode_ac_coefficients(
     unit: StartCodeUnit<'_>,
     dc: IntraDcCoefficient,
@@ -386,6 +526,7 @@ fn decode_ac_coefficients(
                     u8::try_from(run).expect("six-bit run fits u8"),
                     level,
                     scan,
+                    1,
                     base_offset,
                     code_position,
                 )?;
@@ -404,6 +545,7 @@ fn decode_ac_coefficients(
                     run,
                     signed_level,
                     scan,
+                    1,
                     base_offset,
                     code_position,
                 )?;
@@ -485,12 +627,14 @@ fn decode_escape_level(
     Ok(i16::try_from(level).expect("legal escape level fits i16"))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn place_coefficient(
     coefficients: &mut [i16; 64],
     scan_index: &mut usize,
     run: u8,
     level: i16,
     scan: CoefficientScan,
+    minimum_index: u32,
     base_offset: u64,
     code_position: usize,
 ) -> Result<(), DecodeError> {
@@ -501,7 +645,7 @@ fn place_coefficient(
             context: SyntaxContext::Block,
             kind: MalformedKind::ValueOutOfRange {
                 field: SyntaxField::DctCoefficientIndex,
-                minimum: 1,
+                minimum: minimum_index,
                 maximum: 63,
                 actual: u32::try_from(coefficient_index).unwrap_or(u32::MAX),
             },

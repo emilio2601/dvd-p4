@@ -16,6 +16,7 @@ mod inverse_quantization;
 mod macroblock;
 mod motion;
 mod output;
+mod p_slice;
 mod picture;
 mod reconstruction;
 mod sequence;
@@ -25,7 +26,10 @@ mod unit;
 mod vlc;
 
 pub use bitreader::{BitReader, BitReaderError};
-pub use block::{IntraBlock, decode_intra_block, decode_intra_block_with_options};
+pub use block::{
+    IntraBlock, NonIntraBlock, decode_intra_block, decode_intra_block_with_options,
+    decode_non_intra_block,
+};
 pub use dc::{
     IntraDcCoefficient, IntraDcComponent, decode_intra_dc_block,
     decode_intra_dc_block_with_precision, intra_dc_predictor_reset_value,
@@ -37,22 +41,23 @@ pub use error::{
     UnsupportedKind,
 };
 pub use frame_hash::{VisibleFrameHash, VisibleFrameHashError, hash_visible_frame};
-pub use idct::{SpatialBlock, inverse_dct};
+pub use idct::{SpatialBlock, inverse_dct, inverse_dct_non_intra};
 pub use intra_options::{CoefficientScan, IntraCodingOptions, IntraVlcFormat};
 pub use intra_slice::{
     DecodedIntraSlice, IntraSliceDecodeError, decode_intra_slice, decode_intra_slice_with_matrix,
     decode_intra_slice_with_options, decode_intra_slice_with_quantization,
 };
 pub use inverse_quantization::{
-    InverseQuantizationError, InverseQuantizedIntraBlock, QuantizerScaleType,
-    inverse_quantize_intra_block, inverse_quantize_intra_block_with_matrix,
+    InverseQuantizationError, InverseQuantizedIntraBlock, InverseQuantizedNonIntraBlock,
+    QuantizerScaleType, inverse_quantize_intra_block, inverse_quantize_intra_block_with_matrix,
     inverse_quantize_intra_block_with_precision_and_quantization,
-    inverse_quantize_intra_block_with_quantization,
+    inverse_quantize_intra_block_with_quantization, inverse_quantize_non_intra_block,
 };
 pub use macroblock::{IntraMacroblockHeader, IntraSliceStart, parse_intra_slice_start};
 pub use output::{
     ExactFrameRate, PictureDuration, PresentationCadence, PresentationInfo, VideoFormat,
 };
+pub use p_slice::{DecodedPredictedSlice, PredictedSliceDecodeError};
 pub use picture::{
     CompositeDisplay, GroupHeader, IntraDcPrecision, PictureCodingExtension, PictureCodingFlags,
     PictureHeader, QuantMatrixExtension, QuantizerMatrixUpdates, SliceHeader, TimeCode,
@@ -60,7 +65,10 @@ pub use picture::{
     parse_quant_matrix_extension, parse_slice_header, validate_group_header,
     validate_picture_subset, validate_quant_matrix_extension_subset,
 };
-pub use reconstruction::{IntraMacroblockReconstructionError, reconstruct_intra_macroblock};
+pub use reconstruction::{
+    InterMacroblockReconstructionError, IntraMacroblockReconstructionError,
+    reconstruct_intra_macroblock,
+};
 pub use sequence::{
     AspectRatio, ChromaFormat, FrameRate, IntraQuantizerMatrix, IntraQuantizerMatrixError,
     NonIntraQuantizerMatrix, NonIntraQuantizerMatrixError, SequenceExtension, SequenceHeader,

@@ -1,4 +1,4 @@
-//! Streaming reconstruction of progressive Main Profile I-pictures from
+//! Streaming reconstruction of progressive Main Profile I/P pictures from
 //! ITU-T H.262 (02/2000), clauses 6.1.1.4, 6.1.2, 6.1.2.2, 6.2.3.7,
 //! 6.2.3.2, 6.2.4 through 6.2.6, 6.3.11, 6.3.16 through 6.3.18,
 //! 7.1 through 7.4, and Table 8-5.
@@ -8,8 +8,12 @@ use crate::{
     IntraQuantizerMatrix, IntraSliceDecodeError, MalformedError, MalformedKind,
     PictureCodingExtension, PictureHeader, PresentationInfo, QuantizerScaleType,
     SequenceParameters, StartCode, StartCodeUnit, StartCodeUnitAssembler, StreamPosition,
-    SyntaxContext, VideoFormat, intra_slice::decode_intra_slice_with_picture_options,
-    motion::FrameMotionFCode, output::progressive_presentation, parse_intra_slice_start,
+    SyntaxContext, VideoFormat,
+    intra_slice::decode_intra_slice_with_picture_options,
+    motion::FrameMotionFCode,
+    output::progressive_presentation,
+    p_slice::{decode_progressive_p_slice, first_predicted_macroblock},
+    parse_intra_slice_start,
     stream::HeaderState,
 };
 
@@ -27,6 +31,13 @@ pub enum StreamingDecodeError<AllocationError> {
     },
     /// Slice coefficient decoding or macroblock reconstruction failed.
     Slice(IntraSliceDecodeError),
+    /// A progressive P slice failed during syntax or reconstruction.
+    PredictedSlice(crate::PredictedSliceDecodeError),
+    /// A P picture appeared before a complete reference was available.
+    ReferenceUnavailable {
+        /// Position of the P picture coding type.
+        position: StreamPosition,
+    },
 }
 
 impl<AllocationError> From<DecodeError> for StreamingDecodeError<AllocationError> {
@@ -38,6 +49,14 @@ impl<AllocationError> From<DecodeError> for StreamingDecodeError<AllocationError
 impl<AllocationError> From<IntraSliceDecodeError> for StreamingDecodeError<AllocationError> {
     fn from(error: IntraSliceDecodeError) -> Self {
         Self::Slice(error)
+    }
+}
+
+impl<AllocationError> From<crate::PredictedSliceDecodeError>
+    for StreamingDecodeError<AllocationError>
+{
+    fn from(error: crate::PredictedSliceDecodeError) -> Self {
+        Self::PredictedSlice(error)
     }
 }
 
@@ -69,12 +88,13 @@ pub enum VideoEvent<Frame> {
     EndOfSequence(StreamPosition),
 }
 
-/// Bounded incremental decoder for the supported progressive I-picture subset.
+/// Bounded incremental decoder for the supported progressive I/P subset.
 ///
 /// Input is assembled into bounded start-code units. Full frames are obtained
 /// through the caller's [`FrameStore`] and remain uniquely writable until a
 /// non-slice start code terminates the current picture. Completion freezes the
-/// storage and transfers an owned immutable handle through the output event.
+/// storage, retains a shared I/P reference, and transfers another immutable
+/// handle through the output event.
 ///
 /// A decoder must not be reused after any returned error.
 pub struct Mpeg2Decoder<Allocator>
@@ -173,6 +193,8 @@ where
     sequence: Option<SequenceParameters>,
     pending_picture: Option<PictureHeader>,
     active_picture: Option<ActivePicture<Allocator::WritableFrame>>,
+    reference: Option<Allocator::SharedFrame>,
+    reference_layout: Option<FrameLayout>,
 }
 
 impl<Allocator> DecoderState<Allocator>
@@ -187,6 +209,8 @@ where
             sequence: None,
             pending_picture: None,
             active_picture: None,
+            reference: None,
+            reference_layout: None,
         }
     }
 
@@ -203,6 +227,13 @@ where
             }
             HeaderTraceEvent::SequenceExtension { parameters, .. } => {
                 let layout = FrameLayout::for_sequence(parameters, self.limits)?;
+                if self
+                    .reference_layout
+                    .is_some_and(|previous| previous != layout)
+                {
+                    self.reference = None;
+                    self.reference_layout = None;
+                }
                 self.sequence = Some(parameters);
                 emit(VideoEvent::FormatChanged(VideoFormat::for_sequence(
                     parameters, layout,
@@ -267,6 +298,11 @@ where
             .pending_picture
             .take()
             .expect("header state emits picture coding only after a picture header");
+        if picture.coding_type == crate::PictureCodingType::P && self.reference.is_none() {
+            return Err(StreamingDecodeError::ReferenceUnavailable {
+                position: StreamPosition::from_relative_bits(picture.position.byte_offset, 10),
+            });
+        }
         let layout = FrameLayout::for_sequence(sequence, self.limits)?;
         let frame =
             self.allocator
@@ -307,11 +343,17 @@ where
             .active_picture
             .as_mut()
             .expect("header state emits slices only after picture coding");
-        let start = parse_intra_slice_start(unit, slice, sequence)?;
-        let first_address = start.macroblock.address;
+        let (first_position, first_address) = match active.picture.coding_type {
+            crate::PictureCodingType::I => {
+                let start = parse_intra_slice_start(unit, slice, sequence)?;
+                (start.macroblock.position, start.macroblock.address)
+            }
+            crate::PictureCodingType::P => first_predicted_macroblock(unit, slice, active.layout)?,
+            crate::PictureCodingType::B => unreachable!("B pictures fail subset validation"),
+        };
         if first_address < active.next_uncovered_address {
             return Err(coverage_error(
-                start.macroblock.position,
+                first_position,
                 MalformedKind::OverlappingSlice {
                     first_address,
                     next_uncovered_address: active.next_uncovered_address,
@@ -320,7 +362,7 @@ where
         }
         if first_address > active.next_uncovered_address {
             return Err(coverage_error(
-                start.macroblock.position,
+                first_position,
                 MalformedKind::MissingMacroblocks {
                     first_address: active.next_uncovered_address,
                     count: first_address - active.next_uncovered_address,
@@ -328,21 +370,50 @@ where
             ));
         }
 
-        let concealment_f_code = active.coding.flags.concealment_motion_vectors().then(|| {
-            FrameMotionFCode::new(active.coding.f_code[0][0], active.coding.f_code[0][1])
-                .expect("validated concealment motion f_code values are usable")
-        });
-        let decoded = decode_intra_slice_with_picture_options(
-            unit,
-            slice,
-            active.layout,
-            &active.intra_quantizer_matrix,
-            active.quantizer_scale_type,
-            active.intra_coding_options,
-            concealment_f_code,
-            active.frame.as_mut(),
-        )?;
-        active.next_uncovered_address = decoded.last_macroblock_address.saturating_add(1);
+        let last_address = match active.picture.coding_type {
+            crate::PictureCodingType::I => {
+                let concealment_f_code =
+                    active.coding.flags.concealment_motion_vectors().then(|| {
+                        FrameMotionFCode::new(
+                            active.coding.f_code[0][0],
+                            active.coding.f_code[0][1],
+                        )
+                        .expect("validated concealment motion f_code values are usable")
+                    });
+                decode_intra_slice_with_picture_options(
+                    unit,
+                    slice,
+                    active.layout,
+                    &active.intra_quantizer_matrix,
+                    active.quantizer_scale_type,
+                    active.intra_coding_options,
+                    concealment_f_code,
+                    active.frame.as_mut(),
+                )?
+                .last_macroblock_address
+            }
+            crate::PictureCodingType::P => {
+                let reference = self
+                    .reference
+                    .as_ref()
+                    .expect("P picture began with a reference");
+                decode_progressive_p_slice(
+                    unit,
+                    slice,
+                    active.layout,
+                    &active.intra_quantizer_matrix,
+                    &active.non_intra_quantizer_matrix,
+                    active.quantizer_scale_type,
+                    active.intra_coding_options,
+                    active.coding,
+                    active.frame.as_mut(),
+                    reference.as_ref(),
+                )?
+                .last_macroblock_address
+            }
+            crate::PictureCodingType::B => unreachable!("B pictures fail subset validation"),
+        };
+        active.next_uncovered_address = last_address.saturating_add(1);
         active.slice_count = active.slice_count.saturating_add(1);
         Ok(())
     }
@@ -368,6 +439,8 @@ where
         }
 
         let frame = self.allocator.freeze(active.frame);
+        self.reference = Some(frame.clone());
+        self.reference_layout = Some(active.layout);
         emit(VideoEvent::Picture(DecodedPicture {
             picture: active.picture,
             coding: active.coding,

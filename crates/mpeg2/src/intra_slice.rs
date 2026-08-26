@@ -183,6 +183,7 @@ pub fn decode_intra_slice_with_options(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn decode_intra_slice_with_picture_options(
     unit: StartCodeUnit<'_>,
     slice: SliceHeader,
@@ -254,7 +255,10 @@ pub(crate) fn decode_intra_slice_with_picture_options(
     }
 }
 
-fn slice_ends_after(unit: StartCodeUnit<'_>, bit_offset: usize) -> Result<bool, DecodeError> {
+pub(crate) fn slice_ends_after(
+    unit: StartCodeUnit<'_>,
+    bit_offset: usize,
+) -> Result<bool, DecodeError> {
     let base_offset = unit.start_code.payload_offset;
     let mut reader = BitReader::new(unit.payload);
     skip_to_offset(&mut reader, bit_offset, base_offset)?;

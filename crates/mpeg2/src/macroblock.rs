@@ -271,7 +271,7 @@ fn read_intra_mode(
     Ok((value, true))
 }
 
-fn read_address_increment(
+pub(crate) fn read_address_increment(
     reader: &mut BitReader<'_>,
     base_offset: u64,
     macroblock_width: u16,
@@ -312,7 +312,7 @@ fn read_address_increment(
     Ok(increment)
 }
 
-fn read_vlc<T: Copy>(
+pub(crate) fn read_vlc<T: Copy>(
     reader: &mut BitReader<'_>,
     base_offset: u64,
     field: SyntaxField,
@@ -356,7 +356,7 @@ fn read_vlc<T: Copy>(
     })
 }
 
-fn skip_to_macroblock(
+pub(crate) fn skip_to_macroblock(
     reader: &mut BitReader<'_>,
     mut bit_count: usize,
     base_offset: u64,
@@ -377,7 +377,7 @@ fn skip_to_macroblock(
     Ok(())
 }
 
-fn address_range_error(
+pub(crate) fn address_range_error(
     position: StreamPosition,
     minimum: u32,
     maximum: u32,
