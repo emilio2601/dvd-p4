@@ -11,6 +11,12 @@ const SEQUENCE_HEADER_CODE: u8 = 0xb3;
 const EXTENSION_START_CODE: u8 = 0xb5;
 const SEQUENCE_EXTENSION_IDENTIFIER: u8 = 1;
 const MAIN_PROFILE_MAIN_LEVEL: u8 = 0x48;
+const MPML_MAX_WIDTH: u16 = 720;
+const MPML_MAX_HEIGHT: u16 = 576;
+const MPML_MAX_FRAME_RATE: u32 = 30;
+const MPML_MAX_LUMA_SAMPLE_RATE: u64 = 10_368_000;
+const MPML_MAX_BIT_RATE_VALUE: u32 = 15_000_000 / 400;
+const MPML_MAX_VBV_BUFFER_SIZE_VALUE: u32 = 1_835_008 / (16 * 1_024);
 
 /// Display aspect ratio signalled by a sequence header.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -390,6 +396,57 @@ pub fn validate_sequence_subset(
     extension: &SequenceExtension,
     limits: DecodeLimits,
 ) -> Result<SequenceParameters, DecodeError> {
+    validate_sequence_features(header, extension)?;
+
+    let bit_rate_value = (u32::from(extension.bit_rate_extension) << 18) | header.bit_rate_value;
+    if bit_rate_value == 0 {
+        return Err(MalformedError {
+            position: position_from(header.position, 32),
+            context: SyntaxContext::SequenceSubset,
+            kind: MalformedKind::ZeroValue {
+                field: SyntaxField::BitRate,
+            },
+        }
+        .into());
+    }
+    let vbv_buffer_size_value = (u32::from(extension.vbv_buffer_size_extension) << 10)
+        | u32::from(header.vbv_buffer_size_value);
+    let width =
+        (u16::from(extension.horizontal_size_extension) << 12) | header.horizontal_size_value;
+    let height = (u16::from(extension.vertical_size_extension) << 12) | header.vertical_size_value;
+
+    validate_mpml_parameters(header, width, height, bit_rate_value, vbv_buffer_size_value)?;
+    if width > limits.max_width || height > limits.max_height {
+        return Err(LimitError {
+            position: header.position,
+            context: SyntaxContext::SequenceSubset,
+            kind: LimitKind::Dimensions {
+                width,
+                height,
+                max_width: limits.max_width,
+                max_height: limits.max_height,
+            },
+        }
+        .into());
+    }
+
+    Ok(SequenceParameters {
+        width,
+        height,
+        bit_rate_value,
+        vbv_buffer_size_value,
+        aspect_ratio: header.aspect_ratio,
+        frame_rate: header.frame_rate,
+        frame_rate_extension_n: extension.frame_rate_extension_n,
+        frame_rate_extension_d: extension.frame_rate_extension_d,
+        low_delay: extension.low_delay,
+    })
+}
+
+fn validate_sequence_features(
+    header: &SequenceHeader,
+    extension: &SequenceExtension,
+) -> Result<(), DecodeError> {
     if header.intra_quantizer_matrix.is_some() {
         return Err(UnsupportedError {
             position: position_from(header.position, 62),
@@ -449,48 +506,95 @@ pub fn validate_sequence_subset(
         }
         .into());
     }
+    if header.aspect_ratio == AspectRatio::Ratio221By1 {
+        return Err(profile_value_error(
+            position_from(header.position, 24),
+            SyntaxField::AspectRatioInformation,
+            4,
+        ));
+    }
+    if extension.frame_rate_extension_n != 0 {
+        return Err(profile_value_error(
+            position_from(extension.position, 41),
+            SyntaxField::FrameRateExtensionN,
+            u64::from(extension.frame_rate_extension_n),
+        ));
+    }
+    if extension.frame_rate_extension_d != 0 {
+        return Err(profile_value_error(
+            position_from(extension.position, 43),
+            SyntaxField::FrameRateExtensionD,
+            u64::from(extension.frame_rate_extension_d),
+        ));
+    }
+    Ok(())
+}
 
-    let bit_rate_value = (u32::from(extension.bit_rate_extension) << 18) | header.bit_rate_value;
-    if bit_rate_value == 0 {
-        return Err(MalformedError {
-            position: position_from(header.position, 32),
-            context: SyntaxContext::SequenceSubset,
-            kind: MalformedKind::ZeroValue {
-                field: SyntaxField::BitRate,
-            },
-        }
-        .into());
+fn validate_mpml_parameters(
+    header: &SequenceHeader,
+    width: u16,
+    height: u16,
+    bit_rate_value: u32,
+    vbv_buffer_size_value: u32,
+) -> Result<(), DecodeError> {
+    if bit_rate_value > MPML_MAX_BIT_RATE_VALUE {
+        return Err(profile_limit_error(
+            position_from(header.position, 32),
+            SyntaxField::BitRate,
+            u64::from(bit_rate_value),
+            u64::from(MPML_MAX_BIT_RATE_VALUE),
+        ));
     }
 
-    let width =
-        (u16::from(extension.horizontal_size_extension) << 12) | header.horizontal_size_value;
-    let height = (u16::from(extension.vertical_size_extension) << 12) | header.vertical_size_value;
-    if width > limits.max_width || height > limits.max_height {
-        return Err(LimitError {
-            position: header.position,
-            context: SyntaxContext::SequenceSubset,
-            kind: LimitKind::Dimensions {
-                width,
-                height,
-                max_width: limits.max_width,
-                max_height: limits.max_height,
-            },
-        }
-        .into());
+    if vbv_buffer_size_value > MPML_MAX_VBV_BUFFER_SIZE_VALUE {
+        return Err(profile_limit_error(
+            position_from(header.position, 51),
+            SyntaxField::VbvBufferSize,
+            u64::from(vbv_buffer_size_value),
+            u64::from(MPML_MAX_VBV_BUFFER_SIZE_VALUE),
+        ));
     }
 
-    Ok(SequenceParameters {
-        width,
-        height,
-        bit_rate_value,
-        vbv_buffer_size_value: (u32::from(extension.vbv_buffer_size_extension) << 10)
-            | u32::from(header.vbv_buffer_size_value),
-        aspect_ratio: header.aspect_ratio,
-        frame_rate: header.frame_rate,
-        frame_rate_extension_n: extension.frame_rate_extension_n,
-        frame_rate_extension_d: extension.frame_rate_extension_d,
-        low_delay: extension.low_delay,
-    })
+    if width > MPML_MAX_WIDTH {
+        return Err(profile_limit_error(
+            header.position,
+            SyntaxField::HorizontalSize,
+            u64::from(width),
+            u64::from(MPML_MAX_WIDTH),
+        ));
+    }
+    if height > MPML_MAX_HEIGHT {
+        return Err(profile_limit_error(
+            position_from(header.position, 12),
+            SyntaxField::VerticalSize,
+            u64::from(height),
+            u64::from(MPML_MAX_HEIGHT),
+        ));
+    }
+
+    let (frame_rate_numerator, frame_rate_denominator) = header.frame_rate.ratio();
+    if frame_rate_numerator > MPML_MAX_FRAME_RATE * frame_rate_denominator {
+        return Err(profile_limit_error(
+            position_from(header.position, 28),
+            SyntaxField::FrameRateCode,
+            u64::from(frame_rate_numerator),
+            u64::from(MPML_MAX_FRAME_RATE * frame_rate_denominator),
+        ));
+    }
+    let luma_sample_rate_numerator = u64::from(width)
+        .saturating_mul(u64::from(height))
+        .saturating_mul(u64::from(frame_rate_numerator));
+    let luma_sample_rate_limit =
+        MPML_MAX_LUMA_SAMPLE_RATE.saturating_mul(u64::from(frame_rate_denominator));
+    if luma_sample_rate_numerator > luma_sample_rate_limit {
+        return Err(profile_limit_error(
+            header.position,
+            SyntaxField::LumaSampleRate,
+            luma_sample_rate_numerator,
+            luma_sample_rate_limit,
+        ));
+    }
+    Ok(())
 }
 
 fn require_start_code(
@@ -655,6 +759,33 @@ fn malformed_reserved(
         position: StreamPosition::from_relative_bits(base_offset, relative_bits),
         context,
         kind: MalformedKind::ReservedValue { field, value },
+    }
+    .into()
+}
+
+fn profile_value_error(position: StreamPosition, field: SyntaxField, value: u64) -> DecodeError {
+    UnsupportedError {
+        position,
+        context: SyntaxContext::SequenceSubset,
+        kind: UnsupportedKind::ProfileValue { field, value },
+    }
+    .into()
+}
+
+fn profile_limit_error(
+    position: StreamPosition,
+    field: SyntaxField,
+    value: u64,
+    maximum: u64,
+) -> DecodeError {
+    UnsupportedError {
+        position,
+        context: SyntaxContext::SequenceSubset,
+        kind: UnsupportedKind::ProfileLimit {
+            field,
+            value,
+            maximum,
+        },
     }
     .into()
 }

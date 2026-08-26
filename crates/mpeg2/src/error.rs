@@ -62,8 +62,20 @@ pub enum SyntaxField {
     AspectRatioInformation,
     /// `frame_rate_code`.
     FrameRateCode,
+    /// `frame_rate_extension_n`.
+    FrameRateExtensionN,
+    /// `frame_rate_extension_d`.
+    FrameRateExtensionD,
     /// Combined sequence `bit_rate`.
     BitRate,
+    /// Combined sequence `vbv_buffer_size`.
+    VbvBufferSize,
+    /// Combined sequence horizontal size.
+    HorizontalSize,
+    /// Combined sequence vertical size.
+    VerticalSize,
+    /// Derived luminance samples per second.
+    LumaSampleRate,
     /// `marker_bit`.
     MarkerBit,
     /// `extension_start_code_identifier`.
@@ -175,6 +187,22 @@ pub enum UnsupportedKind {
     ProfileAndLevel {
         /// Raw `profile_and_level_indication` byte.
         indication: u8,
+    },
+    /// A syntactically valid value is disallowed by Main Profile/Main Level.
+    ProfileValue {
+        /// Field constrained by the signalled profile and level.
+        field: SyntaxField,
+        /// Observed raw or derived value.
+        value: u64,
+    },
+    /// A Main Profile/Main Level parameter exceeded its normative maximum.
+    ProfileLimit {
+        /// Field constrained by the signalled profile and level.
+        field: SyntaxField,
+        /// Observed raw or derived value.
+        value: u64,
+        /// Main Profile/Main Level maximum.
+        maximum: u64,
     },
     /// Interlaced sequences are not yet decoded.
     InterlacedSequence,

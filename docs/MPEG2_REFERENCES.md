@@ -28,7 +28,7 @@ Main Profile/Main Level subset unless a design note explicitly adds them.
 | Start-code scanning and units | 6.2.1, Table 6-1; 6.3.2 | Prefix recognition, code classification, and unit boundaries |
 | Sequence header | 6.2.2.1; 6.3.3 | Field order, marker bit, quantizer-matrix presence, and field semantics |
 | Sequence extension | 6.2.2.3; 6.3.5; Table 6-2 | Extension identifier, profile/level byte, size and rate extensions, chroma format, and progressive flag |
-| Profile and level validation | Clause 8, Tables 8-1 through 8-3; Annex E | Main Profile/Main Level identification and syntax availability |
+| Profile and level validation | Clause 8, Tables 8-1 through 8-3, 8-5, and 8-8; Annex E, Table E-23 | Main Profile/Main Level identification, syntax availability, and parameter ceilings |
 | Initial decoder subset | Annex A plus `docs/MPEG2_SUBSET.md` | Normative parameter context plus stricter project limits |
 
 Bit offsets and fixture values in tests are independently transcribed from the

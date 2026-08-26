@@ -281,17 +281,20 @@ fn consumes_a_complete_custom_matrix_before_subset_rejection() {
 
 #[test]
 fn reports_dimension_limits_at_the_sequence_header() {
-    let (mut header, extension) = parsed_fixture();
-    header.horizontal_size_value = 721;
+    let (header, extension) = parsed_fixture();
+    let limits = DecodeLimits {
+        max_width: 719,
+        ..DecodeLimits::default()
+    };
     assert_eq!(
-        validate_sequence_subset(&header, &extension, DecodeLimits::default()),
+        validate_sequence_subset(&header, &extension, limits),
         Err(DecodeError::Limit(LimitError {
             position: StreamPosition::byte(4),
             context: SyntaxContext::SequenceSubset,
             kind: LimitKind::Dimensions {
-                width: 721,
+                width: 720,
                 height: 576,
-                max_width: 720,
+                max_width: 719,
                 max_height: 576,
             },
         }))
@@ -311,6 +314,79 @@ fn rejects_valid_profile_signalling_outside_the_initial_subset() {
             },
             context: SyntaxContext::SequenceSubset,
             kind: UnsupportedKind::ProfileAndLevel { indication: 0x58 },
+        }))
+    );
+}
+
+#[test]
+fn enforces_main_profile_syntax_values() {
+    let (mut header, mut extension) = parsed_fixture();
+    header.aspect_ratio = AspectRatio::Ratio221By1;
+    assert_eq!(
+        validate_sequence_subset(&header, &extension, DecodeLimits::default()),
+        Err(DecodeError::Unsupported(UnsupportedError {
+            position: StreamPosition::byte(7),
+            context: SyntaxContext::SequenceSubset,
+            kind: UnsupportedKind::ProfileValue {
+                field: SyntaxField::AspectRatioInformation,
+                value: 4,
+            },
+        }))
+    );
+
+    header.aspect_ratio = AspectRatio::Ratio16By9;
+    extension.frame_rate_extension_n = 1;
+    assert_eq!(
+        validate_sequence_subset(&header, &extension, DecodeLimits::default()),
+        Err(DecodeError::Unsupported(UnsupportedError {
+            position: StreamPosition {
+                byte_offset: 21,
+                bit_offset: 1,
+            },
+            context: SyntaxContext::SequenceSubset,
+            kind: UnsupportedKind::ProfileValue {
+                field: SyntaxField::FrameRateExtensionN,
+                value: 1,
+            },
+        }))
+    );
+}
+
+#[test]
+fn enforces_main_level_parameter_limits_before_configured_limits() {
+    let (mut header, extension) = parsed_fixture();
+    let permissive_limits = DecodeLimits {
+        max_width: u16::MAX,
+        max_height: u16::MAX,
+        ..DecodeLimits::default()
+    };
+
+    header.horizontal_size_value = 721;
+    assert_eq!(
+        validate_sequence_subset(&header, &extension, permissive_limits),
+        Err(DecodeError::Unsupported(UnsupportedError {
+            position: StreamPosition::byte(4),
+            context: SyntaxContext::SequenceSubset,
+            kind: UnsupportedKind::ProfileLimit {
+                field: SyntaxField::HorizontalSize,
+                value: 721,
+                maximum: 720,
+            },
+        }))
+    );
+
+    header.horizontal_size_value = 720;
+    header.bit_rate_value = 37_501;
+    assert_eq!(
+        validate_sequence_subset(&header, &extension, permissive_limits),
+        Err(DecodeError::Unsupported(UnsupportedError {
+            position: StreamPosition::byte(8),
+            context: SyntaxContext::SequenceSubset,
+            kind: UnsupportedKind::ProfileLimit {
+                field: SyntaxField::BitRate,
+                value: 37_501,
+                maximum: 37_500,
+            },
         }))
     );
 }
