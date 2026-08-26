@@ -11,6 +11,7 @@ mod idct;
 mod inverse_quantization;
 mod macroblock;
 mod picture;
+mod reconstruction;
 mod sequence;
 mod start_code;
 mod stream;
@@ -35,6 +36,7 @@ pub use picture::{
     PictureHeader, SliceHeader, TimeCode, parse_group_header, parse_picture_coding_extension,
     parse_picture_header, parse_slice_header, validate_group_header, validate_picture_subset,
 };
+pub use reconstruction::{IntraMacroblockReconstructionError, reconstruct_intra_macroblock};
 pub use sequence::{
     AspectRatio, ChromaFormat, FrameRate, SequenceExtension, SequenceHeader, SequenceParameters,
     parse_sequence_extension, parse_sequence_header, validate_sequence_subset,
