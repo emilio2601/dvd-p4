@@ -7,6 +7,7 @@ mod bitreader;
 mod block;
 mod dc;
 mod error;
+mod inverse_quantization;
 mod macroblock;
 mod picture;
 mod sequence;
@@ -22,6 +23,9 @@ pub use error::{
     DecodeError, IncompleteError, LimitError, LimitKind, MalformedError, MalformedKind,
     StreamExpectation, StreamPosition, SyntaxContext, SyntaxField, UnsupportedError,
     UnsupportedKind,
+};
+pub use inverse_quantization::{
+    InverseQuantizationError, InverseQuantizedIntraBlock, inverse_quantize_intra_block,
 };
 pub use macroblock::{IntraMacroblockHeader, IntraSliceStart, parse_intra_slice_start};
 pub use picture::{
