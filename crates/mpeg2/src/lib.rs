@@ -7,6 +7,7 @@ mod bitreader;
 mod block;
 mod dc;
 mod error;
+mod idct;
 mod inverse_quantization;
 mod macroblock;
 mod picture;
@@ -24,6 +25,7 @@ pub use error::{
     StreamExpectation, StreamPosition, SyntaxContext, SyntaxField, UnsupportedError,
     UnsupportedKind,
 };
+pub use idct::{SpatialBlock, inverse_dct};
 pub use inverse_quantization::{
     InverseQuantizationError, InverseQuantizedIntraBlock, inverse_quantize_intra_block,
 };
