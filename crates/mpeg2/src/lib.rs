@@ -2,8 +2,10 @@
 #![doc = "Incremental MPEG-1/2 video elementary-stream decoding."]
 
 mod bitreader;
+mod start_code;
 
 pub use bitreader::{BitReader, BitReaderError};
+pub use start_code::{StartCode, StartCodeKind, StartCodeScanner};
 
 /// Limits applied before allocating or decoding sequence-controlled data.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
