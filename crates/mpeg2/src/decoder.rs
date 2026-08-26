@@ -4,11 +4,11 @@
 //! 7.1 through 7.4, and Table 8-5.
 
 use crate::{
-    DecodeError, DecodeLimits, FrameLayout, FrameStore, HeaderTraceEvent, IntraQuantizerMatrix,
-    IntraSliceDecodeError, MalformedError, MalformedKind, PictureCodingExtension, PictureHeader,
-    PresentationInfo, QuantizerScaleType, SequenceParameters, StartCode, StartCodeUnit,
-    StartCodeUnitAssembler, StreamPosition, SyntaxContext, VideoFormat,
-    decode_intra_slice_with_quantization, output::progressive_presentation,
+    DecodeError, DecodeLimits, FrameLayout, FrameStore, HeaderTraceEvent, IntraCodingOptions,
+    IntraQuantizerMatrix, IntraSliceDecodeError, MalformedError, MalformedKind,
+    PictureCodingExtension, PictureHeader, PresentationInfo, QuantizerScaleType,
+    SequenceParameters, StartCode, StartCodeUnit, StartCodeUnitAssembler, StreamPosition,
+    SyntaxContext, VideoFormat, decode_intra_slice_with_options, output::progressive_presentation,
     parse_intra_slice_start, stream::HeaderState,
 };
 
@@ -273,6 +273,7 @@ where
             } else {
                 QuantizerScaleType::Linear
             },
+            intra_coding_options: IntraCodingOptions::for_picture(coding),
             frame,
             next_uncovered_address: 0,
             slice_count: 0,
@@ -314,12 +315,13 @@ where
             ));
         }
 
-        let decoded = decode_intra_slice_with_quantization(
+        let decoded = decode_intra_slice_with_options(
             unit,
             slice,
             active.layout,
             &active.intra_quantizer_matrix,
             active.quantizer_scale_type,
+            active.intra_coding_options,
             active.frame.as_mut(),
         )?;
         active.next_uncovered_address = decoded.last_macroblock_address.saturating_add(1);
@@ -367,6 +369,7 @@ struct ActivePicture<Frame> {
     layout: FrameLayout,
     intra_quantizer_matrix: IntraQuantizerMatrix,
     quantizer_scale_type: QuantizerScaleType,
+    intra_coding_options: IntraCodingOptions,
     frame: Frame,
     next_uncovered_address: u16,
     slice_count: u16,

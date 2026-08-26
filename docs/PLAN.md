@@ -31,12 +31,13 @@ features fail with a typed reason.
 - Correctness-first scalar 8x8 IDCT and YUV420 reconstruction.
 - Visible-row frame hashing, host raw output, and tolerant pixel metrics.
 
-Initial constraints: MPEG-2 Main Profile/Main Level, 4:2:0, progressive sequence,
-frame I-pictures, frame DCT, linear quantizer scale, normal scan, normal intra
-VLC table, and 8-bit intra DC precision. Host follow-on work now also accepts a
+Initial constraints were MPEG-2 Main Profile/Main Level, 4:2:0, progressive
+sequence, frame I-pictures, and frame DCT. Host follow-on work now accepts a
 validated custom intra matrix from the sequence header or a picture-level
-quant-matrix extension, plus linear and non-linear quantizer scale mappings.
-Custom non-intra and separate chroma matrices remain deferred.
+quant-matrix extension, both quantizer-scale mappings, both intra coefficient
+VLCs and scans, and all four intra DC precisions. Valid common non-intra matrices
+are accepted but unused until inter-picture prediction; separate chroma matrices
+remain deferred.
 
 Exit: tiny generated streams and applicable conformance material match their
 reference results under the declared exact/tolerant comparison mode.

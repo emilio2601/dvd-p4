@@ -14,11 +14,11 @@ produce approximate pixels.
 | Sequence | progressive sequence, at most 720x576 |
 | Picture | I picture, frame picture, progressive frame |
 | DCT mode | frame prediction/frame DCT |
-| Quant matrices | MPEG-2 defaults or common intra downloads in sequence headers and picture-level matrix extensions |
+| Quant matrices | MPEG-2 defaults or common intra downloads; valid common non-intra downloads are accepted but unused for I pictures |
 | Quantizer scale | linear or non-linear mapping |
-| Intra VLC | default table |
-| Scan | zigzag |
-| Intra DC precision | syntax value 0 (8-bit precision) |
+| Intra VLC | default or alternate table |
+| Scan | zigzag or alternate vertical scan |
+| Intra DC precision | syntax values 0 through 3 (8- through 11-bit precision) |
 | Motion/concealment | none |
 | Timing | progressive `repeat_first_field`/`top_field_first` cadence |
 | Output | owned immutable planar 8-bit YUV420 frame handles |
@@ -31,17 +31,17 @@ consumed and preserved or reported even when they do not affect pixels.
 - MPEG-1 sequences and scalable extensions.
 - P/B pictures and all motion compensation.
 - Field pictures, field DCT, 16x8, dual-prime, and interlaced prediction.
-- Custom non-intra matrices, separate chroma matrices, alternate scan, alternate
-  intra VLCs, other DC precisions, and concealment motion vectors.
+- Separate chroma matrices and concealment motion vectors.
 - 4:2:2, 4:4:4, scalable profiles, or dimensions above configured limits.
 
 Intra matrix downloads are validated for a DC weight of eight and non-zero
 weights, then converted from their transmitted default-zigzag order to
 coefficient raster order. Picture-level updates apply to the current picture
 and persist until another download or a sequence-header reset. A custom
-non-intra matrix is still fully consumed and validated before subset rejection;
-separate chroma flags violate the accepted 4:2:0 syntax. This preserves precise
-diagnostics and prevents accidental desynchronization.
+non-intra matrix is fully consumed and validated, then accepted only as
+compatibility syntax because it cannot affect an I picture. Separate chroma
+flags violate the accepted 4:2:0 syntax. This preserves precise diagnostics and
+prevents accidental desynchronization.
 
 ## Ordered implementation slices
 
@@ -51,8 +51,8 @@ diagnostics and prevents accidental desynchronization.
 4. Strict subset validator and typed error taxonomy.
 5. Checked frame layout plus host allocator.
 6. Slice state, predictor reset, address increment, and I macroblock modes.
-7. Luma/chroma DC decoding and independent predictors.
-8. Default intra AC decoding, EOB, MPEG-2 escape, and zigzag placement.
+7. Luma/chroma DC decoding, precision-selected resets, and independent predictors.
+8. Default/alternate intra AC decoding, EOB, MPEG-2 escape, and inverse scan.
 9. Inverse quantization, saturation, and mismatch control.
 10. Deterministic scalar IDCT and block placement.
 11. Streaming decoder integration and complete progressive I-picture emission.

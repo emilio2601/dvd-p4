@@ -204,6 +204,27 @@ fn accepts_non_linear_quantizer_scale_for_the_intra_subset() {
         .expect("non-linear scale is supported for progressive 4:2:0 I-pictures");
 }
 
+#[test]
+fn accepts_all_intra_coefficient_coding_controls() {
+    let picture_bytes = picture_payload(1);
+    let picture =
+        parse_picture_header(direct_unit(0x00, 12, &picture_bytes)).expect("valid I-picture");
+
+    for precision in 0_u8..=3 {
+        let mut coding_bytes = coding_payload(15, false);
+        coding_bytes[2] = (coding_bytes[2] & 0xf3) | (precision << 2);
+        coding_bytes[3] |= 0x0c;
+        let coding = parse_picture_coding_extension(direct_unit(0xb5, 20, &coding_bytes))
+            .expect("valid picture-coding extension");
+
+        assert_eq!(coding.intra_dc_precision.syntax_value(), precision);
+        assert!(coding.flags.intra_vlc_format());
+        assert!(coding.flags.alternate_scan());
+        validate_picture_subset(&picture, &coding)
+            .expect("all intra coefficient coding controls are supported");
+    }
+}
+
 fn slice_payload(quantizer_scale_code: u8, with_extension: bool) -> Vec<u8> {
     let mut bits = FixtureBits::default();
     bits.push(u32::from(quantizer_scale_code), 5);

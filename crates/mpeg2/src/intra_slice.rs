@@ -3,9 +3,12 @@
 //! and 7.1 through 7.6, including both Table 7-6 scale mappings.
 
 use crate::{
-    BitReader, DecodeError, FrameLayout, IntraDcComponent, IntraMacroblockReconstructionError,
-    IntraQuantizerMatrix, InverseQuantizationError, QuantizerScaleType, SliceHeader, SpatialBlock,
-    StartCodeUnit, decode_intra_block, inverse_dct, inverse_quantize_intra_block_with_quantization,
+    BitReader, DecodeError, FrameLayout, IntraCodingOptions, IntraDcComponent,
+    IntraMacroblockReconstructionError, IntraQuantizerMatrix, InverseQuantizationError,
+    QuantizerScaleType, SliceHeader, SpatialBlock, StartCodeUnit,
+    dc::intra_dc_predictor_reset_value,
+    decode_intra_block_with_options, inverse_dct,
+    inverse_quantize_intra_block_with_precision_and_quantization,
     macroblock::{parse_intra_slice_start_with_dimensions, parse_next_intra_macroblock},
     reconstruct_intra_macroblock,
     reconstruction::validate_frame_len,
@@ -136,6 +139,37 @@ pub fn decode_intra_slice_with_quantization(
     quantizer_scale_type: QuantizerScaleType,
     frame: &mut [u8],
 ) -> Result<DecodedIntraSlice, IntraSliceDecodeError> {
+    decode_intra_slice_with_options(
+        unit,
+        slice,
+        layout,
+        intra_quantizer_matrix,
+        quantizer_scale_type,
+        IntraCodingOptions::DEFAULT,
+        frame,
+    )
+}
+
+/// Decodes and reconstructs one progressive intra slice using all validated
+/// picture-level coefficient coding and inverse-quantization controls.
+///
+/// This scalar function is the portable correctness boundary for alternate
+/// coefficient VLCs, inverse scans, and intra DC precisions. The compatibility
+/// entry points above delegate here with [`IntraCodingOptions::DEFAULT`].
+///
+/// # Errors
+///
+/// Returns [`IntraSliceDecodeError`] for malformed or incomplete slice syntax,
+/// an invalid quantizer scale, or caller storage that cannot hold the frame.
+pub fn decode_intra_slice_with_options(
+    unit: StartCodeUnit<'_>,
+    slice: SliceHeader,
+    layout: FrameLayout,
+    intra_quantizer_matrix: &IntraQuantizerMatrix,
+    quantizer_scale_type: QuantizerScaleType,
+    options: IntraCodingOptions,
+    frame: &mut [u8],
+) -> Result<DecodedIntraSlice, IntraSliceDecodeError> {
     validate_frame_len(layout, frame.len())?;
 
     let macroblock_width = layout.coded_width / 16;
@@ -144,20 +178,27 @@ pub fn decode_intra_slice_with_quantization(
         parse_intra_slice_start_with_dimensions(unit, slice, macroblock_width, macroblock_height)?;
     let first_macroblock_address = start.macroblock.address;
     let mut header = start.macroblock;
-    let mut predictors = start.dc_predictors;
+    let mut predictors = [intra_dc_predictor_reset_value(options.dc_precision); 3];
     let mut macroblock_count = 0_u16;
 
     loop {
         let mut spatial_blocks = [SpatialBlock { samples: [0; 64] }; 6];
         let mut bit_offset = header.block_bit_offset;
         for (component, spatial) in BLOCK_COMPONENTS.iter().zip(spatial_blocks.iter_mut()) {
-            let block = decode_intra_block(unit, bit_offset, *component, &mut predictors)?;
+            let block = decode_intra_block_with_options(
+                unit,
+                bit_offset,
+                *component,
+                &mut predictors,
+                options,
+            )?;
             bit_offset = block.next_bit_offset;
-            let coefficients = inverse_quantize_intra_block_with_quantization(
+            let coefficients = inverse_quantize_intra_block_with_precision_and_quantization(
                 &block,
                 header.quantizer_scale_code,
                 intra_quantizer_matrix,
                 quantizer_scale_type,
+                options.dc_precision,
             )?;
             *spatial = inverse_dct(&coefficients);
         }

@@ -1,8 +1,9 @@
 use dvd_p4_mpeg2::{
-    AspectRatio, DecodeError, DecodeLimits, FrameLayout, FrameRate,
-    IntraMacroblockReconstructionError, IntraQuantizerMatrix, IntraSliceDecodeError,
-    MalformedError, MalformedKind, SequenceParameters, StartCode, StartCodeUnit, StreamPosition,
-    SyntaxContext, SyntaxField, decode_intra_slice, decode_intra_slice_with_matrix,
+    AspectRatio, CoefficientScan, DecodeError, DecodeLimits, FrameLayout, FrameRate,
+    IntraCodingOptions, IntraDcPrecision, IntraMacroblockReconstructionError, IntraQuantizerMatrix,
+    IntraSliceDecodeError, IntraVlcFormat, MalformedError, MalformedKind, QuantizerScaleType,
+    SequenceParameters, StartCode, StartCodeUnit, StreamPosition, SyntaxContext, SyntaxField,
+    decode_intra_slice, decode_intra_slice_with_matrix, decode_intra_slice_with_options,
     parse_slice_header,
 };
 
@@ -204,6 +205,62 @@ fn applies_a_custom_matrix_through_slice_reconstruction() {
     assert_eq!(&frame[256..288], &[100; 32]);
     assert_eq!(&frame[512..528], &[110; 16]);
     assert_eq!(&frame[640..656], &[120; 16]);
+}
+
+#[test]
+fn applies_all_picture_signalled_intra_options_through_slice_reconstruction() {
+    let mut bits = FixtureBits::default();
+    push_slice_header(&mut bits, 8);
+    push_intra_header(&mut bits, 1, 1);
+
+    // H.262 (02/2000) Tables B.12/B.15: zero luma DC difference,
+    // run zero/level one, positive sign, then alternate-table EOB.
+    bits.push(0b100, 3);
+    bits.push(0b10, 2);
+    bits.push(0, 1);
+    bits.push(0b0110, 4);
+    for _ in 0..3 {
+        bits.push(0b100, 3);
+        bits.push(0b0110, 4);
+    }
+    for _ in 0..2 {
+        bits.push(0b00, 2);
+        bits.push(0b0110, 4);
+    }
+
+    let payload = bits.into_padded_bytes();
+    let unit = unit(0x01, &payload);
+    let slice = parse_slice_header(unit, 16).expect("independent slice header is valid");
+    let layout = layout(16, 16);
+    let mut frame = vec![0; layout.allocation_len()];
+    decode_intra_slice_with_options(
+        unit,
+        slice,
+        layout,
+        &IntraQuantizerMatrix::DEFAULT,
+        QuantizerScaleType::Linear,
+        IntraCodingOptions {
+            dc_precision: IntraDcPrecision::ElevenBit,
+            vlc_format: IntraVlcFormat::Alternate,
+            scan: CoefficientScan::Alternate,
+        },
+        &mut frame,
+    )
+    .expect("all picture-signalled intra options must reach the scalar kernels");
+
+    let top_rows = frame[..128].as_chunks::<16>().0;
+    assert!(top_rows.iter().all(|row| {
+        let minimum = *row[..8].iter().min().expect("block row is non-empty");
+        let maximum = *row[..8].iter().max().expect("block row is non-empty");
+        minimum.abs_diff(maximum) <= 1
+    }));
+    assert!(top_rows.windows(2).any(|rows| rows[0][0] != rows[1][0]));
+    assert!(
+        top_rows
+            .iter()
+            .all(|row| row[8..].iter().all(|sample| *sample == 128))
+    );
+    assert!(frame[128..].iter().all(|sample| *sample == 128));
 }
 
 #[test]

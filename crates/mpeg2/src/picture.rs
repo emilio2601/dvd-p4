@@ -651,7 +651,7 @@ fn read_composite_display(
     })
 }
 
-/// Validates picture fields accepted by the initial progressive intra subset.
+/// Validates picture fields accepted by the progressive intra subset.
 ///
 /// # Errors
 ///
@@ -666,13 +666,6 @@ pub fn validate_picture_subset(
             position_from(picture.position, 10),
             SyntaxField::PictureCodingType,
             picture_coding_type_value(picture.coding_type),
-        ));
-    }
-    if coding.intra_dc_precision != IntraDcPrecision::EightBit {
-        return Err(unsupported_picture_value(
-            position_from(coding.position, 20),
-            SyntaxField::IntraDcPrecision,
-            u32::from(coding.intra_dc_precision.syntax_value()),
         ));
     }
     if coding.picture_structure != PictureStructure::Frame {
@@ -821,20 +814,6 @@ fn validate_progressive_picture_flags(coding: &PictureCodingExtension) -> Result
             coding,
             26,
             SyntaxField::ConcealmentMotionVectors,
-        ));
-    }
-    if coding.flags.intra_vlc_format() {
-        return Err(unsupported_picture_flag(
-            coding,
-            28,
-            SyntaxField::IntraVlcFormat,
-        ));
-    }
-    if coding.flags.alternate_scan() {
-        return Err(unsupported_picture_flag(
-            coding,
-            29,
-            SyntaxField::AlternateScan,
         ));
     }
     if !coding.flags.progressive_frame() {

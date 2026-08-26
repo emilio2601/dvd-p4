@@ -40,7 +40,7 @@ pub use idct::{SpatialBlock, inverse_dct};
 pub use intra_options::{CoefficientScan, IntraCodingOptions, IntraVlcFormat};
 pub use intra_slice::{
     DecodedIntraSlice, IntraSliceDecodeError, decode_intra_slice, decode_intra_slice_with_matrix,
-    decode_intra_slice_with_quantization,
+    decode_intra_slice_with_options, decode_intra_slice_with_quantization,
 };
 pub use inverse_quantization::{
     InverseQuantizationError, InverseQuantizedIntraBlock, QuantizerScaleType,
