@@ -1,0 +1,15 @@
+schema_version=1
+stream_path=testdata/generated/streams/intra-32x32-multislice.hex
+stream_encoding=lowercase hexadecimal bytes with ASCII whitespace ignored
+decoded_stream_sha256=f8ccf687872bed2141ad74011109bf832a4d2d033d01ff52a08082a208b20633
+source_kind=generated
+generator_name=independent manual bit packing from ITU-T H.262 (02/2000)
+generator_version=not applicable
+generator_binary_digest=not applicable
+generator_arguments=not applicable
+input_digest=not applicable
+output_layout=one 32x32 planar 8-bit YUV420 frame in caller-owned macroblock-rounded storage
+supported_subset_expectation=one complete progressive I frame; four DC-only macroblocks in three slices
+expected_result=macroblock samples Y/Cb/Cr are 100/110/120, 128/128/128, 100/110/120, 100/110/120 in raster order
+comparison_mode=exact reconstructed samples asserted directly; no visible-plane hash
+redistribution_classification=project-authored redistributable fixture

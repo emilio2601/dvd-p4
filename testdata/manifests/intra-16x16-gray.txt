@@ -1,0 +1,15 @@
+schema_version=1
+stream_path=testdata/generated/streams/intra-16x16-gray.hex
+stream_encoding=lowercase hexadecimal bytes with ASCII whitespace ignored
+decoded_stream_sha256=dcf318db8825965fc4f190b592bff55116256b00a25789b7bcb34905a2df14a2
+source_kind=generated
+generator_name=independent manual bit packing from ITU-T H.262 (02/2000)
+generator_version=not applicable
+generator_binary_digest=not applicable
+generator_arguments=not applicable
+input_digest=not applicable
+output_layout=one 16x16 planar 8-bit YUV420 frame in caller-owned macroblock-rounded storage
+supported_subset_expectation=one complete progressive I frame; one slice and one neutral DC-only macroblock
+expected_result=all 384 allocated Y Cb and Cr samples equal 128
+comparison_mode=exact reconstructed samples asserted directly; no visible-plane hash
+redistribution_classification=project-authored redistributable fixture

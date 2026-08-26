@@ -1,0 +1,48 @@
+# Tiny progressive intra-picture fixture family
+
+These elementary streams were independently hand-assembled from ITU-T H.262
+(02/2000), clauses 6.1.2 through 6.1.2.2, 6.2.2.1, 6.2.2.3, 6.2.3,
+6.2.3.1, 6.2.3.7, 6.2.4 through 6.2.6, 6.3.16 through 6.3.18, and
+7.1 through 7.6, plus Annex B Tables B.1, B.2, and B.12 through B.14.
+The packing did not call production code or reuse production VLC tables.
+
+All streams signal Main Profile/Main Level, progressive 4:2:0, default
+matrices, linear quantizer scale, an I-frame picture, frame DCT, normal scan,
+the default intra VLC table, and 8-bit intra DC precision. Sequence and picture
+headers use the same values except for the stated 16x16 or 32x32 dimensions.
+Every complete macroblock contains only DC coefficients followed by EOB.
+
+## Valid 16x16 picture
+
+`intra-16x16-gray.hex` contains one row, one slice, and one macroblock. All
+component DC differentials are zero after the slice reset value 128. The entire
+allocated Y, Cb, and Cr planes therefore contain sample value 128.
+
+## Valid 32x32 picture
+
+`intra-32x32-multislice.hex` contains four macroblocks in three slices:
+
+| Slice | Row | Addresses | Y | Cb | Cr |
+| --- | ---: | --- | --- | --- | --- |
+| 1 | 0 | 0 | 100 | 110 | 120 |
+| 2 | 0 | 1 | 128 | 128 | 128 |
+| 3 | 1 | 2, 3 | 100, 100 | 110, 110 | 120, 120 |
+
+The first and third slices encode first-block differentials of -28 for Y, -18
+for Cb, and -8 for Cr. Zero differentials carry those predictors through the
+remaining blocks and through address 3. Slice 2 starts a new slice at address 1
+and uses zero differentials, proving that all three predictors reset to 128
+rather than carrying values from slice 1.
+
+## Negative variants
+
+- `intra-32x32-truncated-later-slice.hex` retains complete address 0, then ends
+  the address-1 slice during its first luma AC VLC.
+- `intra-32x32-malformed-later-slice.hex` retains complete address 0, then adds
+  a one bit after the completed address-1 macroblock's start-code padding.
+- `intra-32x32-coverage-gap.hex` omits address 1 and resumes at row 1.
+- `intra-32x32-overlap.hex` reconstructs address 0 and then starts another
+  slice at address 0.
+
+Each file includes a sequence-end code so its intended slice failure is
+distinguishable from truncating the elementary-stream container itself.
