@@ -605,10 +605,22 @@ fn validate_intra_quantizer_matrix(
     let Some(transmitted) = header.intra_quantizer_matrix else {
         return Ok(IntraQuantizerMatrix::DEFAULT);
     };
+    validate_intra_matrix_download(
+        &transmitted,
+        position_from(header.position, INTRA_MATRIX_DATA_OFFSET_BITS),
+        SyntaxContext::SequenceSubset,
+    )
+}
+
+pub(crate) fn validate_intra_matrix_download(
+    transmitted: &[u8; MATRIX_VALUE_COUNT],
+    data_position: StreamPosition,
+    context: SyntaxContext,
+) -> Result<IntraQuantizerMatrix, DecodeError> {
     if transmitted[0] != 8 {
         return Err(MalformedError {
-            position: position_from(header.position, INTRA_MATRIX_DATA_OFFSET_BITS),
-            context: SyntaxContext::SequenceSubset,
+            position: data_position,
+            context,
             kind: MalformedKind::ReservedValue {
                 field: SyntaxField::QuantizerMatrix,
                 value: u32::from(transmitted[0]),
@@ -616,7 +628,7 @@ fn validate_intra_quantizer_matrix(
         }
         .into());
     }
-    validate_nonzero_matrix(header.position, INTRA_MATRIX_DATA_OFFSET_BITS, &transmitted)?;
+    validate_nonzero_matrix_download(transmitted, data_position, context)?;
 
     let mut raster = [0_u8; MATRIX_VALUE_COUNT];
     for (scan_index, &value) in transmitted.iter().enumerate() {
@@ -631,18 +643,22 @@ fn validate_non_intra_quantizer_matrix(
     data_offset: usize,
     transmitted: &[u8; MATRIX_VALUE_COUNT],
 ) -> Result<(), DecodeError> {
-    validate_nonzero_matrix(position, data_offset, transmitted)
+    validate_nonzero_matrix_download(
+        transmitted,
+        position_from(position, data_offset),
+        SyntaxContext::SequenceSubset,
+    )
 }
 
-fn validate_nonzero_matrix(
-    position: StreamPosition,
-    data_offset: usize,
+pub(crate) fn validate_nonzero_matrix_download(
     transmitted: &[u8; MATRIX_VALUE_COUNT],
+    data_position: StreamPosition,
+    context: SyntaxContext,
 ) -> Result<(), DecodeError> {
     if let Some(index) = transmitted.iter().position(|&value| value == 0) {
         return Err(MalformedError {
-            position: position_from(position, data_offset + index * 8),
-            context: SyntaxContext::SequenceSubset,
+            position: position_from(data_position, index * 8),
+            context,
             kind: MalformedKind::ZeroValue {
                 field: SyntaxField::QuantizerMatrix,
             },
@@ -739,7 +755,7 @@ pub(crate) fn require_start_code(
     }
 }
 
-fn read_matrix(
+pub(crate) fn read_matrix(
     reader: &mut BitReader<'_>,
     base_offset: u64,
     context: SyntaxContext,

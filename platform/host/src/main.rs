@@ -179,7 +179,7 @@ fn inspect_m2v(path: &Path) -> Result<(), Box<dyn Error>> {
         parser
             .push(&buffer[..read], |event| {
                 count += 1;
-                println!("{}", format_trace_event(event));
+                println!("{}", format_trace_event(&event));
             })
             .map_err(invalid_mpeg2)?;
     }
@@ -188,7 +188,7 @@ fn inspect_m2v(path: &Path) -> Result<(), Box<dyn Error>> {
     parser
         .finish(|event| {
             count += 1;
-            println!("{}", format_trace_event(event));
+            println!("{}", format_trace_event(&event));
         })
         .map_err(invalid_mpeg2)?;
     io::stdout().flush()?;
@@ -216,7 +216,7 @@ fn invalid_mpeg2(error: DecodeError) -> io::Error {
     )
 }
 
-fn format_trace_event(event: HeaderTraceEvent) -> String {
+fn format_trace_event(event: &HeaderTraceEvent) -> String {
     match event {
         HeaderTraceEvent::SequenceHeader(header) => format!(
             "sequence_header prefix={} payload={} width={} height={} aspect={} frame_rate={} bit_rate_value={} vbv_buffer_size_value={} custom_matrices={}",
@@ -273,7 +273,7 @@ fn format_trace_event(event: HeaderTraceEvent) -> String {
             picture.extra_information_bytes
         ),
         HeaderTraceEvent::PictureCodingExtension(coding) => format!(
-            "picture_coding_extension prefix={} payload={} f_code={},{},{},{} intra_dc_precision={} picture_structure={} frame_pred_frame_dct={} chroma_420_type={} progressive_frame={}",
+            "picture_coding_extension prefix={} payload={} f_code={},{},{},{} intra_dc_precision={} picture_structure={} frame_pred_frame_dct={} q_scale_type={} chroma_420_type={} progressive_frame={}",
             coding.position.byte_offset.saturating_sub(4),
             coding.position.byte_offset,
             coding.f_code[0][0],
@@ -283,9 +283,14 @@ fn format_trace_event(event: HeaderTraceEvent) -> String {
             coding.intra_dc_precision.syntax_value(),
             picture_structure_name(coding.picture_structure),
             coding.flags.frame_pred_frame_dct(),
+            u8::from(coding.flags.q_scale_type()),
             coding.flags.chroma_420_type(),
             coding.flags.progressive_frame()
         ),
+        HeaderTraceEvent::QuantMatrixExtension {
+            extension,
+            intra_quantizer_matrix,
+        } => format_quant_matrix_extension(extension, intra_quantizer_matrix.is_some()),
         HeaderTraceEvent::Slice(slice) => format!(
             "slice prefix={} payload={} row={} quantizer_scale_code={} intra_slice={} picture_id={} extra_information_bytes={} macroblock_bit_offset={}",
             slice.position.byte_offset.saturating_sub(4),
@@ -310,6 +315,34 @@ fn format_trace_event(event: HeaderTraceEvent) -> String {
             "sequence_end prefix={} payload={}",
             start_code.prefix_offset, start_code.payload_offset
         ),
+    }
+}
+
+fn format_quant_matrix_extension(
+    extension: &dvd_p4_mpeg2::QuantMatrixExtension,
+    applied_intra: bool,
+) -> String {
+    format!(
+        "quant_matrix_extension prefix={} payload={} custom_matrices={} applied_intra={applied_intra}",
+        extension.position.byte_offset.saturating_sub(4),
+        extension.position.byte_offset,
+        matrix_extension_name(extension),
+    )
+}
+
+fn matrix_extension_name(extension: &dvd_p4_mpeg2::QuantMatrixExtension) -> &'static str {
+    match (
+        extension.intra_quantizer_matrix.is_some(),
+        extension.non_intra_quantizer_matrix.is_some(),
+        extension.chroma_intra_quantizer_matrix.is_some(),
+        extension.chroma_non_intra_quantizer_matrix.is_some(),
+    ) {
+        (false, false, false, false) => "none",
+        (true, false, false, false) => "intra",
+        (false, true, false, false) => "non-intra",
+        (false, false, true, false) => "chroma-intra",
+        (false, false, false, true) => "chroma-non-intra",
+        _ => "multiple",
     }
 }
 
@@ -398,7 +431,7 @@ mod tests {
             .expect("complete fixture");
 
         let actual = events
-            .into_iter()
+            .iter()
             .map(format_trace_event)
             .collect::<Vec<_>>()
             .join("\n");

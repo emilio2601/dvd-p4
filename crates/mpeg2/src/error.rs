@@ -55,6 +55,8 @@ pub enum SyntaxContext {
     PictureHeader,
     /// Picture-coding extension syntax.
     PictureCodingExtension,
+    /// Picture-level quantizer-matrix extension syntax and validation.
+    QuantMatrixExtension,
     /// Slice header syntax before the first macroblock.
     SliceHeader,
     /// Initial picture supported-subset validation.
@@ -379,7 +381,7 @@ pub enum UnsupportedKind {
         /// Raw `chroma_format` value.
         value: u8,
     },
-    /// A sequence header carries a custom non-intra quantizer matrix.
+    /// A sequence or matrix extension carries a custom non-intra matrix.
     CustomQuantizerMatrix,
     /// The extension identifier names syntax not handled by this parser.
     Extension {

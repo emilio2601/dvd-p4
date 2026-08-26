@@ -34,8 +34,9 @@ features fail with a typed reason.
 Initial constraints: MPEG-2 Main Profile/Main Level, 4:2:0, progressive sequence,
 frame I-pictures, frame DCT, linear quantizer scale, normal scan, normal intra
 VLC table, and 8-bit intra DC precision. Host follow-on work now also accepts a
-validated custom intra matrix from the sequence header; quant-matrix extensions
-and custom non-intra matrices remain deferred.
+validated custom intra matrix from the sequence header or a picture-level
+quant-matrix extension, plus linear and non-linear quantizer scale mappings.
+Custom non-intra and separate chroma matrices remain deferred.
 
 Exit: tiny generated streams and applicable conformance material match their
 reference results under the declared exact/tolerant comparison mode.

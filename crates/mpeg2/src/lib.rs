@@ -34,16 +34,20 @@ pub use frame_hash::{VisibleFrameHash, VisibleFrameHashError, hash_visible_frame
 pub use idct::{SpatialBlock, inverse_dct};
 pub use intra_slice::{
     DecodedIntraSlice, IntraSliceDecodeError, decode_intra_slice, decode_intra_slice_with_matrix,
+    decode_intra_slice_with_quantization,
 };
 pub use inverse_quantization::{
-    InverseQuantizationError, InverseQuantizedIntraBlock, inverse_quantize_intra_block,
-    inverse_quantize_intra_block_with_matrix,
+    InverseQuantizationError, InverseQuantizedIntraBlock, QuantizerScaleType,
+    inverse_quantize_intra_block, inverse_quantize_intra_block_with_matrix,
+    inverse_quantize_intra_block_with_quantization,
 };
 pub use macroblock::{IntraMacroblockHeader, IntraSliceStart, parse_intra_slice_start};
 pub use picture::{
     CompositeDisplay, GroupHeader, IntraDcPrecision, PictureCodingExtension, PictureCodingFlags,
-    PictureHeader, SliceHeader, TimeCode, parse_group_header, parse_picture_coding_extension,
-    parse_picture_header, parse_slice_header, validate_group_header, validate_picture_subset,
+    PictureHeader, QuantMatrixExtension, SliceHeader, TimeCode, parse_group_header,
+    parse_picture_coding_extension, parse_picture_header, parse_quant_matrix_extension,
+    parse_slice_header, validate_group_header, validate_picture_subset,
+    validate_quant_matrix_extension_subset,
 };
 pub use reconstruction::{IntraMacroblockReconstructionError, reconstruct_intra_macroblock};
 pub use sequence::{

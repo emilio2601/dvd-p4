@@ -31,6 +31,12 @@ raster-order intra matrix. Each slice is independently initialized, including
 its DC predictor reset, and is reconstructed into that same frame through the
 matrix-aware scalar slice path.
 
+A common intra download in a quantizer-matrix extension is accepted only after
+the picture-coding extension and before the first slice. It replaces the matrix
+in both active-picture and persistent sequence state. The active picture also
+stores the picture's linear or non-linear quantizer scale mapping; macroblock
+scale-code updates use that same mapping without adding per-macroblock storage.
+
 Because accepted slices are consecutive, non-overlapping, raster ordered, and
 must cover the picture, coverage is represented by one bounded
 `next_uncovered_address` value:

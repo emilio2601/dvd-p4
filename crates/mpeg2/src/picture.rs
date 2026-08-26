@@ -1,14 +1,15 @@
 //! Group, picture, picture-coding-extension, and slice syntax from ITU-T
-//! H.262 (02/2000), clauses 6.2.2.6, 6.2.3, 6.2.3.1, 6.2.4, 6.3.8,
-//! 6.3.9, 6.3.10, and 6.3.16.
+//! H.262 (02/2000), clauses 6.2.2.6, 6.2.3 through 6.2.4, 6.3.8 through
+//! 6.3.11, and 6.3.16.
 
 use crate::{
-    BitReader, DecodeError, FrameRate, MalformedError, MalformedKind, PictureCodingType,
-    PictureStructure, StartCodeUnit, StreamPosition, SyntaxContext, SyntaxField, UnsupportedError,
-    UnsupportedKind,
+    BitReader, DecodeError, FrameRate, IntraQuantizerMatrix, MalformedError, MalformedKind,
+    PictureCodingType, PictureStructure, StartCodeUnit, StreamPosition, SyntaxContext, SyntaxField,
+    UnsupportedError, UnsupportedKind,
     sequence::{
         malformed_reserved, malformed_zero, position_from, read_bits, read_bool, read_marker,
-        read_u8, read_u16, require_start_code, require_zero_tail,
+        read_matrix, read_u8, read_u16, require_start_code, require_zero_tail,
+        validate_intra_matrix_download, validate_nonzero_matrix_download,
     },
 };
 
@@ -16,6 +17,7 @@ const PICTURE_START_CODE: u8 = 0x00;
 const EXTENSION_START_CODE: u8 = 0xb5;
 const GROUP_START_CODE: u8 = 0xb8;
 const PICTURE_CODING_EXTENSION_IDENTIFIER: u8 = 8;
+const QUANT_MATRIX_EXTENSION_IDENTIFIER: u8 = 3;
 
 /// Group-of-pictures time code.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -190,6 +192,21 @@ pub struct PictureCodingExtension {
     pub flags: PictureCodingFlags,
     /// Optional analogue composite-display metadata.
     pub composite_display: Option<CompositeDisplay>,
+}
+
+/// Parsed picture-level quantizer-matrix downloads in transmitted order.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct QuantMatrixExtension {
+    /// Absolute position of the extension identifier.
+    pub position: StreamPosition,
+    /// Optional common intra matrix in default-zigzag transmitted order.
+    pub intra_quantizer_matrix: Option<[u8; 64]>,
+    /// Optional common non-intra matrix in transmitted order.
+    pub non_intra_quantizer_matrix: Option<[u8; 64]>,
+    /// Optional separate chroma intra matrix in transmitted order.
+    pub chroma_intra_quantizer_matrix: Option<[u8; 64]>,
+    /// Optional separate chroma non-intra matrix in transmitted order.
+    pub chroma_non_intra_quantizer_matrix: Option<[u8; 64]>,
 }
 
 /// Parsed slice syntax before the first macroblock.
@@ -401,6 +418,141 @@ pub fn parse_picture_coding_extension(
         flags,
         composite_display,
     })
+}
+
+/// Parses a picture-level quantizer-matrix extension.
+///
+/// All four optional matrix payloads are consumed before subset validation.
+///
+/// # Errors
+///
+/// Returns positional incomplete, malformed, or unsupported-extension errors.
+pub fn parse_quant_matrix_extension(
+    unit: StartCodeUnit<'_>,
+) -> Result<QuantMatrixExtension, DecodeError> {
+    require_start_code(
+        unit,
+        EXTENSION_START_CODE,
+        SyntaxContext::QuantMatrixExtension,
+    )?;
+    let base_offset = unit.start_code.payload_offset;
+    let mut reader = BitReader::new(unit.payload);
+    let identifier = read_u8(
+        &mut reader,
+        4,
+        base_offset,
+        SyntaxContext::QuantMatrixExtension,
+    )?;
+    if identifier != QUANT_MATRIX_EXTENSION_IDENTIFIER {
+        return Err(UnsupportedError {
+            position: StreamPosition::byte(base_offset),
+            context: SyntaxContext::QuantMatrixExtension,
+            kind: UnsupportedKind::Extension { identifier },
+        }
+        .into());
+    }
+
+    let intra_quantizer_matrix = read_optional_matrix(&mut reader, base_offset)?;
+    let non_intra_quantizer_matrix = read_optional_matrix(&mut reader, base_offset)?;
+    let chroma_intra_quantizer_matrix = read_optional_matrix(&mut reader, base_offset)?;
+    let chroma_non_intra_quantizer_matrix = read_optional_matrix(&mut reader, base_offset)?;
+    require_zero_tail(
+        &mut reader,
+        base_offset,
+        SyntaxContext::QuantMatrixExtension,
+    )?;
+
+    Ok(QuantMatrixExtension {
+        position: StreamPosition::byte(base_offset),
+        intra_quantizer_matrix,
+        non_intra_quantizer_matrix,
+        chroma_intra_quantizer_matrix,
+        chroma_non_intra_quantizer_matrix,
+    })
+}
+
+/// Validates matrix-extension fields accepted by progressive 4:2:0 I pictures.
+///
+/// # Errors
+///
+/// Returns positional malformed errors for forbidden matrix values or 4:2:0
+/// chroma-only flags, and unsupported errors for non-intra matrix updates.
+pub fn validate_quant_matrix_extension_subset(
+    extension: &QuantMatrixExtension,
+) -> Result<Option<IntraQuantizerMatrix>, DecodeError> {
+    let mut flag_offset = 4_usize;
+    let intra_quantizer_matrix = if let Some(transmitted) = extension.intra_quantizer_matrix {
+        let matrix = validate_intra_matrix_download(
+            &transmitted,
+            position_from(extension.position, flag_offset + 1),
+            SyntaxContext::QuantMatrixExtension,
+        )?;
+        flag_offset += 1 + 64 * 8;
+        Some(matrix)
+    } else {
+        flag_offset += 1;
+        None
+    };
+
+    if let Some(transmitted) = extension.non_intra_quantizer_matrix {
+        validate_nonzero_matrix_download(
+            &transmitted,
+            position_from(extension.position, flag_offset + 1),
+            SyntaxContext::QuantMatrixExtension,
+        )?;
+        return Err(UnsupportedError {
+            position: position_from(extension.position, flag_offset),
+            context: SyntaxContext::QuantMatrixExtension,
+            kind: UnsupportedKind::CustomQuantizerMatrix,
+        }
+        .into());
+    }
+    flag_offset += 1;
+
+    if let Some(transmitted) = extension.chroma_intra_quantizer_matrix {
+        validate_intra_matrix_download(
+            &transmitted,
+            position_from(extension.position, flag_offset + 1),
+            SyntaxContext::QuantMatrixExtension,
+        )?;
+        return Err(expected_quant_matrix_flag(extension.position, flag_offset));
+    }
+    flag_offset += 1;
+
+    if let Some(transmitted) = extension.chroma_non_intra_quantizer_matrix {
+        validate_nonzero_matrix_download(
+            &transmitted,
+            position_from(extension.position, flag_offset + 1),
+            SyntaxContext::QuantMatrixExtension,
+        )?;
+        return Err(expected_quant_matrix_flag(extension.position, flag_offset));
+    }
+
+    Ok(intra_quantizer_matrix)
+}
+
+fn read_optional_matrix(
+    reader: &mut BitReader<'_>,
+    base_offset: u64,
+) -> Result<Option<[u8; 64]>, DecodeError> {
+    if read_bool(reader, base_offset, SyntaxContext::QuantMatrixExtension)? {
+        read_matrix(reader, base_offset, SyntaxContext::QuantMatrixExtension).map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
+fn expected_quant_matrix_flag(position: StreamPosition, relative_bits: usize) -> DecodeError {
+    MalformedError {
+        position: position_from(position, relative_bits),
+        context: SyntaxContext::QuantMatrixExtension,
+        kind: MalformedKind::ExpectedValue {
+            field: SyntaxField::QuantizerMatrix,
+            expected: 0,
+            actual: 1,
+        },
+    }
+    .into()
 }
 
 fn read_picture_coding_fields(
@@ -676,13 +828,6 @@ fn validate_progressive_picture_flags(coding: &PictureCodingExtension) -> Result
             coding,
             26,
             SyntaxField::ConcealmentMotionVectors,
-        ));
-    }
-    if coding.flags.q_scale_type() {
-        return Err(unsupported_picture_flag(
-            coding,
-            27,
-            SyntaxField::QuantizerScaleType,
         ));
     }
     if coding.flags.intra_vlc_format() {

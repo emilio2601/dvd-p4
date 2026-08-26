@@ -1,13 +1,14 @@
 //! Ordered, incremental MPEG-2 header tracing.
 
 use crate::{
-    DecodeError, DecodeLimits, GroupHeader, IncompleteError, MalformedError, MalformedKind,
-    PictureCodingExtension, PictureHeader, SequenceExtension, SequenceHeader, SequenceParameters,
-    SliceHeader, StartCode, StartCodeUnit, StartCodeUnitAssembler, StreamExpectation,
-    StreamPosition, SyntaxContext, UnsupportedError, UnsupportedKind, parse_group_header,
-    parse_picture_coding_extension, parse_picture_header, parse_sequence_extension,
-    parse_sequence_header, parse_slice_header, validate_group_header, validate_picture_subset,
-    validate_sequence_subset,
+    DecodeError, DecodeLimits, GroupHeader, IncompleteError, IntraQuantizerMatrix, MalformedError,
+    MalformedKind, PictureCodingExtension, PictureHeader, QuantMatrixExtension, SequenceExtension,
+    SequenceHeader, SequenceParameters, SliceHeader, StartCode, StartCodeUnit,
+    StartCodeUnitAssembler, StreamExpectation, StreamPosition, SyntaxContext, UnsupportedError,
+    UnsupportedKind, parse_group_header, parse_picture_coding_extension, parse_picture_header,
+    parse_quant_matrix_extension, parse_sequence_extension, parse_sequence_header,
+    parse_slice_header, validate_group_header, validate_picture_subset,
+    validate_quant_matrix_extension_subset, validate_sequence_subset,
 };
 
 /// One validated event in elementary-stream order.
@@ -28,6 +29,13 @@ pub enum HeaderTraceEvent {
     Picture(PictureHeader),
     /// Parsed and supported picture-coding extension.
     PictureCodingExtension(PictureCodingExtension),
+    /// Parsed picture-level matrix extension and optional supported intra update.
+    QuantMatrixExtension {
+        /// Raw transmitted matrix-extension fields.
+        extension: QuantMatrixExtension,
+        /// Validated common intra matrix when the extension replaces it.
+        intra_quantizer_matrix: Option<IntraQuantizerMatrix>,
+    },
     /// Parsed slice fields through the first macroblock bit.
     Slice(SliceHeader),
     /// Uninterpreted user data retained only for its position and bounded length.
@@ -214,6 +222,20 @@ impl HeaderState {
         }
 
         let identifier = extension_identifier(unit)?;
+        if self.picture_coding && !self.saw_slice && identifier == 3 {
+            let extension = parse_quant_matrix_extension(unit)?;
+            let intra_quantizer_matrix = validate_quant_matrix_extension_subset(&extension)?;
+            if let Some(matrix) = intra_quantizer_matrix {
+                self.sequence
+                    .as_mut()
+                    .expect("picture coding requires validated sequence state")
+                    .intra_quantizer_matrix = matrix;
+            }
+            return Ok(HeaderTraceEvent::QuantMatrixExtension {
+                extension,
+                intra_quantizer_matrix,
+            });
+        }
         Err(UnsupportedError {
             position: StreamPosition::byte(unit.start_code.payload_offset),
             context: SyntaxContext::Stream,

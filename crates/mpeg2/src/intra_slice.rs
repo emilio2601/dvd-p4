@@ -1,11 +1,11 @@
 //! Progressive intra-slice decoding from ITU-T H.262 (02/2000), clauses
 //! 5.2.2 through 5.2.3, 6.2.4 through 6.2.6, 6.3.16 through 6.3.18,
-//! and 7.1 through 7.6.
+//! and 7.1 through 7.6, including both Table 7-6 scale mappings.
 
 use crate::{
     BitReader, DecodeError, FrameLayout, IntraDcComponent, IntraMacroblockReconstructionError,
-    IntraQuantizerMatrix, InverseQuantizationError, SliceHeader, SpatialBlock, StartCodeUnit,
-    decode_intra_block, inverse_dct, inverse_quantize_intra_block_with_matrix,
+    IntraQuantizerMatrix, InverseQuantizationError, QuantizerScaleType, SliceHeader, SpatialBlock,
+    StartCodeUnit, decode_intra_block, inverse_dct, inverse_quantize_intra_block_with_quantization,
     macroblock::{parse_intra_slice_start_with_dimensions, parse_next_intra_macroblock},
     reconstruct_intra_macroblock,
     reconstruction::validate_frame_len,
@@ -111,6 +111,31 @@ pub fn decode_intra_slice_with_matrix(
     intra_quantizer_matrix: &IntraQuantizerMatrix,
     frame: &mut [u8],
 ) -> Result<DecodedIntraSlice, IntraSliceDecodeError> {
+    decode_intra_slice_with_quantization(
+        unit,
+        slice,
+        layout,
+        intra_quantizer_matrix,
+        QuantizerScaleType::Linear,
+        frame,
+    )
+}
+
+/// Decodes and reconstructs one supported progressive intra slice using all
+/// validated inverse-quantization controls.
+///
+/// # Errors
+///
+/// Returns [`IntraSliceDecodeError`] for malformed or incomplete slice syntax,
+/// an invalid quantizer scale, or caller storage that cannot hold the frame.
+pub fn decode_intra_slice_with_quantization(
+    unit: StartCodeUnit<'_>,
+    slice: SliceHeader,
+    layout: FrameLayout,
+    intra_quantizer_matrix: &IntraQuantizerMatrix,
+    quantizer_scale_type: QuantizerScaleType,
+    frame: &mut [u8],
+) -> Result<DecodedIntraSlice, IntraSliceDecodeError> {
     validate_frame_len(layout, frame.len())?;
 
     let macroblock_width = layout.coded_width / 16;
@@ -128,10 +153,11 @@ pub fn decode_intra_slice_with_matrix(
         for (component, spatial) in BLOCK_COMPONENTS.iter().zip(spatial_blocks.iter_mut()) {
             let block = decode_intra_block(unit, bit_offset, *component, &mut predictors)?;
             bit_offset = block.next_bit_offset;
-            let coefficients = inverse_quantize_intra_block_with_matrix(
+            let coefficients = inverse_quantize_intra_block_with_quantization(
                 &block,
                 header.quantizer_scale_code,
                 intra_quantizer_matrix,
+                quantizer_scale_type,
             )?;
             *spatial = inverse_dct(&coefficients);
         }

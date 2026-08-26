@@ -1,12 +1,14 @@
 //! Streaming reconstruction of progressive Main Profile I-pictures from
 //! ITU-T H.262 (02/2000), clauses 6.1.1.4, 6.1.2, 6.1.2.2, 6.2.3.7,
-//! 6.2.4 through 6.2.6, 6.3.16 through 6.3.18, 7.1, and Table 8-5.
+//! 6.2.3.2, 6.2.4 through 6.2.6, 6.3.11, 6.3.16 through 6.3.18,
+//! 7.1 through 7.4, and Table 8-5.
 
 use crate::{
     DecodeError, DecodeLimits, FrameAllocator, FrameLayout, HeaderTraceEvent, IntraQuantizerMatrix,
     IntraSliceDecodeError, MalformedError, MalformedKind, PictureCodingExtension, PictureHeader,
-    SequenceParameters, StartCode, StartCodeUnit, StartCodeUnitAssembler, StreamPosition,
-    SyntaxContext, decode_intra_slice_with_matrix, parse_intra_slice_start, stream::HeaderState,
+    QuantizerScaleType, SequenceParameters, StartCode, StartCodeUnit, StartCodeUnitAssembler,
+    StreamPosition, SyntaxContext, decode_intra_slice_with_quantization, parse_intra_slice_start,
+    stream::HeaderState,
 };
 
 /// Failure while incrementally reconstructing supported pictures.
@@ -194,6 +196,21 @@ where
             HeaderTraceEvent::PictureCodingExtension(coding) => {
                 self.begin_picture(coding)?;
             }
+            HeaderTraceEvent::QuantMatrixExtension {
+                intra_quantizer_matrix,
+                ..
+            } => {
+                if let Some(matrix) = intra_quantizer_matrix {
+                    self.sequence
+                        .as_mut()
+                        .expect("matrix extension requires sequence state")
+                        .intra_quantizer_matrix = matrix;
+                    self.active_picture
+                        .as_mut()
+                        .expect("matrix extension follows picture coding")
+                        .intra_quantizer_matrix = matrix;
+                }
+            }
             HeaderTraceEvent::Slice(slice) => {
                 self.decode_slice(unit, slice)?;
                 if let Some(next_start_code) = boundary
@@ -233,6 +250,11 @@ where
             coding,
             layout,
             intra_quantizer_matrix: sequence.intra_quantizer_matrix,
+            quantizer_scale_type: if coding.flags.q_scale_type() {
+                QuantizerScaleType::NonLinear
+            } else {
+                QuantizerScaleType::Linear
+            },
             frame,
             next_uncovered_address: 0,
             slice_count: 0,
@@ -273,11 +295,12 @@ where
             ));
         }
 
-        let decoded = decode_intra_slice_with_matrix(
+        let decoded = decode_intra_slice_with_quantization(
             unit,
             slice,
             active.layout,
             &active.intra_quantizer_matrix,
+            active.quantizer_scale_type,
             active.frame.as_mut(),
         )?;
         active.next_uncovered_address = decoded.last_macroblock_address.saturating_add(1);
@@ -322,6 +345,7 @@ struct ActivePicture<Frame> {
     coding: PictureCodingExtension,
     layout: FrameLayout,
     intra_quantizer_matrix: IntraQuantizerMatrix,
+    quantizer_scale_type: QuantizerScaleType,
     frame: Frame,
     next_uncovered_address: u16,
     slice_count: u16,
