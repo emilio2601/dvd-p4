@@ -40,6 +40,12 @@ reference results under the declared exact/tolerant comparison mode.
 
 ## Milestone M3 — ESP32-P4 parity
 
+Status: deferred until an ESP32-P4 board is available. Host-side elementary
+decoder work may continue through the subsequent video slices without claiming
+the M3 exit gate. Resume M3 before platform integration so PSRAM allocation,
+microSD input, diagnostics, parity, and hardware throughput are validated on the
+actual board and silicon revision.
+
 - Rust + ESP-IDF application and microSD byte source.
 - PSRAM-backed frame allocator.
 - Serial commands: `decode-test`, `benchmark`, and `mem`.
