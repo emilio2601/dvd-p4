@@ -20,7 +20,8 @@ produce approximate pixels.
 | Scan | zigzag |
 | Intra DC precision | syntax value 0 (8-bit precision) |
 | Motion/concealment | none |
-| Output | planar 8-bit YUV420 |
+| Timing | progressive `repeat_first_field`/`top_field_first` cadence |
+| Output | owned immutable planar 8-bit YUV420 frame handles |
 
 GOP headers and harmless user data may be present. Known metadata extensions are
 consumed and preserved or reported even when they do not affect pixels.
@@ -32,7 +33,6 @@ consumed and preserved or reported even when they do not affect pixels.
 - Field pictures, field DCT, 16x8, dual-prime, and interlaced prediction.
 - Custom non-intra matrices, separate chroma matrices, alternate scan, alternate
   intra VLCs, other DC precisions, and concealment motion vectors.
-- Repeat-first-field presentation behavior until timing events exist.
 - 4:2:2, 4:4:4, scalable profiles, or dimensions above configured limits.
 
 Intra matrix downloads are validated for a DC weight of eight and non-zero

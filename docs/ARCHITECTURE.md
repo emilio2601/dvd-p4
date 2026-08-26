@@ -65,13 +65,16 @@ code. Future boundaries are documented now to avoid a monolithic player crate.
 ## Memory ownership
 
 Codec metadata, VLC tables, predictors, and macroblock scratch are logically hot.
-Full YUV frames are logically large. The decoder will request frames through a
-`FrameAllocator`; the host can return aligned owned memory while ESP32-P4 can
-return a capability-allocated PSRAM buffer.
+Full YUV frames are logically large. The decoder requests unique writable
+frames through a `FrameStore`, then freezes each completed picture into an
+immutable cloneable handle. The host wraps the original pixel allocation in a
+shared owner; ESP32-P4 can implement the same contract with generation-checked,
+reference-counted PSRAM pool leases.
 
-Decoded-picture callbacks initially borrow a frame for immediate hashing or
-writing. Before asynchronous display is added, this will evolve into a small
-leased frame pool so reference and display ownership are explicit.
+Owned output handles may cross a bounded task queue while the decoder retains
+another handle for future I/P prediction. Pixel storage is recycled only after
+decoder and presentation ownership are both released. The portable API does not
+require a particular reference-counting mechanism or thread policy.
 
 ## Error model
 

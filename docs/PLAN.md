@@ -60,7 +60,7 @@ memory use and reported throughput. Real-time speed is measured, not yet require
 
 ## Subsequent video slices
 
-1. Complete intra variants and repeat-first-field timing.
+1. Complete remaining intra variants; repeat-first-field timing is implemented.
 2. P pictures, skipped macroblocks, half-pixel motion compensation, references.
 3. B pictures and decode/display reordering.
 4. Field pictures and interlaced prediction/DCT modes.

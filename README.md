@@ -27,6 +27,7 @@ The isolated ESP package and commands are in `platform/esp32p4`.
 - `docs/ARCHITECTURE.md`: crate and memory boundaries
 - `docs/TESTING.md`: fixtures, differential tests, and hardware checks
 - `docs/MPEG2_REFERENCES.md`: authorized specification and clause index
+- `docs/MPEG2_OUTPUT.md`: decoded-frame ownership and presentation events
 - `docs/TOOLCHAINS.md`: pinned host and ESP versions
 - `docs/PROVENANCE.md`: mandatory clean-room rules
 - `docs/HOST_VALIDATION.md`: raw output, pixel comparison, and benchmarks

@@ -25,8 +25,8 @@ Header parsing and supported-subset validation use the same ordered state as the
 header tracer.
 
 After a validated picture-coding extension, the decoder derives `FrameLayout`
-from the current sequence and requests exactly one frame through the caller's
-`FrameAllocator`. The active picture also snapshots the sequence's fixed-size,
+from the current sequence and requests exactly one unique writable frame through
+the caller's `FrameStore`. The active picture also snapshots the sequence's fixed-size,
 raster-order intra matrix. Each slice is independently initialized, including
 its DC predictor reset, and is reconstructed into that same frame through the
 matrix-aware scalar slice path.
@@ -55,8 +55,10 @@ platform, chunking, or slice partitioning.
 
 A fully covered picture is emitted only when the following non-slice start code
 is observed. Complete coverage alone is insufficient because another slice
-could still violate overlap or ordering rules. The callback borrows the
-allocator-owned Y, Cb, and Cr storage only for the duration of the call.
+could still violate overlap or ordering rules. The decoder keeps the completed
+frame private until `FrameStore::freeze` converts it to an immutable owned
+handle. The callback receives that handle by value and may retain or enqueue it
+after the decoder call returns without copying pixel storage.
 
 An invalid header, allocation failure, malformed or truncated slice, overlap,
 or missing region prevents emission of the current picture. Macroblocks
