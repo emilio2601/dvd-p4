@@ -19,7 +19,7 @@ produce approximate pixels.
 | Intra VLC | default or alternate table |
 | Scan | zigzag or alternate vertical scan |
 | Intra DC precision | syntax values 0 through 3 (8- through 11-bit precision) |
-| Motion/concealment | none |
+| Motion/concealment | syntax-only concealment frame vectors in intact I pictures; no damaged-stream recovery |
 | Timing | progressive `repeat_first_field`/`top_field_first` cadence |
 | Output | owned immutable planar 8-bit YUV420 frame handles |
 
@@ -29,9 +29,9 @@ consumed and preserved or reported even when they do not affect pixels.
 ## Rejected initially
 
 - MPEG-1 sequences and scalable extensions.
-- P/B pictures and all motion compensation.
+- P/B pictures and all pixel-producing motion compensation.
 - Field pictures, field DCT, 16x8, dual-prime, and interlaced prediction.
-- Separate chroma matrices and concealment motion vectors.
+- Separate chroma quantizer matrices and damaged-stream concealment policy.
 - 4:2:2, 4:4:4, scalable profiles, or dimensions above configured limits.
 
 Intra matrix downloads are validated for a DC weight of eight and non-zero

@@ -1,0 +1,62 @@
+# MPEG-2 progressive frame motion vectors
+
+## Normative basis
+
+The implementation is derived from **ITU-T Recommendation H.262 (02/2000),
+second edition**, clauses 4.1, 6.2.5, 6.2.5.2.1, 6.3.10, 7.6.3.1,
+7.6.3.3, 7.6.3.4, and 7.6.3.9, plus Annex B Table B.10. The ITU
+publication remains external:
+<https://www.itu.int/rec/T-REC-H.262-200002-S/en>.
+
+Table B.10 supplies the allocation-free `motion_code` VLC. A non-zero code
+carries a sign bit. `motion_residual` follows each non-zero component only when
+`f_code - 1` is non-zero. Horizontal syntax precedes vertical syntax.
+
+For one component, let `r_size = f_code - 1`, `f = 1 << r_size`, and use the
+primary frame predictor for that axis. A zero code has zero differential.
+Otherwise the differential magnitude is
+`((abs(motion_code) - 1) * f) + motion_residual + 1`, with the decoded sign.
+The differential is added to the predictor and wrapped once into
+`[-16 * f, 16 * f - 1]`. A progressive frame vector updates both frame PMV
+slots. The implementation keeps forward and backward slots separate even
+though the initial consumers use only forward frame vectors.
+
+## Initial consumers and accepted syntax
+
+The first consumer is syntax-only concealment motion vectors in intact
+progressive I frame pictures. When `concealment_motion_vectors` is set, every
+intra macroblock carries one forward frame vector followed by a marker bit. The
+decoder parses and reconstructs the vector so predictor state has normative
+continuity, verifies the marker, and then discards the vector. It does not read
+a reference frame, change reconstructed intra samples, or attempt damaged-stream
+recovery.
+
+Without concealment vectors, an I picture still requires all `f_code` values to
+be 15. With concealment vectors, the forward horizontal and vertical values
+must be usable values 1 through 9 and both unused backward values remain 15.
+The guaranteed profile remains progressive Main Profile/Main Level 4:2:0 frame
+pictures. Existing correctly implemented syntax extensions, including 11-bit
+intra DC precision, remain accepted but are not newly claimed as Main Profile.
+
+Progressive P frame pictures are the next consumer, not part of this first
+integration. They will reuse the same syntax and predictor machinery while
+keeping macroblock-mode parsing, reference ownership, prediction kernels, and
+error-concealment policy in separate modules.
+
+## Transaction and memory boundary
+
+Motion parsing uses a private reader and a draft PMV state. A complete
+horizontal component, vertical component, reconstruction, and any required
+marker must all succeed before the caller commits the returned bit offset and
+PMV state. VLC errors name the VLC start, fixed-width truncation names the first
+unread position, and a zero marker names the marker bit itself.
+
+The motion path allocates no memory. It uses fixed-size signed vector and PMV
+values, performs checked integer conversions, and is independent of frame
+storage and platform I/O. Slice entry resets all PMVs. Intra macroblocks without
+concealment also reset PMVs; concealment-carrying intra macroblocks instead
+commit the reconstructed forward PMV.
+
+Independent tests transcribe literal Table B.10 codewords and construct slice
+syntax without calling production encoders or tables. No executable oracle or
+external codec source is used for this stage.
