@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/media-io",
+    "crates/mpeg2",
 ]
 resolver = "3"
 

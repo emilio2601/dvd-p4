@@ -5,3 +5,7 @@ version = 4
 [[package]]
 name = "dvd-p4-media-io"
 version = "0.1.0"
+
+[[package]]
+name = "dvd-p4-mpeg2"
+version = "0.1.0"

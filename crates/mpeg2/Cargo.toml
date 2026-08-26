@@ -1,0 +1,9 @@
+[package]
+name = "dvd-p4-mpeg2"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
