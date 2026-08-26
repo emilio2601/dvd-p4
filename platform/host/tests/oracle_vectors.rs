@@ -14,6 +14,22 @@ struct OracleFixture {
 
 const FIXTURES: &[OracleFixture] = &[
     OracleFixture {
+        path: "../../testdata/generated/streams/progressive-p-32x32-motion.hex",
+        width: 32,
+        height: 32,
+        frames: 2,
+        visible_samples: 3_072,
+        decoded_sha256: "0b36c235cb5a1069b8e78bea1e03e517ea9fe703deb048b293f30e820e179fc3",
+    },
+    OracleFixture {
+        path: "../../testdata/generated/streams/progressive-p-64x32-ipp.hex",
+        width: 64,
+        height: 32,
+        frames: 3,
+        visible_samples: 9_216,
+        decoded_sha256: "6090237d4d74c4285ae165f2b290ecd5383831239ec4258d4863680c3e00fd75",
+    },
+    OracleFixture {
         path: "../../testdata/generated/streams/intra-720x480-ntsc.m2v",
         width: 720,
         height: 480,
@@ -32,11 +48,10 @@ const FIXTURES: &[OracleFixture] = &[
 ];
 
 #[test]
-fn dvd_resolution_oracle_vectors_are_chunk_invariant() {
+fn oracle_vectors_are_chunk_invariant() {
     for fixture in FIXTURES {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(fixture.path);
-        let bytes = fs::read(&path)
-            .unwrap_or_else(|error| panic!("read oracle fixture {}: {error}", path.display()));
+        let bytes = read_fixture(&path);
 
         for chunk_bytes in [1, 4_096, bytes.len()] {
             let mut output = Vec::with_capacity(
@@ -59,6 +74,22 @@ fn dvd_resolution_oracle_vectors_are_chunk_invariant() {
             assert_eq!(observed_dimensions, Some((fixture.width, fixture.height)));
             assert_eq!(sha256_hex(&output), fixture.decoded_sha256);
         }
+    }
+}
+
+fn read_fixture(path: &std::path::Path) -> Vec<u8> {
+    if path.extension().is_some_and(|extension| extension == "hex") {
+        let text = fs::read_to_string(path)
+            .unwrap_or_else(|error| panic!("read oracle fixture {}: {error}", path.display()));
+        text.split_ascii_whitespace()
+            .map(|byte| {
+                u8::from_str_radix(byte, 16)
+                    .unwrap_or_else(|error| panic!("parse {}: {error}", path.display()))
+            })
+            .collect()
+    } else {
+        fs::read(path)
+            .unwrap_or_else(|error| panic!("read oracle fixture {}: {error}", path.display()))
     }
 }
 

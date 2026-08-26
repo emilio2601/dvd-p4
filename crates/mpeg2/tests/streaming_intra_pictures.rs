@@ -32,6 +32,8 @@ const DC_PRECISION_10_32: &[u8] =
     include_bytes!("../../../testdata/generated/streams/intra-32x32-dc-precision-10.m2v");
 const DC_PRECISION_11_32: &[u8] =
     include_bytes!("../../../testdata/generated/streams/intra-32x32-dc-precision-11.m2v");
+const PROGRESSIVE_P_MOTION_32_HEX: &str =
+    include_str!("../../../testdata/generated/streams/progressive-p-32x32-motion.hex");
 
 #[derive(Clone, Copy, Debug, Default)]
 struct VecAllocator;
@@ -473,6 +475,50 @@ fn retains_the_i_reference_for_a_zero_motion_p_picture() {
             result.unwrap_or_else(|error| panic!("split {split} changed validity: {error:?}"));
             assert_eq!(actual, expected, "split at byte {split}");
         }
+    }
+}
+
+#[test]
+fn matches_the_independent_half_pixel_p_picture() {
+    let bytes = fixture_bytes(PROGRESSIVE_P_MOTION_32_HEX);
+    let (pictures, result) = decode_chunks(&[&bytes]);
+    result.expect("independent motion stream is complete");
+    assert_eq!(pictures.len(), 2);
+
+    let picture = &pictures[1];
+    assert_eq!(picture.temporal_reference, 1);
+    assert_eq!(picture.slice_count, 2);
+    assert_eq!(picture.layout.allocation_len(), 1_536);
+
+    for row_index in 0..16 {
+        let row = &picture.frame[row_index * 32..(row_index + 1) * 32];
+        assert_eq!(&row[..15], &[100; 15]);
+        assert_eq!(&row[15..17], &[114; 2]);
+        assert_eq!(&row[17..], &[128; 15]);
+    }
+    let transition = &picture.frame[16 * 32..17 * 32];
+    assert_eq!(&transition[..16], &[100; 16]);
+    assert_eq!(transition[16], 107);
+    assert_eq!(&transition[17..], &[114; 15]);
+    assert!(
+        picture.frame[17 * 32..1_024]
+            .iter()
+            .all(|sample| *sample == 100)
+    );
+
+    for (offset, left) in [(1_024, 110), (1_280, 120)] {
+        for row_index in 0..16 {
+            let start = offset + row_index * 16;
+            let row = &picture.frame[start..start + 16];
+            assert_eq!(&row[..8], &[left; 8]);
+            assert_eq!(&row[8..], &[if row_index < 8 { 128 } else { left }; 8]);
+        }
+    }
+
+    for split in 0..=bytes.len() {
+        let (actual, result) = decode_chunks(&[&bytes[..split], &bytes[split..]]);
+        result.unwrap_or_else(|error| panic!("split {split} changed validity: {error:?}"));
+        assert_eq!(actual, pictures, "split at byte {split}");
     }
 }
 

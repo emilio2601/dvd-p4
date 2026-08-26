@@ -59,5 +59,12 @@ coefficients without production encoders. Slice fixtures cover an interior
 skipped macroblock, explicit and implicit zero vectors, patterned residuals,
 reference absence, and arbitrary stream chunk boundaries. Scalar prediction
 fixtures independently calculate all four half-sample phases, negative odd
-flooring, and edge rejection. No executable oracle or existing codec/player
-source was used for this implementation stage.
+flooring, and edge rejection.
+
+The independently hand-packed I-to-P conformance stream records exact expected
+samples for positive and negative half-pixel vectors, PMV carry, slice reset,
+and 4:2:0 chroma-vector truncation. A separate black-box-generated I-P-P stream
+exercises encoder-selected prediction and residual modes. Both are decoded by
+FFmpeg 8.1.1 strictly as a black-box oracle; commands, executable digest,
+stream digests, output digests, and per-plane metrics are recorded under
+`testdata/`. No codec/player source or decoded derivative is tracked.
