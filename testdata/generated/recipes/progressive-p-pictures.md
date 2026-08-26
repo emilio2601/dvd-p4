@@ -3,11 +3,11 @@
 ## Normative and provenance basis
 
 These fixtures validate the progressive P-picture subset against **ITU-T
-Recommendation H.262 (02/2000), second edition**, clauses 6.2.3 through
-6.2.6, 6.3.10 through 6.3.11, 6.3.17 through 6.3.18, 7.2 through 7.6.8,
-and Annex B Tables B.1, B.3, B.9, B.10, and B.12 through B.14. Main Profile/Main Level
-constraints use clause 8. The publication remains external through
-`docs/MPEG2_REFERENCES.md`.
+Recommendation H.262 (02/2000), second edition**, clauses 6.2.2.1, 6.2.3
+through 6.2.6, 6.3.3, 6.3.10 through 6.3.11, 6.3.17 through 6.3.18,
+7.2 through 7.6.8, and Annex B Tables B.1, B.3, B.9, B.10, and B.12 through
+B.14. Main Profile/Main Level constraints use clause 8. The publication remains
+external through `docs/MPEG2_REFERENCES.md`.
 
 FFmpeg was used only through its executable interface as a black-box generator
 and decoder oracle under `docs/PROVENANCE.md`. No implementation source was
@@ -90,6 +90,38 @@ perl -e 'print chr(130) x 256, chr(128) x 128' | \
 
 It is `89fc5a6ddbfcffde775eadaf84391669c6be58c18c60ae92cb2e8b2e4cf26917`.
 FFmpeg and the portable decoder reproduce all three frames bit-exactly.
+
+## Sequence-header matrix and chroma-residual fixture
+
+`progressive-p-16x16-sequence-matrix-chroma.hex` begins with a neutral 128 I
+picture and loads a common non-intra matrix of 64 weights of 30 directly from
+the sequence header. Each of its three P pictures uses implicit-zero prediction,
+linear quantizer scale code eight, coded-block pattern 63, and a positive
+run-zero, level-one first coefficient in all four luma blocks and both chroma
+blocks. The first P picture therefore connects the sequence-header matrix state
+to pixel reconstruction in Y, Cb, and Cr.
+
+For that picture, clause 7.4 reconstructs each DC coefficient as
+`3 * 30 * 16 / 32 = 45`; its odd sum requires no mismatch adjustment, and the
+DC-only inverse DCT adds six to every sample. The next P picture replaces the
+common matrix through a picture-level quant-matrix extension with 64 weights of
+10. Its corresponding coefficient is 15 and adds two. The final P picture has
+no matrix extension and adds another two, proving persistence. All samples are
+therefore respectively 128, 134, 136, and 138 in the four frames.
+
+The complete output and final-frame hashes were constructed independently with
+OpenSSL 3.6.2:
+
+```sh
+perl -e 'print chr(128) x 384, chr(134) x 384, chr(136) x 384, chr(138) x 384' | \
+  /opt/homebrew/bin/openssl dgst -sha256
+perl -e 'print chr(138) x 384' | /opt/homebrew/bin/openssl dgst -sha256
+```
+
+They are respectively
+`e1e65584b94e849deae3d5f386a172b75c4b258e3fa569555fb044edfc6bea90`
+and `c370790fdc5e1252f3d193a8bb63a0f525155196fcabe62258dcf6e82820c75f`.
+FFmpeg and the portable decoder reproduce all 1,536 samples bit-exactly.
 
 ## Encoder interoperability fixture
 

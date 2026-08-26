@@ -15,6 +15,17 @@ struct OracleFixture {
 
 const FIXTURES: &[OracleFixture] = &[
     OracleFixture {
+        path: "../../testdata/generated/streams/progressive-p-16x16-sequence-matrix-chroma.hex",
+        width: 16,
+        height: 16,
+        frames: 4,
+        visible_samples: 1_536,
+        decoded_sha256: "e1e65584b94e849deae3d5f386a172b75c4b258e3fa569555fb044edfc6bea90",
+        final_frame_sha256: Some(
+            "c370790fdc5e1252f3d193a8bb63a0f525155196fcabe62258dcf6e82820c75f",
+        ),
+    },
+    OracleFixture {
         path: "../../testdata/generated/streams/progressive-p-16x16-matrix-intra.hex",
         width: 16,
         height: 16,

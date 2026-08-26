@@ -3,10 +3,10 @@
 ## Normative basis and scope
 
 The implementation is independently derived from **ITU-T Recommendation H.262
-(02/2000), second edition**, clauses 4.1, 6.1.2, 6.2.5 through 6.2.6,
-6.3.10 through 6.3.11, 6.3.17 through 6.3.18, 7.2 through 7.6.8, and
-Annex B Tables B.1, B.3, B.9, B.10, and B.12 through B.14. Profile and level bounds use
-clause 8 and Tables 8-5 and 8-8. The ITU publication remains external:
+(02/2000), second edition**, clauses 4.1, 6.1.2, 6.2.2.1, 6.2.5 through 6.2.6,
+6.3.3, 6.3.10 through 6.3.11, 6.3.17 through 6.3.18, 7.2 through 7.6.8, and
+Annex B Tables B.1, B.3, B.9, B.10, and B.12 through B.14. Profile and level
+bounds use clause 8 and Tables 8-5 and 8-8. The ITU publication remains external:
 <https://www.itu.int/rec/T-REC-H.262-200002-S/en>.
 
 The accepted pixel-producing scope is progressive Main Profile/Main Level 4:2:0
@@ -63,8 +63,10 @@ flooring, and edge rejection.
 
 Independently hand-packed streams record exact expected samples and frame hashes
 for positive and negative half-pixel vectors, `f_code` residuals, PMV carry,
-slice reset, 4:2:0 chroma phases, intra macroblocks in P pictures, and persistent
-picture-level non-intra matrices. A separate black-box-generated I-P-P stream
+slice reset, 4:2:0 chroma phases, intra macroblocks in P pictures, and common
+non-intra matrices loaded by both sequence headers and picture extensions. The
+matrix fixtures cover persistence and residual reconstruction in every 4:2:0
+plane. A separate black-box-generated I-P-P stream
 exercises encoder-selected prediction and residual modes. All are decoded by
 FFmpeg 8.1.1 strictly as a black-box oracle; commands, executable digest,
 stream digests, output digests, and per-plane metrics are recorded under
