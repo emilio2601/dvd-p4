@@ -1,6 +1,10 @@
 #![no_std]
 #![doc = "Incremental MPEG-1/2 video elementary-stream decoding."]
 
+mod bitreader;
+
+pub use bitreader::{BitReader, BitReaderError};
+
 /// Limits applied before allocating or decoding sequence-controlled data.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DecodeLimits {
