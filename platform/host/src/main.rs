@@ -1,55 +1,168 @@
 use std::{
     env,
     error::Error,
-    fs::File,
-    io::{self, Read, Write},
+    fs::{self, File},
+    io::{self, BufWriter, Read, Write},
     path::Path,
+    time::Instant,
 };
 
+use dvd_p4_host::{
+    DEFAULT_CHUNK_BYTES, PlaneMetrics, benchmark_m2v, compare_m2v, decode_m2v, write_visible_frame,
+};
 use dvd_p4_mpeg2::{
-    AspectRatio, ChromaFormat, DecodeError, DecodeLimits, FrameAllocator, FrameLayout, FrameRate,
-    HeaderTraceEvent, Mpeg2HeaderParser, PictureCodingType, PictureStructure,
+    AspectRatio, ChromaFormat, DecodeError, DecodeLimits, FrameRate, HeaderTraceEvent,
+    Mpeg2HeaderParser, PictureCodingType, PictureStructure,
 };
-
-#[derive(Clone, Copy, Debug, Default)]
-pub struct HostFrameAllocator;
-
-impl FrameAllocator for HostFrameAllocator {
-    type Frame = Vec<u8>;
-    type Error = std::collections::TryReserveError;
-
-    fn allocate(&mut self, layout: FrameLayout) -> Result<Self::Frame, Self::Error> {
-        let mut frame = Vec::new();
-        frame.try_reserve_exact(layout.allocation_len())?;
-        frame.resize(layout.allocation_len(), 0);
-        Ok(frame)
-    }
-}
 
 fn main() -> Result<(), Box<dyn Error>> {
     let mut args = env::args_os();
     let program = args.next().unwrap_or_default();
     let command = args.next();
-    let path = args.next();
-
-    match (command.as_deref(), path) {
-        (Some(command), Some(path)) if command == "inspect-m2v" => {
-            if args.next().is_some() {
-                return Err("inspect-m2v accepts exactly one path".into());
-            }
-            inspect_m2v(Path::new(&path))
+    match command.as_deref().and_then(|value| value.to_str()) {
+        Some("inspect-m2v") => {
+            exactly_one_path(&mut args).and_then(|input| inspect_m2v(Path::new(&input)))
         }
+        Some("decode-m2v") => exactly_two_paths(&mut args)
+            .and_then(|(input, output)| decode_to_raw(Path::new(&input), Path::new(&output))),
+        Some("compare-m2v") => exactly_two_paths(&mut args).and_then(|(input, reference)| {
+            compare_to_raw(Path::new(&input), Path::new(&reference))
+        }),
+        Some("benchmark-m2v") => benchmark_arguments(&mut args)
+            .and_then(|(input, iterations)| benchmark_path(Path::new(&input), iterations)),
         _ => {
-            eprintln!(
-                "usage: {} inspect-m2v PATH",
-                Path::new(&program)
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-            );
+            print_usage(Path::new(&program));
             Err("invalid arguments".into())
         }
     }
+}
+
+fn exactly_one_path(
+    args: &mut impl Iterator<Item = std::ffi::OsString>,
+) -> Result<std::ffi::OsString, Box<dyn Error>> {
+    let path = args.next().ok_or("missing path")?;
+    if args.next().is_some() {
+        return Err("command accepts exactly one path".into());
+    }
+    Ok(path)
+}
+
+fn exactly_two_paths(
+    args: &mut impl Iterator<Item = std::ffi::OsString>,
+) -> Result<(std::ffi::OsString, std::ffi::OsString), Box<dyn Error>> {
+    let first = args.next().ok_or("missing input path")?;
+    let second = args.next().ok_or("missing output or reference path")?;
+    if args.next().is_some() {
+        return Err("command accepts exactly two paths".into());
+    }
+    Ok((first, second))
+}
+
+fn benchmark_arguments(
+    args: &mut impl Iterator<Item = std::ffi::OsString>,
+) -> Result<(std::ffi::OsString, u32), Box<dyn Error>> {
+    let path = args.next().ok_or("missing input path")?;
+    let iterations = match args.next() {
+        Some(value) => value
+            .to_str()
+            .ok_or("iterations must be UTF-8")?
+            .parse::<u32>()?,
+        None => 3,
+    };
+    if args.next().is_some() {
+        return Err("benchmark-m2v accepts a path and optional iteration count".into());
+    }
+    Ok((path, iterations))
+}
+
+fn print_usage(program: &Path) {
+    let program = program.file_name().unwrap_or_default().to_string_lossy();
+    eprintln!(
+        "usage:\n  {program} inspect-m2v INPUT.m2v\n  {program} decode-m2v INPUT.m2v OUTPUT.yuv\n  {program} compare-m2v INPUT.m2v REFERENCE.yuv\n  {program} benchmark-m2v INPUT.m2v [ITERATIONS]"
+    );
+}
+
+fn decode_to_raw(input_path: &Path, output_path: &Path) -> Result<(), Box<dyn Error>> {
+    let mut input = File::open(input_path)?;
+    let mut output = BufWriter::new(File::create(output_path)?);
+    let report = decode_m2v(&mut input, DEFAULT_CHUNK_BYTES, |picture| {
+        write_visible_frame(&mut output, picture.layout, picture.frame)
+    })?;
+    output.flush()?;
+    eprintln!(
+        "frames={} visible_samples={} output_bytes={}",
+        report.frames, report.visible_samples, report.visible_samples
+    );
+    Ok(())
+}
+
+fn compare_to_raw(input_path: &Path, reference_path: &Path) -> Result<(), Box<dyn Error>> {
+    let mut input = File::open(input_path)?;
+    let mut reference = File::open(reference_path)?;
+    let report = compare_m2v(&mut input, &mut reference, DEFAULT_CHUNK_BYTES)?;
+    println!("frames={}", report.decode.frames);
+    print_plane_metrics("Y", report.y);
+    print_plane_metrics("Cb", report.cb);
+    print_plane_metrics("Cr", report.cr);
+    print_plane_metrics("all", report.all_planes());
+    Ok(())
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn print_plane_metrics(name: &str, metrics: PlaneMetrics) {
+    let differing_percent = if metrics.samples == 0 {
+        0.0
+    } else {
+        metrics.differing_samples as f64 * 100.0 / metrics.samples as f64
+    };
+    println!(
+        "plane={name} samples={} differing={} differing_percent={differing_percent:.6} max_abs={} mae={:.9} rmse={:.9} psnr_db={:.6}",
+        metrics.samples,
+        metrics.differing_samples,
+        metrics.maximum_absolute_error,
+        metrics.mean_absolute_error(),
+        metrics.root_mean_squared_error(),
+        metrics.peak_signal_to_noise_ratio()
+    );
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn benchmark_path(path: &Path, iterations: u32) -> Result<(), Box<dyn Error>> {
+    let read_started = Instant::now();
+    let bytes = fs::read(path)?;
+    let read_elapsed = read_started.elapsed();
+    let report = benchmark_m2v(&bytes, iterations)?;
+    println!(
+        "input_bytes={} read_seconds={:.6} read_mib_per_second={:.3}",
+        bytes.len(),
+        read_elapsed.as_secs_f64(),
+        bytes.len() as f64 / (1024.0 * 1024.0) / read_elapsed.as_secs_f64()
+    );
+    print_benchmark_run("decode", report.decode_only, bytes.len(), iterations);
+    print_benchmark_run(
+        "decode+hash",
+        report.decode_and_hash,
+        bytes.len(),
+        iterations,
+    );
+    Ok(())
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn print_benchmark_run(
+    name: &str,
+    run: dvd_p4_host::BenchmarkRun,
+    input_bytes: usize,
+    iterations: u32,
+) {
+    println!(
+        "mode={name} iterations={iterations} frames={} seconds={:.6} fps={:.3} megapixels_per_second={:.3} input_mib_per_second={:.3}",
+        run.decode.frames,
+        run.elapsed.as_secs_f64(),
+        run.frames_per_second(),
+        run.megapixels_per_second(),
+        input_bytes as f64 * f64::from(iterations) / (1024.0 * 1024.0) / run.elapsed.as_secs_f64()
+    );
 }
 
 fn inspect_m2v(path: &Path) -> Result<(), Box<dyn Error>> {
@@ -258,10 +371,11 @@ const fn matrix_name(intra: bool, non_intra: bool) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::{
-        AspectRatio, DecodeLimits, FrameAllocator, FrameLayout, FrameRate, HeaderTraceEvent,
-        HostFrameAllocator, Mpeg2HeaderParser, format_trace_event,
+        AspectRatio, DecodeLimits, FrameRate, HeaderTraceEvent, Mpeg2HeaderParser,
+        format_trace_event,
     };
-    use dvd_p4_mpeg2::{SequenceParameters, StreamPosition};
+    use dvd_p4_host::HostFrameAllocator;
+    use dvd_p4_mpeg2::{FrameAllocator, FrameLayout, SequenceParameters, StreamPosition};
 
     const FIXTURE_HEX: &str =
         include_str!("../../../testdata/generated/streams/header-trace-progressive-intra.hex");

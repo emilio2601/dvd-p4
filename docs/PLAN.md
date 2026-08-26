@@ -29,7 +29,7 @@ features fail with a typed reason.
 - Luma/chroma DC and intra AC VLC decoding.
 - Escape, end-of-block, zigzag scan, inverse quantization, mismatch control.
 - Correctness-first scalar 8x8 IDCT and YUV420 reconstruction.
-- Visible-row frame hashing and optional raw/Y4M output.
+- Visible-row frame hashing, host raw output, and tolerant pixel metrics.
 
 Initial constraints: MPEG-2 Main Profile/Main Level, 4:2:0, progressive sequence,
 frame I-pictures, frame DCT, default matrices, linear quantizer scale, normal

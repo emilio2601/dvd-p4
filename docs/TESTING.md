@@ -23,9 +23,11 @@ dimensions, or metadata. For 4:2:0, visible chroma dimensions are half the
 visible luma dimensions. Macroblock-rounded columns and rows are coded padding
 and are excluded even when reconstruction wrote non-zero samples there.
 
-Exact oracle hashes are regression tests. Standards conformance tests use their
+Exact oracle hashes are regression tests. Cross-decoder validation reports
+per-plane differing samples, maximum absolute error, MAE, RMSE, and PSNR without
+silently choosing a pass threshold. Standards conformance tests use their
 specified comparison/tolerance procedure; they are not silently converted into
-exact-hash tests.
+exact-hash or generic pixel-tolerance tests.
 
 ## Manifest shape
 
@@ -38,7 +40,7 @@ source kind: generated | conformance | owned-disc
 generator/oracle name, version, binary digest, and exact arguments
 supported-subset expectations
 frame order, dimensions, plane layout, and hashes
-comparison mode: exact | conformance-tolerance | parser-only
+comparison mode: exact | oracle-pixel-metrics | conformance-tolerance | parser-only
 licence/redistribution classification
 ```
 
