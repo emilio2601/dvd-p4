@@ -26,9 +26,10 @@ header tracer.
 
 After a validated picture-coding extension, the decoder derives `FrameLayout`
 from the current sequence and requests exactly one frame through the caller's
-`FrameAllocator`. Each slice is independently initialized, including its DC
-predictor reset, and is reconstructed into that same frame by
-`decode_intra_slice`.
+`FrameAllocator`. The active picture also snapshots the sequence's fixed-size,
+raster-order intra matrix. Each slice is independently initialized, including
+its DC predictor reset, and is reconstructed into that same frame through the
+matrix-aware scalar slice path.
 
 Because accepted slices are consecutive, non-overlapping, raster ordered, and
 must cover the picture, coverage is represented by one bounded

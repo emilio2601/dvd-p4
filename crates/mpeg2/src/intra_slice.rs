@@ -4,8 +4,8 @@
 
 use crate::{
     BitReader, DecodeError, FrameLayout, IntraDcComponent, IntraMacroblockReconstructionError,
-    InverseQuantizationError, SliceHeader, SpatialBlock, StartCodeUnit, decode_intra_block,
-    inverse_dct, inverse_quantize_intra_block,
+    IntraQuantizerMatrix, InverseQuantizationError, SliceHeader, SpatialBlock, StartCodeUnit,
+    decode_intra_block, inverse_dct, inverse_quantize_intra_block_with_matrix,
     macroblock::{parse_intra_slice_start_with_dimensions, parse_next_intra_macroblock},
     reconstruct_intra_macroblock,
     reconstruction::validate_frame_len,
@@ -90,6 +90,27 @@ pub fn decode_intra_slice(
     layout: FrameLayout,
     frame: &mut [u8],
 ) -> Result<DecodedIntraSlice, IntraSliceDecodeError> {
+    decode_intra_slice_with_matrix(unit, slice, layout, &IntraQuantizerMatrix::DEFAULT, frame)
+}
+
+/// Decodes and reconstructs one supported progressive intra slice using the
+/// validated sequence intra matrix.
+///
+/// This is the matrix-aware scalar reference path used by the streaming
+/// decoder. It has the same bounded storage and all-or-nothing macroblock write
+/// boundary as [`decode_intra_slice`].
+///
+/// # Errors
+///
+/// Returns [`IntraSliceDecodeError`] for malformed or incomplete slice syntax,
+/// an invalid quantizer scale, or caller storage that cannot hold the frame.
+pub fn decode_intra_slice_with_matrix(
+    unit: StartCodeUnit<'_>,
+    slice: SliceHeader,
+    layout: FrameLayout,
+    intra_quantizer_matrix: &IntraQuantizerMatrix,
+    frame: &mut [u8],
+) -> Result<DecodedIntraSlice, IntraSliceDecodeError> {
     validate_frame_len(layout, frame.len())?;
 
     let macroblock_width = layout.coded_width / 16;
@@ -107,7 +128,11 @@ pub fn decode_intra_slice(
         for (component, spatial) in BLOCK_COMPONENTS.iter().zip(spatial_blocks.iter_mut()) {
             let block = decode_intra_block(unit, bit_offset, *component, &mut predictors)?;
             bit_offset = block.next_bit_offset;
-            let coefficients = inverse_quantize_intra_block(&block, header.quantizer_scale_code)?;
+            let coefficients = inverse_quantize_intra_block_with_matrix(
+                &block,
+                header.quantizer_scale_code,
+                intra_quantizer_matrix,
+            )?;
             *spatial = inverse_dct(&coefficients);
         }
 

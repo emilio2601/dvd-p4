@@ -14,7 +14,7 @@ produce approximate pixels.
 | Sequence | progressive sequence, at most 720x576 |
 | Picture | I picture, frame picture, progressive frame |
 | DCT mode | frame prediction/frame DCT |
-| Quant matrices | MPEG-2 defaults |
+| Quant matrices | MPEG-2 defaults or a sequence-header custom intra matrix |
 | Quantizer scale | linear |
 | Intra VLC | default table |
 | Scan | zigzag |
@@ -30,14 +30,18 @@ consumed and preserved or reported even when they do not affect pixels.
 - MPEG-1 sequences and scalable extensions.
 - P/B pictures and all motion compensation.
 - Field pictures, field DCT, 16x8, dual-prime, and interlaced prediction.
-- Custom quantization matrices, alternate scan, alternate intra VLCs, non-linear
-  quantizer scale, other DC precisions, and concealment motion vectors.
+- Quant-matrix extensions, custom non-intra matrices, alternate scan, alternate
+  intra VLCs, non-linear quantizer scale, other DC precisions, and concealment
+  motion vectors.
 - Repeat-first-field presentation behavior until timing events exist.
 - 4:2:2, 4:4:4, scalable profiles, or dimensions above configured limits.
 
-When rejecting a custom matrix, the parser must still consume its complete syntax
-before returning the unsupported result. This preserves precise diagnostics and
-prevents accidental desynchronization.
+Sequence-header intra matrices are validated for a DC weight of eight and
+non-zero weights, then converted from their transmitted default-zigzag order to
+coefficient raster order. A custom non-intra matrix is still fully consumed and
+validated before subset rejection. This preserves precise diagnostics and
+prevents accidental desynchronization. Matrix updates in a
+`quant_matrix_extension()` are a separate future slice.
 
 ## Ordered implementation slices
 

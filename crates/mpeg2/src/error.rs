@@ -379,7 +379,7 @@ pub enum UnsupportedKind {
         /// Raw `chroma_format` value.
         value: u8,
     },
-    /// A sequence header carries at least one custom quantizer matrix.
+    /// A sequence header carries a custom non-intra quantizer matrix.
     CustomQuantizerMatrix,
     /// The extension identifier names syntax not handled by this parser.
     Extension {

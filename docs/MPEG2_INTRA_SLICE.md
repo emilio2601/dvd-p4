@@ -28,9 +28,12 @@ blocks.
 ## Integration and failure boundary
 
 For each macroblock, the reference path decodes four luma, one Cb, and one Cr
-block, then applies inverse quantization, mismatch control, the scalar IDCT, and
-planar reconstruction. All six transformed blocks are held in fixed-size stack
-storage; no allocation occurs in the codec path.
+block, then applies inverse quantization with the validated sequence intra
+matrix, mismatch control, the scalar IDCT, and planar reconstruction. All six
+transformed blocks are held in fixed-size stack storage; no allocation occurs
+in the codec path. The matrix-aware entry point is an explicit scalar-kernel
+boundary; the default-matrix entry point remains a compatibility wrapper over
+the same reference loop.
 
 The caller's complete frame length is checked before parsing. A macroblock is
 placed only after all six blocks succeed. Therefore an error cannot partially

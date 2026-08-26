@@ -32,9 +32,12 @@ pub use error::{
 };
 pub use frame_hash::{VisibleFrameHash, VisibleFrameHashError, hash_visible_frame};
 pub use idct::{SpatialBlock, inverse_dct};
-pub use intra_slice::{DecodedIntraSlice, IntraSliceDecodeError, decode_intra_slice};
+pub use intra_slice::{
+    DecodedIntraSlice, IntraSliceDecodeError, decode_intra_slice, decode_intra_slice_with_matrix,
+};
 pub use inverse_quantization::{
     InverseQuantizationError, InverseQuantizedIntraBlock, inverse_quantize_intra_block,
+    inverse_quantize_intra_block_with_matrix,
 };
 pub use macroblock::{IntraMacroblockHeader, IntraSliceStart, parse_intra_slice_start};
 pub use picture::{
@@ -44,8 +47,9 @@ pub use picture::{
 };
 pub use reconstruction::{IntraMacroblockReconstructionError, reconstruct_intra_macroblock};
 pub use sequence::{
-    AspectRatio, ChromaFormat, FrameRate, SequenceExtension, SequenceHeader, SequenceParameters,
-    parse_sequence_extension, parse_sequence_header, validate_sequence_subset,
+    AspectRatio, ChromaFormat, FrameRate, IntraQuantizerMatrix, IntraQuantizerMatrixError,
+    SequenceExtension, SequenceHeader, SequenceParameters, parse_sequence_extension,
+    parse_sequence_header, validate_sequence_subset,
 };
 pub use start_code::{StartCode, StartCodeKind, StartCodeScanner};
 pub use stream::{HeaderTraceEvent, Mpeg2HeaderParser};
@@ -217,6 +221,7 @@ mod tests {
             height,
             bit_rate_value: 1,
             vbv_buffer_size_value: 1,
+            intra_quantizer_matrix: super::IntraQuantizerMatrix::DEFAULT,
             aspect_ratio: AspectRatio::Ratio4By3,
             frame_rate: FrameRate::Fps25,
             frame_rate_extension_n: 0,

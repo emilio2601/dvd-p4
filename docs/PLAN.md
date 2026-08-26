@@ -32,8 +32,10 @@ features fail with a typed reason.
 - Visible-row frame hashing, host raw output, and tolerant pixel metrics.
 
 Initial constraints: MPEG-2 Main Profile/Main Level, 4:2:0, progressive sequence,
-frame I-pictures, frame DCT, default matrices, linear quantizer scale, normal
-scan, normal intra VLC table, and 8-bit intra DC precision.
+frame I-pictures, frame DCT, linear quantizer scale, normal scan, normal intra
+VLC table, and 8-bit intra DC precision. Host follow-on work now also accepts a
+validated custom intra matrix from the sequence header; quant-matrix extensions
+and custom non-intra matrices remain deferred.
 
 Exit: tiny generated streams and applicable conformance material match their
 reference results under the declared exact/tolerant comparison mode.

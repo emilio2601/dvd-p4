@@ -26,14 +26,15 @@ Main Profile/Main Level subset unless a design note explicitly adds them.
 | Repository area | H.262 (02/2000) clauses and tables | Use |
 | --- | --- | --- |
 | Start-code scanning and units | 6.2.1, Table 6-1; 6.3.2 | Prefix recognition, code classification, and unit boundaries |
-| Sequence header | 6.2.2.1; 6.3.3 | Field order, marker bit, quantizer-matrix presence, and field semantics |
+| Sequence header | 6.2.2.1; 6.3.3 | Field order, marker bit, dimensions, rates, buffer parameters, and matrix presence flags |
+| Sequence-header intra matrix | 6.2.2.1; 6.3.3; 6.3.11; 7.3.1; Figure 7-2 | Presence flags, complete 64-byte reads, DC/non-zero constraints, default-zigzag download order, reset-to-default behavior, and rejection of custom non-intra data; see `docs/MPEG2_QUANTIZER_MATRICES.md` |
 | Sequence extension | 6.2.2.3; 6.3.5; Table 6-2 | Extension identifier, profile/level byte, size and rate extensions, chroma format, and progressive flag |
 | Group and picture headers | 6.2.2.6, 6.2.3; 6.3.8 through 6.3.10; Tables 6-11 through 6-14 | Time code, picture type, VBV delay, and picture-coding controls |
 | Slice header | 6.2.4; 6.3.16 | Vertical position, quantizer scale, optional slice identity, and first-macroblock bit position |
 | Initial intra macroblock syntax | 6.1.2, 6.2.5, 6.3.17, 7.2.1; Annex B Tables B.1–B.2 | Slice address reset, address increment and escape, I-picture macroblock mode, quantizer update, and DC predictor reset |
 | Intra DC block syntax | 6.2.6, 6.3.18, 7.2.1; Tables 7-1–7-2; Annex B Tables B.12–B.13 | Luma/chroma DC-size VLCs, signed differentials, component predictor selection and update, and 8-bit coefficient bounds |
 | Default intra AC block syntax | 6.2.6, 6.3.18, 7.2.2–7.3; Table 7-3; Figure 7-2; Annex B Tables B.14 and B.16 | Default-table run/level VLCs, sign bits, end-of-block, MPEG-2 escape fields, coefficient bounds, and normal inverse scan |
-| Intra inverse quantization | 4.1; 6.3.10–6.3.11; 7.4.1–7.4.5; Tables 6-13 and 7-4–7-6; Figure 7-4 | Default intra matrix, 8-bit DC multiplier, linear quantizer scale, signed truncation toward zero, coefficient saturation, and coefficient-63 mismatch control |
+| Intra inverse quantization | 4.1; 6.3.10–6.3.11; 7.4.1–7.4.5; Tables 6-13 and 7-4–7-6; Figure 7-4 | Default or validated sequence-header intra weights, 8-bit DC multiplier, linear quantizer scale, signed truncation toward zero, coefficient saturation, and coefficient-63 mismatch control; see `docs/MPEG2_QUANTIZER_MATRICES.md` |
 | Scalar 8-by-8 inverse DCT | 7.5; normative Annex A; IEEE Std 1180-1990 as incorporated by Annex A | Normalized transform, signed nearest-integer rounding, output saturation, accumulator bounds, and accuracy requirements; see `docs/MPEG2_IDCT.md` |
 | Progressive 4:2:0 intra reconstruction | 6.1.3; 6.3.17; Figure 6-10; 7.6 and 7.6.8 | Six-block Y/Cb/Cr order, absolute macroblock addressing, zero intra prediction, sample saturation, and caller-owned planar placement; see `docs/MPEG2_RECONSTRUCTION.md` |
 | Progressive intra-slice integration | 5.2.2–5.2.3; 6.2.4–6.2.6; 6.3.16–6.3.18; 7.1–7.6; Annex B Tables B.1–B.2, B.12–B.14, and B.16 | Slice termination lookahead, zero alignment, address and quantizer continuation, DC predictor state, six-block decoding, and reconstruction pipeline; see `docs/MPEG2_INTRA_SLICE.md` |

@@ -413,6 +413,7 @@ mod tests {
             height: 17,
             bit_rate_value: 1,
             vbv_buffer_size_value: 1,
+            intra_quantizer_matrix: dvd_p4_mpeg2::IntraQuantizerMatrix::DEFAULT,
             aspect_ratio: AspectRatio::Ratio4By3,
             frame_rate: FrameRate::Fps25,
             frame_rate_extension_n: 0,

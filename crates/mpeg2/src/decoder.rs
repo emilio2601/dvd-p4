@@ -3,10 +3,10 @@
 //! 6.2.4 through 6.2.6, 6.3.16 through 6.3.18, 7.1, and Table 8-5.
 
 use crate::{
-    DecodeError, DecodeLimits, FrameAllocator, FrameLayout, HeaderTraceEvent,
+    DecodeError, DecodeLimits, FrameAllocator, FrameLayout, HeaderTraceEvent, IntraQuantizerMatrix,
     IntraSliceDecodeError, MalformedError, MalformedKind, PictureCodingExtension, PictureHeader,
     SequenceParameters, StartCode, StartCodeUnit, StartCodeUnitAssembler, StreamPosition,
-    SyntaxContext, decode_intra_slice, parse_intra_slice_start, stream::HeaderState,
+    SyntaxContext, decode_intra_slice_with_matrix, parse_intra_slice_start, stream::HeaderState,
 };
 
 /// Failure while incrementally reconstructing supported pictures.
@@ -232,6 +232,7 @@ where
             picture,
             coding,
             layout,
+            intra_quantizer_matrix: sequence.intra_quantizer_matrix,
             frame,
             next_uncovered_address: 0,
             slice_count: 0,
@@ -272,7 +273,13 @@ where
             ));
         }
 
-        let decoded = decode_intra_slice(unit, slice, active.layout, active.frame.as_mut())?;
+        let decoded = decode_intra_slice_with_matrix(
+            unit,
+            slice,
+            active.layout,
+            &active.intra_quantizer_matrix,
+            active.frame.as_mut(),
+        )?;
         active.next_uncovered_address = decoded.last_macroblock_address.saturating_add(1);
         active.slice_count = active.slice_count.saturating_add(1);
         Ok(())
@@ -314,6 +321,7 @@ struct ActivePicture<Frame> {
     picture: PictureHeader,
     coding: PictureCodingExtension,
     layout: FrameLayout,
+    intra_quantizer_matrix: IntraQuantizerMatrix,
     frame: Frame,
     next_uncovered_address: u16,
     slice_count: u16,
