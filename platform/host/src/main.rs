@@ -12,7 +12,7 @@ use dvd_p4_host::{
 };
 use dvd_p4_mpeg2::{
     AspectRatio, ChromaFormat, DecodeError, DecodeLimits, FrameRate, HeaderTraceEvent,
-    Mpeg2HeaderParser, PictureCodingType, PictureStructure,
+    Mpeg2HeaderParser, PictureCodingType, PictureStructure, StreamPosition,
 };
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -287,10 +287,7 @@ fn format_trace_event(event: &HeaderTraceEvent) -> String {
             coding.flags.chroma_420_type(),
             coding.flags.progressive_frame()
         ),
-        HeaderTraceEvent::QuantMatrixExtension {
-            extension,
-            intra_quantizer_matrix,
-        } => format_quant_matrix_extension(extension, intra_quantizer_matrix.is_some()),
+        event @ HeaderTraceEvent::QuantMatrixExtension { .. } => format_quant_matrix_event(event),
         HeaderTraceEvent::Slice(slice) => format!(
             "slice prefix={} payload={} row={} quantizer_scale_code={} intra_slice={} picture_id={} extra_information_bytes={} macroblock_bit_offset={}",
             slice.position.byte_offset.saturating_sub(4),
@@ -318,30 +315,45 @@ fn format_trace_event(event: &HeaderTraceEvent) -> String {
     }
 }
 
-fn format_quant_matrix_extension(
-    extension: &dvd_p4_mpeg2::QuantMatrixExtension,
-    applied_intra: bool,
-) -> String {
-    format!(
-        "quant_matrix_extension prefix={} payload={} custom_matrices={} applied_intra={applied_intra}",
-        extension.position.byte_offset.saturating_sub(4),
-        extension.position.byte_offset,
-        matrix_extension_name(extension),
+fn format_quant_matrix_event(event: &HeaderTraceEvent) -> String {
+    let HeaderTraceEvent::QuantMatrixExtension {
+        position,
+        load_flags,
+        intra_quantizer_matrix,
+        non_intra_quantizer_matrix,
+    } = event
+    else {
+        unreachable!("caller supplies a quantizer-matrix event")
+    };
+    format_quant_matrix_extension(
+        *position,
+        *load_flags,
+        intra_quantizer_matrix.is_some(),
+        non_intra_quantizer_matrix.is_some(),
     )
 }
 
-fn matrix_extension_name(extension: &dvd_p4_mpeg2::QuantMatrixExtension) -> &'static str {
-    match (
-        extension.intra_quantizer_matrix.is_some(),
-        extension.non_intra_quantizer_matrix.is_some(),
-        extension.chroma_intra_quantizer_matrix.is_some(),
-        extension.chroma_non_intra_quantizer_matrix.is_some(),
-    ) {
-        (false, false, false, false) => "none",
-        (true, false, false, false) => "intra",
-        (false, true, false, false) => "non-intra",
-        (false, false, true, false) => "chroma-intra",
-        (false, false, false, true) => "chroma-non-intra",
+fn format_quant_matrix_extension(
+    position: StreamPosition,
+    load_flags: u8,
+    applied_intra: bool,
+    applied_non_intra: bool,
+) -> String {
+    format!(
+        "quant_matrix_extension prefix={} payload={} custom_matrices={} applied_intra={applied_intra} applied_non_intra={applied_non_intra}",
+        position.byte_offset.saturating_sub(4),
+        position.byte_offset,
+        matrix_extension_name(load_flags),
+    )
+}
+
+const fn matrix_extension_name(load_flags: u8) -> &'static str {
+    match load_flags {
+        0b0000 => "none",
+        0b0001 => "intra",
+        0b0010 => "non-intra",
+        0b0100 => "chroma-intra",
+        0b1000 => "chroma-non-intra",
         _ => "multiple",
     }
 }
@@ -447,6 +459,7 @@ mod tests {
             bit_rate_value: 1,
             vbv_buffer_size_value: 1,
             intra_quantizer_matrix: dvd_p4_mpeg2::IntraQuantizerMatrix::DEFAULT,
+            non_intra_quantizer_matrix: dvd_p4_mpeg2::NonIntraQuantizerMatrix::DEFAULT,
             aspect_ratio: AspectRatio::Ratio4By3,
             frame_rate: FrameRate::Fps25,
             frame_rate_extension_n: 0,

@@ -33,6 +33,9 @@ pub enum HeaderTraceEvent {
     QuantMatrixExtension {
         /// Absolute position of the parsed matrix extension.
         position: StreamPosition,
+        /// Four load flags packed as intra, non-intra, chroma-intra, and
+        /// chroma-non-intra in bits zero through three.
+        load_flags: u8,
         /// Validated common intra matrix when the extension replaces it.
         intra_quantizer_matrix: Option<IntraQuantizerMatrix>,
         /// Validated common non-intra matrix when the extension replaces it.
@@ -226,6 +229,10 @@ impl HeaderState {
         let identifier = extension_identifier(unit)?;
         if self.picture_coding && !self.saw_slice && identifier == 3 {
             let extension = parse_quant_matrix_extension(unit)?;
+            let load_flags = u8::from(extension.intra_quantizer_matrix.is_some())
+                | (u8::from(extension.non_intra_quantizer_matrix.is_some()) << 1)
+                | (u8::from(extension.chroma_intra_quantizer_matrix.is_some()) << 2)
+                | (u8::from(extension.chroma_non_intra_quantizer_matrix.is_some()) << 3);
             let updates = validate_quant_matrix_extension_subset(&extension)?;
             let sequence = self
                 .sequence
@@ -239,6 +246,7 @@ impl HeaderState {
             }
             return Ok(HeaderTraceEvent::QuantMatrixExtension {
                 position: extension.position,
+                load_flags,
                 intra_quantizer_matrix: updates.intra,
                 non_intra_quantizer_matrix: updates.non_intra,
             });
