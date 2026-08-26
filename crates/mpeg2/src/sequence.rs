@@ -1,0 +1,665 @@
+//! MPEG-2 sequence syntax from ITU-T H.262 (02/2000), clauses 6.2.2.1,
+//! 6.2.2.3, 6.3.3, 6.3.5, and 8.
+
+use crate::{
+    BitReader, BitReaderError, DecodeError, DecodeLimits, IncompleteError, LimitError, LimitKind,
+    MalformedError, MalformedKind, StartCodeUnit, StreamPosition, SyntaxContext, SyntaxField,
+    UnsupportedError, UnsupportedKind,
+};
+
+const SEQUENCE_HEADER_CODE: u8 = 0xb3;
+const EXTENSION_START_CODE: u8 = 0xb5;
+const SEQUENCE_EXTENSION_IDENTIFIER: u8 = 1;
+const MAIN_PROFILE_MAIN_LEVEL: u8 = 0x48;
+
+/// Display aspect ratio signalled by a sequence header.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AspectRatio {
+    /// Square samples.
+    Square,
+    /// 4:3 display aspect ratio.
+    Ratio4By3,
+    /// 16:9 display aspect ratio.
+    Ratio16By9,
+    /// 2.21:1 display aspect ratio.
+    Ratio221By1,
+}
+
+/// Base frame-rate code signalled by a sequence header.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FrameRate {
+    /// 24 000 / 1001 frames per second.
+    Fps23_976,
+    /// 24 frames per second.
+    Fps24,
+    /// 25 frames per second.
+    Fps25,
+    /// 30 000 / 1001 frames per second.
+    Fps29_97,
+    /// 30 frames per second.
+    Fps30,
+    /// 50 frames per second.
+    Fps50,
+    /// 60 000 / 1001 frames per second.
+    Fps59_94,
+    /// 60 frames per second.
+    Fps60,
+}
+
+impl FrameRate {
+    /// Base frame rate as an exact numerator and denominator.
+    #[must_use]
+    pub const fn ratio(self) -> (u32, u32) {
+        match self {
+            Self::Fps23_976 => (24_000, 1_001),
+            Self::Fps24 => (24, 1),
+            Self::Fps25 => (25, 1),
+            Self::Fps29_97 => (30_000, 1_001),
+            Self::Fps30 => (30, 1),
+            Self::Fps50 => (50, 1),
+            Self::Fps59_94 => (60_000, 1_001),
+            Self::Fps60 => (60, 1),
+        }
+    }
+}
+
+/// Chroma sampling format signalled by a sequence extension.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ChromaFormat {
+    /// 4:2:0 chroma sampling.
+    Chroma420,
+    /// 4:2:2 chroma sampling.
+    Chroma422,
+    /// 4:4:4 chroma sampling.
+    Chroma444,
+}
+
+/// Parsed sequence-header payload.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SequenceHeader {
+    /// Absolute position of `horizontal_size_value`.
+    pub position: StreamPosition,
+    /// Twelve least-significant horizontal-size bits.
+    pub horizontal_size_value: u16,
+    /// Twelve least-significant vertical-size bits.
+    pub vertical_size_value: u16,
+    /// Display aspect ratio.
+    pub aspect_ratio: AspectRatio,
+    /// Base frame rate.
+    pub frame_rate: FrameRate,
+    /// Eighteen least-significant bit-rate bits.
+    pub bit_rate_value: u32,
+    /// Ten least-significant VBV-buffer-size bits.
+    pub vbv_buffer_size_value: u16,
+    /// MPEG-1 constrained-parameters flag.
+    pub constrained_parameters: bool,
+    /// Optional custom intra quantizer matrix in transmitted order.
+    pub intra_quantizer_matrix: Option<[u8; 64]>,
+    /// Optional custom non-intra quantizer matrix in transmitted order.
+    pub non_intra_quantizer_matrix: Option<[u8; 64]>,
+}
+
+/// Parsed MPEG-2 sequence-extension payload.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SequenceExtension {
+    /// Absolute position of `extension_start_code_identifier`.
+    pub position: StreamPosition,
+    /// Raw profile and level indication.
+    pub profile_and_level_indication: u8,
+    /// Whether every picture in the sequence is progressive.
+    pub progressive_sequence: bool,
+    /// Chroma sampling format.
+    pub chroma_format: ChromaFormat,
+    /// Two most-significant horizontal-size bits.
+    pub horizontal_size_extension: u8,
+    /// Two most-significant vertical-size bits.
+    pub vertical_size_extension: u8,
+    /// Twelve most-significant bit-rate bits.
+    pub bit_rate_extension: u16,
+    /// Eight most-significant VBV-buffer-size bits.
+    pub vbv_buffer_size_extension: u8,
+    /// Low-delay sequence flag.
+    pub low_delay: bool,
+    /// Frame-rate numerator extension.
+    pub frame_rate_extension_n: u8,
+    /// Frame-rate denominator extension.
+    pub frame_rate_extension_d: u8,
+}
+
+/// Combined sequence values accepted by the initial decoder subset.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SequenceParameters {
+    /// Combined fourteen-bit horizontal size.
+    pub width: u16,
+    /// Combined fourteen-bit vertical size.
+    pub height: u16,
+    /// Combined thirty-bit bit-rate value.
+    pub bit_rate_value: u32,
+    /// Combined eighteen-bit VBV-buffer-size value.
+    pub vbv_buffer_size_value: u32,
+    /// Display aspect ratio.
+    pub aspect_ratio: AspectRatio,
+    /// Base frame rate before extension scaling.
+    pub frame_rate: FrameRate,
+    /// Frame-rate numerator extension.
+    pub frame_rate_extension_n: u8,
+    /// Frame-rate denominator extension.
+    pub frame_rate_extension_d: u8,
+    /// Low-delay sequence flag.
+    pub low_delay: bool,
+}
+
+/// Parses a sequence-header start-code unit.
+///
+/// Custom quantizer matrices are consumed and returned. They are rejected only
+/// by [`validate_sequence_subset`], after the complete header is available.
+///
+/// # Errors
+///
+/// Returns a positional [`DecodeError::Incomplete`] or
+/// [`DecodeError::Malformed`] for truncated or invalid syntax.
+pub fn parse_sequence_header(unit: StartCodeUnit<'_>) -> Result<SequenceHeader, DecodeError> {
+    require_start_code(unit, SEQUENCE_HEADER_CODE, SyntaxContext::SequenceHeader)?;
+    let base_offset = unit.start_code.payload_offset;
+    let mut reader = BitReader::new(unit.payload);
+
+    let horizontal_size_value =
+        read_u16(&mut reader, 12, base_offset, SyntaxContext::SequenceHeader)?;
+    if horizontal_size_value == 0 {
+        return Err(malformed_zero(
+            base_offset,
+            0,
+            SyntaxContext::SequenceHeader,
+            SyntaxField::HorizontalSizeValue,
+        ));
+    }
+
+    let vertical_size_value =
+        read_u16(&mut reader, 12, base_offset, SyntaxContext::SequenceHeader)?;
+    if vertical_size_value == 0 {
+        return Err(malformed_zero(
+            base_offset,
+            12,
+            SyntaxContext::SequenceHeader,
+            SyntaxField::VerticalSizeValue,
+        ));
+    }
+
+    let aspect_value = read_u8(&mut reader, 4, base_offset, SyntaxContext::SequenceHeader)?;
+    let aspect_ratio = match aspect_value {
+        1 => AspectRatio::Square,
+        2 => AspectRatio::Ratio4By3,
+        3 => AspectRatio::Ratio16By9,
+        4 => AspectRatio::Ratio221By1,
+        value => {
+            return Err(malformed_reserved(
+                base_offset,
+                24,
+                SyntaxContext::SequenceHeader,
+                SyntaxField::AspectRatioInformation,
+                u32::from(value),
+            ));
+        }
+    };
+
+    let frame_rate_value = read_u8(&mut reader, 4, base_offset, SyntaxContext::SequenceHeader)?;
+    let frame_rate = match frame_rate_value {
+        1 => FrameRate::Fps23_976,
+        2 => FrameRate::Fps24,
+        3 => FrameRate::Fps25,
+        4 => FrameRate::Fps29_97,
+        5 => FrameRate::Fps30,
+        6 => FrameRate::Fps50,
+        7 => FrameRate::Fps59_94,
+        8 => FrameRate::Fps60,
+        value => {
+            return Err(malformed_reserved(
+                base_offset,
+                28,
+                SyntaxContext::SequenceHeader,
+                SyntaxField::FrameRateCode,
+                u32::from(value),
+            ));
+        }
+    };
+
+    let bit_rate_value = read_bits(&mut reader, 18, base_offset, SyntaxContext::SequenceHeader)?;
+    read_marker(&mut reader, base_offset, SyntaxContext::SequenceHeader)?;
+    let vbv_buffer_size_value =
+        read_u16(&mut reader, 10, base_offset, SyntaxContext::SequenceHeader)?;
+    let constrained_parameters =
+        read_bool(&mut reader, base_offset, SyntaxContext::SequenceHeader)?;
+
+    let intra_quantizer_matrix =
+        if read_bool(&mut reader, base_offset, SyntaxContext::SequenceHeader)? {
+            Some(read_matrix(
+                &mut reader,
+                base_offset,
+                SyntaxContext::SequenceHeader,
+            )?)
+        } else {
+            None
+        };
+
+    let non_intra_quantizer_matrix =
+        if read_bool(&mut reader, base_offset, SyntaxContext::SequenceHeader)? {
+            Some(read_matrix(
+                &mut reader,
+                base_offset,
+                SyntaxContext::SequenceHeader,
+            )?)
+        } else {
+            None
+        };
+    require_zero_tail(&mut reader, base_offset, SyntaxContext::SequenceHeader)?;
+
+    Ok(SequenceHeader {
+        position: StreamPosition::byte(base_offset),
+        horizontal_size_value,
+        vertical_size_value,
+        aspect_ratio,
+        frame_rate,
+        bit_rate_value,
+        vbv_buffer_size_value,
+        constrained_parameters,
+        intra_quantizer_matrix,
+        non_intra_quantizer_matrix,
+    })
+}
+
+/// Parses a sequence-extension start-code unit.
+///
+/// # Errors
+///
+/// Returns a positional [`DecodeError::Incomplete`] or
+/// [`DecodeError::Malformed`] for truncated or invalid syntax, and
+/// [`DecodeError::Unsupported`] when the unit contains another extension.
+pub fn parse_sequence_extension(unit: StartCodeUnit<'_>) -> Result<SequenceExtension, DecodeError> {
+    require_start_code(unit, EXTENSION_START_CODE, SyntaxContext::SequenceExtension)?;
+    let base_offset = unit.start_code.payload_offset;
+    let mut reader = BitReader::new(unit.payload);
+
+    let identifier = read_u8(
+        &mut reader,
+        4,
+        base_offset,
+        SyntaxContext::SequenceExtension,
+    )?;
+    if identifier != SEQUENCE_EXTENSION_IDENTIFIER {
+        return Err(UnsupportedError {
+            position: StreamPosition::byte(base_offset),
+            context: SyntaxContext::SequenceExtension,
+            kind: UnsupportedKind::Extension { identifier },
+        }
+        .into());
+    }
+
+    let profile_and_level_indication = read_u8(
+        &mut reader,
+        8,
+        base_offset,
+        SyntaxContext::SequenceExtension,
+    )?;
+    let progressive_sequence =
+        read_bool(&mut reader, base_offset, SyntaxContext::SequenceExtension)?;
+    let chroma_value = read_u8(
+        &mut reader,
+        2,
+        base_offset,
+        SyntaxContext::SequenceExtension,
+    )?;
+    let chroma_format = match chroma_value {
+        1 => ChromaFormat::Chroma420,
+        2 => ChromaFormat::Chroma422,
+        3 => ChromaFormat::Chroma444,
+        value => {
+            return Err(malformed_reserved(
+                base_offset,
+                13,
+                SyntaxContext::SequenceExtension,
+                SyntaxField::ChromaFormat,
+                u32::from(value),
+            ));
+        }
+    };
+
+    let horizontal_size_extension = read_u8(
+        &mut reader,
+        2,
+        base_offset,
+        SyntaxContext::SequenceExtension,
+    )?;
+    let vertical_size_extension = read_u8(
+        &mut reader,
+        2,
+        base_offset,
+        SyntaxContext::SequenceExtension,
+    )?;
+    let bit_rate_extension = read_u16(
+        &mut reader,
+        12,
+        base_offset,
+        SyntaxContext::SequenceExtension,
+    )?;
+    read_marker(&mut reader, base_offset, SyntaxContext::SequenceExtension)?;
+    let vbv_buffer_size_extension = read_u8(
+        &mut reader,
+        8,
+        base_offset,
+        SyntaxContext::SequenceExtension,
+    )?;
+    let low_delay = read_bool(&mut reader, base_offset, SyntaxContext::SequenceExtension)?;
+    let frame_rate_extension_n = read_u8(
+        &mut reader,
+        2,
+        base_offset,
+        SyntaxContext::SequenceExtension,
+    )?;
+    let frame_rate_extension_d = read_u8(
+        &mut reader,
+        5,
+        base_offset,
+        SyntaxContext::SequenceExtension,
+    )?;
+    require_zero_tail(&mut reader, base_offset, SyntaxContext::SequenceExtension)?;
+
+    Ok(SequenceExtension {
+        position: StreamPosition::byte(base_offset),
+        profile_and_level_indication,
+        progressive_sequence,
+        chroma_format,
+        horizontal_size_extension,
+        vertical_size_extension,
+        bit_rate_extension,
+        vbv_buffer_size_extension,
+        low_delay,
+        frame_rate_extension_n,
+        frame_rate_extension_d,
+    })
+}
+
+/// Validates and combines the sequence fields accepted by the first decoder subset.
+///
+/// # Errors
+///
+/// Returns positional [`DecodeError::Unsupported`] for valid features outside
+/// the milestone subset and [`DecodeError::Limit`] for dimensions above the
+/// caller's configured bounds.
+pub fn validate_sequence_subset(
+    header: &SequenceHeader,
+    extension: &SequenceExtension,
+    limits: DecodeLimits,
+) -> Result<SequenceParameters, DecodeError> {
+    if header.intra_quantizer_matrix.is_some() {
+        return Err(UnsupportedError {
+            position: position_from(header.position, 62),
+            context: SyntaxContext::SequenceSubset,
+            kind: UnsupportedKind::CustomQuantizerMatrix,
+        }
+        .into());
+    }
+    if header.non_intra_quantizer_matrix.is_some() {
+        return Err(UnsupportedError {
+            position: position_from(header.position, 63),
+            context: SyntaxContext::SequenceSubset,
+            kind: UnsupportedKind::CustomQuantizerMatrix,
+        }
+        .into());
+    }
+    if header.constrained_parameters {
+        return Err(MalformedError {
+            position: position_from(header.position, 61),
+            context: SyntaxContext::SequenceSubset,
+            kind: MalformedKind::ReservedValue {
+                field: SyntaxField::ConstrainedParametersFlag,
+                value: 1,
+            },
+        }
+        .into());
+    }
+    if extension.profile_and_level_indication != MAIN_PROFILE_MAIN_LEVEL {
+        return Err(UnsupportedError {
+            position: position_from(extension.position, 4),
+            context: SyntaxContext::SequenceSubset,
+            kind: UnsupportedKind::ProfileAndLevel {
+                indication: extension.profile_and_level_indication,
+            },
+        }
+        .into());
+    }
+    if !extension.progressive_sequence {
+        return Err(UnsupportedError {
+            position: position_from(extension.position, 12),
+            context: SyntaxContext::SequenceSubset,
+            kind: UnsupportedKind::InterlacedSequence,
+        }
+        .into());
+    }
+    if extension.chroma_format != ChromaFormat::Chroma420 {
+        return Err(UnsupportedError {
+            position: position_from(extension.position, 13),
+            context: SyntaxContext::SequenceSubset,
+            kind: UnsupportedKind::ChromaFormat {
+                value: match extension.chroma_format {
+                    ChromaFormat::Chroma420 => 1,
+                    ChromaFormat::Chroma422 => 2,
+                    ChromaFormat::Chroma444 => 3,
+                },
+            },
+        }
+        .into());
+    }
+
+    let bit_rate_value = (u32::from(extension.bit_rate_extension) << 18) | header.bit_rate_value;
+    if bit_rate_value == 0 {
+        return Err(MalformedError {
+            position: position_from(header.position, 32),
+            context: SyntaxContext::SequenceSubset,
+            kind: MalformedKind::ZeroValue {
+                field: SyntaxField::BitRate,
+            },
+        }
+        .into());
+    }
+
+    let width =
+        (u16::from(extension.horizontal_size_extension) << 12) | header.horizontal_size_value;
+    let height = (u16::from(extension.vertical_size_extension) << 12) | header.vertical_size_value;
+    if width > limits.max_width || height > limits.max_height {
+        return Err(LimitError {
+            position: header.position,
+            context: SyntaxContext::SequenceSubset,
+            kind: LimitKind::Dimensions {
+                width,
+                height,
+                max_width: limits.max_width,
+                max_height: limits.max_height,
+            },
+        }
+        .into());
+    }
+
+    Ok(SequenceParameters {
+        width,
+        height,
+        bit_rate_value,
+        vbv_buffer_size_value: (u32::from(extension.vbv_buffer_size_extension) << 10)
+            | u32::from(header.vbv_buffer_size_value),
+        aspect_ratio: header.aspect_ratio,
+        frame_rate: header.frame_rate,
+        frame_rate_extension_n: extension.frame_rate_extension_n,
+        frame_rate_extension_d: extension.frame_rate_extension_d,
+        low_delay: extension.low_delay,
+    })
+}
+
+fn require_start_code(
+    unit: StartCodeUnit<'_>,
+    expected: u8,
+    context: SyntaxContext,
+) -> Result<(), DecodeError> {
+    if unit.start_code.code == expected {
+        Ok(())
+    } else {
+        Err(MalformedError {
+            position: StreamPosition::byte(unit.start_code.prefix_offset.saturating_add(3)),
+            context,
+            kind: MalformedKind::UnexpectedStartCode {
+                expected,
+                actual: unit.start_code.code,
+            },
+        }
+        .into())
+    }
+}
+
+fn read_matrix(
+    reader: &mut BitReader<'_>,
+    base_offset: u64,
+    context: SyntaxContext,
+) -> Result<[u8; 64], DecodeError> {
+    let mut matrix = [0_u8; 64];
+    for value in &mut matrix {
+        *value = read_u8(reader, 8, base_offset, context)?;
+    }
+    Ok(matrix)
+}
+
+fn require_zero_tail(
+    reader: &mut BitReader<'_>,
+    base_offset: u64,
+    context: SyntaxContext,
+) -> Result<(), DecodeError> {
+    while !reader.is_empty() {
+        let position = reader.position();
+        if read_bool(reader, base_offset, context)? {
+            return Err(MalformedError {
+                position: StreamPosition::from_relative_bits(base_offset, position),
+                context,
+                kind: MalformedKind::NonZeroPadding,
+            }
+            .into());
+        }
+    }
+    Ok(())
+}
+
+fn read_bool(
+    reader: &mut BitReader<'_>,
+    base_offset: u64,
+    context: SyntaxContext,
+) -> Result<bool, DecodeError> {
+    reader
+        .read_bool()
+        .map_err(|error| map_reader_error(error, base_offset, context))
+}
+
+fn read_bits(
+    reader: &mut BitReader<'_>,
+    count: u8,
+    base_offset: u64,
+    context: SyntaxContext,
+) -> Result<u32, DecodeError> {
+    reader
+        .read_bits(count)
+        .map_err(|error| map_reader_error(error, base_offset, context))
+}
+
+fn read_u8(
+    reader: &mut BitReader<'_>,
+    count: u8,
+    base_offset: u64,
+    context: SyntaxContext,
+) -> Result<u8, DecodeError> {
+    let value = read_bits(reader, count, base_offset, context)?;
+    let Ok(value) = u8::try_from(value) else {
+        unreachable!("fixed-width syntax read must fit u8");
+    };
+    Ok(value)
+}
+
+fn read_u16(
+    reader: &mut BitReader<'_>,
+    count: u8,
+    base_offset: u64,
+    context: SyntaxContext,
+) -> Result<u16, DecodeError> {
+    let value = read_bits(reader, count, base_offset, context)?;
+    let Ok(value) = u16::try_from(value) else {
+        unreachable!("fixed-width syntax read must fit u16");
+    };
+    Ok(value)
+}
+
+fn read_marker(
+    reader: &mut BitReader<'_>,
+    base_offset: u64,
+    context: SyntaxContext,
+) -> Result<(), DecodeError> {
+    reader
+        .read_marker_bit()
+        .map_err(|error| map_reader_error(error, base_offset, context))
+}
+
+fn map_reader_error(
+    error: BitReaderError,
+    base_offset: u64,
+    context: SyntaxContext,
+) -> DecodeError {
+    match error {
+        BitReaderError::EndOfInput {
+            position,
+            requested,
+            remaining,
+        } => IncompleteError {
+            position: StreamPosition::from_relative_bits(base_offset, position),
+            context,
+            needed_bits: usize::from(requested),
+            remaining_bits: remaining,
+        }
+        .into(),
+        BitReaderError::MarkerBitZero { position } => MalformedError {
+            position: StreamPosition::from_relative_bits(base_offset, position),
+            context,
+            kind: MalformedKind::ExpectedMarkerBit,
+        }
+        .into(),
+        BitReaderError::WidthTooLarge { .. } => {
+            unreachable!("MPEG syntax fields never request more than 32 bits")
+        }
+    }
+}
+
+fn malformed_zero(
+    base_offset: u64,
+    relative_bits: usize,
+    context: SyntaxContext,
+    field: SyntaxField,
+) -> DecodeError {
+    MalformedError {
+        position: StreamPosition::from_relative_bits(base_offset, relative_bits),
+        context,
+        kind: MalformedKind::ZeroValue { field },
+    }
+    .into()
+}
+
+fn malformed_reserved(
+    base_offset: u64,
+    relative_bits: usize,
+    context: SyntaxContext,
+    field: SyntaxField,
+    value: u32,
+) -> DecodeError {
+    MalformedError {
+        position: StreamPosition::from_relative_bits(base_offset, relative_bits),
+        context,
+        kind: MalformedKind::ReservedValue { field, value },
+    }
+    .into()
+}
+
+fn position_from(base: StreamPosition, relative_bits: usize) -> StreamPosition {
+    let absolute_bits = usize::from(base.bit_offset).saturating_add(relative_bits);
+    StreamPosition::from_relative_bits(base.byte_offset, absolute_bits)
+}

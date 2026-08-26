@@ -1,0 +1,3 @@
+sequence_header prefix=0 payload=4 width=720 height=576 aspect=16:9 frame_rate=25 bit_rate_value=15000 vbv_buffer_size_value=112 custom_matrices=none
+sequence_extension prefix=12 payload=16 profile_level=0x48 progressive=true chroma=4:2:0 size_extension=0x0 bit_rate_extension=0 vbv_extension=0 low_delay=false frame_rate_extension=0/0
+sequence_end prefix=22 payload=26

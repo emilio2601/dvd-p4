@@ -1,0 +1,15 @@
+schema_version=1
+stream_path=testdata/generated/streams/sequence-main-progressive.hex
+stream_encoding=lowercase hexadecimal bytes with ASCII whitespace ignored
+decoded_stream_sha256=dbd8e77e88e020143c0dc88bf9f727bea3be04541fef2c06b206d78149ee84eb
+source_kind=generated
+generator_name=independent manual bit packing from ITU-T H.262 (02/2000)
+generator_version=not applicable
+generator_binary_digest=not applicable
+generator_arguments=not applicable
+input_digest=not applicable
+output_layout=MPEG-2 video elementary-stream header units; no picture data
+supported_subset_expectation=Main Profile/Main Level progressive 720x576 4:2:0 default matrices
+expected_trace=testdata/expected/sequence-main-progressive.trace
+comparison_mode=parser-only
+redistribution_classification=project-authored redistributable fixture

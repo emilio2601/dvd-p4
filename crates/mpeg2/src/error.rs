@@ -62,12 +62,16 @@ pub enum SyntaxField {
     AspectRatioInformation,
     /// `frame_rate_code`.
     FrameRateCode,
+    /// Combined sequence `bit_rate`.
+    BitRate,
     /// `marker_bit`.
     MarkerBit,
     /// `extension_start_code_identifier`.
     ExtensionIdentifier,
     /// `profile_and_level_indication`.
     ProfileAndLevelIndication,
+    /// `constrained_parameters_flag`.
+    ConstrainedParametersFlag,
     /// `progressive_sequence`.
     ProgressiveSequence,
     /// `chroma_format`.
@@ -94,6 +98,8 @@ pub struct IncompleteError {
 pub enum MalformedKind {
     /// A required one-bit marker was zero.
     ExpectedMarkerBit,
+    /// Alignment or start-code padding contained a one bit.
+    NonZeroPadding,
     /// A field used a reserved value.
     ReservedValue {
         /// Field containing the reserved value.

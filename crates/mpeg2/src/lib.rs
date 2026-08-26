@@ -5,6 +5,7 @@ extern crate alloc;
 
 mod bitreader;
 mod error;
+mod sequence;
 mod start_code;
 mod unit;
 
@@ -12,6 +13,10 @@ pub use bitreader::{BitReader, BitReaderError};
 pub use error::{
     DecodeError, IncompleteError, LimitError, LimitKind, MalformedError, MalformedKind,
     StreamPosition, SyntaxContext, SyntaxField, UnsupportedError, UnsupportedKind,
+};
+pub use sequence::{
+    AspectRatio, ChromaFormat, FrameRate, SequenceExtension, SequenceHeader, SequenceParameters,
+    parse_sequence_extension, parse_sequence_header, validate_sequence_subset,
 };
 pub use start_code::{StartCode, StartCodeKind, StartCodeScanner};
 pub use unit::{StartCodeUnit, StartCodeUnitAssembler};
