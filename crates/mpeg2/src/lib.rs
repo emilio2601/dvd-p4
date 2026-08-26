@@ -8,6 +8,7 @@ mod block;
 mod dc;
 mod decoder;
 mod error;
+mod frame_hash;
 mod idct;
 mod intra_slice;
 mod inverse_quantization;
@@ -29,6 +30,7 @@ pub use error::{
     StreamExpectation, StreamPosition, SyntaxContext, SyntaxField, UnsupportedError,
     UnsupportedKind,
 };
+pub use frame_hash::{VisibleFrameHash, VisibleFrameHashError, hash_visible_frame};
 pub use idct::{SpatialBlock, inverse_dct};
 pub use intra_slice::{DecodedIntraSlice, IntraSliceDecodeError, decode_intra_slice};
 pub use inverse_quantization::{

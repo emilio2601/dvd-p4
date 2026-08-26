@@ -18,6 +18,11 @@ Y rows, then Cb rows, then Cr rows. Exclude stride padding. Record visible size,
 chroma format, bit depth, and SHA-256. Optional per-plane CRC-32 values support a
 lighter embedded diagnostic path.
 
+The SHA-256 input contains only sample bytes: no row delimiters, plane labels,
+dimensions, or metadata. For 4:2:0, visible chroma dimensions are half the
+visible luma dimensions. Macroblock-rounded columns and rows are coded padding
+and are excluded even when reconstruction wrote non-zero samples there.
+
 Exact oracle hashes are regression tests. Standards conformance tests use their
 specified comparison/tolerance procedure; they are not silently converted into
 exact-hash tests.
