@@ -5,6 +5,7 @@ extern crate alloc;
 
 mod bitreader;
 mod error;
+mod macroblock;
 mod picture;
 mod sequence;
 mod start_code;
@@ -18,6 +19,7 @@ pub use error::{
     StreamExpectation, StreamPosition, SyntaxContext, SyntaxField, UnsupportedError,
     UnsupportedKind,
 };
+pub use macroblock::{IntraMacroblockHeader, IntraSliceStart, parse_intra_slice_start};
 pub use picture::{
     CompositeDisplay, GroupHeader, IntraDcPrecision, PictureCodingExtension, PictureCodingFlags,
     PictureHeader, SliceHeader, TimeCode, parse_group_header, parse_picture_coding_extension,

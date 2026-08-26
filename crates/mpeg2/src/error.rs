@@ -59,6 +59,8 @@ pub enum SyntaxContext {
     SliceHeader,
     /// Initial picture supported-subset validation.
     PictureSubset,
+    /// Macroblock addressing and mode syntax before block data.
+    Macroblock,
     /// Elementary-stream unit ordering.
     Stream,
 }
@@ -146,6 +148,12 @@ pub enum SyntaxField {
     QuantizerScaleCode,
     /// `slice_picture_id`.
     SlicePictureId,
+    /// `macroblock_address_increment`.
+    MacroblockAddressIncrement,
+    /// Derived absolute `macroblock_address`.
+    MacroblockAddress,
+    /// `macroblock_type`.
+    MacroblockType,
 }
 
 /// Unit required next by the elementary-stream grammar or supported subset.
@@ -211,12 +219,37 @@ pub enum MalformedKind {
         /// Observed start-code byte.
         actual: u8,
     },
+    /// Parsed metadata belongs to a different start-code unit.
+    MismatchedPayloadOffset {
+        /// Payload offset recorded by the parsed metadata.
+        expected: u64,
+        /// Payload offset of the supplied unit.
+        actual: u64,
+    },
     /// A start-code unit appeared where another unit was required.
     UnexpectedUnit {
         /// Unit required by the current stream state.
         expected: StreamExpectation,
         /// Observed start-code byte.
         actual: u8,
+    },
+    /// A VLC prefix cannot name a value in its selected syntax table.
+    InvalidVlc {
+        /// Syntax field using the VLC table.
+        field: SyntaxField,
+        /// Bits sufficient to reject the prefix.
+        examined_bits: u8,
+    },
+    /// A decoded or derived value lies outside its permitted interval.
+    ValueOutOfRange {
+        /// Field containing the out-of-range value.
+        field: SyntaxField,
+        /// Inclusive minimum value.
+        minimum: u32,
+        /// Inclusive maximum value.
+        maximum: u32,
+        /// Observed value.
+        actual: u32,
     },
 }
 

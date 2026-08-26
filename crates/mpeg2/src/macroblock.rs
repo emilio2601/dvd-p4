@@ -1,0 +1,319 @@
+//! Initial progressive intra slice and macroblock state from ITU-T H.262
+//! (02/2000), clauses 6.2.5, 6.3.17, 7.2.1, and Annex B Tables B.1–B.2.
+
+use crate::{
+    BitReader, DecodeError, IncompleteError, MalformedError, MalformedKind, SequenceParameters,
+    SliceHeader, StartCodeUnit, StreamPosition, SyntaxContext, SyntaxField, VlcEntry, VlcReadError,
+    VlcTable, sequence::read_u8,
+};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AddressCode {
+    Increment(u8),
+    Escape,
+}
+
+const ADDRESS_CODES: &[VlcEntry<AddressCode>] = &[
+    VlcEntry::new(0b1, 1, AddressCode::Increment(1)),
+    VlcEntry::new(0b011, 3, AddressCode::Increment(2)),
+    VlcEntry::new(0b010, 3, AddressCode::Increment(3)),
+    VlcEntry::new(0b0011, 4, AddressCode::Increment(4)),
+    VlcEntry::new(0b0010, 4, AddressCode::Increment(5)),
+    VlcEntry::new(0b00011, 5, AddressCode::Increment(6)),
+    VlcEntry::new(0b00010, 5, AddressCode::Increment(7)),
+    VlcEntry::new(0b000_0111, 7, AddressCode::Increment(8)),
+    VlcEntry::new(0b000_0110, 7, AddressCode::Increment(9)),
+    VlcEntry::new(0b0000_1011, 8, AddressCode::Increment(10)),
+    VlcEntry::new(0b0000_1010, 8, AddressCode::Increment(11)),
+    VlcEntry::new(0b0000_1001, 8, AddressCode::Increment(12)),
+    VlcEntry::new(0b0000_1000, 8, AddressCode::Increment(13)),
+    VlcEntry::new(0b0000_0111, 8, AddressCode::Increment(14)),
+    VlcEntry::new(0b0000_0110, 8, AddressCode::Increment(15)),
+    VlcEntry::new(0b00_0001_0111, 10, AddressCode::Increment(16)),
+    VlcEntry::new(0b00_0001_0110, 10, AddressCode::Increment(17)),
+    VlcEntry::new(0b00_0001_0101, 10, AddressCode::Increment(18)),
+    VlcEntry::new(0b00_0001_0100, 10, AddressCode::Increment(19)),
+    VlcEntry::new(0b00_0001_0011, 10, AddressCode::Increment(20)),
+    VlcEntry::new(0b00_0001_0010, 10, AddressCode::Increment(21)),
+    VlcEntry::new(0b000_0010_0011, 11, AddressCode::Increment(22)),
+    VlcEntry::new(0b000_0010_0010, 11, AddressCode::Increment(23)),
+    VlcEntry::new(0b000_0010_0001, 11, AddressCode::Increment(24)),
+    VlcEntry::new(0b000_0010_0000, 11, AddressCode::Increment(25)),
+    VlcEntry::new(0b000_0001_1111, 11, AddressCode::Increment(26)),
+    VlcEntry::new(0b000_0001_1110, 11, AddressCode::Increment(27)),
+    VlcEntry::new(0b000_0001_1101, 11, AddressCode::Increment(28)),
+    VlcEntry::new(0b000_0001_1100, 11, AddressCode::Increment(29)),
+    VlcEntry::new(0b000_0001_1011, 11, AddressCode::Increment(30)),
+    VlcEntry::new(0b000_0001_1010, 11, AddressCode::Increment(31)),
+    VlcEntry::new(0b000_0001_1001, 11, AddressCode::Increment(32)),
+    VlcEntry::new(0b000_0001_1000, 11, AddressCode::Increment(33)),
+    VlcEntry::new(0b000_0000_1000, 11, AddressCode::Escape),
+];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum IntraMode {
+    Intra,
+    IntraQuant,
+}
+
+const INTRA_MODES: &[VlcEntry<IntraMode>] = &[
+    VlcEntry::new(0b1, 1, IntraMode::Intra),
+    VlcEntry::new(0b01, 2, IntraMode::IntraQuant),
+];
+
+/// First supported intra macroblock fields before its six block payloads.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct IntraMacroblockHeader {
+    /// Absolute position of the address-increment VLC.
+    pub position: StreamPosition,
+    /// Address increment including any preceding escape codes.
+    pub address_increment: u16,
+    /// Absolute raster-scan macroblock address.
+    pub address: u16,
+    /// Horizontal macroblock column.
+    pub column: u16,
+    /// Effective quantizer scale code for this macroblock.
+    pub quantizer_scale_code: u8,
+    /// Whether macroblock type carried a replacement quantizer scale code.
+    pub quantizer_updated: bool,
+    /// Payload-relative bit position of the first luma block.
+    pub block_bit_offset: usize,
+}
+
+/// Slice state immediately after parsing its first intra macroblock header.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct IntraSliceStart {
+    /// First macroblock fields.
+    pub macroblock: IntraMacroblockHeader,
+    /// Macroblocks per coded row.
+    pub macroblock_width: u16,
+    /// Slice macroblock row.
+    pub macroblock_row: u16,
+    /// Previous macroblock address for decoding the next address increment.
+    pub previous_macroblock_address: u16,
+    /// Y, Cb, and Cr DC predictors reset at the slice boundary.
+    pub dc_predictors: [i16; 3],
+}
+
+/// Initializes progressive intra slice state and parses its first macroblock
+/// header, stopping before block coefficient syntax.
+///
+/// # Errors
+///
+/// Returns positional incomplete or malformed errors for a truncated/invalid
+/// address VLC, an address outside the slice row, an invalid I-picture mode, or
+/// a zero macroblock quantizer scale code.
+pub fn parse_intra_slice_start(
+    unit: StartCodeUnit<'_>,
+    slice: SliceHeader,
+    sequence: SequenceParameters,
+) -> Result<IntraSliceStart, DecodeError> {
+    let base_offset = unit.start_code.payload_offset;
+    if slice.position != StreamPosition::byte(base_offset) {
+        return Err(MalformedError {
+            position: StreamPosition::byte(base_offset),
+            context: SyntaxContext::Macroblock,
+            kind: MalformedKind::MismatchedPayloadOffset {
+                expected: slice.position.byte_offset,
+                actual: base_offset,
+            },
+        }
+        .into());
+    }
+
+    let macroblock_width = sequence.width.div_ceil(16);
+    let macroblock_height = sequence.height.div_ceil(16);
+    if slice.macroblock_row >= macroblock_height {
+        return Err(address_range_error(
+            slice.position,
+            0,
+            u32::from(macroblock_height.saturating_sub(1)),
+            u32::from(slice.macroblock_row),
+            SyntaxField::MacroblockAddress,
+        ));
+    }
+
+    let mut reader = BitReader::new(unit.payload);
+    skip_to_macroblock(&mut reader, slice.macroblock_bit_offset, base_offset)?;
+    let position = StreamPosition::from_relative_bits(base_offset, reader.position());
+    let address_increment = read_address_increment(&mut reader, base_offset, macroblock_width)?;
+    let column = address_increment - 1;
+    let row_start = u32::from(slice.macroblock_row) * u32::from(macroblock_width);
+    let address = row_start + u32::from(column);
+    let Ok(address) = u16::try_from(address) else {
+        return Err(address_range_error(
+            position,
+            row_start,
+            row_start + u32::from(macroblock_width) - 1,
+            address,
+            SyntaxField::MacroblockAddress,
+        ));
+    };
+
+    let mode = read_vlc(
+        &mut reader,
+        base_offset,
+        SyntaxField::MacroblockType,
+        INTRA_MODES,
+    )?;
+    let quantizer_updated = mode == IntraMode::IntraQuant;
+    let quantizer_scale_code = if quantizer_updated {
+        let relative_bits = reader.position();
+        let value = read_u8(&mut reader, 5, base_offset, SyntaxContext::Macroblock)?;
+        if value == 0 {
+            return Err(MalformedError {
+                position: StreamPosition::from_relative_bits(base_offset, relative_bits),
+                context: SyntaxContext::Macroblock,
+                kind: MalformedKind::ZeroValue {
+                    field: SyntaxField::QuantizerScaleCode,
+                },
+            }
+            .into());
+        }
+        value
+    } else {
+        slice.quantizer_scale_code
+    };
+
+    Ok(IntraSliceStart {
+        macroblock: IntraMacroblockHeader {
+            position,
+            address_increment,
+            address,
+            column,
+            quantizer_scale_code,
+            quantizer_updated,
+            block_bit_offset: reader.position(),
+        },
+        macroblock_width,
+        macroblock_row: slice.macroblock_row,
+        previous_macroblock_address: address,
+        dc_predictors: [128; 3],
+    })
+}
+
+fn read_address_increment(
+    reader: &mut BitReader<'_>,
+    base_offset: u64,
+    macroblock_width: u16,
+) -> Result<u16, DecodeError> {
+    let mut increment = 0_u16;
+    loop {
+        match read_vlc(
+            reader,
+            base_offset,
+            SyntaxField::MacroblockAddressIncrement,
+            ADDRESS_CODES,
+        )? {
+            AddressCode::Escape => increment = increment.saturating_add(33),
+            AddressCode::Increment(value) => {
+                increment = increment.saturating_add(u16::from(value));
+                break;
+            }
+        }
+        if increment >= macroblock_width {
+            return Err(address_range_error(
+                StreamPosition::from_relative_bits(base_offset, reader.position()),
+                1,
+                u32::from(macroblock_width),
+                u32::from(increment),
+                SyntaxField::MacroblockAddressIncrement,
+            ));
+        }
+    }
+    if increment > macroblock_width {
+        return Err(address_range_error(
+            StreamPosition::from_relative_bits(base_offset, reader.position()),
+            1,
+            u32::from(macroblock_width),
+            u32::from(increment),
+            SyntaxField::MacroblockAddressIncrement,
+        ));
+    }
+    Ok(increment)
+}
+
+fn read_vlc<T: Copy>(
+    reader: &mut BitReader<'_>,
+    base_offset: u64,
+    field: SyntaxField,
+    entries: &[VlcEntry<T>],
+) -> Result<T, DecodeError> {
+    let Ok(table) = VlcTable::new(entries) else {
+        return Err(MalformedError {
+            position: StreamPosition::from_relative_bits(base_offset, reader.position()),
+            context: SyntaxContext::Macroblock,
+            kind: MalformedKind::InvalidVlc {
+                field,
+                examined_bits: 0,
+            },
+        }
+        .into());
+    };
+    table.read(reader).map_err(|error| match error {
+        VlcReadError::EndOfInput {
+            position,
+            needed_bits,
+            remaining_bits,
+        } => IncompleteError {
+            position: StreamPosition::from_relative_bits(base_offset, position),
+            context: SyntaxContext::Macroblock,
+            needed_bits: usize::from(needed_bits),
+            remaining_bits,
+        }
+        .into(),
+        VlcReadError::InvalidCode {
+            position,
+            examined_bits,
+        } => MalformedError {
+            position: StreamPosition::from_relative_bits(base_offset, position),
+            context: SyntaxContext::Macroblock,
+            kind: MalformedKind::InvalidVlc {
+                field,
+                examined_bits,
+            },
+        }
+        .into(),
+    })
+}
+
+fn skip_to_macroblock(
+    reader: &mut BitReader<'_>,
+    mut bit_count: usize,
+    base_offset: u64,
+) -> Result<(), DecodeError> {
+    while bit_count != 0 {
+        let chunk = u8::try_from(bit_count.min(32)).unwrap_or(32);
+        if reader.skip_bits(chunk).is_err() {
+            return Err(IncompleteError {
+                position: StreamPosition::from_relative_bits(base_offset, reader.position()),
+                context: SyntaxContext::Macroblock,
+                needed_bits: bit_count,
+                remaining_bits: reader.remaining(),
+            }
+            .into());
+        }
+        bit_count -= usize::from(chunk);
+    }
+    Ok(())
+}
+
+fn address_range_error(
+    position: StreamPosition,
+    minimum: u32,
+    maximum: u32,
+    actual: u32,
+    field: SyntaxField,
+) -> DecodeError {
+    MalformedError {
+        position,
+        context: SyntaxContext::Macroblock,
+        kind: MalformedKind::ValueOutOfRange {
+            field,
+            minimum,
+            maximum,
+            actual,
+        },
+    }
+    .into()
+}
