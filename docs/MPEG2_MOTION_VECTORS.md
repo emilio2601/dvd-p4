@@ -38,10 +38,10 @@ The guaranteed profile remains progressive Main Profile/Main Level 4:2:0 frame
 pictures. Existing correctly implemented syntax extensions, including 11-bit
 intra DC precision, remain accepted but are not newly claimed as Main Profile.
 
-Progressive P frame pictures are the next consumer, not part of this first
-integration. They will reuse the same syntax and predictor machinery while
+Progressive P frame pictures reuse the same syntax and predictor machinery while
 keeping macroblock-mode parsing, reference ownership, prediction kernels, and
-error-concealment policy in separate modules.
+error-concealment policy in separate modules. See
+`docs/MPEG2_PROGRESSIVE_P_PICTURES.md`.
 
 ## Transaction and memory boundary
 

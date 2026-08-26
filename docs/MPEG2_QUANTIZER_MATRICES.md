@@ -1,4 +1,4 @@
-# MPEG-2 intra quantizer-matrix downloads
+# MPEG-2 quantizer-matrix downloads
 
 ## Normative basis
 
@@ -23,20 +23,19 @@ until another download or sequence-header reset. Repeated extensions before the
 first slice are bounded state replacements, so the final signalled common intra
 matrix is effective.
 
-This bounded subset still reads and validates a signalled common non-intra
-matrix. It then ignores those weights because they cannot affect an I picture;
-future inter-picture support will need to retain and apply them. Separate
+The progressive I/P subset reads, validates, inverse-scans, and retains a
+signalled common non-intra matrix. P-picture inverse quantization applies those
+weights to coded non-intra residuals. Separate
 chroma load flags are rejected as malformed for the accepted 4:2:0 sequence,
 as required by clause 6.3.11.
 
 ## Decode-state and kernel boundary
 
-The validated matrix is copied into persistent sequence decode state and
-snapshotted in the active complete-picture state. A picture-level update
-replaces both copies before slices begin. Slice reconstruction borrows that
-immutable value for every block. The caller still owns the sole frame
-allocation; matrix support introduces no allocation, I/O, platform policy, or
-unbounded state.
+The validated intra and non-intra matrices are copied into persistent sequence
+decode state and snapshotted in the active complete-picture state. A
+picture-level update replaces both copies before slices begin. Slice
+reconstruction borrows the applicable immutable value for every block. Matrix
+support introduces no allocation, I/O, platform policy, or unbounded state.
 
 The portable inverse-quantization loop accepts a validated raster-order matrix
 as an explicit input. The default API delegates to the same loop with the

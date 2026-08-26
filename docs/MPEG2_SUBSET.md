@@ -12,14 +12,14 @@ produce approximate pixels.
 | Profile/level | Main Profile/Main Level |
 | Chroma | 4:2:0 |
 | Sequence | progressive sequence, at most 720x576 |
-| Picture | I picture, frame picture, progressive frame |
+| Picture | I or P picture, frame picture, progressive frame |
 | DCT mode | frame prediction/frame DCT |
-| Quant matrices | MPEG-2 defaults or common intra downloads; valid common non-intra downloads are accepted but unused for I pictures |
+| Quant matrices | MPEG-2 defaults or common intra and non-intra downloads |
 | Quantizer scale | linear or non-linear mapping |
 | Intra VLC | default or alternate table |
 | Scan | zigzag or alternate vertical scan |
 | Intra DC precision | syntax values 0 through 3 (8- through 11-bit precision) |
-| Motion/concealment | syntax-only concealment frame vectors in intact I pictures; no damaged-stream recovery |
+| Motion/concealment | progressive frame forward prediction, skipped P macroblocks, and syntax-only intra concealment vectors; no damaged-stream recovery |
 | Timing | progressive `repeat_first_field`/`top_field_first` cadence |
 | Output | owned immutable planar 8-bit YUV420 frame handles |
 
@@ -29,7 +29,7 @@ consumed and preserved or reported even when they do not affect pixels.
 ## Rejected initially
 
 - MPEG-1 sequences and scalable extensions.
-- P/B pictures and all pixel-producing motion compensation.
+- B pictures and bidirectional prediction.
 - Field pictures, field DCT, 16x8, dual-prime, and interlaced prediction.
 - Separate chroma quantizer matrices and damaged-stream concealment policy.
 - 4:2:2, 4:4:4, scalable profiles, or dimensions above configured limits.
@@ -38,8 +38,8 @@ Intra matrix downloads are validated for a DC weight of eight and non-zero
 weights, then converted from their transmitted default-zigzag order to
 coefficient raster order. Picture-level updates apply to the current picture
 and persist until another download or a sequence-header reset. A custom
-non-intra matrix is fully consumed and validated, then accepted only as
-compatibility syntax because it cannot affect an I picture. Separate chroma
+non-intra matrix is fully consumed, validated, inverse-scanned, and applied to
+coded P residuals. Separate chroma
 flags violate the accepted 4:2:0 syntax. This preserves precise diagnostics and
 prevents accidental desynchronization.
 
