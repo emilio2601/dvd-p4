@@ -1,0 +1,30 @@
+[package]
+name = "dvd-p4-mpeg2-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+dvd-p4-mpeg2 = { path = "../crates/mpeg2" }
+libfuzzer-sys = "0.4"
+
+[[bin]]
+name = "stream_parser"
+path = "fuzz_targets/stream_parser.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "intra_decoder"
+path = "fuzz_targets/intra_decoder.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
+members = ["."]
+resolver = "3"

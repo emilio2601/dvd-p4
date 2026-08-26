@@ -46,3 +46,23 @@ licence/redistribution classification
 
 Generated streams and manifests may run in public CI. Restricted vectors run only
 in a separately provisioned job and must never be uploaded as artifacts.
+
+## Manifest enforcement
+
+The host manifest integration test requires exactly one schema-version-one
+manifest for every tracked `.hex` or `.m2v` file under `generated/streams/` and
+`generated/malformed/`. It verifies decoded stream SHA-256 values, rejects
+unknown or duplicate fields, checks referenced expected files, and applies
+mode-specific requirements for exact, parser-only, and oracle-pixel-metrics
+records. New fixtures must pass this gate rather than relying on an
+unvalidated descriptive record.
+
+## Fuzzing
+
+The isolated `fuzz/` package contains bounded libFuzzer targets for header
+parsing and full intra-picture decoding. Both compare whole-input execution
+with a content-selected chunk partition, so a change in ordered events, frame
+hashes, or error diagnostics is a failure in addition to crashes and panics.
+Use `fuzz/prepare-corpus.sh` to materialize disposable binary seeds from the
+checked-in fixtures. Corpus mutations and artifacts remain gitignored; record
+bounded manual campaigns with a `Test:` trailer.

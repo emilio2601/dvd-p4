@@ -11,6 +11,11 @@
 # Local decoder/oracle output.
 /work/
 
+# Local libFuzzer discoveries and crash artifacts.
+/fuzz/artifacts/
+/fuzz/corpus/
+/fuzz/target/
+
 # ESP-IDF and espflash products.
 /platform/esp32p4/target/
 /platform/esp32p4/.embuild/
