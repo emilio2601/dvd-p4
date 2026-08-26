@@ -135,6 +135,8 @@ pub struct SequenceExtension {
 /// Combined sequence values accepted by the initial decoder subset.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SequenceParameters {
+    /// Absolute position of the sequence dimensions.
+    pub position: StreamPosition,
     /// Combined fourteen-bit horizontal size.
     pub width: u16,
     /// Combined fourteen-bit vertical size.
@@ -431,6 +433,7 @@ pub fn validate_sequence_subset(
     }
 
     Ok(SequenceParameters {
+        position: header.position,
         width,
         height,
         bit_rate_value,

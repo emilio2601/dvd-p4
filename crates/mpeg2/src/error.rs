@@ -252,6 +252,13 @@ pub enum LimitKind {
         /// Configured maximum vertical size.
         max_height: u16,
     },
+    /// One contiguous planar frame exceeded its configured allocation bound.
+    FrameBytes {
+        /// Required Y, Cb, and Cr allocation size.
+        required: usize,
+        /// Configured maximum frame allocation size.
+        limit: usize,
+    },
 }
 
 /// Input or output exceeded an explicit decoder limit.

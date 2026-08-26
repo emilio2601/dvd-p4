@@ -39,6 +39,8 @@ pub struct DecodeLimits {
     pub max_height: u16,
     /// Maximum bytes retained for one start-code unit.
     pub max_unit_bytes: usize,
+    /// Maximum bytes allocated for one contiguous YUV420 frame.
+    pub max_frame_bytes: usize,
 }
 
 impl Default for DecodeLimits {
@@ -47,6 +49,7 @@ impl Default for DecodeLimits {
             max_width: 720,
             max_height: 576,
             max_unit_bytes: 512 * 1_024,
+            max_frame_bytes: 720 * 576 * 3 / 2,
         }
     }
 }
@@ -88,21 +91,117 @@ pub struct FrameLayout {
     pub y_stride: usize,
     /// Bytes between adjacent chroma rows.
     pub chroma_stride: usize,
+    /// Byte offset of the first Cb sample.
+    pub cb_offset: usize,
+    /// Byte offset of the first Cr sample.
+    pub cr_offset: usize,
+    /// Total bytes occupied by all three planes.
+    allocation_len: usize,
 }
 
 impl FrameLayout {
+    /// Builds a macroblock-rounded planar YUV420 layout for a validated sequence.
+    ///
+    /// # Errors
+    ///
+    /// Returns a positional limit error before an allocation can exceed
+    /// [`DecodeLimits::max_frame_bytes`].
+    pub fn for_sequence(
+        sequence: SequenceParameters,
+        limits: DecodeLimits,
+    ) -> Result<Self, DecodeError> {
+        let coded_width = round_up_to_macroblock(sequence.width);
+        let coded_height = round_up_to_macroblock(sequence.height);
+        let y_stride = usize::from(coded_width);
+        let chroma_stride = y_stride / 2;
+        let y_len = y_stride * usize::from(coded_height);
+        let chroma_len = chroma_stride * (usize::from(coded_height) / 2);
+        let allocation_len = y_len + 2 * chroma_len;
+        if allocation_len > limits.max_frame_bytes {
+            return Err(LimitError {
+                position: sequence.position,
+                context: SyntaxContext::SequenceSubset,
+                kind: LimitKind::FrameBytes {
+                    required: allocation_len,
+                    limit: limits.max_frame_bytes,
+                },
+            }
+            .into());
+        }
+
+        Ok(Self {
+            visible_width: sequence.width,
+            visible_height: sequence.height,
+            coded_width,
+            coded_height,
+            y_stride,
+            chroma_stride,
+            cb_offset: y_len,
+            cr_offset: y_len + chroma_len,
+            allocation_len,
+        })
+    }
+
     /// Total bytes required by contiguous Y, Cb, and Cr planes.
     #[must_use]
     pub const fn allocation_len(self) -> usize {
-        let y = self.y_stride * self.coded_height as usize;
-        let chroma_rows = self.coded_height as usize / 2;
-        y + 2 * self.chroma_stride * chroma_rows
+        self.allocation_len
     }
+
+    /// Visible chroma width, rounded up for 4:2:0 subsampling.
+    #[must_use]
+    pub const fn visible_chroma_width(self) -> u16 {
+        self.visible_width.div_ceil(2)
+    }
+
+    /// Visible chroma height, rounded up for 4:2:0 subsampling.
+    #[must_use]
+    pub const fn visible_chroma_height(self) -> u16 {
+        self.visible_height.div_ceil(2)
+    }
+}
+
+/// Caller-owned policy for allocating a decoded frame.
+pub trait FrameAllocator {
+    /// Mutable contiguous frame storage returned by this allocator.
+    type Frame: AsRef<[u8]> + AsMut<[u8]>;
+    /// Platform-specific allocation failure.
+    type Error;
+
+    /// Allocates storage for exactly one checked frame layout.
+    ///
+    /// # Errors
+    ///
+    /// Returns a platform-specific error when the requested storage cannot be
+    /// allocated under the caller's memory policy.
+    fn allocate(&mut self, layout: FrameLayout) -> Result<Self::Frame, Self::Error>;
+}
+
+const fn round_up_to_macroblock(value: u16) -> u16 {
+    (value + 15) & !15
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{DecodeLimits, FrameLayout};
+    use super::{
+        AspectRatio, DecodeError, DecodeLimits, FrameLayout, FrameRate, LimitError, LimitKind,
+        SequenceParameters, StreamPosition, SyntaxContext,
+    };
+
+    fn parameters(width: u16, height: u16) -> SequenceParameters {
+        SequenceParameters {
+            position: StreamPosition::byte(100),
+            width,
+            height,
+            bit_rate_value: 1,
+            vbv_buffer_size_value: 1,
+            aspect_ratio: AspectRatio::Ratio4By3,
+            frame_rate: FrameRate::Fps25,
+            frame_rate_extension_n: 0,
+            frame_rate_extension_d: 0,
+            low_delay: false,
+        }
+    }
 
     #[test]
     fn default_limits_cover_pal_dvd_video() {
@@ -112,14 +211,45 @@ mod tests {
 
     #[test]
     fn ntsc_yuv420_allocation_size_is_stable() {
-        let layout = FrameLayout {
-            visible_width: 720,
-            visible_height: 480,
-            coded_width: 720,
-            coded_height: 480,
-            y_stride: 720,
-            chroma_stride: 360,
-        };
+        let layout = FrameLayout::for_sequence(parameters(720, 480), DecodeLimits::default())
+            .expect("NTSC layout is within PAL-sized defaults");
         assert_eq!(layout.allocation_len(), 518_400);
+        assert_eq!((layout.cb_offset, layout.cr_offset), (345_600, 432_000));
+    }
+
+    #[test]
+    fn rounds_storage_without_changing_visible_dimensions() {
+        let layout = FrameLayout::for_sequence(parameters(17, 17), DecodeLimits::default())
+            .expect("tiny layout is valid");
+        assert_eq!((layout.visible_width, layout.visible_height), (17, 17));
+        assert_eq!((layout.coded_width, layout.coded_height), (32, 32));
+        assert_eq!((layout.y_stride, layout.chroma_stride), (32, 16));
+        assert_eq!(layout.allocation_len(), 1_536);
+        assert_eq!(
+            (
+                layout.visible_chroma_width(),
+                layout.visible_chroma_height()
+            ),
+            (9, 9)
+        );
+    }
+
+    #[test]
+    fn rejects_frame_memory_before_allocation() {
+        let limits = DecodeLimits {
+            max_frame_bytes: 1_535,
+            ..DecodeLimits::default()
+        };
+        assert_eq!(
+            FrameLayout::for_sequence(parameters(17, 17), limits),
+            Err(DecodeError::Limit(LimitError {
+                position: StreamPosition::byte(100),
+                context: SyntaxContext::SequenceSubset,
+                kind: LimitKind::FrameBytes {
+                    required: 1_536,
+                    limit: 1_535,
+                },
+            }))
+        );
     }
 }

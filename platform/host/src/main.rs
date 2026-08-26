@@ -7,9 +7,24 @@ use std::{
 };
 
 use dvd_p4_mpeg2::{
-    AspectRatio, ChromaFormat, DecodeError, DecodeLimits, FrameRate, HeaderTraceEvent,
-    Mpeg2HeaderParser, PictureCodingType, PictureStructure,
+    AspectRatio, ChromaFormat, DecodeError, DecodeLimits, FrameAllocator, FrameLayout, FrameRate,
+    HeaderTraceEvent, Mpeg2HeaderParser, PictureCodingType, PictureStructure,
 };
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HostFrameAllocator;
+
+impl FrameAllocator for HostFrameAllocator {
+    type Frame = Vec<u8>;
+    type Error = std::collections::TryReserveError;
+
+    fn allocate(&mut self, layout: FrameLayout) -> Result<Self::Frame, Self::Error> {
+        let mut frame = Vec::new();
+        frame.try_reserve_exact(layout.allocation_len())?;
+        frame.resize(layout.allocation_len(), 0);
+        Ok(frame)
+    }
+}
 
 fn main() -> Result<(), Box<dyn Error>> {
     let mut args = env::args_os();
@@ -242,7 +257,11 @@ const fn matrix_name(intra: bool, non_intra: bool) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{DecodeLimits, HeaderTraceEvent, Mpeg2HeaderParser, format_trace_event};
+    use super::{
+        AspectRatio, DecodeLimits, FrameAllocator, FrameLayout, FrameRate, HeaderTraceEvent,
+        HostFrameAllocator, Mpeg2HeaderParser, format_trace_event,
+    };
+    use dvd_p4_mpeg2::{SequenceParameters, StreamPosition};
 
     const FIXTURE_HEX: &str =
         include_str!("../../../testdata/generated/streams/header-trace-progressive-intra.hex");
@@ -270,5 +289,28 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert_eq!(actual, EXPECTED_TRACE.trim_end());
+    }
+
+    #[test]
+    fn host_allocator_returns_zeroed_checked_storage() {
+        let sequence = SequenceParameters {
+            position: StreamPosition::byte(4),
+            width: 17,
+            height: 17,
+            bit_rate_value: 1,
+            vbv_buffer_size_value: 1,
+            aspect_ratio: AspectRatio::Ratio4By3,
+            frame_rate: FrameRate::Fps25,
+            frame_rate_extension_n: 0,
+            frame_rate_extension_d: 0,
+            low_delay: false,
+        };
+        let layout = FrameLayout::for_sequence(sequence, DecodeLimits::default())
+            .expect("tiny checked layout");
+        let frame = HostFrameAllocator
+            .allocate(layout)
+            .expect("host allocation succeeds");
+        assert_eq!(frame.len(), 1_536);
+        assert!(frame.iter().all(|sample| *sample == 0));
     }
 }
