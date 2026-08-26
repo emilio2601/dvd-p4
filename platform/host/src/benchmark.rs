@@ -67,10 +67,9 @@ fn time_iterations(
     for _ in 0..iterations {
         let report = decode_m2v_bytes(bytes, DEFAULT_CHUNK_BYTES, |picture| {
             if hash {
-                let digest =
-                    hash_visible_frame(picture.layout, picture.frame).map_err(|error| {
-                        io::Error::new(io::ErrorKind::InvalidData, format!("{error:?}"))
-                    })?;
+                let digest = hash_visible_frame(picture.layout, picture.frame.as_ref()).map_err(
+                    |error| io::Error::new(io::ErrorKind::InvalidData, format!("{error:?}")),
+                )?;
                 black_box(digest);
             }
             Ok(())

@@ -42,7 +42,7 @@ fn decode_raw(bytes: &[u8], chunk_bytes: usize) -> Vec<u8> {
     let mut input = Cursor::new(bytes);
     let mut output = Vec::new();
     let report = decode_m2v(&mut input, chunk_bytes, |picture| {
-        write_visible_frame(&mut output, picture.layout, picture.frame)
+        write_visible_frame(&mut output, picture.layout, picture.frame.as_ref())
     })
     .expect("fixture decodes to raw visible samples");
     assert_eq!(report.frames, 1);
@@ -172,7 +172,7 @@ fn malformed_and_truncated_later_slices_emit_no_raw_frame() {
         let bytes = fixture_bytes(fixture);
         let mut output = Vec::new();
         let result = decode_m2v(&mut Cursor::new(bytes), 1, |picture| {
-            write_visible_frame(&mut output, picture.layout, picture.frame)
+            write_visible_frame(&mut output, picture.layout, picture.frame.as_ref())
         });
         assert!(matches!(result, Err(HostDecodeError::Decoder(_))));
         assert!(output.is_empty());

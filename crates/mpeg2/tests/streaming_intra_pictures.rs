@@ -1,9 +1,10 @@
 use core::convert::Infallible;
+use std::sync::Arc;
 
 use dvd_p4_mpeg2::{
-    DecodeError, DecodeLimits, DecodedIntraPicture, FrameAllocator, FrameLayout,
-    IntraSliceDecodeError, MalformedError, MalformedKind, Mpeg2Decoder, StreamingDecodeError,
-    SyntaxContext,
+    DecodeError, DecodeLimits, DecodedPicture, ExactFrameRate, FrameLayout, FrameStore,
+    IntraSliceDecodeError, MalformedError, MalformedKind, Mpeg2Decoder, PictureDuration,
+    PresentationCadence, StreamingDecodeError, SyntaxContext, VideoEvent,
 };
 
 const GRAY_16_HEX: &str = include_str!("../../../testdata/generated/streams/intra-16x16-gray.hex");
@@ -25,12 +26,43 @@ const OVERLAP_HEX: &str =
 #[derive(Clone, Copy, Debug, Default)]
 struct VecAllocator;
 
-impl FrameAllocator for VecAllocator {
-    type Frame = Vec<u8>;
+impl FrameStore for VecAllocator {
+    type WritableFrame = Vec<u8>;
+    type SharedFrame = Vec<u8>;
     type Error = Infallible;
 
-    fn allocate(&mut self, layout: FrameLayout) -> Result<Self::Frame, Self::Error> {
+    fn allocate(&mut self, layout: FrameLayout) -> Result<Self::WritableFrame, Self::Error> {
         Ok(vec![0xee; layout.allocation_len()])
+    }
+
+    fn freeze(&mut self, frame: Self::WritableFrame) -> Self::SharedFrame {
+        frame
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ArcFrame(Arc<Vec<u8>>);
+
+impl AsRef<[u8]> for ArcFrame {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ArcStore;
+
+impl FrameStore for ArcStore {
+    type WritableFrame = Vec<u8>;
+    type SharedFrame = ArcFrame;
+    type Error = Infallible;
+
+    fn allocate(&mut self, layout: FrameLayout) -> Result<Self::WritableFrame, Self::Error> {
+        Ok(vec![0; layout.allocation_len()])
+    }
+
+    fn freeze(&mut self, frame: Self::WritableFrame) -> Self::SharedFrame {
+        ArcFrame(Arc::new(frame))
     }
 }
 
@@ -44,14 +76,20 @@ struct OwnedPicture {
 }
 
 impl OwnedPicture {
-    fn copy_from(picture: DecodedIntraPicture<'_>) -> Self {
+    fn from_decoded(picture: DecodedPicture<Vec<u8>>) -> Self {
         Self {
             temporal_reference: picture.picture.temporal_reference,
             non_linear_quantizer_scale: picture.coding.flags.q_scale_type(),
             layout: picture.layout,
-            frame: picture.frame.to_vec(),
+            frame: picture.frame,
             slice_count: picture.slice_count,
         }
+    }
+}
+
+fn record_picture(event: VideoEvent<Vec<u8>>, pictures: &mut Vec<OwnedPicture>) {
+    if let VideoEvent::Picture(picture) = event {
+        pictures.push(OwnedPicture::from_decoded(picture));
     }
 }
 
@@ -134,14 +172,14 @@ fn decode_chunks(
     let mut decoder = Mpeg2Decoder::new(DecodeLimits::default(), VecAllocator);
     let mut pictures = Vec::new();
     for chunk in chunks {
-        if let Err(error) = decoder.push(chunk, |picture| {
-            pictures.push(OwnedPicture::copy_from(picture));
+        if let Err(error) = decoder.push(chunk, |event| {
+            record_picture(event, &mut pictures);
         }) {
             return (pictures, Err(error));
         }
     }
-    let result = decoder.finish(|picture| {
-        pictures.push(OwnedPicture::copy_from(picture));
+    let result = decoder.finish(|event| {
+        record_picture(event, &mut pictures);
     });
     (pictures, result)
 }
@@ -152,6 +190,123 @@ fn start_code_offsets(bytes: &[u8]) -> Vec<usize> {
         .enumerate()
         .filter_map(|(index, window)| (window[..3] == [0, 0, 1]).then_some(index))
         .collect()
+}
+
+fn with_progressive_repetition(
+    mut bytes: Vec<u8>,
+    top_field_first: bool,
+    repeat_first_field: bool,
+) -> Vec<u8> {
+    let extension = bytes
+        .windows(5)
+        .position(|window| window[..4] == [0, 0, 1, 0xb5] && window[4] >> 4 == 8)
+        .expect("fixture contains a picture-coding extension");
+    let flags = &mut bytes[extension + 7];
+    *flags &= !(0x80 | 0x02);
+    if top_field_first {
+        *flags |= 0x80;
+    }
+    if repeat_first_field {
+        *flags |= 0x02;
+    }
+    bytes
+}
+
+fn decode_events(bytes: &[u8]) -> Vec<VideoEvent<Vec<u8>>> {
+    let mut decoder = Mpeg2Decoder::new(DecodeLimits::default(), VecAllocator);
+    let mut events = Vec::new();
+    decoder
+        .push(bytes, |event| events.push(event))
+        .expect("fixture bytes are valid");
+    decoder
+        .finish(|event| events.push(event))
+        .expect("fixture stream is complete");
+    events
+}
+
+#[test]
+fn emits_owned_format_picture_and_end_events_in_order() {
+    let bytes = fixture_bytes(GRAY_16_HEX);
+    let events = decode_events(&bytes);
+    assert_eq!(events.len(), 3);
+
+    let VideoEvent::FormatChanged(format) = events[0] else {
+        panic!("first decoder event must establish the format");
+    };
+    assert_eq!(
+        (format.layout.visible_width, format.layout.visible_height),
+        (16, 16)
+    );
+    assert_eq!(
+        format.frame_rate,
+        ExactFrameRate {
+            numerator: 25,
+            denominator: 1,
+        }
+    );
+    assert!(format.progressive_sequence);
+
+    let VideoEvent::Picture(picture) = &events[1] else {
+        panic!("second decoder event must own the completed picture");
+    };
+    assert_eq!(picture.frame.len(), picture.layout.allocation_len());
+    assert!(picture.frame.iter().all(|sample| *sample == 128));
+    assert!(matches!(events[2], VideoEvent::EndOfSequence(_)));
+}
+
+#[test]
+fn completed_frame_handles_remain_owned_and_share_without_pixel_copies() {
+    let bytes = fixture_bytes(GRAY_16_HEX);
+    let mut decoder = Mpeg2Decoder::new(DecodeLimits::default(), ArcStore);
+    let mut frames = Vec::new();
+    decoder
+        .push(&bytes, |event| {
+            if let VideoEvent::Picture(picture) = event {
+                frames.push(picture.frame);
+            }
+        })
+        .expect("fixture bytes are valid");
+    decoder
+        .finish(|event| {
+            if let VideoEvent::Picture(picture) = event {
+                frames.push(picture.frame);
+            }
+        })
+        .expect("fixture stream is complete");
+
+    assert_eq!(frames.len(), 1);
+    let retained = frames[0].clone();
+    assert!(Arc::ptr_eq(&frames[0].0, &retained.0));
+    assert_eq!(frames[0].as_ref(), &[128; 384]);
+}
+
+#[test]
+fn progressive_repeat_flags_scale_exact_picture_duration() {
+    let base = fixture_bytes(GRAY_16_HEX);
+    for (top_field_first, repeat_first_field, count) in
+        [(false, false, 1), (false, true, 2), (true, true, 3)]
+    {
+        let bytes = with_progressive_repetition(base.clone(), top_field_first, repeat_first_field);
+        let events = decode_events(&bytes);
+        let picture = events
+            .iter()
+            .find_map(|event| match event {
+                VideoEvent::Picture(picture) => Some(picture),
+                VideoEvent::FormatChanged(_) | VideoEvent::EndOfSequence(_) => None,
+            })
+            .expect("fixture emits one picture");
+        assert_eq!(
+            picture.presentation.cadence,
+            PresentationCadence::ProgressiveFrames { count }
+        );
+        assert_eq!(
+            picture.presentation.duration,
+            PictureDuration {
+                numerator: u32::from(count),
+                denominator: 25,
+            }
+        );
+    }
 }
 
 #[test]
@@ -276,8 +431,8 @@ fn emits_only_when_the_non_slice_boundary_code_is_observed() {
     let mut pictures = Vec::new();
 
     decoder
-        .push(&bytes[..sequence_end_offset + 3], |picture| {
-            pictures.push(OwnedPicture::copy_from(picture));
+        .push(&bytes[..sequence_end_offset + 3], |event| {
+            record_picture(event, &mut pictures);
         })
         .expect("a pending start-code prefix is valid while streaming");
     assert!(pictures.is_empty());
@@ -285,20 +440,20 @@ fn emits_only_when_the_non_slice_boundary_code_is_observed() {
     decoder
         .push(
             &bytes[sequence_end_offset + 3..sequence_end_offset + 4],
-            |picture| {
-                pictures.push(OwnedPicture::copy_from(picture));
+            |event| {
+                record_picture(event, &mut pictures);
             },
         )
         .expect("the sequence-end code closes and completes the picture");
     assert_eq!(pictures.len(), 1);
 
     decoder
-        .push(&bytes[sequence_end_offset + 4..], |picture| {
-            pictures.push(OwnedPicture::copy_from(picture));
+        .push(&bytes[sequence_end_offset + 4..], |event| {
+            record_picture(event, &mut pictures);
         })
         .expect("the fixture has no remaining bytes");
     decoder
-        .finish(|picture| pictures.push(OwnedPicture::copy_from(picture)))
+        .finish(|event| record_picture(event, &mut pictures))
         .expect("sequence end completes the stream");
     assert_eq!(pictures.len(), 1);
 }
@@ -440,12 +595,17 @@ fn reports_missing_tail_coverage_at_the_picture_boundary() {
 #[derive(Clone, Copy, Debug)]
 struct FailingAllocator;
 
-impl FrameAllocator for FailingAllocator {
-    type Frame = Vec<u8>;
+impl FrameStore for FailingAllocator {
+    type WritableFrame = Vec<u8>;
+    type SharedFrame = Vec<u8>;
     type Error = &'static str;
 
-    fn allocate(&mut self, _layout: FrameLayout) -> Result<Self::Frame, Self::Error> {
+    fn allocate(&mut self, _layout: FrameLayout) -> Result<Self::WritableFrame, Self::Error> {
         Err("fixture allocation failure")
+    }
+
+    fn freeze(&mut self, frame: Self::WritableFrame) -> Self::SharedFrame {
+        frame
     }
 }
 
@@ -454,7 +614,11 @@ fn propagates_caller_allocation_failure_without_emission() {
     let bytes = fixture_bytes(GRAY_16_HEX);
     let mut decoder = Mpeg2Decoder::new(DecodeLimits::default(), FailingAllocator);
     let mut emitted = false;
-    let result = decoder.push(&bytes, |_| emitted = true);
+    let result = decoder.push(&bytes, |event| {
+        if matches!(event, VideoEvent::Picture(_)) {
+            emitted = true;
+        }
+    });
 
     assert!(!emitted);
     assert!(matches!(

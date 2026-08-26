@@ -82,6 +82,52 @@ fn coding_payload(first_f_code: u8, composite: bool) -> Vec<u8> {
 }
 
 fn coding_payload_with_scale(first_f_code: u8, composite: bool, non_linear_scale: bool) -> Vec<u8> {
+    coding_payload_with_options(
+        first_f_code,
+        CodingOptions::scale(composite, non_linear_scale),
+    )
+}
+
+fn coding_payload_with_presentation(
+    first_f_code: u8,
+    top_field_first: bool,
+    repeat_first_field: bool,
+) -> Vec<u8> {
+    coding_payload_with_options(
+        first_f_code,
+        CodingOptions::presentation(top_field_first, repeat_first_field),
+    )
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CodingOptions(u8);
+
+impl CodingOptions {
+    const COMPOSITE: u8 = 1 << 0;
+    const NON_LINEAR_SCALE: u8 = 1 << 1;
+    const TOP_FIELD_FIRST: u8 = 1 << 2;
+    const REPEAT_FIRST_FIELD: u8 = 1 << 3;
+
+    fn scale(composite: bool, non_linear_scale: bool) -> Self {
+        Self(
+            (u8::from(composite) * Self::COMPOSITE)
+                | (u8::from(non_linear_scale) * Self::NON_LINEAR_SCALE),
+        )
+    }
+
+    fn presentation(top_field_first: bool, repeat_first_field: bool) -> Self {
+        Self(
+            (u8::from(top_field_first) * Self::TOP_FIELD_FIRST)
+                | (u8::from(repeat_first_field) * Self::REPEAT_FIRST_FIELD),
+        )
+    }
+
+    const fn contains(self, flag: u8) -> bool {
+        self.0 & flag != 0
+    }
+}
+
+fn coding_payload_with_options(first_f_code: u8, options: CodingOptions) -> Vec<u8> {
     let mut bits = FixtureBits::default();
     bits.push(8, 4);
     for value in [first_f_code, 15, 15, 15] {
@@ -89,11 +135,21 @@ fn coding_payload_with_scale(first_f_code: u8, composite: bool, non_linear_scale
     }
     bits.push(0, 2);
     bits.push(3, 2);
-    for flag in [0, 1, 0, u32::from(non_linear_scale), 0, 0, 0, 1, 1] {
+    for flag in [
+        u32::from(options.contains(CodingOptions::TOP_FIELD_FIRST)),
+        1,
+        0,
+        u32::from(options.contains(CodingOptions::NON_LINEAR_SCALE)),
+        0,
+        0,
+        u32::from(options.contains(CodingOptions::REPEAT_FIRST_FIELD)),
+        1,
+        1,
+    ] {
         bits.push(flag, 1);
     }
-    bits.push(u32::from(composite), 1);
-    if composite {
+    bits.push(u32::from(options.contains(CodingOptions::COMPOSITE)), 1);
+    if options.contains(CodingOptions::COMPOSITE) {
         bits.push(1, 1);
         bits.push(5, 3);
         bits.push(1, 1);
@@ -101,6 +157,37 @@ fn coding_payload_with_scale(first_f_code: u8, composite: bool, non_linear_scale
         bits.push(201, 8);
     }
     bits.finish_padded()
+}
+
+#[test]
+fn validates_progressive_repeat_first_field_combinations() {
+    let picture_bytes = picture_payload(1);
+    let picture =
+        parse_picture_header(direct_unit(0x00, 12, &picture_bytes)).expect("valid I-picture");
+
+    for (top_field_first, repeat_first_field) in [(false, false), (false, true), (true, true)] {
+        let payload = coding_payload_with_presentation(15, top_field_first, repeat_first_field);
+        let coding = parse_picture_coding_extension(direct_unit(0xb5, 20, &payload))
+            .expect("valid picture-coding syntax");
+        validate_picture_subset(&picture, &coding)
+            .expect("normative progressive repetition combination is supported");
+    }
+
+    let payload = coding_payload_with_presentation(15, true, false);
+    let coding = parse_picture_coding_extension(direct_unit(0xb5, 20, &payload))
+        .expect("valid picture-coding syntax");
+    assert_eq!(
+        validate_picture_subset(&picture, &coding),
+        Err(DecodeError::Malformed(MalformedError {
+            position: StreamPosition::byte(23),
+            context: SyntaxContext::PictureSubset,
+            kind: MalformedKind::ExpectedValue {
+                field: SyntaxField::TopFieldFirst,
+                expected: 0,
+                actual: 1,
+            },
+        }))
+    );
 }
 
 #[test]

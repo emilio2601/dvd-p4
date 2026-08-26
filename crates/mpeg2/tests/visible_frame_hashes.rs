@@ -1,8 +1,8 @@
 use core::convert::Infallible;
 
 use dvd_p4_mpeg2::{
-    ChromaFormat, DecodeLimits, FrameAllocator, FrameLayout, Mpeg2Decoder, VisibleFrameHash,
-    VisibleFrameHashError, hash_visible_frame,
+    ChromaFormat, DecodeLimits, FrameLayout, FrameStore, Mpeg2Decoder, VideoEvent,
+    VisibleFrameHash, VisibleFrameHashError, hash_visible_frame,
 };
 
 const GRAY_16_HEX: &str = include_str!("../../../testdata/generated/streams/intra-16x16-gray.hex");
@@ -17,12 +17,17 @@ const EXPECTED_HASHES: &str = include_str!("../../../testdata/expected/intra-vis
 #[derive(Clone, Copy, Debug)]
 struct VecAllocator;
 
-impl FrameAllocator for VecAllocator {
-    type Frame = Vec<u8>;
+impl FrameStore for VecAllocator {
+    type WritableFrame = Vec<u8>;
+    type SharedFrame = Vec<u8>;
     type Error = Infallible;
 
-    fn allocate(&mut self, layout: FrameLayout) -> Result<Self::Frame, Self::Error> {
+    fn allocate(&mut self, layout: FrameLayout) -> Result<Self::WritableFrame, Self::Error> {
         Ok(vec![0xee; layout.allocation_len()])
+    }
+
+    fn freeze(&mut self, frame: Self::WritableFrame) -> Self::SharedFrame {
+        frame
     }
 }
 
@@ -53,18 +58,22 @@ fn decode_owned(chunks: &[&[u8]]) -> (FrameLayout, Vec<u8>, VisibleFrameHash) {
     let mut output = None;
     for chunk in chunks {
         decoder
-            .push(chunk, |picture| {
-                let hash = hash_visible_frame(picture.layout, picture.frame)
-                    .expect("decoder-provided frame matches its layout");
-                output = Some((picture.layout, picture.frame.to_vec(), hash));
+            .push(chunk, |event| {
+                if let VideoEvent::Picture(picture) = event {
+                    let hash = hash_visible_frame(picture.layout, picture.frame.as_ref())
+                        .expect("decoder-provided frame matches its layout");
+                    output = Some((picture.layout, picture.frame, hash));
+                }
             })
             .expect("fixture chunk is valid");
     }
     decoder
-        .finish(|picture| {
-            let hash = hash_visible_frame(picture.layout, picture.frame)
-                .expect("decoder-provided frame matches its layout");
-            output = Some((picture.layout, picture.frame.to_vec(), hash));
+        .finish(|event| {
+            if let VideoEvent::Picture(picture) = event {
+                let hash = hash_visible_frame(picture.layout, picture.frame.as_ref())
+                    .expect("decoder-provided frame matches its layout");
+                output = Some((picture.layout, picture.frame, hash));
+            }
         })
         .expect("fixture stream is complete");
     output.expect("fixture emits one completed frame")

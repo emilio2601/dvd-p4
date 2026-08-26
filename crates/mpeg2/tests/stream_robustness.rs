@@ -2,19 +2,24 @@ use core::convert::Infallible;
 use std::{collections::BTreeSet, fs, path::Path};
 
 use dvd_p4_mpeg2::{
-    DecodeLimits, FrameAllocator, FrameLayout, IntraSliceDecodeError, Mpeg2Decoder,
-    StreamingDecodeError, hash_visible_frame,
+    DecodeLimits, FrameLayout, FrameStore, IntraSliceDecodeError, Mpeg2Decoder,
+    StreamingDecodeError, VideoEvent, hash_visible_frame,
 };
 
 #[derive(Clone, Copy, Debug, Default)]
 struct VecAllocator;
 
-impl FrameAllocator for VecAllocator {
-    type Frame = Vec<u8>;
+impl FrameStore for VecAllocator {
+    type WritableFrame = Vec<u8>;
+    type SharedFrame = Vec<u8>;
     type Error = Infallible;
 
-    fn allocate(&mut self, layout: FrameLayout) -> Result<Self::Frame, Self::Error> {
+    fn allocate(&mut self, layout: FrameLayout) -> Result<Self::WritableFrame, Self::Error> {
         Ok(vec![0; layout.allocation_len()])
+    }
+
+    fn freeze(&mut self, frame: Self::WritableFrame) -> Self::SharedFrame {
+        frame
     }
 }
 
@@ -188,15 +193,17 @@ fn decode_partition(bytes: &[u8], chunk_ends: &[usize]) -> DecodeObservation {
         if end == start {
             continue;
         }
-        if let Err(error) = decoder.push(&bytes[start..end], |picture| {
-            pictures.push(PictureObservation {
-                temporal_reference: picture.picture.temporal_reference,
-                dimensions: (picture.layout.visible_width, picture.layout.visible_height),
-                slice_count: picture.slice_count,
-                visible_sha256: hash_visible_frame(picture.layout, picture.frame)
-                    .expect("decoder frame matches checked layout")
-                    .sha256,
-            });
+        if let Err(error) = decoder.push(&bytes[start..end], |event| {
+            if let VideoEvent::Picture(picture) = event {
+                pictures.push(PictureObservation {
+                    temporal_reference: picture.picture.temporal_reference,
+                    dimensions: (picture.layout.visible_width, picture.layout.visible_height),
+                    slice_count: picture.slice_count,
+                    visible_sha256: hash_visible_frame(picture.layout, picture.frame.as_ref())
+                        .expect("decoder frame matches checked layout")
+                        .sha256,
+                });
+            }
         }) {
             return DecodeObservation {
                 pictures,
@@ -207,15 +214,17 @@ fn decode_partition(bytes: &[u8], chunk_ends: &[usize]) -> DecodeObservation {
     }
     assert_eq!(start, bytes.len(), "partition must consume every byte");
     let result = decoder
-        .finish(|picture| {
-            pictures.push(PictureObservation {
-                temporal_reference: picture.picture.temporal_reference,
-                dimensions: (picture.layout.visible_width, picture.layout.visible_height),
-                slice_count: picture.slice_count,
-                visible_sha256: hash_visible_frame(picture.layout, picture.frame)
-                    .expect("decoder frame matches checked layout")
-                    .sha256,
-            });
+        .finish(|event| {
+            if let VideoEvent::Picture(picture) = event {
+                pictures.push(PictureObservation {
+                    temporal_reference: picture.picture.temporal_reference,
+                    dimensions: (picture.layout.visible_width, picture.layout.visible_height),
+                    slice_count: picture.slice_count,
+                    visible_sha256: hash_visible_frame(picture.layout, picture.frame.as_ref())
+                        .expect("decoder frame matches checked layout")
+                        .sha256,
+                });
+            }
         })
         .map_err(|error| observe_error(&error));
     DecodeObservation { pictures, result }

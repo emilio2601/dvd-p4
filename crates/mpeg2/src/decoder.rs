@@ -4,11 +4,12 @@
 //! 7.1 through 7.4, and Table 8-5.
 
 use crate::{
-    DecodeError, DecodeLimits, FrameAllocator, FrameLayout, HeaderTraceEvent, IntraQuantizerMatrix,
+    DecodeError, DecodeLimits, FrameLayout, FrameStore, HeaderTraceEvent, IntraQuantizerMatrix,
     IntraSliceDecodeError, MalformedError, MalformedKind, PictureCodingExtension, PictureHeader,
-    QuantizerScaleType, SequenceParameters, StartCode, StartCodeUnit, StartCodeUnitAssembler,
-    StreamPosition, SyntaxContext, decode_intra_slice_with_quantization, parse_intra_slice_start,
-    stream::HeaderState,
+    PresentationInfo, QuantizerScaleType, SequenceParameters, StartCode, StartCodeUnit,
+    StartCodeUnitAssembler, StreamPosition, SyntaxContext, VideoFormat,
+    decode_intra_slice_with_quantization, output::progressive_presentation,
+    parse_intra_slice_start, stream::HeaderState,
 };
 
 /// Failure while incrementally reconstructing supported pictures.
@@ -39,32 +40,45 @@ impl<AllocationError> From<IntraSliceDecodeError> for StreamingDecodeError<Alloc
     }
 }
 
-/// One complete progressive intra frame borrowed for an emission callback.
-#[derive(Clone, Copy, Debug)]
-pub struct DecodedIntraPicture<'a> {
+/// One complete decoded picture with an owned immutable frame handle.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DecodedPicture<Frame> {
     /// Header that introduced the reconstructed picture.
     pub picture: PictureHeader,
     /// Validated coding controls used for reconstruction.
     pub coding: PictureCodingExtension,
     /// Visible and macroblock-rounded frame layout.
     pub layout: FrameLayout,
-    /// Complete caller-allocated Y, Cb, and Cr storage.
-    pub frame: &'a [u8],
+    /// Complete immutable Y, Cb, and Cr storage handle.
+    pub frame: Frame,
     /// Number of slices contributing to this picture.
     pub slice_count: u16,
+    /// Normative progressive output cadence and exact duration.
+    pub presentation: PresentationInfo,
+}
+
+/// Ordered decoder output independent of platform I/O and clocks.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum VideoEvent<Frame> {
+    /// A validated sequence changed the decoded frame format.
+    FormatChanged(VideoFormat),
+    /// A complete decoded picture in normative presentation order.
+    Picture(DecodedPicture<Frame>),
+    /// The elementary sequence ended at this byte position.
+    EndOfSequence(StreamPosition),
 }
 
 /// Bounded incremental decoder for the supported progressive I-picture subset.
 ///
 /// Input is assembled into bounded start-code units. Full frames are obtained
-/// through the caller's [`FrameAllocator`] and remain owned by the decoder until
-/// a non-slice start code terminates the current picture. The completed frame is
-/// borrowed only for the duration of the emission callback.
+/// through the caller's [`FrameStore`] and remain uniquely writable until a
+/// non-slice start code terminates the current picture. Completion freezes the
+/// storage and transfers an owned immutable handle through the output event.
 ///
 /// A decoder must not be reused after any returned error.
 pub struct Mpeg2Decoder<Allocator>
 where
-    Allocator: FrameAllocator,
+    Allocator: FrameStore,
 {
     assembler: StartCodeUnitAssembler,
     state: DecoderState<Allocator>,
@@ -72,7 +86,7 @@ where
 
 impl<Allocator> Mpeg2Decoder<Allocator>
 where
-    Allocator: FrameAllocator,
+    Allocator: FrameStore,
 {
     /// Creates a streaming decoder with explicit bounds and allocation policy.
     #[must_use]
@@ -102,7 +116,7 @@ where
     pub fn push(
         &mut self,
         bytes: &[u8],
-        mut emit: impl FnMut(DecodedIntraPicture<'_>),
+        mut emit: impl FnMut(VideoEvent<Allocator::SharedFrame>),
     ) -> Result<(), StreamingDecodeError<Allocator::Error>> {
         let state = &mut self.state;
         let mut decode_error = None;
@@ -127,7 +141,7 @@ where
     /// incomplete picture coverage, allocation failure, or slice failure.
     pub fn finish(
         self,
-        mut emit: impl FnMut(DecodedIntraPicture<'_>),
+        mut emit: impl FnMut(VideoEvent<Allocator::SharedFrame>),
     ) -> Result<(), StreamingDecodeError<Allocator::Error>> {
         let position = self.assembler.position();
         let mut state = self.state;
@@ -150,19 +164,19 @@ where
 
 struct DecoderState<Allocator>
 where
-    Allocator: FrameAllocator,
+    Allocator: FrameStore,
 {
     limits: DecodeLimits,
     allocator: Allocator,
     header: HeaderState,
     sequence: Option<SequenceParameters>,
     pending_picture: Option<PictureHeader>,
-    active_picture: Option<ActivePicture<Allocator::Frame>>,
+    active_picture: Option<ActivePicture<Allocator::WritableFrame>>,
 }
 
 impl<Allocator> DecoderState<Allocator>
 where
-    Allocator: FrameAllocator,
+    Allocator: FrameStore,
 {
     const fn new(limits: DecodeLimits, allocator: Allocator) -> Self {
         Self {
@@ -179,7 +193,7 @@ where
         &mut self,
         unit: StartCodeUnit<'_>,
         boundary: Option<StartCode>,
-        emit: &mut impl FnMut(DecodedIntraPicture<'_>),
+        emit: &mut impl FnMut(VideoEvent<Allocator::SharedFrame>),
     ) -> Result<(), StreamingDecodeError<Allocator::Error>> {
         let event = self.header.process_unit(unit)?;
         match event {
@@ -187,8 +201,11 @@ where
                 self.sequence = None;
             }
             HeaderTraceEvent::SequenceExtension { parameters, .. } => {
-                FrameLayout::for_sequence(parameters, self.limits)?;
+                let layout = FrameLayout::for_sequence(parameters, self.limits)?;
                 self.sequence = Some(parameters);
+                emit(VideoEvent::FormatChanged(VideoFormat::for_sequence(
+                    parameters, layout,
+                )));
             }
             HeaderTraceEvent::Picture(picture) => {
                 self.pending_picture = Some(picture);
@@ -219,9 +236,10 @@ where
                     self.complete_picture(next_start_code, emit)?;
                 }
             }
-            HeaderTraceEvent::Group(_)
-            | HeaderTraceEvent::UserData { .. }
-            | HeaderTraceEvent::SequenceEnd(_) => {}
+            HeaderTraceEvent::SequenceEnd(start_code) => emit(VideoEvent::EndOfSequence(
+                StreamPosition::byte(start_code.prefix_offset),
+            )),
+            HeaderTraceEvent::Group(_) | HeaderTraceEvent::UserData { .. } => {}
         }
         Ok(())
     }
@@ -258,6 +276,7 @@ where
             frame,
             next_uncovered_address: 0,
             slice_count: 0,
+            presentation: progressive_presentation(sequence, coding),
         });
         Ok(())
     }
@@ -311,7 +330,7 @@ where
     fn complete_picture(
         &mut self,
         boundary: StartCode,
-        emit: &mut impl FnMut(DecodedIntraPicture<'_>),
+        emit: &mut impl FnMut(VideoEvent<Allocator::SharedFrame>),
     ) -> Result<(), StreamingDecodeError<Allocator::Error>> {
         let active = self
             .active_picture
@@ -328,13 +347,15 @@ where
             ));
         }
 
-        emit(DecodedIntraPicture {
+        let frame = self.allocator.freeze(active.frame);
+        emit(VideoEvent::Picture(DecodedPicture {
             picture: active.picture,
             coding: active.coding,
             layout: active.layout,
-            frame: active.frame.as_ref(),
+            frame,
             slice_count: active.slice_count,
-        });
+            presentation: active.presentation,
+        }));
         Ok(())
     }
 }
@@ -349,6 +370,7 @@ struct ActivePicture<Frame> {
     frame: Frame,
     next_uncovered_address: u16,
     slice_count: u16,
+    presentation: PresentationInfo,
 }
 
 fn coverage_error<AllocationError>(

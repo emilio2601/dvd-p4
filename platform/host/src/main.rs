@@ -86,7 +86,7 @@ fn decode_to_raw(input_path: &Path, output_path: &Path) -> Result<(), Box<dyn Er
     let mut input = File::open(input_path)?;
     let mut output = BufWriter::new(File::create(output_path)?);
     let report = decode_m2v(&mut input, DEFAULT_CHUNK_BYTES, |picture| {
-        write_visible_frame(&mut output, picture.layout, picture.frame)
+        write_visible_frame(&mut output, picture.layout, picture.frame.as_ref())
     })?;
     output.flush()?;
     eprintln!(
@@ -408,7 +408,7 @@ mod tests {
         format_trace_event,
     };
     use dvd_p4_host::HostFrameAllocator;
-    use dvd_p4_mpeg2::{FrameAllocator, FrameLayout, SequenceParameters, StreamPosition};
+    use dvd_p4_mpeg2::{FrameLayout, FrameStore, SequenceParameters, StreamPosition};
 
     const FIXTURE_HEX: &str =
         include_str!("../../../testdata/generated/streams/header-trace-progressive-intra.hex");
@@ -439,7 +439,7 @@ mod tests {
     }
 
     #[test]
-    fn host_allocator_returns_zeroed_checked_storage() {
+    fn host_allocator_freezes_zeroed_storage_without_copying_pixels() {
         let sequence = SequenceParameters {
             position: StreamPosition::byte(4),
             width: 17,
@@ -455,10 +455,15 @@ mod tests {
         };
         let layout = FrameLayout::for_sequence(sequence, DecodeLimits::default())
             .expect("tiny checked layout");
-        let frame = HostFrameAllocator
+        let mut allocator = HostFrameAllocator;
+        let frame = allocator
             .allocate(layout)
             .expect("host allocation succeeds");
         assert_eq!(frame.len(), 1_536);
         assert!(frame.iter().all(|sample| *sample == 0));
+        let pixel_address = frame.as_ptr();
+        let shared = allocator.freeze(frame);
+        assert_eq!(shared.as_ref().as_ptr(), pixel_address);
+        assert_eq!(shared.as_ref(), shared.clone().as_ref());
     }
 }

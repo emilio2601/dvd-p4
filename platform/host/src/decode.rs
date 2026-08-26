@@ -5,10 +5,13 @@ use std::{
 };
 
 use dvd_p4_mpeg2::{
-    DecodeLimits, DecodedIntraPicture, FrameLayout, Mpeg2Decoder, StreamingDecodeError,
+    DecodeLimits, DecodedPicture, FrameLayout, Mpeg2Decoder, StreamingDecodeError, VideoEvent,
 };
 
-use crate::HostFrameAllocator;
+use crate::{HostFrame, HostFrameAllocator};
+
+/// One owned decoded picture produced by the host frame store.
+pub type HostDecodedPicture = DecodedPicture<HostFrame>;
 
 /// Default host input granularity. Decoder correctness does not depend on it.
 pub const DEFAULT_CHUNK_BYTES: usize = 64 * 1_024;
@@ -59,7 +62,7 @@ impl Error for HostDecodeError {
 pub fn decode_m2v(
     input: &mut impl Read,
     chunk_bytes: usize,
-    emit: impl FnMut(DecodedIntraPicture<'_>) -> io::Result<()>,
+    emit: impl FnMut(HostDecodedPicture) -> io::Result<()>,
 ) -> Result<DecodeReport, HostDecodeError> {
     if chunk_bytes == 0 {
         return Err(HostDecodeError::InvalidChunkSize);
@@ -90,7 +93,7 @@ pub fn decode_m2v(
 pub fn decode_m2v_bytes(
     bytes: &[u8],
     chunk_bytes: usize,
-    emit: impl FnMut(DecodedIntraPicture<'_>) -> io::Result<()>,
+    emit: impl FnMut(HostDecodedPicture) -> io::Result<()>,
 ) -> Result<DecodeReport, HostDecodeError> {
     if chunk_bytes == 0 {
         return Err(HostDecodeError::InvalidChunkSize);
@@ -166,11 +169,13 @@ fn push_and_emit(
     decoder: &mut Mpeg2Decoder<HostFrameAllocator>,
     bytes: &[u8],
     report: &mut DecodeReport,
-    emit: &mut impl FnMut(DecodedIntraPicture<'_>) -> io::Result<()>,
+    emit: &mut impl FnMut(HostDecodedPicture) -> io::Result<()>,
 ) -> Result<(), HostDecodeError> {
     let mut output_error = None;
-    let result = decoder.push(bytes, |picture| {
-        record_emission(picture, report, emit, &mut output_error);
+    let result = decoder.push(bytes, |event| {
+        if let VideoEvent::Picture(picture) = event {
+            record_emission(picture, report, emit, &mut output_error);
+        }
     });
     if let Some(error) = output_error {
         return Err(HostDecodeError::FrameConsumer(error));
@@ -181,11 +186,13 @@ fn push_and_emit(
 fn finish_and_emit(
     decoder: Mpeg2Decoder<HostFrameAllocator>,
     report: &mut DecodeReport,
-    emit: &mut impl FnMut(DecodedIntraPicture<'_>) -> io::Result<()>,
+    emit: &mut impl FnMut(HostDecodedPicture) -> io::Result<()>,
 ) -> Result<(), HostDecodeError> {
     let mut output_error = None;
-    let result = decoder.finish(|picture| {
-        record_emission(picture, report, emit, &mut output_error);
+    let result = decoder.finish(|event| {
+        if let VideoEvent::Picture(picture) = event {
+            record_emission(picture, report, emit, &mut output_error);
+        }
     });
     if let Some(error) = output_error {
         return Err(HostDecodeError::FrameConsumer(error));
@@ -194,20 +201,21 @@ fn finish_and_emit(
 }
 
 fn record_emission(
-    picture: DecodedIntraPicture<'_>,
+    picture: HostDecodedPicture,
     report: &mut DecodeReport,
-    emit: &mut impl FnMut(DecodedIntraPicture<'_>) -> io::Result<()>,
+    emit: &mut impl FnMut(HostDecodedPicture) -> io::Result<()>,
     output_error: &mut Option<io::Error>,
 ) {
     if output_error.is_some() {
         return;
     }
+    let layout = picture.layout;
     match emit(picture) {
         Ok(()) => {
             report.frames += 1;
             report.visible_luma_pixels +=
-                u64::from(picture.layout.visible_width) * u64::from(picture.layout.visible_height);
-            report.visible_samples += visible_sample_count(picture.layout);
+                u64::from(layout.visible_width) * u64::from(layout.visible_height);
+            report.visible_samples += visible_sample_count(layout);
         }
         Err(error) => *output_error = Some(error),
     }

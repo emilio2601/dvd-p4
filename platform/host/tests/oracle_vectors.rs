@@ -50,7 +50,7 @@ fn dvd_resolution_oracle_vectors_are_chunk_invariant() {
                 } else {
                     observed_dimensions = Some(dimensions);
                 }
-                write_visible_frame(&mut output, picture.layout, picture.frame)
+                write_visible_frame(&mut output, picture.layout, picture.frame.as_ref())
             })
             .unwrap_or_else(|error| panic!("decode {}: {error}", path.display()));
 

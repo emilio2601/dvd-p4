@@ -1,8 +1,8 @@
 use std::io::{self, Read};
 
-use dvd_p4_mpeg2::{DecodedIntraPicture, FrameLayout};
+use dvd_p4_mpeg2::FrameLayout;
 
-use crate::{DecodeReport, HostDecodeError, decode_m2v};
+use crate::{DecodeReport, HostDecodeError, HostDecodedPicture, decode_m2v};
 
 /// Aggregate error measurements for one visible sample plane.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -101,7 +101,7 @@ pub fn compare_m2v(
 ) -> Result<ComparisonReport, HostDecodeError> {
     let mut report = ComparisonReport::default();
     let decode = decode_m2v(input, chunk_bytes, |picture| {
-        compare_picture(reference, picture, &mut report)
+        compare_picture(reference, &picture, &mut report)
     })?;
     let mut trailing = [0_u8; 1];
     if read_retrying_interrupted(reference, &mut trailing).map_err(HostDecodeError::Input)? != 0 {
@@ -116,13 +116,13 @@ pub fn compare_m2v(
 
 fn compare_picture(
     reference: &mut impl Read,
-    picture: DecodedIntraPicture<'_>,
+    picture: &HostDecodedPicture,
     report: &mut ComparisonReport,
 ) -> io::Result<()> {
     let mut expected_row = vec![0_u8; usize::from(picture.layout.visible_width)];
     compare_plane(
         reference,
-        picture.frame,
+        picture.frame.as_ref(),
         picture.layout,
         Plane::Y,
         &mut expected_row,
@@ -130,7 +130,7 @@ fn compare_picture(
     )?;
     compare_plane(
         reference,
-        picture.frame,
+        picture.frame.as_ref(),
         picture.layout,
         Plane::Cb,
         &mut expected_row,
@@ -138,7 +138,7 @@ fn compare_picture(
     )?;
     compare_plane(
         reference,
-        picture.frame,
+        picture.frame.as_ref(),
         picture.layout,
         Plane::Cr,
         &mut expected_row,

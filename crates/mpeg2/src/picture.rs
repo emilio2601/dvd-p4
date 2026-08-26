@@ -122,6 +122,11 @@ impl PictureCodingFlags {
         self.0 & mask != 0
     }
 
+    #[cfg(test)]
+    pub(crate) const fn from_test_bits(bits: u16) -> Self {
+        Self(bits)
+    }
+
     /// Top field is output first.
     #[must_use]
     pub const fn top_field_first(self) -> bool {
@@ -798,14 +803,7 @@ pub fn parse_slice_header(
 }
 
 fn validate_progressive_picture_flags(coding: &PictureCodingExtension) -> Result<(), DecodeError> {
-    if coding.flags.repeat_first_field() {
-        return Err(unsupported_picture_flag(
-            coding,
-            30,
-            SyntaxField::RepeatFirstField,
-        ));
-    }
-    if coding.flags.top_field_first() {
+    if coding.flags.top_field_first() && !coding.flags.repeat_first_field() {
         return Err(expected_value_error(
             position_from(coding.position, 24),
             SyntaxContext::PictureSubset,

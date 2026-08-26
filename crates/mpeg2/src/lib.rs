@@ -13,6 +13,7 @@ mod idct;
 mod intra_slice;
 mod inverse_quantization;
 mod macroblock;
+mod output;
 mod picture;
 mod reconstruction;
 mod sequence;
@@ -24,7 +25,7 @@ mod vlc;
 pub use bitreader::{BitReader, BitReaderError};
 pub use block::{IntraBlock, decode_intra_block};
 pub use dc::{IntraDcCoefficient, IntraDcComponent, decode_intra_dc_block};
-pub use decoder::{DecodedIntraPicture, Mpeg2Decoder, StreamingDecodeError};
+pub use decoder::{DecodedPicture, Mpeg2Decoder, StreamingDecodeError, VideoEvent};
 pub use error::{
     DecodeError, IncompleteError, LimitError, LimitKind, MalformedError, MalformedKind,
     StreamExpectation, StreamPosition, SyntaxContext, SyntaxField, UnsupportedError,
@@ -42,6 +43,9 @@ pub use inverse_quantization::{
     inverse_quantize_intra_block_with_quantization,
 };
 pub use macroblock::{IntraMacroblockHeader, IntraSliceStart, parse_intra_slice_start};
+pub use output::{
+    ExactFrameRate, PictureDuration, PresentationCadence, PresentationInfo, VideoFormat,
+};
 pub use picture::{
     CompositeDisplay, GroupHeader, IntraDcPrecision, PictureCodingExtension, PictureCodingFlags,
     PictureHeader, QuantMatrixExtension, SliceHeader, TimeCode, parse_group_header,
@@ -191,10 +195,12 @@ impl FrameLayout {
     }
 }
 
-/// Caller-owned policy for allocating a decoded frame.
-pub trait FrameAllocator {
-    /// Mutable contiguous frame storage returned by this allocator.
-    type Frame: AsRef<[u8]> + AsMut<[u8]>;
+/// Caller-owned storage policy for writable and completed decoded frames.
+pub trait FrameStore {
+    /// Unique mutable storage used while reconstructing one picture.
+    type WritableFrame: AsMut<[u8]>;
+    /// Immutable, cloneable handle used by decoder references and output consumers.
+    type SharedFrame: Clone + AsRef<[u8]>;
     /// Platform-specific allocation failure.
     type Error;
 
@@ -204,7 +210,14 @@ pub trait FrameAllocator {
     ///
     /// Returns a platform-specific error when the requested storage cannot be
     /// allocated under the caller's memory policy.
-    fn allocate(&mut self, layout: FrameLayout) -> Result<Self::Frame, Self::Error>;
+    fn allocate(&mut self, layout: FrameLayout) -> Result<Self::WritableFrame, Self::Error>;
+
+    /// Freezes a completely reconstructed frame into immutable shared storage.
+    ///
+    /// Implementations must not copy the pixel allocation. Host stores may wrap
+    /// the writable owner in a shared allocation; embedded stores may transition
+    /// a bounded pool slot from writable to reference-counted read-only state.
+    fn freeze(&mut self, frame: Self::WritableFrame) -> Self::SharedFrame;
 }
 
 const fn round_up_to_macroblock(value: u16) -> u16 {
