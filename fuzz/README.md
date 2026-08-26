@@ -21,8 +21,11 @@ cargo fuzz run intra_decoder corpus/intra_decoder -- \
   -max_len=131072 -max_total_time=600
 ```
 
-Both targets compare whole-input and content-selected chunked execution. A
-panic, allocator-bound violation, or difference in ordered events, completed
-frame hashes, or typed error diagnostics is a failure. Inputs are capped at
-128 KiB, start-code units at 64 KiB, and frames by the decoder's normal PAL-sized
-limits. Generated corpus mutations and crash artifacts are gitignored.
+Both targets compare whole-input and content-selected chunked execution. The
+historically named `intra_decoder` target exercises the complete supported
+progressive decoder, including I-picture concealment-vector syntax, P-picture
+prediction, reference transitions, and missing-reference errors. A panic,
+allocator-bound violation, or difference in ordered events, completed frame
+hashes, or typed error diagnostics is a failure. Inputs are capped at 128 KiB,
+start-code units at 64 KiB, and frames by the decoder's normal PAL-sized limits.
+Generated corpus mutations and crash artifacts are gitignored.
