@@ -15,9 +15,12 @@ Read `docs/PROVENANCE.md` before media-format, codec, filesystem, or DVD work.
 - Keep independent fixtures independent of production tables and algorithms.
 - Give agents non-overlapping ownership; serialize shared API and decode-path edits.
 - Preserve unrelated user changes and avoid broad rewrites.
-- Use an imperative commit subject of at most 72 characters. Add a body only for
-  non-obvious decisions, constraints, pins, provenance, or limitations; explain
-  why and consequences instead of restating the diff.
+- Use Conventional Commit subjects: `<type>(<scope>): <imperative summary>` for
+  scoped changes and `<type>: <imperative summary>` for repository-wide changes.
+  Keep subjects at most 72 characters. Use established types such as `feat`,
+  `fix`, `test`, `docs`, `refactor`, `perf`, `build`, `ci`, and `chore`. Add a
+  body only for non-obvious decisions, constraints, pins, provenance, or
+  limitations; explain why and consequences instead of restating the diff.
 - Record manual checks not covered by CI with a `Test:` trailer.
 
 ## Checks
