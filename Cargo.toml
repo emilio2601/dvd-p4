@@ -4,6 +4,7 @@ members = [
     "crates/mpeg2",
     "platform/host",
 ]
+exclude = ["platform/esp32p4"]
 resolver = "3"
 
 [workspace.package]

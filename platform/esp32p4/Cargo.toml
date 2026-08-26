@@ -1,0 +1,32 @@
+[package]
+name = "dvd-p4-esp32p4"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+publish = false
+
+[[bin]]
+name = "dvd-p4-esp32p4"
+harness = false
+
+[workspace]
+resolver = "3"
+
+[profile.release]
+codegen-units = 1
+lto = "fat"
+opt-level = 3
+
+[profile.dev]
+debug = true
+opt-level = 1
+
+[dependencies]
+dvd-p4-media-io = { path = "../../crates/media-io" }
+dvd-p4-mpeg2 = { path = "../../crates/mpeg2" }
+esp-idf-svc = { version = "0.52.1", features = ["critical-section", "embassy-time-driver", "embassy-sync"] }
+embassy-time = { version = "0.5", features = ["generic-queue-8"] }
+log = "0.4"
+
+[build-dependencies]
+embuild = "0.33"
