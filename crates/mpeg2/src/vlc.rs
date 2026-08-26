@@ -89,13 +89,15 @@ impl<'a, T> VlcTable<'a, T> {
     ///
     /// Returns a typed declaration error for empty, out-of-range, or
     /// prefix-conflicting entries.
-    pub fn new(entries: &'a [VlcEntry<T>]) -> Result<Self, VlcTableError> {
+    pub const fn new(entries: &'a [VlcEntry<T>]) -> Result<Self, VlcTableError> {
         if entries.is_empty() {
             return Err(VlcTableError::Empty);
         }
         let mut max_bit_len = 0_u8;
-        for (index, entry) in entries.iter().enumerate() {
-            if !(1..=32).contains(&entry.bit_len) {
+        let mut index = 0;
+        while index < entries.len() {
+            let entry = &entries[index];
+            if entry.bit_len == 0 || entry.bit_len > 32 {
                 return Err(VlcTableError::InvalidBitLength {
                     entry: index,
                     bit_len: entry.bit_len,
@@ -108,9 +110,15 @@ impl<'a, T> VlcTable<'a, T> {
                     bit_len: entry.bit_len,
                 });
             }
-            max_bit_len = max_bit_len.max(entry.bit_len);
+            if entry.bit_len > max_bit_len {
+                max_bit_len = entry.bit_len;
+            }
+            index += 1;
         }
-        validate_prefixes(entries)?;
+        match validate_prefixes(entries) {
+            Ok(()) => {}
+            Err(error) => return Err(error),
+        }
         Ok(Self {
             entries,
             max_bit_len,
@@ -195,10 +203,18 @@ impl<T: Copy> VlcTable<'_, T> {
     }
 }
 
-fn validate_prefixes<T>(entries: &[VlcEntry<T>]) -> Result<(), VlcTableError> {
-    for (first_index, first) in entries.iter().enumerate() {
-        for (second_index, second) in entries.iter().enumerate().skip(first_index + 1) {
-            let prefix_len = first.bit_len.min(second.bit_len);
+const fn validate_prefixes<T>(entries: &[VlcEntry<T>]) -> Result<(), VlcTableError> {
+    let mut first_index = 0;
+    while first_index < entries.len() {
+        let first = &entries[first_index];
+        let mut second_index = first_index + 1;
+        while second_index < entries.len() {
+            let second = &entries[second_index];
+            let prefix_len = if first.bit_len < second.bit_len {
+                first.bit_len
+            } else {
+                second.bit_len
+            };
             if leading_bits(first.code, first.bit_len, prefix_len)
                 == leading_bits(second.code, second.bit_len, prefix_len)
             {
@@ -207,7 +223,9 @@ fn validate_prefixes<T>(entries: &[VlcEntry<T>]) -> Result<(), VlcTableError> {
                     second: second_index,
                 });
             }
+            second_index += 1;
         }
+        first_index += 1;
     }
     Ok(())
 }

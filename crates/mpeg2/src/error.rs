@@ -162,6 +162,12 @@ pub enum SyntaxField {
     DctDcSizeChrominance,
     /// Derived intra DC coefficient `QFS[0]`.
     IntraDcCoefficient,
+    /// Subsequent DCT coefficient VLC.
+    DctCoefficient,
+    /// Derived scan-order coefficient index.
+    DctCoefficientIndex,
+    /// Twelve-bit `signed_level` following an escape code.
+    DctEscapeLevel,
 }
 
 /// Unit required next by the elementary-stream grammar or supported subset.

@@ -32,6 +32,7 @@ Main Profile/Main Level subset unless a design note explicitly adds them.
 | Slice header | 6.2.4; 6.3.16 | Vertical position, quantizer scale, optional slice identity, and first-macroblock bit position |
 | Initial intra macroblock syntax | 6.1.2, 6.2.5, 6.3.17, 7.2.1; Annex B Tables B.1–B.2 | Slice address reset, address increment and escape, I-picture macroblock mode, quantizer update, and DC predictor reset |
 | Intra DC block syntax | 6.2.6, 6.3.18, 7.2.1; Tables 7-1–7-2; Annex B Tables B.12–B.13 | Luma/chroma DC-size VLCs, signed differentials, component predictor selection and update, and 8-bit coefficient bounds |
+| Default intra AC block syntax | 6.2.6, 6.3.18, 7.2.2–7.3; Table 7-3; Figure 7-2; Annex B Tables B.14 and B.16 | Default-table run/level VLCs, sign bits, end-of-block, MPEG-2 escape fields, coefficient bounds, and normal inverse scan |
 | Profile and level validation | Clause 8, Tables 8-1 through 8-3, 8-5, and 8-8; Annex E, Table E-23 | Main Profile/Main Level identification, syntax availability, and parameter ceilings |
 | Initial decoder subset | Annex A plus `docs/MPEG2_SUBSET.md` | Normative parameter context plus stricter project limits |
 
