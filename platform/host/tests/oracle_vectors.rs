@@ -10,9 +10,32 @@ struct OracleFixture {
     frames: u64,
     visible_samples: u64,
     decoded_sha256: &'static str,
+    final_frame_sha256: Option<&'static str>,
 }
 
 const FIXTURES: &[OracleFixture] = &[
+    OracleFixture {
+        path: "../../testdata/generated/streams/progressive-p-16x16-matrix-intra.hex",
+        width: 16,
+        height: 16,
+        frames: 3,
+        visible_samples: 1_152,
+        decoded_sha256: "9894be6358343a589d35642496af2917faaca5d5ad0772982d238ada459ec99f",
+        final_frame_sha256: Some(
+            "89fc5a6ddbfcffde775eadaf84391669c6be58c18c60ae92cb2e8b2e4cf26917",
+        ),
+    },
+    OracleFixture {
+        path: "../../testdata/generated/streams/progressive-p-32x32-fcode2.hex",
+        width: 32,
+        height: 32,
+        frames: 2,
+        visible_samples: 3_072,
+        decoded_sha256: "9c59f1e07bcd32a7e764e374a31acda4a17f4e1bf07c075b5e748ef9da46649f",
+        final_frame_sha256: Some(
+            "fa2b72fabf7787216f780860aed68fe52d209a99f177e935fb7d6d2fefc0e21b",
+        ),
+    },
     OracleFixture {
         path: "../../testdata/generated/streams/progressive-p-32x32-motion.hex",
         width: 32,
@@ -20,6 +43,9 @@ const FIXTURES: &[OracleFixture] = &[
         frames: 2,
         visible_samples: 3_072,
         decoded_sha256: "0b36c235cb5a1069b8e78bea1e03e517ea9fe703deb048b293f30e820e179fc3",
+        final_frame_sha256: Some(
+            "6179a3b3fd67e322e87f2b5ab9b7b6d498b50b7984f7f815bf08be737f72800f",
+        ),
     },
     OracleFixture {
         path: "../../testdata/generated/streams/progressive-p-64x32-ipp.hex",
@@ -28,6 +54,7 @@ const FIXTURES: &[OracleFixture] = &[
         frames: 3,
         visible_samples: 9_216,
         decoded_sha256: "6090237d4d74c4285ae165f2b290ecd5383831239ec4258d4863680c3e00fd75",
+        final_frame_sha256: None,
     },
     OracleFixture {
         path: "../../testdata/generated/streams/intra-720x480-ntsc.m2v",
@@ -36,6 +63,7 @@ const FIXTURES: &[OracleFixture] = &[
         frames: 3,
         visible_samples: 1_555_200,
         decoded_sha256: "f7216245045ebe5684525aa380373bff5388bc9e54816d1faefd3d3d78b90dbc",
+        final_frame_sha256: None,
     },
     OracleFixture {
         path: "../../testdata/generated/streams/intra-720x576-pal.m2v",
@@ -44,6 +72,7 @@ const FIXTURES: &[OracleFixture] = &[
         frames: 3,
         visible_samples: 1_866_240,
         decoded_sha256: "7142e8847ac59ecdba23cba100cb1fe7ba77e1a9602a4734b27d8f5633da9d23",
+        final_frame_sha256: None,
     },
 ];
 
@@ -73,6 +102,16 @@ fn oracle_vectors_are_chunk_invariant() {
             assert_eq!(report.visible_samples, fixture.visible_samples);
             assert_eq!(observed_dimensions, Some((fixture.width, fixture.height)));
             assert_eq!(sha256_hex(&output), fixture.decoded_sha256);
+            if let Some(expected) = fixture.final_frame_sha256 {
+                let frame_samples = usize::try_from(fixture.visible_samples / fixture.frames)
+                    .expect("fixture frame size fits usize");
+                let frames = usize::try_from(fixture.frames).expect("fixture count fits usize");
+                assert_eq!(output.len(), frame_samples * frames);
+                assert_eq!(
+                    sha256_hex(&output[output.len() - frame_samples..]),
+                    expected
+                );
+            }
         }
     }
 }

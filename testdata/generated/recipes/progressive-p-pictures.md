@@ -5,7 +5,7 @@
 These fixtures validate the progressive P-picture subset against **ITU-T
 Recommendation H.262 (02/2000), second edition**, clauses 6.2.3 through
 6.2.6, 6.3.10 through 6.3.11, 6.3.17 through 6.3.18, 7.2 through 7.6.8,
-and Annex B Tables B.1, B.3, B.9, B.10, and B.14. Main Profile/Main Level
+and Annex B Tables B.1, B.3, B.9, B.10, and B.12 through B.14. Main Profile/Main Level
 constraints use clause 8. The publication remains external through
 `docs/MPEG2_REFERENCES.md`.
 
@@ -46,6 +46,50 @@ perl -e 'for (1..16) { print chr(100) x 15, chr(114) x 2, chr(128) x 15 } print 
 
 FFmpeg independently decoded both frames to the same 3,072 bytes and digest as
 the portable decoder.
+
+## Motion residual and chroma-phase fixture
+
+`progressive-p-32x32-fcode2.hex` reuses the independently packed quadrant I
+picture and signals forward `f_code` values two on its P picture. Its vectors
+in raster order are `(+2,0)`, `(-1,0)`, `(0,0)`, and `(-3,-3)`. The first
+horizontal component encodes `motion_code=+1` with `motion_residual=1`; after
+that predictor, the second encodes a differential of `-3`. The lower slice
+resets PMV before the final negative vector. This covers conditional residual
+bits, an integer-luma vector, negative odd floor division, and nonzero chroma
+half-pixel phases.
+
+Independent application of clause 7.6 produces the exact P-frame runs encoded
+by this OpenSSL 3.6.2 hash command:
+
+```sh
+perl -e 'for (1..16) { print chr(100) x 15, chr(128), chr(114), chr(128) x 15 } print chr(100) x 17, chr(114), chr(128) x 14; print chr(100) x 17, chr(107), chr(114) x 14; print chr(100) x (14 * 32); for (1..8) { print chr(110) x 7, chr(119), chr(128) x 8 } print chr(110) x 8, chr(115), chr(119) x 7; print chr(110) x (7 * 16); for (1..8) { print chr(120) x 7, chr(124), chr(128) x 8 } print chr(120) x 8, chr(122), chr(124) x 7; print chr(120) x (7 * 16)' | /opt/homebrew/bin/openssl dgst -sha256
+```
+
+The result is
+`fa2b72fabf7787216f780860aed68fe52d209a99f177e935fb7d6d2fefc0e21b`.
+FFmpeg and the portable decoder reproduce both complete frames bit-exactly.
+
+## Intra-in-P and persistent non-intra matrix fixture
+
+`progressive-p-16x16-matrix-intra.hex` begins with the neutral 128 I picture.
+Its first P picture downloads a common non-intra matrix containing 64 weights
+of 24, then codes its only macroblock as intra with neutral DC values. Its
+second P picture has no matrix extension and therefore proves persistence; it
+uses implicit-zero prediction and pattern 60 with a positive run-zero,
+level-one first coefficient in each luma block at linear quantizer scale code
+three. Clause 7.4 reconstructs each DC residual coefficient as 13, already an
+odd mismatch sum. The inverse DCT adds two to each luma sample while chroma has
+no residual, producing luma 130 and chroma 128 throughout.
+
+The final-frame hash was constructed independently with:
+
+```sh
+perl -e 'print chr(130) x 256, chr(128) x 128' | \
+  /opt/homebrew/bin/openssl dgst -sha256
+```
+
+It is `89fc5a6ddbfcffde775eadaf84391669c6be58c18c60ae92cb2e8b2e4cf26917`.
+FFmpeg and the portable decoder reproduce all three frames bit-exactly.
 
 ## Encoder interoperability fixture
 

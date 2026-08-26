@@ -1,0 +1,5 @@
+frames=3
+plane=Y samples=768 differing=0 differing_percent=0.000000 max_abs=0 mae=0.000000000 rmse=0.000000000 psnr_db=inf
+plane=Cb samples=192 differing=0 differing_percent=0.000000 max_abs=0 mae=0.000000000 rmse=0.000000000 psnr_db=inf
+plane=Cr samples=192 differing=0 differing_percent=0.000000 max_abs=0 mae=0.000000000 rmse=0.000000000 psnr_db=inf
+plane=all samples=1152 differing=0 differing_percent=0.000000 max_abs=0 mae=0.000000000 rmse=0.000000000 psnr_db=inf

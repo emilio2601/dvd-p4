@@ -5,7 +5,7 @@
 The implementation is independently derived from **ITU-T Recommendation H.262
 (02/2000), second edition**, clauses 4.1, 6.1.2, 6.2.5 through 6.2.6,
 6.3.10 through 6.3.11, 6.3.17 through 6.3.18, 7.2 through 7.6.8, and
-Annex B Tables B.1, B.3, B.9, B.10, and B.14. Profile and level bounds use
+Annex B Tables B.1, B.3, B.9, B.10, and B.12 through B.14. Profile and level bounds use
 clause 8 and Tables 8-5 and 8-8. The ITU publication remains external:
 <https://www.itu.int/rec/T-REC-H.262-200002-S/en>.
 
@@ -61,10 +61,14 @@ reference absence, and arbitrary stream chunk boundaries. Scalar prediction
 fixtures independently calculate all four half-sample phases, negative odd
 flooring, and edge rejection.
 
-The independently hand-packed I-to-P conformance stream records exact expected
-samples for positive and negative half-pixel vectors, PMV carry, slice reset,
-and 4:2:0 chroma-vector truncation. A separate black-box-generated I-P-P stream
-exercises encoder-selected prediction and residual modes. Both are decoded by
+Independently hand-packed streams record exact expected samples and frame hashes
+for positive and negative half-pixel vectors, `f_code` residuals, PMV carry,
+slice reset, 4:2:0 chroma phases, intra macroblocks in P pictures, and persistent
+picture-level non-intra matrices. A separate black-box-generated I-P-P stream
+exercises encoder-selected prediction and residual modes. All are decoded by
 FFmpeg 8.1.1 strictly as a black-box oracle; commands, executable digest,
 stream digests, output digests, and per-plane metrics are recorded under
-`testdata/`. No codec/player source or decoded derivative is tracked.
+`testdata/`. Independently packed negative controls also pin exact syntax error
+positions and prove that failed P-picture candidates are never published.
+Focused parser and decoder fuzz campaigns use the tracked streams as seeds. No
+codec/player source or decoded derivative is tracked.
