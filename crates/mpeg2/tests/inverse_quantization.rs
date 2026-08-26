@@ -1,7 +1,7 @@
 use dvd_p4_mpeg2::{
     IntraBlock, IntraDcCoefficient, IntraDcComponent, IntraQuantizerMatrix,
-    InverseQuantizationError, StreamPosition, inverse_quantize_intra_block,
-    inverse_quantize_intra_block_with_matrix,
+    InverseQuantizationError, QuantizerScaleType, StreamPosition, inverse_quantize_intra_block,
+    inverse_quantize_intra_block_with_matrix, inverse_quantize_intra_block_with_quantization,
 };
 
 fn fixture_block(coefficients: [i16; 64]) -> IntraBlock {
@@ -203,4 +203,66 @@ fn default_wrapper_matches_the_explicit_default_matrix_path() {
         inverse_quantize_intra_block(&block, 11),
         inverse_quantize_intra_block_with_matrix(&block, 11, &IntraQuantizerMatrix::DEFAULT)
     );
+}
+
+#[test]
+fn applies_every_independently_listed_non_linear_scale() {
+    // Independently transcribed from ITU-T H.262 (02/2000), Table 7-6.
+    // Uniform AC weights make coefficient 1 equal the selected scale when its
+    // quantized level is one; this does not reuse the production lookup table.
+    let expected_scales = [
+        1_i16, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 18, 20, 22, 24, 28, 32, 36, 40, 44, 48, 52, 56,
+        64, 72, 80, 88, 96, 104, 112,
+    ];
+    let mut weights = [16_u8; 64];
+    weights[0] = 8;
+    let matrix = IntraQuantizerMatrix::from_raster_order(weights)
+        .expect("independent uniform matrix is valid");
+    let mut quantized = [0_i16; 64];
+    quantized[1] = 1;
+    let block = fixture_block(quantized);
+
+    for (index, expected_scale) in expected_scales.into_iter().enumerate() {
+        let code = u8::try_from(index + 1).expect("scale-code fixture fits five bits");
+        let reconstructed = inverse_quantize_intra_block_with_quantization(
+            &block,
+            code,
+            &matrix,
+            QuantizerScaleType::NonLinear,
+        )
+        .expect("codes one through 31 are valid");
+        assert_eq!(
+            reconstructed.coefficients[1], expected_scale,
+            "scale code {code}"
+        );
+        let expected_mismatch = i16::from(expected_scale & 1 == 0);
+        assert_eq!(
+            reconstructed.coefficients[63], expected_mismatch,
+            "mismatch control for scale code {code}"
+        );
+    }
+}
+
+#[test]
+fn non_linear_path_preserves_scale_code_validation_and_input() {
+    let mut quantized = [0_i16; 64];
+    quantized[0] = 128;
+    quantized[4] = -7;
+    let block = fixture_block(quantized);
+    let original = block;
+
+    for quantizer_scale_code in [0_u8, 32, u8::MAX] {
+        assert_eq!(
+            inverse_quantize_intra_block_with_quantization(
+                &block,
+                quantizer_scale_code,
+                &IntraQuantizerMatrix::DEFAULT,
+                QuantizerScaleType::NonLinear,
+            ),
+            Err(InverseQuantizationError {
+                quantizer_scale_code,
+            })
+        );
+        assert_eq!(block, original);
+    }
 }

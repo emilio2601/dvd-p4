@@ -6,6 +6,8 @@ use dvd_p4_mpeg2::{
 };
 
 const GRAY_16_HEX: &str = include_str!("../../../testdata/generated/streams/intra-16x16-gray.hex");
+const PICTURE_QUANTIZATION_16_HEX: &str =
+    include_str!("../../../testdata/generated/streams/intra-16x16-picture-quantization.hex");
 const MULTISLICE_32_HEX: &str =
     include_str!("../../../testdata/generated/streams/intra-32x32-multislice.hex");
 const PADDED_18_HEX: &str =
@@ -72,6 +74,11 @@ fn decode_owned(chunks: &[&[u8]]) -> (FrameLayout, Vec<u8>, VisibleFrameHash) {
 fn matches_independent_visible_hashes_in_plane_major_row_order() {
     for (name, fixture, dimensions) in [
         ("intra-16x16-gray", GRAY_16_HEX, (16, 16)),
+        (
+            "intra-16x16-picture-quantization",
+            PICTURE_QUANTIZATION_16_HEX,
+            (16, 16),
+        ),
         ("intra-32x32-multislice", MULTISLICE_32_HEX, (32, 32)),
         ("intra-18x18-padded", PADDED_18_HEX, (18, 18)),
     ] {

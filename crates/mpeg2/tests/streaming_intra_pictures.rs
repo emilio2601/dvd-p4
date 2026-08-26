@@ -9,6 +9,8 @@ use dvd_p4_mpeg2::{
 const GRAY_16_HEX: &str = include_str!("../../../testdata/generated/streams/intra-16x16-gray.hex");
 const CUSTOM_MATRIX_16_HEX: &str =
     include_str!("../../../testdata/generated/streams/intra-16x16-custom-matrix.hex");
+const PICTURE_QUANTIZATION_16_HEX: &str =
+    include_str!("../../../testdata/generated/streams/intra-16x16-picture-quantization.hex");
 const MULTISLICE_32_HEX: &str =
     include_str!("../../../testdata/generated/streams/intra-32x32-multislice.hex");
 const TRUNCATED_LATER_SLICE_HEX: &str =
@@ -35,6 +37,7 @@ impl FrameAllocator for VecAllocator {
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct OwnedPicture {
     temporal_reference: u16,
+    non_linear_quantizer_scale: bool,
     layout: FrameLayout,
     frame: Vec<u8>,
     slice_count: u16,
@@ -44,10 +47,75 @@ impl OwnedPicture {
     fn copy_from(picture: DecodedIntraPicture<'_>) -> Self {
         Self {
             temporal_reference: picture.picture.temporal_reference,
+            non_linear_quantizer_scale: picture.coding.flags.q_scale_type(),
             layout: picture.layout,
             frame: picture.frame.to_vec(),
             slice_count: picture.slice_count,
         }
+    }
+}
+
+#[test]
+fn streams_picture_matrix_updates_and_non_linear_scale_across_all_boundaries() {
+    let bytes = fixture_bytes(PICTURE_QUANTIZATION_16_HEX);
+    let (expected, result) = decode_chunks(&[&bytes]);
+    result.expect("independent two-picture quantization stream is complete");
+    assert_eq!(expected.len(), 2);
+
+    for (index, picture) in expected.iter().enumerate() {
+        assert_eq!(
+            picture.temporal_reference,
+            u16::try_from(index).expect("two-picture fixture index fits a temporal reference")
+        );
+        assert!(picture.non_linear_quantizer_scale);
+        assert_eq!(picture.slice_count, 1);
+        let shaped_rows = [
+            [217, 203, 178, 146, 110, 78, 53, 39],
+            [217, 203, 178, 146, 110, 78, 53, 39],
+            [217, 203, 178, 145, 111, 78, 53, 39],
+            [217, 203, 178, 146, 110, 78, 53, 39],
+            [217, 203, 178, 145, 111, 78, 53, 39],
+            [217, 203, 178, 146, 110, 78, 53, 39],
+            [217, 203, 178, 146, 110, 78, 53, 39],
+            [217, 203, 178, 146, 110, 78, 53, 39],
+        ];
+        for (row_index, row) in picture.frame[..128].as_chunks::<16>().0.iter().enumerate() {
+            assert_eq!(&row[..8], &shaped_rows[row_index % 8]);
+            assert_eq!(&row[8..], &[128; 8]);
+        }
+        assert!(picture.frame[128..].iter().all(|sample| *sample == 128));
+    }
+    assert_eq!(
+        expected[0].frame, expected[1].frame,
+        "the picture-level matrix update persists into the next picture"
+    );
+
+    for split in 0..=bytes.len() {
+        let (actual, result) = decode_chunks(&[&bytes[..split], &bytes[split..]]);
+        result.unwrap_or_else(|error| panic!("split {split} changed validity: {error:?}"));
+        assert_eq!(actual, expected, "split at byte {split}");
+    }
+
+    let byte_chunks: Vec<&[u8]> = bytes.chunks(1).collect();
+    let (actual, result) = decode_chunks(&byte_chunks);
+    result.expect("single-byte quantization-control chunks are valid");
+    assert_eq!(actual, expected);
+
+    for seed in 0..32_u32 {
+        let mut state = seed.wrapping_add(1);
+        let mut position = 0_usize;
+        let mut chunks = Vec::new();
+        while position < bytes.len() {
+            state = state.wrapping_mul(22_695_477).wrapping_add(1);
+            let end = position
+                .saturating_add((state as usize % 17) + 1)
+                .min(bytes.len());
+            chunks.push(&bytes[position..end]);
+            position = end;
+        }
+        let (actual, result) = decode_chunks(&chunks);
+        result.unwrap_or_else(|error| panic!("seed {seed} changed validity: {error:?}"));
+        assert_eq!(actual, expected, "seed {seed}");
     }
 }
 

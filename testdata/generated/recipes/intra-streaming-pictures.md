@@ -2,17 +2,18 @@
 
 These elementary streams were independently hand-assembled from ITU-T H.262
 (02/2000), clauses 6.1.2 through 6.1.2.2, 6.2.2.1, 6.2.2.3, 6.2.3,
-6.2.3.1, 6.2.3.7, 6.2.4 through 6.2.6, 6.3.16 through 6.3.18, and
-7.1 through 7.6, plus Annex B Tables B.1, B.2, and B.12 through B.14.
+6.2.3.1, 6.2.3.2, 6.2.3.7, 6.2.4 through 6.2.6, 6.3.11,
+6.3.16 through 6.3.18, and 7.1 through 7.6, including Table 7-6, plus
+Annex B Tables B.1, B.2, and B.12 through B.14.
 The packing did not call production code or reuse production VLC tables.
 
-All streams signal Main Profile/Main Level, progressive 4:2:0, linear quantizer
-scale, an I-frame picture, frame DCT, normal scan, the default intra VLC table,
-and 8-bit intra DC precision. Except for the custom-matrix fixture described
-below, they use default matrices. Sequence and picture headers use the same
-values except for the stated 16x16 or 32x32 dimensions. Except for the one AC
-coefficient in the custom-matrix fixture, complete macroblocks contain only DC
-coefficients followed by EOB.
+All streams signal Main Profile/Main Level, progressive 4:2:0, I pictures,
+frame DCT, normal scan, the default intra VLC table, and 8-bit intra DC
+precision. Except for the custom-matrix fixtures described below, they use
+default matrices and linear quantizer scale. Sequence and picture headers use
+the same values except for the stated 16x16 or 32x32 dimensions. Except for the
+documented AC coefficients, complete macroblocks contain only DC coefficients
+followed by EOB.
 
 ## Valid 16x16 picture
 
@@ -31,6 +32,26 @@ quantizer scale 2. Independent application of clause 7.4 reconstructs that AC
 coefficient as 400. The inverse DCT gives the first eight values of its top
 eight luma rows as `197 187 167 142 114 89 69 59`; all other Y, Cb, and Cr
 samples are 128.
+
+## Valid picture-level matrix and non-linear scale stream
+
+`intra-16x16-picture-quantization.hex` contains two I pictures. The first
+picture's `quant_matrix_extension()` transmits the common intra weights 8, 32,
+then sixty-two values of 16 in default-zigzag order; all other matrix load flags
+are zero. The second picture has no matrix extension, exercising persistence of
+the picture-level update. Both picture-coding extensions select non-linear
+quantizer scale, and both slices use scale code 25, whose Table 7-6 scale is 64.
+
+Each picture's first luma block carries an independently packed run-zero escape
+level 4 at raster coefficient `(u=1,v=0)`. Clause 7.4 therefore reconstructs it
+as `4 * 32 * 64 * 2 / 32 = 512`. Mismatch control adds coefficient 63 with
+value one. Independent application of the inverse DCT gives rows 2 and 4
+(zero-based) as `217 203 178 145 111 78 53 39`; the other six rows are
+`217 203 178 146 110 78 53 39`. The other eight luma samples in those rows and
+all other Y, Cb, and Cr samples are 128. The two temporal references are zero
+and one. Packing used a fixture-local bit accumulator and literal syntax/VLC
+values transcribed from the cited clauses; it did not call decoder code or use
+production tables.
 
 ## Valid 32x32 picture
 
@@ -66,13 +87,14 @@ The exact commands were:
 ```sh
 perl -e 'print chr(128) x 384' | openssl dgst -sha256
 perl -e '@r=(197,187,167,142,114,89,69,59); for (1..8) { print pack("C*", @r), chr(128) x 8 } print chr(128) x 256' | openssl dgst -sha256
+perl -e '@a=(217,203,178,146,110,78,53,39); @b=(217,203,178,145,111,78,53,39); for $r (0..7) { @v=($r==2||$r==4)?@b:@a; print pack("C*", @v), chr(128) x 8 } print chr(128) x 256' | openssl dgst -sha256
 perl -e 'for $r (0..31) { print chr(100) x 16, chr($r < 16 ? 128 : 100) x 16 } for $r (0..15) { print chr(110) x 8, chr($r < 8 ? 128 : 110) x 8 } for $r (0..15) { print chr(120) x 8, chr($r < 8 ? 128 : 120) x 8 }' | openssl dgst -sha256
 perl -e 'for $r (0..17) { print chr(100) x 16, chr($r < 16 ? 128 : 100) x 2 } for $r (0..8) { print chr(110) x 8, chr($r < 8 ? 128 : 110) } for $r (0..8) { print chr(120) x 8, chr($r < 8 ? 128 : 120) }' | openssl dgst -sha256
 ```
 
-They correspond respectively to the neutral 16x16, custom-matrix 16x16, 32x32,
-and visible 18x18 byte sequences. The custom-matrix digest is recorded in its
-manifest; the others are also recorded in
+They correspond respectively to the neutral 16x16, sequence custom-matrix
+16x16, picture custom-matrix/non-linear 16x16, 32x32, and visible 18x18 byte
+sequences. The stable visible-frame digests are recorded in
 `testdata/expected/intra-visible.sha256`.
 
 ## Negative variants

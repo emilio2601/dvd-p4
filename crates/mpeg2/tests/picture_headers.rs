@@ -78,6 +78,10 @@ fn picture_payload(coding_type: u8) -> Vec<u8> {
 }
 
 fn coding_payload(first_f_code: u8, composite: bool) -> Vec<u8> {
+    coding_payload_with_scale(first_f_code, composite, false)
+}
+
+fn coding_payload_with_scale(first_f_code: u8, composite: bool, non_linear_scale: bool) -> Vec<u8> {
     let mut bits = FixtureBits::default();
     bits.push(8, 4);
     for value in [first_f_code, 15, 15, 15] {
@@ -85,7 +89,7 @@ fn coding_payload(first_f_code: u8, composite: bool) -> Vec<u8> {
     }
     bits.push(0, 2);
     bits.push(3, 2);
-    for flag in [0, 1, 0, 0, 0, 0, 0, 1, 1] {
+    for flag in [0, 1, 0, u32::from(non_linear_scale), 0, 0, 0, 1, 1] {
         bits.push(flag, 1);
     }
     bits.push(u32::from(composite), 1);
@@ -97,6 +101,20 @@ fn coding_payload(first_f_code: u8, composite: bool) -> Vec<u8> {
         bits.push(201, 8);
     }
     bits.finish_padded()
+}
+
+#[test]
+fn accepts_non_linear_quantizer_scale_for_the_intra_subset() {
+    let picture_bytes = picture_payload(1);
+    let picture =
+        parse_picture_header(direct_unit(0x00, 12, &picture_bytes)).expect("valid I-picture");
+    let coding_bytes = coding_payload_with_scale(15, false, true);
+    let coding = parse_picture_coding_extension(direct_unit(0xb5, 20, &coding_bytes))
+        .expect("valid non-linear picture-coding extension");
+
+    assert!(coding.flags.q_scale_type());
+    validate_picture_subset(&picture, &coding)
+        .expect("non-linear scale is supported for progressive 4:2:0 I-pictures");
 }
 
 fn slice_payload(quantizer_scale_code: u8, with_extension: bool) -> Vec<u8> {
