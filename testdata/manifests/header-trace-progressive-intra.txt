@@ -1,7 +1,7 @@
-schema_version=1
+schema_version=2
 stream_path=testdata/generated/streams/header-trace-progressive-intra.hex
 stream_encoding=lowercase hexadecimal bytes with ASCII whitespace ignored
-decoded_stream_sha256=f2ee903df5c447f03545a9bfc5fa20bf4423bc858917c11a413401cd1a64b2c2
+stream_sha256=f2ee903df5c447f03545a9bfc5fa20bf4423bc858917c11a413401cd1a64b2c2
 source_kind=generated
 generator_name=independent manual bit packing from ITU-T H.262 (02/2000)
 generator_version=not applicable

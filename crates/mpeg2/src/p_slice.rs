@@ -3,32 +3,25 @@
 //! 7.6.6, and Annex B Tables B.1, B.3, B.9, B.10, and B.14.
 
 use crate::{
-    BitReader, DecodeError, FrameLayout, InterMacroblockReconstructionError, IntraCodingOptions,
-    IntraDcComponent, IntraMacroblockReconstructionError, IntraQuantizerMatrix,
-    InverseQuantizationError, MalformedError, MalformedKind, NonIntraQuantizerMatrix,
+    BitReader, DecodeError, FrameLayout, FrameStorageError, InterMacroblockReconstructionError,
+    IntraMacroblockReconstructionError, IntraQuantizerMatrix, InverseQuantizationError,
+    MalformedError, MalformedKind, NonIntraQuantizerMatrix, PictureBlockCodingOptions,
     PictureCodingExtension, QuantizerScaleType, SliceHeader, SpatialBlock, StartCodeUnit,
     StreamPosition, SyntaxContext, SyntaxField, VlcEntry,
     dc::intra_dc_predictor_reset_value,
-    decode_intra_block_with_options, decode_non_intra_block, inverse_dct, inverse_dct_non_intra,
-    inverse_quantize_intra_block_with_precision_and_quantization, inverse_quantize_non_intra_block,
+    decode_non_intra_block,
+    intra_macroblock::{
+        IntraMacroblockContext, IntraMacroblockDecodeError, decode_and_reconstruct_intra_macroblock,
+    },
+    inverse_dct_non_intra, inverse_quantize_non_intra_block,
     macroblock::{address_range_error, read_address_increment, read_vlc, skip_to_macroblock},
     motion::{
         FrameMotionFCode, MotionVector, PmvState, consume_concealment_motion_vector,
         consume_forward_motion_vector,
     },
-    reconstruct_intra_macroblock,
     reconstruction::{reconstruct_inter_macroblock, validate_frame_len},
     sequence::read_u8,
 };
-
-const BLOCK_COMPONENTS: [IntraDcComponent; 6] = [
-    IntraDcComponent::Luma,
-    IntraDcComponent::Luma,
-    IntraDcComponent::Luma,
-    IntraDcComponent::Luma,
-    IntraDcComponent::Cb,
-    IntraDcComponent::Cr,
-];
 
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -183,7 +176,7 @@ const CODED_BLOCK_PATTERNS: &[VlcEntry<u8>] = &[
 
 /// Summary of one reconstructed progressive P slice.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct DecodedPredictedSlice {
+pub(crate) struct DecodedPredictedSlice {
     /// First explicitly coded macroblock address.
     pub first_macroblock_address: u16,
     /// Last reconstructed coded macroblock address.
@@ -203,6 +196,8 @@ pub enum PredictedSliceDecodeError {
     Syntax(DecodeError),
     /// Invalid quantizer scale during inverse quantization.
     InverseQuantization(InverseQuantizationError),
+    /// Current-frame storage cannot hold the validated frame layout.
+    FrameStorage(FrameStorageError),
     /// Intra macroblock reconstruction failed.
     IntraReconstruction(IntraMacroblockReconstructionError),
     /// Inter reconstruction failed at the macroblock's motion source.
@@ -214,11 +209,18 @@ pub enum PredictedSliceDecodeError {
     },
 }
 
-pub(crate) fn first_predicted_macroblock(
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct PredictedSliceStart {
+    pub position: StreamPosition,
+    pub address: u16,
+    pub next_bit_offset: usize,
+}
+
+pub(crate) fn parse_predicted_slice_start(
     unit: StartCodeUnit<'_>,
     slice: SliceHeader,
     layout: FrameLayout,
-) -> Result<(StreamPosition, u16), DecodeError> {
+) -> Result<PredictedSliceStart, DecodeError> {
     let width = layout.coded_width / 16;
     let height = layout.coded_height / 16;
     if slice.macroblock_row >= height {
@@ -247,10 +249,11 @@ pub(crate) fn first_predicted_macroblock(
             SyntaxField::MacroblockAddress,
         ));
     }
-    Ok((
+    Ok(PredictedSliceStart {
         position,
-        u16::try_from(address).expect("validated macroblock address fits u16"),
-    ))
+        address: u16::try_from(address).expect("validated macroblock address fits u16"),
+        next_bit_offset: reader.position(),
+    })
 }
 
 impl From<DecodeError> for PredictedSliceDecodeError {
@@ -268,8 +271,26 @@ impl From<IntraMacroblockReconstructionError> for PredictedSliceDecodeError {
         Self::IntraReconstruction(value)
     }
 }
+impl From<FrameStorageError> for PredictedSliceDecodeError {
+    fn from(error: FrameStorageError) -> Self {
+        Self::FrameStorage(error)
+    }
+}
+
+impl From<IntraMacroblockDecodeError> for PredictedSliceDecodeError {
+    fn from(error: IntraMacroblockDecodeError) -> Self {
+        match error {
+            IntraMacroblockDecodeError::Syntax(error) => Self::Syntax(error),
+            IntraMacroblockDecodeError::InverseQuantization(error) => {
+                Self::InverseQuantization(error)
+            }
+            IntraMacroblockDecodeError::Reconstruction(error) => Self::IntraReconstruction(error),
+        }
+    }
+}
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[cfg(test)]
 pub(crate) fn decode_progressive_p_slice(
     unit: StartCodeUnit<'_>,
     slice: SliceHeader,
@@ -277,44 +298,64 @@ pub(crate) fn decode_progressive_p_slice(
     intra_matrix: &IntraQuantizerMatrix,
     non_intra_matrix: &NonIntraQuantizerMatrix,
     scale_type: QuantizerScaleType,
-    options: IntraCodingOptions,
+    options: PictureBlockCodingOptions,
     coding: PictureCodingExtension,
     frame: &mut [u8],
     reference: &[u8],
 ) -> Result<DecodedPredictedSlice, PredictedSliceDecodeError> {
     validate_frame_len(layout, frame.len())?;
+    let start = parse_predicted_slice_start(unit, slice, layout)?;
+    decode_prepared_progressive_p_slice(
+        unit,
+        slice,
+        start,
+        PredictedSliceContext {
+            layout,
+            intra_matrix,
+            non_intra_matrix,
+            scale_type,
+            options,
+            coding,
+        },
+        frame,
+        reference,
+    )
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PredictedSliceContext<'a> {
+    pub layout: FrameLayout,
+    pub intra_matrix: &'a IntraQuantizerMatrix,
+    pub non_intra_matrix: &'a NonIntraQuantizerMatrix,
+    pub scale_type: QuantizerScaleType,
+    pub options: PictureBlockCodingOptions,
+    pub coding: PictureCodingExtension,
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) fn decode_prepared_progressive_p_slice(
+    unit: StartCodeUnit<'_>,
+    slice: SliceHeader,
+    start: PredictedSliceStart,
+    context: PredictedSliceContext<'_>,
+    frame: &mut [u8],
+    reference: &[u8],
+) -> Result<DecodedPredictedSlice, PredictedSliceDecodeError> {
+    let PredictedSliceContext {
+        layout,
+        intra_matrix,
+        non_intra_matrix,
+        scale_type,
+        options,
+        coding,
+    } = context;
+    validate_frame_len(layout, frame.len())?;
     let base_offset = unit.start_code.payload_offset;
     let width = layout.coded_width / 16;
-    let height = layout.coded_height / 16;
-    if slice.macroblock_row >= height {
-        return Err(address_range_error(
-            slice.position,
-            0,
-            u32::from(height - 1),
-            u32::from(slice.macroblock_row),
-            SyntaxField::MacroblockAddress,
-        )
-        .into());
-    }
     let row_start = u32::from(slice.macroblock_row) * u32::from(width);
     let row_end = row_start + u32::from(width) - 1;
-    let mut reader = BitReader::new(unit.payload);
-    skip_to_macroblock(&mut reader, slice.macroblock_bit_offset, base_offset)?;
-    let first_position = StreamPosition::from_relative_bits(base_offset, reader.position());
-    let first_increment = read_address_increment(&mut reader, base_offset, width)?;
-    let first_address = row_start + u32::from(first_increment) - 1;
-    if first_address > row_end {
-        return Err(address_range_error(
-            first_position,
-            row_start,
-            row_end,
-            first_address,
-            SyntaxField::MacroblockAddress,
-        )
-        .into());
-    }
-    let first_address =
-        u16::try_from(first_address).expect("validated macroblock address fits u16");
+    let mut reader = reader_at(unit, start.next_bit_offset)?;
+    let first_address = start.address;
     let mut address = first_address;
     let mut quantizer_scale_code = slice.quantizer_scale_code;
     let reset = intra_dc_predictor_reset_value(options.dc_precision);
@@ -370,26 +411,21 @@ pub(crate) fn decode_progressive_p_slice(
             } else {
                 pmv.reset();
             }
-            let mut blocks = [SpatialBlock { samples: [0; 64] }; 6];
-            for (component, spatial) in BLOCK_COMPONENTS.iter().zip(blocks.iter_mut()) {
-                let block = decode_intra_block_with_options(
-                    unit,
-                    reader.position(),
-                    *component,
-                    &mut dc_predictors,
-                    options,
-                )?;
-                reader = reader_at(unit, block.next_bit_offset)?;
-                let coefficients = inverse_quantize_intra_block_with_precision_and_quantization(
-                    &block,
+            let next_bit_offset = decode_and_reconstruct_intra_macroblock(
+                IntraMacroblockContext {
+                    layout,
+                    matrix: intra_matrix,
                     quantizer_scale_code,
-                    intra_matrix,
                     scale_type,
-                    options.dc_precision,
-                )?;
-                *spatial = inverse_dct(&coefficients);
-            }
-            reconstruct_intra_macroblock(layout, frame, address, &blocks)?;
+                    options,
+                },
+                unit,
+                reader.position(),
+                address,
+                &mut dc_predictors,
+                frame,
+            )?;
+            reader = reader_at(unit, next_bit_offset)?;
         } else {
             dc_predictors = [reset; 3];
             let motion_position =
@@ -439,7 +475,7 @@ pub(crate) fn decode_progressive_p_slice(
                 })?;
         }
         count = count.saturating_add(1);
-        if crate::intra_slice::slice_ends_after(unit, reader.position())? {
+        if crate::slice_data::slice_ends_after(unit, reader.position())? {
             return Ok(DecodedPredictedSlice {
                 first_macroblock_address: first_address,
                 last_macroblock_address: address,
@@ -519,10 +555,11 @@ mod tests {
 
     use super::{CODED_BLOCK_PATTERNS, PREDICTED_MODES, decode_progressive_p_slice};
     use crate::{
-        AspectRatio, BitReader, DecodeLimits, FrameLayout, FrameRate, IntraCodingOptions,
-        IntraDcPrecision, IntraQuantizerMatrix, NonIntraQuantizerMatrix, PictureCodingExtension,
-        PictureCodingFlags, PictureStructure, QuantizerScaleType, SequenceParameters, StartCode,
-        StartCodeUnit, StreamPosition, SyntaxField, macroblock::read_vlc, parse_slice_header,
+        AspectRatio, BitReader, DecodeLimits, FrameLayout, FrameRate, IntraDcPrecision,
+        IntraQuantizerMatrix, NonIntraQuantizerMatrix, PictureBlockCodingOptions,
+        PictureCodingExtension, PictureCodingFlags, PictureStructure, QuantizerScaleType,
+        SequenceParameters, StartCode, StartCodeUnit, StreamPosition, SyntaxField,
+        macroblock::read_vlc, parse_slice_header,
     };
 
     #[derive(Default)]
@@ -714,7 +751,7 @@ mod tests {
             &IntraQuantizerMatrix::DEFAULT,
             &NonIntraQuantizerMatrix::DEFAULT,
             QuantizerScaleType::Linear,
-            IntraCodingOptions::DEFAULT,
+            PictureBlockCodingOptions::DEFAULT,
             coding,
             &mut frame,
             &reference,

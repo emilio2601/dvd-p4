@@ -666,12 +666,12 @@ fn read_composite_display(
     })
 }
 
-/// Validates picture fields accepted by the progressive intra subset.
+/// Validates picture fields accepted by the progressive I/P subset.
 ///
 /// # Errors
 ///
 /// Returns positional malformed errors for contradictory MPEG-2 signalling and
-/// unsupported errors for valid features outside the initial subset.
+/// unsupported errors for valid features outside the supported subset.
 pub fn validate_picture_subset(
     picture: &PictureHeader,
     coding: &PictureCodingExtension,

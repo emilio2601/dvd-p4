@@ -4,15 +4,17 @@
 //! 7.1 through 7.4, and Table 8-5.
 
 use crate::{
-    DecodeError, DecodeLimits, FrameLayout, FrameStore, HeaderTraceEvent, IntraCodingOptions,
-    IntraQuantizerMatrix, IntraSliceDecodeError, MalformedError, MalformedKind,
+    DecodeError, DecodeLimits, FrameLayout, FrameStore, HeaderTraceEvent, IntraQuantizerMatrix,
+    IntraSliceDecodeError, MalformedError, MalformedKind, PictureBlockCodingOptions,
     PictureCodingExtension, PictureHeader, PresentationInfo, QuantizerScaleType,
     SequenceParameters, StartCode, StartCodeUnit, StartCodeUnitAssembler, StreamPosition,
     SyntaxContext, VideoFormat,
-    intra_slice::decode_intra_slice_with_picture_options,
+    intra_slice::decode_prepared_intra_slice,
     motion::FrameMotionFCode,
     output::progressive_presentation,
-    p_slice::{decode_progressive_p_slice, first_predicted_macroblock},
+    p_slice::{
+        PredictedSliceContext, decode_prepared_progressive_p_slice, parse_predicted_slice_start,
+    },
     parse_intra_slice_start,
     stream::HeaderState,
 };
@@ -22,7 +24,7 @@ use crate::{
 pub enum StreamingDecodeError<AllocationError> {
     /// Invalid, incomplete, limited, or unsupported elementary-stream syntax.
     Stream(DecodeError),
-    /// The caller's frame allocator rejected a checked layout.
+    /// The caller's frame store rejected a checked layout.
     Allocation {
         /// Picture-coding extension whose validated picture required storage.
         position: StreamPosition,
@@ -30,7 +32,7 @@ pub enum StreamingDecodeError<AllocationError> {
         error: AllocationError,
     },
     /// Slice coefficient decoding or macroblock reconstruction failed.
-    Slice(IntraSliceDecodeError),
+    IntraSlice(IntraSliceDecodeError),
     /// A progressive P slice failed during syntax or reconstruction.
     PredictedSlice(crate::PredictedSliceDecodeError),
     /// A P picture appeared before a complete reference was available.
@@ -48,7 +50,7 @@ impl<AllocationError> From<DecodeError> for StreamingDecodeError<AllocationError
 
 impl<AllocationError> From<IntraSliceDecodeError> for StreamingDecodeError<AllocationError> {
     fn from(error: IntraSliceDecodeError) -> Self {
-        Self::Slice(error)
+        Self::IntraSlice(error)
     }
 }
 
@@ -97,24 +99,24 @@ pub enum VideoEvent<Frame> {
 /// handle through the output event.
 ///
 /// A decoder must not be reused after any returned error.
-pub struct Mpeg2Decoder<Allocator>
+pub struct Mpeg2Decoder<Store>
 where
-    Allocator: FrameStore,
+    Store: FrameStore,
 {
     assembler: StartCodeUnitAssembler,
-    state: DecoderState<Allocator>,
+    state: DecoderState<Store>,
 }
 
-impl<Allocator> Mpeg2Decoder<Allocator>
+impl<Store> Mpeg2Decoder<Store>
 where
-    Allocator: FrameStore,
+    Store: FrameStore,
 {
     /// Creates a streaming decoder with explicit bounds and allocation policy.
     #[must_use]
-    pub const fn new(limits: DecodeLimits, allocator: Allocator) -> Self {
+    pub const fn new(limits: DecodeLimits, frame_store: Store) -> Self {
         Self {
             assembler: StartCodeUnitAssembler::new(limits.max_unit_bytes),
-            state: DecoderState::new(limits, allocator),
+            state: DecoderState::new(limits, frame_store),
         }
     }
 
@@ -137,8 +139,8 @@ where
     pub fn push(
         &mut self,
         bytes: &[u8],
-        mut emit: impl FnMut(VideoEvent<Allocator::SharedFrame>),
-    ) -> Result<(), StreamingDecodeError<Allocator::Error>> {
+        mut emit: impl FnMut(VideoEvent<Store::SharedFrame>),
+    ) -> Result<(), StreamingDecodeError<Store::Error>> {
         let state = &mut self.state;
         let mut decode_error = None;
         let assembly_result = self.assembler.push_with_boundary(bytes, |unit, boundary| {
@@ -162,8 +164,8 @@ where
     /// incomplete picture coverage, allocation failure, or slice failure.
     pub fn finish(
         self,
-        mut emit: impl FnMut(VideoEvent<Allocator::SharedFrame>),
-    ) -> Result<(), StreamingDecodeError<Allocator::Error>> {
+        mut emit: impl FnMut(VideoEvent<Store::SharedFrame>),
+    ) -> Result<(), StreamingDecodeError<Store::Error>> {
         let position = self.assembler.position();
         let mut state = self.state;
         let mut decode_error = None;
@@ -183,34 +185,30 @@ where
     }
 }
 
-struct DecoderState<Allocator>
+struct DecoderState<Store>
 where
-    Allocator: FrameStore,
+    Store: FrameStore,
 {
     limits: DecodeLimits,
-    allocator: Allocator,
+    frame_store: Store,
     header: HeaderState,
-    sequence: Option<SequenceParameters>,
-    pending_picture: Option<PictureHeader>,
-    active_picture: Option<ActivePicture<Allocator::WritableFrame>>,
-    reference: Option<Allocator::SharedFrame>,
-    reference_layout: Option<FrameLayout>,
+    format: Option<VideoFormat>,
+    active_picture: Option<ActivePicture<Store::WritableFrame>>,
+    reference: Option<ReferencePicture<Store::SharedFrame>>,
 }
 
-impl<Allocator> DecoderState<Allocator>
+impl<Store> DecoderState<Store>
 where
-    Allocator: FrameStore,
+    Store: FrameStore,
 {
-    const fn new(limits: DecodeLimits, allocator: Allocator) -> Self {
+    const fn new(limits: DecodeLimits, frame_store: Store) -> Self {
         Self {
             limits,
-            allocator,
+            frame_store,
             header: HeaderState::new(limits),
-            sequence: None,
-            pending_picture: None,
+            format: None,
             active_picture: None,
             reference: None,
-            reference_layout: None,
         }
     }
 
@@ -218,32 +216,31 @@ where
         &mut self,
         unit: StartCodeUnit<'_>,
         boundary: Option<StartCode>,
-        emit: &mut impl FnMut(VideoEvent<Allocator::SharedFrame>),
-    ) -> Result<(), StreamingDecodeError<Allocator::Error>> {
+        emit: &mut impl FnMut(VideoEvent<Store::SharedFrame>),
+    ) -> Result<(), StreamingDecodeError<Store::Error>> {
         let event = self.header.process_unit(unit)?;
         match event {
-            HeaderTraceEvent::SequenceHeader(_) => {
-                self.sequence = None;
-            }
             HeaderTraceEvent::SequenceExtension { parameters, .. } => {
                 let layout = FrameLayout::for_sequence(parameters, self.limits)?;
                 if self
-                    .reference_layout
-                    .is_some_and(|previous| previous != layout)
+                    .reference
+                    .as_ref()
+                    .is_some_and(|reference| reference.layout != layout)
                 {
                     self.reference = None;
-                    self.reference_layout = None;
                 }
-                self.sequence = Some(parameters);
-                emit(VideoEvent::FormatChanged(VideoFormat::for_sequence(
-                    parameters, layout,
-                )));
+                let format = VideoFormat::for_sequence(parameters, layout);
+                if self.format != Some(format) {
+                    self.format = Some(format);
+                    emit(VideoEvent::FormatChanged(format));
+                }
             }
-            HeaderTraceEvent::Picture(picture) => {
-                self.pending_picture = Some(picture);
-            }
-            HeaderTraceEvent::PictureCodingExtension(coding) => {
-                self.begin_picture(coding)?;
+            HeaderTraceEvent::PictureCodingExtension {
+                picture,
+                coding,
+                parameters,
+            } => {
+                self.begin_picture(picture, coding, parameters)?;
             }
             HeaderTraceEvent::QuantMatrixExtension {
                 intra_quantizer_matrix,
@@ -251,20 +248,12 @@ where
                 ..
             } => {
                 if let Some(matrix) = intra_quantizer_matrix {
-                    self.sequence
-                        .as_mut()
-                        .expect("matrix extension requires sequence state")
-                        .intra_quantizer_matrix = matrix;
                     self.active_picture
                         .as_mut()
                         .expect("matrix extension follows picture coding")
                         .intra_quantizer_matrix = matrix;
                 }
                 if let Some(matrix) = non_intra_quantizer_matrix {
-                    self.sequence
-                        .as_mut()
-                        .expect("matrix extension requires sequence state")
-                        .non_intra_quantizer_matrix = matrix;
                     self.active_picture
                         .as_mut()
                         .expect("matrix extension follows picture coding")
@@ -282,36 +271,34 @@ where
             HeaderTraceEvent::SequenceEnd(start_code) => emit(VideoEvent::EndOfSequence(
                 StreamPosition::byte(start_code.prefix_offset),
             )),
-            HeaderTraceEvent::Group(_) | HeaderTraceEvent::UserData { .. } => {}
+            HeaderTraceEvent::SequenceHeader(_)
+            | HeaderTraceEvent::Picture(_)
+            | HeaderTraceEvent::Group(_)
+            | HeaderTraceEvent::UserData { .. } => {}
         }
         Ok(())
     }
 
     fn begin_picture(
         &mut self,
+        picture: PictureHeader,
         coding: PictureCodingExtension,
-    ) -> Result<(), StreamingDecodeError<Allocator::Error>> {
-        let sequence = self
-            .sequence
-            .expect("header state emits picture coding only within a sequence");
-        let picture = self
-            .pending_picture
-            .take()
-            .expect("header state emits picture coding only after a picture header");
+        sequence: SequenceParameters,
+    ) -> Result<(), StreamingDecodeError<Store::Error>> {
         if picture.coding_type == crate::PictureCodingType::P && self.reference.is_none() {
             return Err(StreamingDecodeError::ReferenceUnavailable {
                 position: StreamPosition::from_relative_bits(picture.position.byte_offset, 10),
             });
         }
         let layout = FrameLayout::for_sequence(sequence, self.limits)?;
-        let frame =
-            self.allocator
-                .allocate(layout)
-                .map_err(|error| StreamingDecodeError::Allocation {
-                    position: coding.position,
-                    error,
-                })?;
+        let frame = self.frame_store.allocate(layout).map_err(|error| {
+            StreamingDecodeError::Allocation {
+                position: coding.position,
+                error,
+            }
+        })?;
         self.active_picture = Some(ActivePicture {
+            sequence,
             picture,
             coding,
             layout,
@@ -322,7 +309,7 @@ where
             } else {
                 QuantizerScaleType::Linear
             },
-            intra_coding_options: IntraCodingOptions::for_picture(coding),
+            block_coding_options: PictureBlockCodingOptions::for_picture(coding),
             frame,
             next_uncovered_address: 0,
             slice_count: 0,
@@ -335,22 +322,22 @@ where
         &mut self,
         unit: StartCodeUnit<'_>,
         slice: crate::SliceHeader,
-    ) -> Result<(), StreamingDecodeError<Allocator::Error>> {
-        let sequence = self
-            .sequence
-            .expect("header state emits slices only within a sequence");
+    ) -> Result<(), StreamingDecodeError<Store::Error>> {
         let active = self
             .active_picture
             .as_mut()
             .expect("header state emits slices only after picture coding");
-        let (first_position, first_address) = match active.picture.coding_type {
+        let prepared = match active.picture.coding_type {
             crate::PictureCodingType::I => {
-                let start = parse_intra_slice_start(unit, slice, sequence)?;
-                (start.macroblock.position, start.macroblock.address)
+                let start = parse_intra_slice_start(unit, slice, active.sequence)?;
+                PreparedSlice::Intra(start)
             }
-            crate::PictureCodingType::P => first_predicted_macroblock(unit, slice, active.layout)?,
+            crate::PictureCodingType::P => {
+                PreparedSlice::Predicted(parse_predicted_slice_start(unit, slice, active.layout)?)
+            }
             crate::PictureCodingType::B => unreachable!("B pictures fail subset validation"),
         };
+        let (first_position, first_address) = prepared.position_and_address();
         if first_address < active.next_uncovered_address {
             return Err(coverage_error(
                 first_position,
@@ -380,13 +367,16 @@ where
                         )
                         .expect("validated concealment motion f_code values are usable")
                     });
-                decode_intra_slice_with_picture_options(
+                let PreparedSlice::Intra(start) = prepared else {
+                    unreachable!("I picture has prepared I slice state")
+                };
+                decode_prepared_intra_slice(
                     unit,
-                    slice,
+                    start,
                     active.layout,
                     &active.intra_quantizer_matrix,
                     active.quantizer_scale_type,
-                    active.intra_coding_options,
+                    active.block_coding_options,
                     concealment_f_code,
                     active.frame.as_mut(),
                 )?
@@ -397,17 +387,23 @@ where
                     .reference
                     .as_ref()
                     .expect("P picture began with a reference");
-                decode_progressive_p_slice(
+                let PreparedSlice::Predicted(start) = prepared else {
+                    unreachable!("P picture has prepared P slice state")
+                };
+                decode_prepared_progressive_p_slice(
                     unit,
                     slice,
-                    active.layout,
-                    &active.intra_quantizer_matrix,
-                    &active.non_intra_quantizer_matrix,
-                    active.quantizer_scale_type,
-                    active.intra_coding_options,
-                    active.coding,
+                    start,
+                    PredictedSliceContext {
+                        layout: active.layout,
+                        intra_matrix: &active.intra_quantizer_matrix,
+                        non_intra_matrix: &active.non_intra_quantizer_matrix,
+                        scale_type: active.quantizer_scale_type,
+                        options: active.block_coding_options,
+                        coding: active.coding,
+                    },
                     active.frame.as_mut(),
-                    reference.as_ref(),
+                    reference.frame.as_ref(),
                 )?
                 .last_macroblock_address
             }
@@ -421,8 +417,8 @@ where
     fn complete_picture(
         &mut self,
         boundary: StartCode,
-        emit: &mut impl FnMut(VideoEvent<Allocator::SharedFrame>),
-    ) -> Result<(), StreamingDecodeError<Allocator::Error>> {
+        emit: &mut impl FnMut(VideoEvent<Store::SharedFrame>),
+    ) -> Result<(), StreamingDecodeError<Store::Error>> {
         let active = self
             .active_picture
             .take()
@@ -438,9 +434,11 @@ where
             ));
         }
 
-        let frame = self.allocator.freeze(active.frame);
-        self.reference = Some(frame.clone());
-        self.reference_layout = Some(active.layout);
+        let frame = self.frame_store.freeze(active.frame);
+        self.reference = Some(ReferencePicture {
+            frame: frame.clone(),
+            layout: active.layout,
+        });
         emit(VideoEvent::Picture(DecodedPicture {
             picture: active.picture,
             coding: active.coding,
@@ -454,14 +452,36 @@ where
 }
 
 #[derive(Debug)]
+struct ReferencePicture<Frame> {
+    frame: Frame,
+    layout: FrameLayout,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum PreparedSlice {
+    Intra(crate::IntraSliceStart),
+    Predicted(crate::p_slice::PredictedSliceStart),
+}
+
+impl PreparedSlice {
+    const fn position_and_address(self) -> (StreamPosition, u16) {
+        match self {
+            Self::Intra(start) => (start.macroblock.position, start.macroblock.address),
+            Self::Predicted(start) => (start.position, start.address),
+        }
+    }
+}
+
+#[derive(Debug)]
 struct ActivePicture<Frame> {
+    sequence: SequenceParameters,
     picture: PictureHeader,
     coding: PictureCodingExtension,
     layout: FrameLayout,
     intra_quantizer_matrix: IntraQuantizerMatrix,
     non_intra_quantizer_matrix: crate::NonIntraQuantizerMatrix,
     quantizer_scale_type: QuantizerScaleType,
-    intra_coding_options: IntraCodingOptions,
+    block_coding_options: PictureBlockCodingOptions,
     frame: Frame,
     next_uncovered_address: u16,
     slice_count: u16,

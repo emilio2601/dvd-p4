@@ -27,8 +27,15 @@ pub enum HeaderTraceEvent {
     Group(GroupHeader),
     /// Parsed picture header, pending its required coding extension.
     Picture(PictureHeader),
-    /// Parsed and supported picture-coding extension.
-    PictureCodingExtension(PictureCodingExtension),
+    /// Parsed and supported picture-coding extension with its validated context.
+    PictureCodingExtension {
+        /// Picture header paired with this coding extension.
+        picture: PictureHeader,
+        /// Validated picture-coding fields.
+        coding: PictureCodingExtension,
+        /// Active sequence parameters, including persistent matrix updates.
+        parameters: SequenceParameters,
+    },
     /// Parsed picture-level matrix extension and optional supported intra update.
     QuantMatrixExtension {
         /// Absolute position of the parsed matrix extension.
@@ -223,7 +230,14 @@ impl HeaderState {
             validate_picture_subset(&picture, &coding)?;
             self.pending_picture = None;
             self.picture_coding = true;
-            return Ok(HeaderTraceEvent::PictureCodingExtension(coding));
+            let parameters = self
+                .sequence
+                .expect("picture header requires validated sequence state");
+            return Ok(HeaderTraceEvent::PictureCodingExtension {
+                picture,
+                coding,
+                parameters,
+            });
         }
 
         let identifier = extension_identifier(unit)?;

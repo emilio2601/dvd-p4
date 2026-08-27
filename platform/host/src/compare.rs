@@ -102,12 +102,17 @@ pub fn compare_m2v(
     let mut report = ComparisonReport::default();
     let decode = decode_m2v(input, chunk_bytes, |picture| {
         compare_picture(reference, &picture, &mut report)
+    })
+    .map_err(|error| match error {
+        HostDecodeError::EventConsumer(error) => HostDecodeError::Reference(error),
+        error => error,
     })?;
     let mut trailing = [0_u8; 1];
-    if read_retrying_interrupted(reference, &mut trailing).map_err(HostDecodeError::Input)? != 0 {
-        return Err(HostDecodeError::Input(io::Error::new(
+    if read_retrying_interrupted(reference, &mut trailing).map_err(HostDecodeError::Reference)? != 0
+    {
+        return Err(HostDecodeError::Reference(io::Error::new(
             io::ErrorKind::InvalidData,
-            "reference contains samples after the final decoded frame",
+            "reference contains samples after the final decoded picture",
         )));
     }
     report.decode = decode;

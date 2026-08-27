@@ -1,7 +1,7 @@
-schema_version=1
+schema_version=2
 stream_path=testdata/generated/streams/progressive-p-64x32-ipp.hex
 stream_encoding=lowercase hexadecimal bytes with ASCII whitespace ignored
-decoded_stream_sha256=423c6ac9dc2f94924410b481e16f4cbe239ea08759099e9ed63376ac4ec61f9e
+stream_sha256=423c6ac9dc2f94924410b481e16f4cbe239ea08759099e9ed63376ac4ec61f9e
 source_kind=generated
 generator_name=FFmpeg lavfi testsrc2 and mpeg2video encoder used only as a black-box generator
 generator_version=8.1.1
@@ -20,6 +20,6 @@ oracle_output_sha256=b9b7c894340000bbde1b5ada0c73acd67eef176a106101058f34d4d4fb3
 oracle_output_layout=three tightly packed visible planar 8-bit YUV420 frames, Y then Cb then Cr, 9216 bytes
 oracle_metrics=testdata/expected/progressive-p-64x32-ipp.metrics
 decoder_output_sha256=6090237d4d74c4285ae165f2b290ecd5383831239ec4258d4863680c3e00fd75
-frame_count=3
+picture_count=3
 visible_dimensions=64x32
 redistribution_classification=synthetic black-box-generated redistributable fixture

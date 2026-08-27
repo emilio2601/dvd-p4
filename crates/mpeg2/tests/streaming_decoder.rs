@@ -36,9 +36,9 @@ const PROGRESSIVE_P_MOTION_32_HEX: &str =
     include_str!("../../../testdata/generated/streams/progressive-p-32x32-motion.hex");
 
 #[derive(Clone, Copy, Debug, Default)]
-struct VecAllocator;
+struct VecFrameStore;
 
-impl FrameStore for VecAllocator {
+impl FrameStore for VecFrameStore {
     type WritableFrame = Vec<u8>;
     type SharedFrame = Vec<u8>;
     type Error = Infallible;
@@ -313,7 +313,7 @@ fn decode_chunks(
     Vec<OwnedPicture>,
     Result<(), StreamingDecodeError<Infallible>>,
 ) {
-    let mut decoder = Mpeg2Decoder::new(DecodeLimits::default(), VecAllocator);
+    let mut decoder = Mpeg2Decoder::new(DecodeLimits::default(), VecFrameStore);
     let mut pictures = Vec::new();
     for chunk in chunks {
         if let Err(error) = decoder.push(chunk, |event| {
@@ -408,7 +408,7 @@ fn with_zero_concealment_vector(mut bytes: Vec<u8>, marker: bool) -> Vec<u8> {
 }
 
 fn decode_events(bytes: &[u8]) -> Vec<VideoEvent<Vec<u8>>> {
-    let mut decoder = Mpeg2Decoder::new(DecodeLimits::default(), VecAllocator);
+    let mut decoder = Mpeg2Decoder::new(DecodeLimits::default(), VecFrameStore);
     let mut events = Vec::new();
     decoder
         .push(bytes, |event| events.push(event))
@@ -541,16 +541,16 @@ fn rejects_a_zero_concealment_marker_at_its_exact_bit() {
     assert!(pictures.is_empty());
     assert!(matches!(
         result,
-        Err(StreamingDecodeError::Slice(IntraSliceDecodeError::Syntax(
-            DecodeError::Malformed(MalformedError {
+        Err(StreamingDecodeError::IntraSlice(
+            IntraSliceDecodeError::Syntax(DecodeError::Malformed(MalformedError {
                 position: dvd_p4_mpeg2::StreamPosition {
                     byte_offset: 44,
                     bit_offset: 2,
                 },
                 context: SyntaxContext::MotionVector,
                 kind: MalformedKind::ExpectedMarkerBit,
-            })
-        )))
+            }))
+        ))
     ));
 }
 
@@ -581,6 +581,25 @@ fn emits_owned_format_picture_and_end_events_in_order() {
     };
     assert_eq!(picture.frame.len(), picture.layout.allocation_len());
     assert!(picture.frame.iter().all(|sample| *sample == 128));
+    assert!(matches!(events[2], VideoEvent::EndOfSequence(_)));
+}
+
+#[test]
+fn repeated_identical_sequence_does_not_report_a_format_change() {
+    let bytes = fixture_bytes(GRAY_16_HEX);
+    let picture_start = bytes
+        .windows(4)
+        .position(|window| window == [0, 0, 1, 0])
+        .expect("fixture contains a picture start");
+    let mut repeated = Vec::with_capacity(bytes.len() + picture_start);
+    repeated.extend_from_slice(&bytes[..picture_start]);
+    repeated.extend_from_slice(&bytes[..picture_start]);
+    repeated.extend_from_slice(&bytes[picture_start..]);
+
+    let events = decode_events(&repeated);
+    assert_eq!(events.len(), 3);
+    assert!(matches!(events[0], VideoEvent::FormatChanged(_)));
+    assert!(matches!(events[1], VideoEvent::Picture(_)));
     assert!(matches!(events[2], VideoEvent::EndOfSequence(_)));
 }
 
@@ -757,7 +776,7 @@ fn emits_only_when_the_non_slice_boundary_code_is_observed() {
     let sequence_end_offset = *start_code_offsets(&bytes)
         .last()
         .expect("fixture contains a sequence end");
-    let mut decoder = Mpeg2Decoder::new(DecodeLimits::default(), VecAllocator);
+    let mut decoder = Mpeg2Decoder::new(DecodeLimits::default(), VecFrameStore);
     let mut pictures = Vec::new();
 
     decoder
@@ -831,9 +850,9 @@ fn truncated_later_slice_discards_the_current_picture() {
     assert!(pictures.is_empty());
     assert!(matches!(
         result,
-        Err(StreamingDecodeError::Slice(IntraSliceDecodeError::Syntax(
-            DecodeError::Incomplete(_)
-        )))
+        Err(StreamingDecodeError::IntraSlice(
+            IntraSliceDecodeError::Syntax(DecodeError::Incomplete(_))
+        ))
     ));
 }
 
@@ -845,13 +864,13 @@ fn malformed_later_slice_discards_the_current_picture() {
     assert!(pictures.is_empty());
     assert!(matches!(
         result,
-        Err(StreamingDecodeError::Slice(IntraSliceDecodeError::Syntax(
-            DecodeError::Malformed(MalformedError {
+        Err(StreamingDecodeError::IntraSlice(
+            IntraSliceDecodeError::Syntax(DecodeError::Malformed(MalformedError {
                 context: SyntaxContext::Macroblock,
                 kind: MalformedKind::NonZeroPadding,
                 ..
-            })
-        )))
+            }))
+        ))
     ));
 }
 
@@ -923,9 +942,9 @@ fn reports_missing_tail_coverage_at_the_picture_boundary() {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct FailingAllocator;
+struct RejectingFrameStore;
 
-impl FrameStore for FailingAllocator {
+impl FrameStore for RejectingFrameStore {
     type WritableFrame = Vec<u8>;
     type SharedFrame = Vec<u8>;
     type Error = &'static str;
@@ -942,7 +961,7 @@ impl FrameStore for FailingAllocator {
 #[test]
 fn propagates_caller_allocation_failure_without_emission() {
     let bytes = fixture_bytes(GRAY_16_HEX);
-    let mut decoder = Mpeg2Decoder::new(DecodeLimits::default(), FailingAllocator);
+    let mut decoder = Mpeg2Decoder::new(DecodeLimits::default(), RejectingFrameStore);
     let mut emitted = false;
     let result = decoder.push(&bytes, |event| {
         if matches!(event, VideoEvent::Picture(_)) {

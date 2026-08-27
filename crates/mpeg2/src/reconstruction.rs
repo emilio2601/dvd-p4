@@ -1,4 +1,4 @@
-//! Progressive 4:2:0 intra-macroblock reconstruction from ITU-T H.262
+//! Progressive 4:2:0 intra and forward-predicted reconstruction from ITU-T H.262
 //! (02/2000), clauses 6.1.3 and 6.3.17, Figure 6-10, and clauses 7.6
 //! and 7.6.8.
 
@@ -7,6 +7,18 @@ use crate::{FrameLayout, SpatialBlock, motion::MotionVector};
 const BLOCK_WIDTH: usize = 8;
 const LUMA_BLOCKS: usize = 4;
 const BLOCKS_PER_MACROBLOCK: usize = 6;
+
+/// Frame storage that cannot satisfy a validated layout.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FrameStorageError {
+    /// Caller-owned storage is shorter than its layout requires.
+    FrameTooShort {
+        /// Bytes required by the frame layout.
+        required: usize,
+        /// Bytes supplied by the caller.
+        actual: usize,
+    },
+}
 
 /// A destination that cannot hold the requested intra macroblock.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -53,6 +65,26 @@ pub enum InterMacroblockReconstructionError {
         /// Requested integer source y coordinate.
         source_y: i32,
     },
+}
+
+impl From<FrameStorageError> for IntraMacroblockReconstructionError {
+    fn from(error: FrameStorageError) -> Self {
+        match error {
+            FrameStorageError::FrameTooShort { required, actual } => {
+                Self::FrameTooShort { required, actual }
+            }
+        }
+    }
+}
+
+impl From<FrameStorageError> for InterMacroblockReconstructionError {
+    fn from(error: FrameStorageError) -> Self {
+        match error {
+            FrameStorageError::FrameTooShort { required, actual } => {
+                Self::FrameTooShort { required, actual }
+            }
+        }
+    }
 }
 
 /// Reconstructs and places one progressive 4:2:0 intra macroblock.
@@ -335,9 +367,9 @@ fn add_residual_block(frame: &mut [u8], origin: usize, stride: usize, block: &Sp
 pub(crate) fn validate_frame_len(
     layout: FrameLayout,
     frame_len: usize,
-) -> Result<(), IntraMacroblockReconstructionError> {
+) -> Result<(), FrameStorageError> {
     if frame_len < layout.allocation_len() {
-        return Err(IntraMacroblockReconstructionError::FrameTooShort {
+        return Err(FrameStorageError::FrameTooShort {
             required: layout.allocation_len(),
             actual: frame_len,
         });

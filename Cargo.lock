@@ -49,7 +49,6 @@ dependencies = [
 name = "dvd-p4-host"
 version = "0.1.0"
 dependencies = [
- "dvd-p4-media-io",
  "dvd-p4-mpeg2",
  "sha2",
 ]

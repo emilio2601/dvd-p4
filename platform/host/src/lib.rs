@@ -9,8 +9,8 @@ mod decode;
 pub use benchmark::{BenchmarkReport, BenchmarkRun, benchmark_m2v};
 pub use compare::{ComparisonReport, PlaneMetrics, compare_m2v};
 pub use decode::{
-    DEFAULT_CHUNK_BYTES, DecodeReport, HostDecodeError, HostDecodedPicture, decode_m2v,
-    decode_m2v_bytes, write_visible_frame,
+    DEFAULT_CHUNK_BYTES, DecodeReport, HostDecodeError, HostDecodedPicture, HostVideoEvent,
+    decode_m2v, decode_m2v_bytes, drive_m2v_bytes_events, drive_m2v_events, write_visible_frame,
 };
 
 /// Immutable shared host frame retaining its pixel allocation without copying.
@@ -25,9 +25,9 @@ impl AsRef<[u8]> for HostFrame {
 
 /// Host storage policy for checked contiguous YUV420 frames.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct HostFrameAllocator;
+pub struct HostFrameStore;
 
-impl FrameStore for HostFrameAllocator {
+impl FrameStore for HostFrameStore {
     type WritableFrame = Vec<u8>;
     type SharedFrame = HostFrame;
     type Error = std::collections::TryReserveError;

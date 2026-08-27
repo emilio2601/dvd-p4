@@ -12,6 +12,12 @@ harness = false
 [workspace]
 resolver = "3"
 
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[lints]
+workspace = true
+
 [profile.release]
 codegen-units = 1
 lto = "fat"
@@ -23,7 +29,7 @@ opt-level = 1
 
 [dependencies]
 dvd-p4-media-io = { path = "../../crates/media-io" }
-dvd-p4-mpeg2 = { path = "../../crates/mpeg2" }
+dvd-p4-mpeg2 = { path = "../../crates/mpeg2", default-features = false }
 esp-idf-svc = { version = "0.52.1", features = ["critical-section", "embassy-time-driver", "embassy-sync"] }
 embassy-time = { version = "0.5", features = ["generic-queue-8"] }
 log = "0.4"

@@ -15,9 +15,9 @@ const PADDED_18_HEX: &str =
 const EXPECTED_HASHES: &str = include_str!("../../../testdata/expected/intra-visible.sha256");
 
 #[derive(Clone, Copy, Debug)]
-struct VecAllocator;
+struct VecFrameStore;
 
-impl FrameStore for VecAllocator {
+impl FrameStore for VecFrameStore {
     type WritableFrame = Vec<u8>;
     type SharedFrame = Vec<u8>;
     type Error = Infallible;
@@ -54,7 +54,7 @@ fn expected_sha256(name: &str) -> [u8; 32] {
 }
 
 fn decode_owned(chunks: &[&[u8]]) -> (FrameLayout, Vec<u8>, VisibleFrameHash) {
-    let mut decoder = Mpeg2Decoder::new(DecodeLimits::default(), VecAllocator);
+    let mut decoder = Mpeg2Decoder::new(DecodeLimits::default(), VecFrameStore);
     let mut output = None;
     for chunk in chunks {
         decoder

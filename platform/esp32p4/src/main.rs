@@ -5,7 +5,7 @@ fn main() {
     esp_idf_svc::log::EspLogger::initialize_default();
 
     let limits = DecodeLimits::default();
-    log::info!("DVD-P4 READY");
+    log::info!("DVD-P4 BRINGUP READY");
     log::info!(
         "decoder_limits width={} height={} unit_bytes={}",
         limits.max_width,

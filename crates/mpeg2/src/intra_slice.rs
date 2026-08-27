@@ -3,28 +3,18 @@
 //! and 7.1 through 7.6, including both Table 7-6 scale mappings.
 
 use crate::{
-    BitReader, DecodeError, FrameLayout, IntraCodingOptions, IntraDcComponent,
-    IntraMacroblockReconstructionError, IntraQuantizerMatrix, InverseQuantizationError,
-    QuantizerScaleType, SliceHeader, SpatialBlock, StartCodeUnit,
+    DecodeError, FrameLayout, FrameStorageError, IntraMacroblockReconstructionError,
+    IntraQuantizerMatrix, InverseQuantizationError, PictureBlockCodingOptions, QuantizerScaleType,
+    SliceHeader, StartCodeUnit,
     dc::intra_dc_predictor_reset_value,
-    decode_intra_block_with_options, inverse_dct,
-    inverse_quantize_intra_block_with_precision_and_quantization,
+    intra_macroblock::{
+        IntraMacroblockContext, IntraMacroblockDecodeError, decode_and_reconstruct_intra_macroblock,
+    },
     macroblock::{parse_intra_slice_start_with_dimensions, parse_next_intra_macroblock},
     motion::{FrameMotionFCode, PmvState, consume_concealment_motion_vector},
-    reconstruct_intra_macroblock,
     reconstruction::validate_frame_len,
-    sequence::{read_bits, require_zero_tail},
+    slice_data::slice_ends_after,
 };
-
-const BLOCK_COMPONENTS: [IntraDcComponent; 6] = [
-    IntraDcComponent::Luma,
-    IntraDcComponent::Luma,
-    IntraDcComponent::Luma,
-    IntraDcComponent::Luma,
-    IntraDcComponent::Cb,
-    IntraDcComponent::Cr,
-];
-const SLICE_END_LOOKAHEAD_BITS: usize = 23;
 
 /// Failure while decoding or reconstructing a complete intra slice.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -33,6 +23,8 @@ pub enum IntraSliceDecodeError {
     Syntax(DecodeError),
     /// An invalid quantizer scale reached inverse quantization.
     InverseQuantization(InverseQuantizationError),
+    /// Caller-owned storage cannot hold the validated frame layout.
+    FrameStorage(FrameStorageError),
     /// Caller-owned frame storage cannot receive a decoded macroblock.
     Reconstruction(IntraMacroblockReconstructionError),
 }
@@ -52,6 +44,24 @@ impl From<InverseQuantizationError> for IntraSliceDecodeError {
 impl From<IntraMacroblockReconstructionError> for IntraSliceDecodeError {
     fn from(error: IntraMacroblockReconstructionError) -> Self {
         Self::Reconstruction(error)
+    }
+}
+
+impl From<FrameStorageError> for IntraSliceDecodeError {
+    fn from(error: FrameStorageError) -> Self {
+        Self::FrameStorage(error)
+    }
+}
+
+impl From<IntraMacroblockDecodeError> for IntraSliceDecodeError {
+    fn from(error: IntraMacroblockDecodeError) -> Self {
+        match error {
+            IntraMacroblockDecodeError::Syntax(error) => Self::Syntax(error),
+            IntraMacroblockDecodeError::InverseQuantization(error) => {
+                Self::InverseQuantization(error)
+            }
+            IntraMacroblockDecodeError::Reconstruction(error) => Self::Reconstruction(error),
+        }
     }
 }
 
@@ -146,7 +156,7 @@ pub fn decode_intra_slice_with_quantization(
         layout,
         intra_quantizer_matrix,
         quantizer_scale_type,
-        IntraCodingOptions::DEFAULT,
+        PictureBlockCodingOptions::DEFAULT,
         frame,
     )
 }
@@ -156,7 +166,7 @@ pub fn decode_intra_slice_with_quantization(
 ///
 /// This scalar function is the portable correctness boundary for alternate
 /// coefficient VLCs, inverse scans, and intra DC precisions. The compatibility
-/// entry points above delegate here with [`IntraCodingOptions::DEFAULT`].
+/// entry points above delegate here with [`PictureBlockCodingOptions::DEFAULT`].
 ///
 /// # Errors
 ///
@@ -168,7 +178,7 @@ pub fn decode_intra_slice_with_options(
     layout: FrameLayout,
     intra_quantizer_matrix: &IntraQuantizerMatrix,
     quantizer_scale_type: QuantizerScaleType,
-    options: IntraCodingOptions,
+    options: PictureBlockCodingOptions,
     frame: &mut [u8],
 ) -> Result<DecodedIntraSlice, IntraSliceDecodeError> {
     decode_intra_slice_with_picture_options(
@@ -190,16 +200,39 @@ pub(crate) fn decode_intra_slice_with_picture_options(
     layout: FrameLayout,
     intra_quantizer_matrix: &IntraQuantizerMatrix,
     quantizer_scale_type: QuantizerScaleType,
-    options: IntraCodingOptions,
+    options: PictureBlockCodingOptions,
     concealment_f_code: Option<FrameMotionFCode>,
     frame: &mut [u8],
 ) -> Result<DecodedIntraSlice, IntraSliceDecodeError> {
     validate_frame_len(layout, frame.len())?;
-
     let macroblock_width = layout.coded_width / 16;
     let macroblock_height = layout.coded_height / 16;
     let start =
         parse_intra_slice_start_with_dimensions(unit, slice, macroblock_width, macroblock_height)?;
+    decode_prepared_intra_slice(
+        unit,
+        start,
+        layout,
+        intra_quantizer_matrix,
+        quantizer_scale_type,
+        options,
+        concealment_f_code,
+        frame,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decode_prepared_intra_slice(
+    unit: StartCodeUnit<'_>,
+    start: crate::IntraSliceStart,
+    layout: FrameLayout,
+    intra_quantizer_matrix: &IntraQuantizerMatrix,
+    quantizer_scale_type: QuantizerScaleType,
+    options: PictureBlockCodingOptions,
+    concealment_f_code: Option<FrameMotionFCode>,
+    frame: &mut [u8],
+) -> Result<DecodedIntraSlice, IntraSliceDecodeError> {
+    validate_frame_len(layout, frame.len())?;
     let first_macroblock_address = start.macroblock.address;
     let mut header = start.macroblock;
     let mut predictors = [intra_dc_predictor_reset_value(options.dc_precision); 3];
@@ -207,31 +240,24 @@ pub(crate) fn decode_intra_slice_with_picture_options(
     let mut macroblock_count = 0_u16;
 
     loop {
-        let mut spatial_blocks = [SpatialBlock { samples: [0; 64] }; 6];
         let mut bit_offset = header.block_bit_offset;
         if let Some(f_code) = concealment_f_code {
             bit_offset = consume_concealment_motion_vector(unit, bit_offset, f_code, &mut pmv)?;
         }
-        for (component, spatial) in BLOCK_COMPONENTS.iter().zip(spatial_blocks.iter_mut()) {
-            let block = decode_intra_block_with_options(
-                unit,
-                bit_offset,
-                *component,
-                &mut predictors,
+        bit_offset = decode_and_reconstruct_intra_macroblock(
+            IntraMacroblockContext {
+                layout,
+                matrix: intra_quantizer_matrix,
+                quantizer_scale_code: header.quantizer_scale_code,
+                scale_type: quantizer_scale_type,
                 options,
-            )?;
-            bit_offset = block.next_bit_offset;
-            let coefficients = inverse_quantize_intra_block_with_precision_and_quantization(
-                &block,
-                header.quantizer_scale_code,
-                intra_quantizer_matrix,
-                quantizer_scale_type,
-                options.dc_precision,
-            )?;
-            *spatial = inverse_dct(&coefficients);
-        }
-
-        reconstruct_intra_macroblock(layout, frame, header.address, &spatial_blocks)?;
+            },
+            unit,
+            bit_offset,
+            header.address,
+            &mut predictors,
+            frame,
+        )?;
         macroblock_count += 1;
 
         if slice_ends_after(unit, bit_offset)? {
@@ -253,41 +279,4 @@ pub(crate) fn decode_intra_slice_with_picture_options(
             start.macroblock_row,
         )?;
     }
-}
-
-pub(crate) fn slice_ends_after(
-    unit: StartCodeUnit<'_>,
-    bit_offset: usize,
-) -> Result<bool, DecodeError> {
-    let base_offset = unit.start_code.payload_offset;
-    let mut reader = BitReader::new(unit.payload);
-    skip_to_offset(&mut reader, bit_offset, base_offset)?;
-    let lookahead_bits = reader.remaining().min(SLICE_END_LOOKAHEAD_BITS);
-    let lookahead = read_bits(
-        &mut reader,
-        u8::try_from(lookahead_bits).unwrap_or_default(),
-        base_offset,
-        crate::SyntaxContext::Macroblock,
-    )?;
-    if lookahead != 0 {
-        return Ok(false);
-    }
-
-    let mut padding = BitReader::new(unit.payload);
-    skip_to_offset(&mut padding, bit_offset, base_offset)?;
-    require_zero_tail(&mut padding, base_offset, crate::SyntaxContext::Macroblock)?;
-    Ok(true)
-}
-
-fn skip_to_offset(
-    reader: &mut BitReader<'_>,
-    mut bit_count: usize,
-    base_offset: u64,
-) -> Result<(), DecodeError> {
-    while bit_count != 0 {
-        let chunk = u8::try_from(bit_count.min(32)).unwrap_or(32);
-        read_bits(reader, chunk, base_offset, crate::SyntaxContext::Macroblock)?;
-        bit_count -= usize::from(chunk);
-    }
-    Ok(())
 }

@@ -1,7 +1,7 @@
-schema_version=1
+schema_version=2
 stream_path=testdata/generated/streams/intra-32x32-alternate-scan.m2v
 stream_encoding=binary MPEG-2 video elementary stream
-decoded_stream_sha256=c4ec5c1da00860853e5ea98a2e5d8494deadaca3dd806bd33b32d45926457df9
+stream_sha256=c4ec5c1da00860853e5ea98a2e5d8494deadaca3dd806bd33b32d45926457df9
 source_kind=generated
 generator_name=FFmpeg lavfi and mpeg2video used as a black-box base generator, followed by an independently specified H.262 picture-coding flag patch
 generator_version=FFmpeg 8.1.1; manual patch not applicable
@@ -20,6 +20,6 @@ oracle_output_sha256=4b31ba726e28d2b99c8c711f60f4a01bfbb0bc2dc0d52c59035f3866d6d
 oracle_output_layout=one tightly packed visible planar 8-bit YUV420 frame, Y then Cb then Cr, 1536 bytes
 oracle_metrics=testdata/expected/intra-32x32-alternate-scan.metrics
 decoder_output_sha256=9d811c860227b8ca4a0d76a98ed8ff8478fdf06299729db768cceedf8a8aa187
-frame_count=1
+picture_count=1
 visible_dimensions=32x32
 redistribution_classification=synthetic black-box-generated and project-patched redistributable fixture

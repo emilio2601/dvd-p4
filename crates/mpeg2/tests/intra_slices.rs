@@ -1,6 +1,6 @@
 use dvd_p4_mpeg2::{
     AspectRatio, CoefficientScan, DecodeError, DecodeLimits, FrameLayout, FrameRate,
-    IntraCodingOptions, IntraDcPrecision, IntraMacroblockReconstructionError, IntraQuantizerMatrix,
+    FrameStorageError, IntraCodingOptions, IntraDcPrecision, IntraQuantizerMatrix,
     IntraSliceDecodeError, IntraVlcFormat, MalformedError, MalformedKind, QuantizerScaleType,
     SequenceParameters, StartCode, StartCodeUnit, StreamPosition, SyntaxContext, SyntaxField,
     decode_intra_slice, decode_intra_slice_with_matrix, decode_intra_slice_with_options,
@@ -436,8 +436,8 @@ fn rejects_a_short_frame_before_mutating_it() {
 
     assert_eq!(
         decode_intra_slice(unit, slice, layout, &mut frame),
-        Err(IntraSliceDecodeError::Reconstruction(
-            IntraMacroblockReconstructionError::FrameTooShort {
+        Err(IntraSliceDecodeError::FrameStorage(
+            FrameStorageError::FrameTooShort {
                 required: 384,
                 actual: 383,
             }

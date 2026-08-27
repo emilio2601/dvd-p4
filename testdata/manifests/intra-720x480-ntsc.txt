@@ -1,7 +1,7 @@
-schema_version=1
+schema_version=2
 stream_path=testdata/generated/streams/intra-720x480-ntsc.m2v
 stream_encoding=binary MPEG-2 video elementary stream
-decoded_stream_sha256=a3805b1dfc597c5e5daee6f75da807af36d917c35b94af8a8c30cdd1cd07120a
+stream_sha256=a3805b1dfc597c5e5daee6f75da807af36d917c35b94af8a8c30cdd1cd07120a
 source_kind=generated
 generator_name=FFmpeg lavfi testsrc2 and mpeg2video encoder used only as a black-box generator
 generator_version=8.1.1
@@ -20,6 +20,6 @@ oracle_output_sha256=762a246f55c423a9585128e8a3179a96071af8e10562927dbeb3260fc7a
 oracle_output_layout=three tightly packed visible planar 8-bit YUV420 frames, Y then Cb then Cr, 1555200 bytes
 oracle_metrics=testdata/expected/intra-720x480-ntsc.metrics
 decoder_output_sha256=f7216245045ebe5684525aa380373bff5388bc9e54816d1faefd3d3d78b90dbc
-frame_count=3
+picture_count=3
 visible_dimensions=720x480
 redistribution_classification=synthetic black-box-generated redistributable fixture

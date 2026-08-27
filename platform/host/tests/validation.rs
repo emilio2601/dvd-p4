@@ -5,7 +5,11 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use dvd_p4_host::{HostDecodeError, benchmark_m2v, compare_m2v, decode_m2v, write_visible_frame};
+use dvd_p4_host::{
+    HostDecodeError, benchmark_m2v, compare_m2v, decode_m2v, drive_m2v_bytes_events,
+    write_visible_frame,
+};
+use dvd_p4_mpeg2::VideoEvent;
 
 const GRAY_16_HEX: &str = include_str!("../../../testdata/generated/streams/intra-16x16-gray.hex");
 const PADDED_18_HEX: &str =
@@ -45,7 +49,7 @@ fn decode_raw(bytes: &[u8], chunk_bytes: usize) -> Vec<u8> {
         write_visible_frame(&mut output, picture.layout, picture.frame.as_ref())
     })
     .expect("fixture decodes to raw visible samples");
-    assert_eq!(report.frames, 1);
+    assert_eq!(report.pictures, 1);
     assert_eq!(report.visible_luma_pixels, 18 * 18);
     assert_eq!(report.visible_samples, 18 * 18 + 2 * 9 * 9);
     output
@@ -63,6 +67,24 @@ fn raw_output_matches_independent_visible_runs_and_excludes_padding() {
 }
 
 #[test]
+fn general_driver_preserves_all_ordered_video_events() {
+    let bytes = fixture_bytes(GRAY_16_HEX);
+    let mut kinds = Vec::new();
+    let report = drive_m2v_bytes_events(&bytes, 3, |event| {
+        kinds.push(match event {
+            VideoEvent::FormatChanged(_) => "format",
+            VideoEvent::Picture(_) => "picture",
+            VideoEvent::EndOfSequence(_) => "end",
+        });
+        Ok(())
+    })
+    .expect("valid stream drives all host events");
+
+    assert_eq!(kinds, ["format", "picture", "end"]);
+    assert_eq!(report.pictures, 1);
+}
+
+#[test]
 fn exact_comparison_is_chunk_invariant() {
     let bytes = fixture_bytes(PADDED_18_HEX);
     let expected = independently_constructed_18_by_18_visible_frame();
@@ -73,7 +95,7 @@ fn exact_comparison_is_chunk_invariant() {
         let mut reference = Cursor::new(&expected);
         let report = compare_m2v(&mut input, &mut reference, chunk_bytes)
             .expect("independent reference has the exact visible samples");
-        assert_eq!(report.decode.frames, 1);
+        assert_eq!(report.decode.pictures, 1);
         assert_eq!(report.all_planes().samples, 486);
         assert_eq!(report.all_planes().differing_samples, 0);
         assert_eq!(report.all_planes().maximum_absolute_error, 0);
@@ -155,15 +177,12 @@ fn rejects_short_and_trailing_reference_samples() {
     let mut short = independently_constructed_18_by_18_visible_frame();
     short.pop();
     let short_result = compare_m2v(&mut Cursor::new(&bytes), &mut Cursor::new(short), 13);
-    assert!(matches!(
-        short_result,
-        Err(HostDecodeError::FrameConsumer(_))
-    ));
+    assert!(matches!(short_result, Err(HostDecodeError::Reference(_))));
 
     let mut long = independently_constructed_18_by_18_visible_frame();
     long.push(0);
     let long_result = compare_m2v(&mut Cursor::new(bytes), &mut Cursor::new(long), 13);
-    assert!(matches!(long_result, Err(HostDecodeError::Input(_))));
+    assert!(matches!(long_result, Err(HostDecodeError::Reference(_))));
 }
 
 #[test]
@@ -185,8 +204,8 @@ fn benchmark_separates_decode_and_hash_runs() {
     let report = benchmark_m2v(&bytes, 2).expect("tiny stream benchmarks successfully");
     assert_eq!(report.iterations, 2);
     assert_eq!(report.input_bytes, bytes.len());
-    assert_eq!(report.decode_only.decode.frames, 2);
-    assert_eq!(report.decode_and_hash.decode.frames, 2);
+    assert_eq!(report.decode_only.decode.pictures, 2);
+    assert_eq!(report.decode_and_hash.decode.pictures, 2);
     assert_eq!(report.decode_only.decode.visible_luma_pixels, 2 * 16 * 16);
     assert_eq!(report.decode_and_hash.decode.visible_samples, 2 * 384);
     assert!(report.decode_only.elapsed.as_nanos() > 0);
@@ -194,7 +213,7 @@ fn benchmark_separates_decode_and_hash_runs() {
 
     assert!(matches!(
         benchmark_m2v(&bytes, 0),
-        Err(HostDecodeError::Input(_))
+        Err(HostDecodeError::InvalidBenchmarkIterations)
     ));
 }
 
@@ -232,7 +251,7 @@ fn command_line_decodes_compares_and_benchmarks() {
         .expect("run comparison command");
     assert!(compare.status.success(), "{compare:?}");
     let comparison_stdout = String::from_utf8(compare.stdout).expect("UTF-8 comparison report");
-    assert!(comparison_stdout.contains("frames=1"));
+    assert!(comparison_stdout.contains("pictures=1"));
     assert!(comparison_stdout.contains("plane=all samples=486 differing=0"));
 
     let benchmark = Command::new(binary)
@@ -243,8 +262,8 @@ fn command_line_decodes_compares_and_benchmarks() {
         .expect("run benchmark command");
     assert!(benchmark.status.success(), "{benchmark:?}");
     let benchmark_stdout = String::from_utf8(benchmark.stdout).expect("UTF-8 benchmark report");
-    assert!(benchmark_stdout.contains("mode=decode iterations=1 frames=1"));
-    assert!(benchmark_stdout.contains("mode=decode+hash iterations=1 frames=1"));
+    assert!(benchmark_stdout.contains("mode=decode iterations=1 pictures=1"));
+    assert!(benchmark_stdout.contains("mode=decode+hash iterations=1 pictures=1"));
 }
 
 struct TestDirectory {

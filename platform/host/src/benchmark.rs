@@ -13,8 +13,8 @@ pub struct BenchmarkRun {
 impl BenchmarkRun {
     #[must_use]
     #[allow(clippy::cast_precision_loss)]
-    pub fn frames_per_second(self) -> f64 {
-        self.decode.frames as f64 / self.elapsed.as_secs_f64()
+    pub fn pictures_per_second(self) -> f64 {
+        self.decode.pictures as f64 / self.elapsed.as_secs_f64()
     }
 
     #[must_use]
@@ -39,10 +39,7 @@ pub struct BenchmarkReport {
 /// Returns a host decode error for zero iterations or any invalid input stream.
 pub fn benchmark_m2v(bytes: &[u8], iterations: u32) -> Result<BenchmarkReport, HostDecodeError> {
     if iterations == 0 {
-        return Err(HostDecodeError::Input(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "benchmark iterations must be greater than zero",
-        )));
+        return Err(HostDecodeError::InvalidBenchmarkIterations);
     }
 
     decode_m2v_bytes(bytes, DEFAULT_CHUNK_BYTES, |_| Ok(()))?;
@@ -74,7 +71,7 @@ fn time_iterations(
             }
             Ok(())
         })?;
-        total.frames += report.frames;
+        total.pictures += report.pictures;
         total.visible_luma_pixels += report.visible_luma_pixels;
         total.visible_samples += report.visible_samples;
     }

@@ -1,4 +1,4 @@
-//! Initial progressive intra slice and macroblock state from ITU-T H.262
+//! Progressive slice and macroblock syntax from ITU-T H.262
 //! (02/2000), clauses 6.2.5, 6.3.17, 7.2.1, and Annex B Tables B.1–B.2.
 
 use crate::{

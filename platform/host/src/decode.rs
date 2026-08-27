@@ -8,10 +8,12 @@ use dvd_p4_mpeg2::{
     DecodeLimits, DecodedPicture, FrameLayout, Mpeg2Decoder, StreamingDecodeError, VideoEvent,
 };
 
-use crate::{HostFrame, HostFrameAllocator};
+use crate::{HostFrame, HostFrameStore};
 
 /// One owned decoded picture produced by the host frame store.
 pub type HostDecodedPicture = DecodedPicture<HostFrame>;
+/// One ordered decoder event produced with host-owned frame handles.
+pub type HostVideoEvent = VideoEvent<HostFrame>;
 
 /// Default host input granularity. Decoder correctness does not depend on it.
 pub const DEFAULT_CHUNK_BYTES: usize = 64 * 1_024;
@@ -19,7 +21,7 @@ pub const DEFAULT_CHUNK_BYTES: usize = 64 * 1_024;
 /// Totals from one complete elementary-stream decode.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct DecodeReport {
-    pub frames: u64,
+    pub pictures: u64,
     pub visible_luma_pixels: u64,
     pub visible_samples: u64,
 }
@@ -28,18 +30,24 @@ pub struct DecodeReport {
 #[derive(Debug)]
 pub enum HostDecodeError {
     InvalidChunkSize,
+    InvalidBenchmarkIterations,
     Input(io::Error),
-    FrameConsumer(io::Error),
-    Decoder(String),
+    Reference(io::Error),
+    EventConsumer(io::Error),
+    Decoder(StreamingDecodeError<std::collections::TryReserveError>),
 }
 
 impl fmt::Display for HostDecodeError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidChunkSize => formatter.write_str("chunk size must be greater than zero"),
+            Self::InvalidBenchmarkIterations => {
+                formatter.write_str("benchmark iterations must be greater than zero")
+            }
             Self::Input(error) => write!(formatter, "input error: {error}"),
-            Self::FrameConsumer(error) => write!(formatter, "frame consumer error: {error}"),
-            Self::Decoder(error) => write!(formatter, "MPEG-2 decode error: {error}"),
+            Self::Reference(error) => write!(formatter, "reference error: {error}"),
+            Self::EventConsumer(error) => write!(formatter, "event consumer error: {error}"),
+            Self::Decoder(error) => write!(formatter, "MPEG-2 decode error: {error:?}"),
         }
     }
 }
@@ -47,8 +55,8 @@ impl fmt::Display for HostDecodeError {
 impl Error for HostDecodeError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::Input(error) | Self::FrameConsumer(error) => Some(error),
-            Self::InvalidChunkSize | Self::Decoder(_) => None,
+            Self::Input(error) | Self::Reference(error) | Self::EventConsumer(error) => Some(error),
+            Self::InvalidChunkSize | Self::InvalidBenchmarkIterations | Self::Decoder(_) => None,
         }
     }
 }
@@ -62,13 +70,30 @@ impl Error for HostDecodeError {
 pub fn decode_m2v(
     input: &mut impl Read,
     chunk_bytes: usize,
-    emit: impl FnMut(HostDecodedPicture) -> io::Result<()>,
+    mut emit: impl FnMut(HostDecodedPicture) -> io::Result<()>,
+) -> Result<DecodeReport, HostDecodeError> {
+    drive_m2v_events(input, chunk_bytes, |event| match event {
+        VideoEvent::Picture(picture) => emit(picture),
+        VideoEvent::FormatChanged(_) | VideoEvent::EndOfSequence(_) => Ok(()),
+    })
+}
+
+/// Drives all ordered decoder events from a host reader in bounded chunks.
+///
+/// # Errors
+///
+/// Returns a host decode error for zero chunk size, input I/O, callback I/O,
+/// allocation, or invalid elementary-stream syntax.
+pub fn drive_m2v_events(
+    input: &mut impl Read,
+    chunk_bytes: usize,
+    emit: impl FnMut(HostVideoEvent) -> io::Result<()>,
 ) -> Result<DecodeReport, HostDecodeError> {
     if chunk_bytes == 0 {
         return Err(HostDecodeError::InvalidChunkSize);
     }
 
-    let mut decoder = Mpeg2Decoder::new(DecodeLimits::default(), HostFrameAllocator);
+    let mut decoder = Mpeg2Decoder::new(DecodeLimits::default(), HostFrameStore);
     let mut buffer = vec![0_u8; chunk_bytes];
     let mut emit = emit;
     let mut report = DecodeReport::default();
@@ -93,13 +118,30 @@ pub fn decode_m2v(
 pub fn decode_m2v_bytes(
     bytes: &[u8],
     chunk_bytes: usize,
-    emit: impl FnMut(HostDecodedPicture) -> io::Result<()>,
+    mut emit: impl FnMut(HostDecodedPicture) -> io::Result<()>,
+) -> Result<DecodeReport, HostDecodeError> {
+    drive_m2v_bytes_events(bytes, chunk_bytes, |event| match event {
+        VideoEvent::Picture(picture) => emit(picture),
+        VideoEvent::FormatChanged(_) | VideoEvent::EndOfSequence(_) => Ok(()),
+    })
+}
+
+/// Drives all ordered decoder events from an in-memory elementary stream.
+///
+/// # Errors
+///
+/// Returns a host decode error for zero chunk size, callback I/O, allocation,
+/// or invalid elementary-stream syntax.
+pub fn drive_m2v_bytes_events(
+    bytes: &[u8],
+    chunk_bytes: usize,
+    emit: impl FnMut(HostVideoEvent) -> io::Result<()>,
 ) -> Result<DecodeReport, HostDecodeError> {
     if chunk_bytes == 0 {
         return Err(HostDecodeError::InvalidChunkSize);
     }
 
-    let mut decoder = Mpeg2Decoder::new(DecodeLimits::default(), HostFrameAllocator);
+    let mut decoder = Mpeg2Decoder::new(DecodeLimits::default(), HostFrameStore);
     let mut report = DecodeReport::default();
     let mut emit = emit;
     for chunk in bytes.chunks(chunk_bytes) {
@@ -166,56 +208,57 @@ pub(crate) fn visible_sample_count(layout: FrameLayout) -> u64 {
 }
 
 fn push_and_emit(
-    decoder: &mut Mpeg2Decoder<HostFrameAllocator>,
+    decoder: &mut Mpeg2Decoder<HostFrameStore>,
     bytes: &[u8],
     report: &mut DecodeReport,
-    emit: &mut impl FnMut(HostDecodedPicture) -> io::Result<()>,
+    emit: &mut impl FnMut(HostVideoEvent) -> io::Result<()>,
 ) -> Result<(), HostDecodeError> {
     let mut output_error = None;
     let result = decoder.push(bytes, |event| {
-        if let VideoEvent::Picture(picture) = event {
-            record_emission(picture, report, emit, &mut output_error);
-        }
+        record_emission(event, report, emit, &mut output_error);
     });
     if let Some(error) = output_error {
-        return Err(HostDecodeError::FrameConsumer(error));
+        return Err(HostDecodeError::EventConsumer(error));
     }
-    result.map_err(|error| format_decoder_error(&error))
+    result.map_err(HostDecodeError::Decoder)
 }
 
 fn finish_and_emit(
-    decoder: Mpeg2Decoder<HostFrameAllocator>,
+    decoder: Mpeg2Decoder<HostFrameStore>,
     report: &mut DecodeReport,
-    emit: &mut impl FnMut(HostDecodedPicture) -> io::Result<()>,
+    emit: &mut impl FnMut(HostVideoEvent) -> io::Result<()>,
 ) -> Result<(), HostDecodeError> {
     let mut output_error = None;
     let result = decoder.finish(|event| {
-        if let VideoEvent::Picture(picture) = event {
-            record_emission(picture, report, emit, &mut output_error);
-        }
+        record_emission(event, report, emit, &mut output_error);
     });
     if let Some(error) = output_error {
-        return Err(HostDecodeError::FrameConsumer(error));
+        return Err(HostDecodeError::EventConsumer(error));
     }
-    result.map_err(|error| format_decoder_error(&error))
+    result.map_err(HostDecodeError::Decoder)
 }
 
 fn record_emission(
-    picture: HostDecodedPicture,
+    event: HostVideoEvent,
     report: &mut DecodeReport,
-    emit: &mut impl FnMut(HostDecodedPicture) -> io::Result<()>,
+    emit: &mut impl FnMut(HostVideoEvent) -> io::Result<()>,
     output_error: &mut Option<io::Error>,
 ) {
     if output_error.is_some() {
         return;
     }
-    let layout = picture.layout;
-    match emit(picture) {
+    let picture_layout = match &event {
+        VideoEvent::Picture(picture) => Some(picture.layout),
+        VideoEvent::FormatChanged(_) | VideoEvent::EndOfSequence(_) => None,
+    };
+    match emit(event) {
         Ok(()) => {
-            report.frames += 1;
-            report.visible_luma_pixels +=
-                u64::from(layout.visible_width) * u64::from(layout.visible_height);
-            report.visible_samples += visible_sample_count(layout);
+            if let Some(layout) = picture_layout {
+                report.pictures += 1;
+                report.visible_luma_pixels +=
+                    u64::from(layout.visible_width) * u64::from(layout.visible_height);
+                report.visible_samples += visible_sample_count(layout);
+            }
         }
         Err(error) => *output_error = Some(error),
     }
@@ -243,10 +286,4 @@ fn read_retrying_interrupted(input: &mut impl Read, dst: &mut [u8]) -> io::Resul
             result => return result,
         }
     }
-}
-
-fn format_decoder_error(
-    error: &StreamingDecodeError<std::collections::TryReserveError>,
-) -> HostDecodeError {
-    HostDecodeError::Decoder(format!("{error:?}"))
 }

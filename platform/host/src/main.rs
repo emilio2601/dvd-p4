@@ -90,8 +90,8 @@ fn decode_to_raw(input_path: &Path, output_path: &Path) -> Result<(), Box<dyn Er
     })?;
     output.flush()?;
     eprintln!(
-        "frames={} visible_samples={} output_bytes={}",
-        report.frames, report.visible_samples, report.visible_samples
+        "pictures={} visible_samples={} output_bytes={}",
+        report.pictures, report.visible_samples, report.visible_samples
     );
     Ok(())
 }
@@ -100,7 +100,7 @@ fn compare_to_raw(input_path: &Path, reference_path: &Path) -> Result<(), Box<dy
     let mut input = File::open(input_path)?;
     let mut reference = File::open(reference_path)?;
     let report = compare_m2v(&mut input, &mut reference, DEFAULT_CHUNK_BYTES)?;
-    println!("frames={}", report.decode.frames);
+    println!("pictures={}", report.decode.pictures);
     print_plane_metrics("Y", report.y);
     print_plane_metrics("Cb", report.cb);
     print_plane_metrics("Cr", report.cr);
@@ -156,10 +156,10 @@ fn print_benchmark_run(
     iterations: u32,
 ) {
     println!(
-        "mode={name} iterations={iterations} frames={} seconds={:.6} fps={:.3} megapixels_per_second={:.3} input_mib_per_second={:.3}",
-        run.decode.frames,
+        "mode={name} iterations={iterations} pictures={} seconds={:.6} pictures_per_second={:.3} megapixels_per_second={:.3} input_mib_per_second={:.3}",
+        run.decode.pictures,
         run.elapsed.as_secs_f64(),
-        run.frames_per_second(),
+        run.pictures_per_second(),
         run.megapixels_per_second(),
         input_bytes as f64 * f64::from(iterations) / (1024.0 * 1024.0) / run.elapsed.as_secs_f64()
     );
@@ -272,7 +272,7 @@ fn format_trace_event(event: &HeaderTraceEvent) -> String {
             picture.vbv_delay,
             picture.extra_information_bytes
         ),
-        HeaderTraceEvent::PictureCodingExtension(coding) => format!(
+        HeaderTraceEvent::PictureCodingExtension { coding, .. } => format!(
             "picture_coding_extension prefix={} payload={} f_code={},{},{},{} intra_dc_precision={} picture_structure={} frame_pred_frame_dct={} q_scale_type={} chroma_420_type={} progressive_frame={}",
             coding.position.byte_offset.saturating_sub(4),
             coding.position.byte_offset,
@@ -419,7 +419,7 @@ mod tests {
         AspectRatio, DecodeLimits, FrameRate, HeaderTraceEvent, Mpeg2HeaderParser,
         format_trace_event,
     };
-    use dvd_p4_host::HostFrameAllocator;
+    use dvd_p4_host::HostFrameStore;
     use dvd_p4_mpeg2::{FrameLayout, FrameStore, SequenceParameters, StreamPosition};
 
     const FIXTURE_HEX: &str =
@@ -451,7 +451,7 @@ mod tests {
     }
 
     #[test]
-    fn host_allocator_freezes_zeroed_storage_without_copying_pixels() {
+    fn host_frame_store_freezes_zeroed_storage_without_copying_pixels() {
         let sequence = SequenceParameters {
             position: StreamPosition::byte(4),
             width: 17,
@@ -468,14 +468,12 @@ mod tests {
         };
         let layout = FrameLayout::for_sequence(sequence, DecodeLimits::default())
             .expect("tiny checked layout");
-        let mut allocator = HostFrameAllocator;
-        let frame = allocator
-            .allocate(layout)
-            .expect("host allocation succeeds");
+        let mut store = HostFrameStore;
+        let frame = store.allocate(layout).expect("host allocation succeeds");
         assert_eq!(frame.len(), 1_536);
         assert!(frame.iter().all(|sample| *sample == 0));
         let pixel_address = frame.as_ptr();
-        let shared = allocator.freeze(frame);
+        let shared = store.freeze(frame);
         assert_eq!(shared.as_ref().as_ptr(), pixel_address);
         assert_eq!(shared.as_ref(), shared.clone().as_ref());
     }

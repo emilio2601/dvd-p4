@@ -1,4 +1,4 @@
-//! Intra-picture coding controls from ITU-T H.262 (02/2000), second
+//! Picture-wide block coding controls from ITU-T H.262 (02/2000), second
 //! edition, clauses 6.3.10, 7.2.2.1, and 7.3.
 
 use crate::{IntraDcPrecision, PictureCodingExtension};
@@ -21,9 +21,9 @@ pub enum CoefficientScan {
     Alternate,
 }
 
-/// Validated controls affecting intra block decoding and reconstruction.
+/// Validated picture-wide controls affecting coefficient decoding.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct IntraCodingOptions {
+pub struct PictureBlockCodingOptions {
     /// Precision of the intra DC coefficient.
     pub dc_precision: IntraDcPrecision,
     /// Selected intra transform-coefficient VLC.
@@ -32,7 +32,7 @@ pub struct IntraCodingOptions {
     pub scan: CoefficientScan,
 }
 
-impl IntraCodingOptions {
+impl PictureBlockCodingOptions {
     /// Initial supported-subset controls.
     pub const DEFAULT: Self = Self {
         dc_precision: IntraDcPrecision::EightBit,
@@ -59,8 +59,11 @@ impl IntraCodingOptions {
     }
 }
 
-impl Default for IntraCodingOptions {
+impl Default for PictureBlockCodingOptions {
     fn default() -> Self {
         Self::DEFAULT
     }
 }
+
+/// Compatibility name for picture-wide block coding controls.
+pub type IntraCodingOptions = PictureBlockCodingOptions;

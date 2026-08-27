@@ -1,7 +1,7 @@
-schema_version=1
+schema_version=2
 stream_path=testdata/generated/streams/intra-16x16-picture-quantization.hex
 stream_encoding=lowercase hexadecimal bytes with ASCII whitespace ignored
-decoded_stream_sha256=6afe4dd64e847002ce8701e19e56217bb66990c8278ce43a1e02d70758be18ef
+stream_sha256=6afe4dd64e847002ce8701e19e56217bb66990c8278ce43a1e02d70758be18ef
 source_kind=generated
 generator_name=fixture-local bit accumulator using literal syntax and VLC values independently transcribed from ITU-T H.262 (02/2000)
 generator_version=not applicable
@@ -11,7 +11,7 @@ input_digest=not applicable
 output_layout=two 16x16 planar 8-bit YUV420 frames in caller-owned macroblock-rounded storage
 supported_subset_expectation=two complete progressive I frames; picture-level common intra matrix persists into the second picture; non-linear quantizer scale
 expected_result=each frame has independently documented luma rows from inverse-quantized coefficient 512 plus mismatch control; all other samples equal 128
-expected_frame_sha256=7589cfd19751f77852501994edc066fd61a38791d99b7ddd5958555f1f6ec88e
+expected_final_picture_sha256=7589cfd19751f77852501994edc066fd61a38791d99b7ddd5958555f1f6ec88e
 hash_oracle=OpenSSL 3.6.2 /opt/homebrew/bin/openssl binary sha256 eeda83433814f804ccf24e07056a583be0c2b177a8aff655bb11b889a23812f6
 hash_oracle_command=perl -e '@a=(217,203,178,146,110,78,53,39); @b=(217,203,178,145,111,78,53,39); for $r (0..7) { @v=($r==2||$r==4)?@b:@a; print pack("C*", @v), chr(128) x 8 } print chr(128) x 256' | openssl dgst -sha256
 comparison_mode=exact

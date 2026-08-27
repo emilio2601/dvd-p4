@@ -1,7 +1,7 @@
-schema_version=1
+schema_version=2
 stream_path=testdata/generated/streams/intra-32x32-alternate-vlc.m2v
 stream_encoding=binary MPEG-2 video elementary stream
-decoded_stream_sha256=90335242e4eb6c254972252ec2751d424e35f1a07f52957cbd7163250a9cfa3c
+stream_sha256=90335242e4eb6c254972252ec2751d424e35f1a07f52957cbd7163250a9cfa3c
 source_kind=generated
 generator_name=FFmpeg lavfi testsrc2 and mpeg2video encoder used only as a black-box generator
 generator_version=8.1.1
@@ -20,6 +20,6 @@ oracle_output_sha256=2687f24a4ccdd6c61ccbf3fac3a851913e934c4a7d08d958d177bdb1831
 oracle_output_layout=one tightly packed visible planar 8-bit YUV420 frame, Y then Cb then Cr, 1536 bytes
 oracle_metrics=testdata/expected/intra-32x32-alternate-vlc.metrics
 decoder_output_sha256=3934aeaac3704a24bd7c389813d62b3734ec9592acf77491592ce9f813f7909f
-frame_count=1
+picture_count=1
 visible_dimensions=32x32
 redistribution_classification=synthetic black-box-generated redistributable fixture

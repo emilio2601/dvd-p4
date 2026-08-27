@@ -1,5 +1,5 @@
 #![no_std]
-#![doc = "Incremental MPEG-1/2 video elementary-stream decoding."]
+#![doc = "Incremental MPEG-2 video elementary-stream decoding."]
 
 extern crate alloc;
 
@@ -8,8 +8,10 @@ mod block;
 mod dc;
 mod decoder;
 mod error;
+#[cfg(feature = "visible-hash")]
 mod frame_hash;
 mod idct;
+mod intra_macroblock;
 mod intra_options;
 mod intra_slice;
 mod inverse_quantization;
@@ -20,6 +22,7 @@ mod p_slice;
 mod picture;
 mod reconstruction;
 mod sequence;
+mod slice_data;
 mod start_code;
 mod stream;
 mod unit;
@@ -40,9 +43,12 @@ pub use error::{
     StreamExpectation, StreamPosition, SyntaxContext, SyntaxField, UnsupportedError,
     UnsupportedKind,
 };
+#[cfg(feature = "visible-hash")]
 pub use frame_hash::{VisibleFrameHash, VisibleFrameHashError, hash_visible_frame};
 pub use idct::{SpatialBlock, inverse_dct, inverse_dct_non_intra};
-pub use intra_options::{CoefficientScan, IntraCodingOptions, IntraVlcFormat};
+pub use intra_options::{
+    CoefficientScan, IntraCodingOptions, IntraVlcFormat, PictureBlockCodingOptions,
+};
 pub use intra_slice::{
     DecodedIntraSlice, IntraSliceDecodeError, decode_intra_slice, decode_intra_slice_with_matrix,
     decode_intra_slice_with_options, decode_intra_slice_with_quantization,
@@ -57,7 +63,7 @@ pub use macroblock::{IntraMacroblockHeader, IntraSliceStart, parse_intra_slice_s
 pub use output::{
     ExactFrameRate, PictureDuration, PresentationCadence, PresentationInfo, VideoFormat,
 };
-pub use p_slice::{DecodedPredictedSlice, PredictedSliceDecodeError};
+pub use p_slice::PredictedSliceDecodeError;
 pub use picture::{
     CompositeDisplay, GroupHeader, IntraDcPrecision, PictureCodingExtension, PictureCodingFlags,
     PictureHeader, QuantMatrixExtension, QuantizerMatrixUpdates, SliceHeader, TimeCode,
@@ -66,7 +72,7 @@ pub use picture::{
     validate_picture_subset, validate_quant_matrix_extension_subset,
 };
 pub use reconstruction::{
-    InterMacroblockReconstructionError, IntraMacroblockReconstructionError,
+    FrameStorageError, InterMacroblockReconstructionError, IntraMacroblockReconstructionError,
     reconstruct_intra_macroblock,
 };
 pub use sequence::{

@@ -1,7 +1,7 @@
-schema_version=1
+schema_version=2
 stream_path=testdata/generated/malformed/intra-32x32-malformed-later-slice.hex
 stream_encoding=lowercase hexadecimal bytes with ASCII whitespace ignored
-decoded_stream_sha256=373d012ff1af0dfb7e412d77c19826f1cc1e0b92a6b2a714d3aeff23b1bb9058
+stream_sha256=373d012ff1af0dfb7e412d77c19826f1cc1e0b92a6b2a714d3aeff23b1bb9058
 source_kind=generated
 generator_name=independent manual bit packing from ITU-T H.262 (02/2000)
 generator_version=not applicable

@@ -503,7 +503,7 @@ pub fn parse_sequence_extension(unit: StartCodeUnit<'_>) -> Result<SequenceExten
     })
 }
 
-/// Validates and combines the sequence fields accepted by the first decoder subset.
+/// Validates and combines sequence fields accepted by the progressive decoder subset.
 ///
 /// # Errors
 ///

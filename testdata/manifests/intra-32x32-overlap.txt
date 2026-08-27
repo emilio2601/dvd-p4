@@ -1,7 +1,7 @@
-schema_version=1
+schema_version=2
 stream_path=testdata/generated/malformed/intra-32x32-overlap.hex
 stream_encoding=lowercase hexadecimal bytes with ASCII whitespace ignored
-decoded_stream_sha256=b9ed1e9fb67d608d054bf7e138c385561071b5b1c13d3241f4633e99718c0e5c
+stream_sha256=b9ed1e9fb67d608d054bf7e138c385561071b5b1c13d3241f4633e99718c0e5c
 source_kind=generated
 generator_name=independent manual bit packing from ITU-T H.262 (02/2000)
 generator_version=not applicable

@@ -1,11 +1,11 @@
-//! Intra block decoding from ITU-T H.262 (02/2000), second edition,
+//! Intra and non-intra block decoding from ITU-T H.262 (02/2000), second edition,
 //! clauses 6.2.6, 7.2.2, and 7.3, Table 7-3, Figures 7-2 and 7-3, and
 //! Annex B Tables B.14 to B.16.
 
 use crate::{
-    BitReader, CoefficientScan, DecodeError, IncompleteError, IntraCodingOptions,
-    IntraDcCoefficient, IntraDcComponent, IntraVlcFormat, MalformedError, MalformedKind,
-    StartCodeUnit, StreamPosition, SyntaxContext, SyntaxField, VlcEntry, VlcReadError, VlcTable,
+    BitReader, CoefficientScan, DecodeError, IncompleteError, IntraDcCoefficient, IntraDcComponent,
+    IntraVlcFormat, MalformedError, MalformedKind, PictureBlockCodingOptions, StartCodeUnit,
+    StreamPosition, SyntaxContext, SyntaxField, VlcEntry, VlcReadError, VlcTable,
     dc::decode_intra_dc_block_with_precision, sequence::read_bits,
 };
 
@@ -321,7 +321,7 @@ pub fn decode_intra_block(
         bit_offset,
         component,
         predictors,
-        IntraCodingOptions::DEFAULT,
+        PictureBlockCodingOptions::DEFAULT,
     )
 }
 
@@ -342,7 +342,7 @@ pub fn decode_intra_block_with_options(
     bit_offset: usize,
     component: IntraDcComponent,
     predictors: &mut [i16; 3],
-    options: IntraCodingOptions,
+    options: PictureBlockCodingOptions,
 ) -> Result<IntraBlock, DecodeError> {
     let saved_predictors = *predictors;
     let dc = decode_intra_dc_block_with_precision(

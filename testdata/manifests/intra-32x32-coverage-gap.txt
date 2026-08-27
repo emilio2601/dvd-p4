@@ -1,7 +1,7 @@
-schema_version=1
+schema_version=2
 stream_path=testdata/generated/malformed/intra-32x32-coverage-gap.hex
 stream_encoding=lowercase hexadecimal bytes with ASCII whitespace ignored
-decoded_stream_sha256=3a961973aa2c86c4c1f8baf5bb514f32207f82c929aaae259a76698ff5244a72
+stream_sha256=3a961973aa2c86c4c1f8baf5bb514f32207f82c929aaae259a76698ff5244a72
 source_kind=generated
 generator_name=independent manual bit packing from ITU-T H.262 (02/2000)
 generator_version=not applicable

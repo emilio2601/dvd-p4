@@ -389,8 +389,6 @@ pub enum UnsupportedKind {
         /// Raw `chroma_format` value.
         value: u8,
     },
-    /// A sequence or matrix extension carries an unsupported matrix mode.
-    CustomQuantizerMatrix,
     /// The extension identifier names syntax not handled by this parser.
     Extension {
         /// Raw four-bit extension identifier.
@@ -401,7 +399,7 @@ pub enum UnsupportedKind {
         /// Observed start-code byte.
         code: u8,
     },
-    /// A picture field is valid MPEG-2 syntax but outside the initial subset.
+    /// A picture field is valid MPEG-2 syntax but outside the supported subset.
     PictureValue {
         /// Unsupported picture field.
         field: SyntaxField,
