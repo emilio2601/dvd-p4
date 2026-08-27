@@ -6,11 +6,21 @@ Platform applications own files, SD cards, ESP-IDF services, allocation policy,
 display, audio, and user input. Format and codec crates do not depend on a
 platform crate.
 
+The current implemented dependency shape is deliberately small:
+
 ```text
-platform/host ─────┐
-                   ├── player-core ── formats/codecs ── media-io
-platform/esp32p4 ──┘
+platform/host ───────── mpeg2
+platform/esp32p4 ──┬── mpeg2
+                   └── media-io
 ```
+
+The ESP package compiles the portable media contracts in preparation for
+SD/device adapters. The host currently needs only the elementary-stream decoder.
+
+As the other formats and playback policy are implemented, the intended shape is
+for both platform applications to enter through `player-core`, which coordinates
+format and codec crates over the `media-io` contracts. That is a planned boundary,
+not the current crate graph.
 
 The MPEG-2 decoder consumes arbitrary byte chunks. It does not open files or
 read sectors. This lets the same decoder receive data from a host file, a VOB
@@ -20,7 +30,7 @@ demuxer, an SD file, an ISO extent, or eventually a USB optical drive.
 
 `mpeg2` and the low-level media contracts compile without `std`. They may use
 `alloc` for bounded dynamic data, while full decoded frames come from an explicit
-allocator supplied by the caller. Platform applications use `std`; ESP32-P4 runs
+frame store supplied by the caller. Platform applications use `std`; ESP32-P4 runs
 Rust `std` on ESP-IDF.
 
 Benefits:
@@ -46,10 +56,16 @@ Revisit this choice if `no_std` begins forcing substantial duplicated code or
 blocking a clearly valuable dependency. Until then, the boundary is inexpensive
 and aligns with the decoder's deterministic streaming design.
 
-## Stable crate boundaries
+## Current and planned crate boundaries
+
+Implemented portable crates:
 
 - `media-io`: sequential, random-access, and block-device contracts.
-- `mpeg2`: MPEG-1/2 video elementary-stream syntax and reconstruction.
+- `mpeg2`: MPEG-2 video elementary-stream syntax and reconstruction for the
+  documented progressive I/P subset.
+
+Planned boundaries, to be added only when their milestones require them:
+
 - `mpeg-ps`: program-stream/PES parsing and elementary-stream routing.
 - `dvd-fs`: ISO9660/UDF 1.02 and `VIDEO_TS` file access.
 - `dvd-ifo`: typed VMG/VTS/PGC/cell structures.
@@ -60,7 +76,8 @@ and aligns with the decoder's deterministic streaming design.
 - `player-core`: clocks, queues, decode scheduling, and A/V policy.
 
 Only the crates needed by the active milestone should contain implementation
-code. Future boundaries are documented now to avoid a monolithic player crate.
+code. The planned boundaries are documented now to avoid a monolithic player
+crate, but their names and exact APIs are not current contracts.
 
 ## Memory ownership
 
@@ -70,6 +87,10 @@ frames through a `FrameStore`, then freezes each completed picture into an
 immutable cloneable handle. The host wraps the original pixel allocation in a
 shared owner; ESP32-P4 can implement the same contract with generation-checked,
 reference-counted PSRAM pool leases.
+
+Visible-frame SHA-256 support is an optional codec feature used by host tests and
+fuzzing. The ESP package disables it, leaving hashing and its dependencies out of
+firmware until a hardware diagnostic path needs them.
 
 Owned output handles may cross a bounded task queue while the decoder retains
 another handle for future I/P prediction. Pixel storage is recycled only after

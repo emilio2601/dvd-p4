@@ -1,10 +1,11 @@
-# MPEG-2 milestone subset
+# MPEG-2 supported subset
 
-This file is the contract for the first pixel-producing decoder. A valid feature
-outside the accepted column must return a typed `UnsupportedFeature`; it must not
-produce approximate pixels.
+This file began as the contract for the first pixel-producing decoder and now
+records the current accepted subset. A valid feature outside the accepted column
+must return `DecodeError::Unsupported` carrying a typed `UnsupportedError`; it
+must not produce approximate pixels.
 
-## Accepted initially
+## Current accepted subset
 
 | Area | Accepted value |
 | --- | --- |
@@ -26,7 +27,13 @@ produce approximate pixels.
 GOP headers and harmless user data may be present. Known metadata extensions are
 consumed and preserved or reported even when they do not affect pixels.
 
-## Rejected initially
+The decoder retains at most one complete I or P picture as its forward reference.
+A P picture without that reference returns `ReferenceUnavailable` before frame
+allocation. A successful complete picture replaces the retained reference;
+compatible repeated sequence headers preserve it, while a layout change clears
+it. A failed picture candidate is never published or retained.
+
+## Outside the current subset
 
 - MPEG-1 sequences and scalable extensions.
 - B pictures and bidirectional prediction.
@@ -43,7 +50,9 @@ coded P residuals. Separate chroma
 flags violate the accepted 4:2:0 syntax. This preserves precise diagnostics and
 prevents accidental desynchronization.
 
-## Ordered implementation slices
+## Historical implementation slices
+
+The original M2 implementation order through progressive I-picture output was:
 
 1. Bounded start-code units and structured stream offsets.
 2. Bit-reader peek/read/skip and a checked VLC primitive.

@@ -1,8 +1,8 @@
 # Host MPEG-2 validation
 
-The host application can decode the supported progressive intra subset to
-packed visible planar YUV420, compare it sample by sample with a raw reference,
-and benchmark the portable decoder with hashing disabled and enabled.
+The host application can decode the supported progressive I/P frame-picture
+subset to packed visible planar YUV420, compare it sample by sample with a raw
+reference, and benchmark the portable decoder with hashing disabled and enabled.
 
 These are platform tools. File I/O, clocks, floating-point reporting, and raw
 output do not enter the `no_std` codec crate.

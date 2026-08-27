@@ -11,9 +11,9 @@
 5. Malformed/truncated streams and randomized chunking.
 6. Hardware parity and performance runs using the same manifests.
 
-## Frame hash definition
+## Picture hash definition
 
-Frames are numbered in display order. Hash only visible samples, row by row: all
+Pictures are numbered in decode/display order. Hash only visible samples, row by row: all
 Y rows, then Cb rows, then Cr rows. Exclude stride padding. Record visible size,
 chroma format, bit depth, and SHA-256. Optional per-plane CRC-32 values support a
 lighter embedded diagnostic path.
@@ -39,8 +39,10 @@ stream path and SHA-256
 source kind: generated | conformance | owned-disc
 generator/oracle name, version, binary digest, and exact arguments
 supported-subset expectations
-frame order, dimensions, plane layout, and hashes
-comparison mode: exact | oracle-pixel-metrics | conformance-tolerance | parser-only
+picture order, dimensions, plane layout, and independent expected hashes
+decoder-output digest, when retained as regression evidence
+oracle identity, output digest, metrics, and exact command, when applicable
+comparison classification: exact | oracle-pixel-metrics | conformance-tolerance | parser-only
 licence/redistribution classification
 ```
 
@@ -49,20 +51,22 @@ in a separately provisioned job and must never be uploaded as artifacts.
 
 ## Manifest enforcement
 
-The host manifest integration test requires exactly one schema-version-one
+The host manifest integration test requires exactly one schema-version-two
 manifest for every tracked `.hex` or `.m2v` file under `generated/streams/` and
-`generated/malformed/`. It verifies decoded stream SHA-256 values, rejects
-unknown or duplicate fields, checks referenced expected files, and applies
-mode-specific requirements for exact, parser-only, and oracle-pixel-metrics
-records. New fixtures must pass this gate rather than relying on an
-unvalidated descriptive record.
+`generated/malformed/`. It verifies encoded-stream SHA-256 values, rejects
+unknown or duplicate fields, checks referenced expected files, and validates
+independent picture expectations, decoder observations, and black-box oracle
+evidence separately. The reader retains explicit schema-version-one aliases so
+old records remain interpretable during migration. New fixtures must pass this
+gate rather than relying on an unvalidated descriptive record.
 
 ## Fuzzing
 
 The isolated `fuzz/` package contains bounded libFuzzer targets for header
-parsing and full intra-picture decoding. Both compare whole-input execution
-with a content-selected chunk partition, so a change in ordered events, frame
-hashes, or error diagnostics is a failure in addition to crashes and panics.
+parsing and full supported progressive I/P picture decoding. Both compare
+whole-input execution with one-byte and full-input-derived variable partitions,
+so a change in ordered format, picture, or end events, picture hashes, metadata,
+or error diagnostics is a failure in addition to crashes and panics.
 Use `fuzz/prepare-corpus.sh` to materialize disposable binary seeds from the
 checked-in fixtures. Corpus mutations and artifacts remain gitignored; record
 bounded manual campaigns with a `Test:` trailer.

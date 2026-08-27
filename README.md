@@ -2,8 +2,9 @@
 
 Independent Rust DVD-Video player targeting hosts and ESP32-P4 via ESP-IDF.
 
-Current milestone: decode constrained progressive I-picture MPEG-2 to YUV420
-and reproduce frame hashes on host and hardware.
+Current decoder scope: constrained progressive Main Profile/Main Level MPEG-2
+frame I and P pictures in 4:2:0, with exact host validation and fuzz coverage.
+ESP32-P4 hash parity remains deferred until hardware is available.
 
 The decoder and media contracts are `no_std`; platform applications use `std`
 and own I/O, threads, clocks, logging, and frame allocation.
@@ -27,6 +28,8 @@ The isolated ESP package and commands are in `platform/esp32p4`.
 - `docs/ARCHITECTURE.md`: crate and memory boundaries
 - `docs/TESTING.md`: fixtures, differential tests, and hardware checks
 - `docs/MPEG2_REFERENCES.md`: authorized specification and clause index
+- `docs/MPEG2_PROGRESSIVE_P_PICTURES.md`: current P-picture syntax, prediction,
+  and reference ownership
 - `docs/MPEG2_OUTPUT.md`: decoded-frame ownership and presentation events
 - `docs/TOOLCHAINS.md`: pinned host and ESP versions
 - `docs/PROVENANCE.md`: mandatory clean-room rules

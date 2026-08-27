@@ -2,6 +2,8 @@
 
 ## Milestone M0 — repository and contracts
 
+Status: complete for the documented host and ESP-IDF compile-smoke scope.
+
 - Host Cargo workspace and CI-quality test commands.
 - Portable input contracts.
 - Streaming start-code scanner and bit reader.
@@ -12,6 +14,8 @@ Exit: host tests pass, an elementary stream can be traced, and the embedded
 package links the portable crates without changing their source.
 
 ## Milestone M1 — typed MPEG-2 headers
+
+Status: complete for the current supported subset.
 
 - Sequence header and sequence extension.
 - GOP and picture headers.
@@ -24,6 +28,9 @@ features fail with a typed reason.
 
 ## Milestone M2 — progressive intra pictures
 
+Status: complete. The milestone name records the original implementation slice;
+the portable decoder has since advanced through progressive P frame pictures.
+
 - Slice state and DC predictor resets.
 - Macroblock address increment and intra macroblock modes.
 - Luma/chroma DC and intra AC VLC decoding.
@@ -31,12 +38,13 @@ features fail with a typed reason.
 - Correctness-first scalar 8x8 IDCT and YUV420 reconstruction.
 - Visible-row frame hashing, host raw output, and tolerant pixel metrics.
 
-Initial constraints were MPEG-2 Main Profile/Main Level, 4:2:0, progressive
-sequence, frame I-pictures, and frame DCT. Host follow-on work now accepts a
-validated custom intra matrix from the sequence header or a picture-level
-quant-matrix extension, both quantizer-scale mappings, both intra coefficient
-VLCs and scans, and all four intra DC precisions. Valid common non-intra matrices
-are accepted but unused until inter-picture prediction; separate chroma matrices
+Initial M2 constraints were MPEG-2 Main Profile/Main Level, 4:2:0, progressive
+sequence, frame I-pictures, and frame DCT. The portable decoder now also accepts
+validated common intra and non-intra matrices from sequence headers and
+picture-level quant-matrix extensions, both quantizer-scale mappings, both intra
+coefficient VLCs and scans, and all four intra DC precisions. Progressive P frame
+pictures apply the active non-intra matrix to coded residuals and use the last
+complete I or P picture as their forward reference. Separate chroma matrices
 remain deferred.
 
 Exit: tiny generated streams and applicable conformance material match their
@@ -59,13 +67,15 @@ actual board and silicon revision.
 Exit: the same `.m2v` produces the same manifest on both platforms, with stable
 memory use and reported throughput. Real-time speed is measured, not yet required.
 
-## Subsequent video slices
+## Video slices after M2
 
-1. Complete remaining intra variants; repeat-first-field timing is implemented.
-2. P pictures, skipped macroblocks, half-pixel motion compensation, references.
-3. B pictures and decode/display reordering.
-4. Field pictures and interlaced prediction/DCT modes.
-5. Sequence changes, damaged streams, MPEG-1 compatibility, PAL/NTSC coverage.
+1. Complete: remaining progressive intra variants and repeat-first-field timing.
+2. Complete for the current progressive frame scope: P pictures, skipped
+   macroblocks, half-pixel forward prediction, residuals, and reference ownership.
+3. Next: B pictures and decode/display reordering.
+4. Later: field pictures and interlaced prediction/DCT modes.
+5. Later: sequence changes, damaged streams, MPEG-1 compatibility, and broader
+   PAL/NTSC coverage.
 
 Program Stream, audio, DVD filesystem/navigation, and display work begins only
 after the elementary decoder has trustworthy regression and conformance results.
