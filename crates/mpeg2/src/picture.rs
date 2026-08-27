@@ -485,7 +485,7 @@ pub fn parse_quant_matrix_extension(
     })
 }
 
-/// Validates matrix-extension fields accepted by progressive 4:2:0 I/P pictures.
+/// Validates matrix-extension fields accepted by progressive 4:2:0 I/P/B pictures.
 ///
 /// # Errors
 ///
@@ -666,7 +666,7 @@ fn read_composite_display(
     })
 }
 
-/// Validates picture fields accepted by the progressive I/P subset.
+/// Validates picture fields accepted by the progressive I/P/B subset.
 ///
 /// # Errors
 ///
@@ -676,13 +676,6 @@ pub fn validate_picture_subset(
     picture: &PictureHeader,
     coding: &PictureCodingExtension,
 ) -> Result<(), DecodeError> {
-    if picture.coding_type == PictureCodingType::B {
-        return Err(unsupported_picture_value(
-            position_from(picture.position, 10),
-            SyntaxField::PictureCodingType,
-            picture_coding_type_value(picture.coding_type),
-        ));
-    }
     if coding.picture_structure != PictureStructure::Frame {
         return Err(unsupported_picture_value(
             position_from(coding.position, 22),
@@ -694,7 +687,7 @@ pub fn validate_picture_subset(
     match picture.coding_type {
         PictureCodingType::I => validate_intra_f_codes(coding)?,
         PictureCodingType::P => validate_predicted_f_codes(coding)?,
-        PictureCodingType::B => unreachable!("B pictures returned above"),
+        PictureCodingType::B => validate_bidirectional_f_codes(coding)?,
     }
     Ok(())
 }
@@ -839,21 +832,8 @@ fn validate_progressive_picture_flags(coding: &PictureCodingExtension) -> Result
 
 fn validate_intra_f_codes(coding: &PictureCodingExtension) -> Result<(), DecodeError> {
     if coding.flags.concealment_motion_vectors() {
-        for (axis, value) in coding.f_code[0].iter().enumerate() {
-            if *value == 15 {
-                return Err(MalformedError {
-                    position: position_from(coding.position, 4 + axis * 4),
-                    context: SyntaxContext::PictureSubset,
-                    kind: MalformedKind::ValueOutOfRange {
-                        field: SyntaxField::FCode,
-                        minimum: 1,
-                        maximum: 9,
-                        actual: 15,
-                    },
-                }
-                .into());
-            }
-        }
+        validate_main_level_f_code_axis(coding, 0, 0, coding.f_code[0][0], 8)?;
+        validate_main_level_f_code_axis(coding, 0, 1, coding.f_code[0][1], 5)?;
         for (axis, value) in coding.f_code[1].iter().enumerate() {
             if *value != 15 {
                 return Err(expected_value_error(
@@ -883,6 +863,10 @@ fn validate_intra_f_codes(coding: &PictureCodingExtension) -> Result<(), DecodeE
 }
 
 fn validate_predicted_f_codes(coding: &PictureCodingExtension) -> Result<(), DecodeError> {
+    if coding.f_code[0] != [15, 15] {
+        validate_main_level_f_code_axis(coding, 0, 0, coding.f_code[0][0], 8)?;
+        validate_main_level_f_code_axis(coding, 0, 1, coding.f_code[0][1], 5)?;
+    }
     for (axis, value) in coding.f_code[1].iter().enumerate() {
         if *value != 15 {
             return Err(expected_value_error(
@@ -895,6 +879,43 @@ fn validate_predicted_f_codes(coding: &PictureCodingExtension) -> Result<(), Dec
         }
     }
     Ok(())
+}
+
+fn validate_bidirectional_f_codes(coding: &PictureCodingExtension) -> Result<(), DecodeError> {
+    // H.262 (02/2000), Annex E Table E.8 limits Main Level frame-vector
+    // horizontal f_code values to eight and vertical values to five. A pair of
+    // 15 values denotes a direction that is unused throughout the picture.
+    for (direction, values) in coding.f_code.iter().enumerate() {
+        if *values == [15, 15] {
+            continue;
+        }
+        validate_main_level_f_code_axis(coding, direction, 0, values[0], 8)?;
+        validate_main_level_f_code_axis(coding, direction, 1, values[1], 5)?;
+    }
+    Ok(())
+}
+
+fn validate_main_level_f_code_axis(
+    coding: &PictureCodingExtension,
+    direction: usize,
+    axis: usize,
+    value: u8,
+    maximum: u8,
+) -> Result<(), DecodeError> {
+    if (1..=maximum).contains(&value) {
+        return Ok(());
+    }
+    Err(MalformedError {
+        position: position_from(coding.position, 4 + direction * 8 + axis * 4),
+        context: SyntaxContext::PictureSubset,
+        kind: MalformedKind::ValueOutOfRange {
+            field: SyntaxField::FCode,
+            minimum: 1,
+            maximum: u32::from(maximum),
+            actual: u32::from(value),
+        },
+    }
+    .into())
 }
 
 fn read_legacy_vector_code(
@@ -996,14 +1017,6 @@ fn unsupported_picture_value(
         kind: UnsupportedKind::PictureValue { field, value },
     }
     .into()
-}
-
-const fn picture_coding_type_value(coding_type: PictureCodingType) -> u32 {
-    match coding_type {
-        PictureCodingType::I => 1,
-        PictureCodingType::P => 2,
-        PictureCodingType::B => 3,
-    }
 }
 
 const fn picture_structure_value(picture_structure: PictureStructure) -> u32 {

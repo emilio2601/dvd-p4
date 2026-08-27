@@ -8,7 +8,6 @@ use crate::{
     sequence::{read_bits, read_bool, read_marker},
 };
 
-const FORWARD_DIRECTION: usize = 0;
 const PRIMARY_VECTOR: usize = 0;
 
 // H.262 (02/2000), Annex B Table B.10. The non-zero sign bit is read
@@ -40,6 +39,22 @@ pub(crate) struct MotionVector {
     pub(crate) vertical: i16,
 }
 
+/// Temporal prediction direction used to select one independent PMV bank.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum MotionDirection {
+    Forward,
+    Backward,
+}
+
+impl MotionDirection {
+    const fn index(self) -> usize {
+        match self {
+            Self::Forward => 0,
+            Self::Backward => 1,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct FrameMotionFCode {
     horizontal: u8,
@@ -61,18 +76,23 @@ impl FrameMotionFCode {
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct PmvState {
-    // Indexed as [direction][frame-vector slot]. The initial consumers use the
-    // forward direction, but resets deliberately cover both directions.
+    // Indexed as [direction][frame-vector slot]. Resets deliberately cover both
+    // temporal directions.
     vectors: [[MotionVector; 2]; 2],
 }
 
 impl PmvState {
-    const fn primary_forward(self) -> MotionVector {
-        self.vectors[FORWARD_DIRECTION][PRIMARY_VECTOR]
+    const fn primary(self, direction: MotionDirection) -> MotionVector {
+        self.vectors[direction.index()][PRIMARY_VECTOR]
     }
 
-    fn update_forward_frame(&mut self, vector: MotionVector) {
-        self.vectors[FORWARD_DIRECTION] = [vector; 2];
+    fn update_frame(&mut self, direction: MotionDirection, vector: MotionVector) {
+        self.vectors[direction.index()] = [vector; 2];
+    }
+
+    /// Returns the frame vector inherited by a skipped B macroblock.
+    pub(crate) const fn current_frame_vector(self, direction: MotionDirection) -> MotionVector {
+        self.primary(direction)
     }
 
     pub(crate) fn reset(&mut self) {
@@ -99,9 +119,13 @@ pub(crate) fn consume_concealment_motion_vector(
     skip_to_offset(&mut reader, bit_offset, base_offset)?;
 
     let mut draft = *pmv;
-    let vector =
-        decode_frame_motion_vector(&mut reader, base_offset, f_code, draft.primary_forward())?;
-    draft.update_forward_frame(vector);
+    let vector = decode_frame_motion_vector(
+        &mut reader,
+        base_offset,
+        f_code,
+        draft.primary(MotionDirection::Forward),
+    )?;
+    draft.update_frame(MotionDirection::Forward, vector);
     read_marker(&mut reader, base_offset, SyntaxContext::MotionVector)?;
 
     *pmv = draft;
@@ -115,13 +139,28 @@ pub(crate) fn consume_forward_motion_vector(
     f_code: FrameMotionFCode,
     pmv: &mut PmvState,
 ) -> Result<(MotionVector, usize), DecodeError> {
+    consume_frame_motion_vector(unit, bit_offset, MotionDirection::Forward, f_code, pmv)
+}
+
+/// Parses, reconstructs, and commits one progressive frame motion vector.
+///
+/// Forward and backward predictors are independent. A complete horizontal and
+/// vertical vector is decoded into a draft before the selected PMV bank is
+/// committed, so a truncated second component leaves `pmv` unchanged.
+pub(crate) fn consume_frame_motion_vector(
+    unit: StartCodeUnit<'_>,
+    bit_offset: usize,
+    direction: MotionDirection,
+    f_code: FrameMotionFCode,
+    pmv: &mut PmvState,
+) -> Result<(MotionVector, usize), DecodeError> {
     let base_offset = unit.start_code.payload_offset;
     let mut reader = BitReader::new(unit.payload);
     skip_to_offset(&mut reader, bit_offset, base_offset)?;
     let mut draft = *pmv;
     let vector =
-        decode_frame_motion_vector(&mut reader, base_offset, f_code, draft.primary_forward())?;
-    draft.update_forward_frame(vector);
+        decode_frame_motion_vector(&mut reader, base_offset, f_code, draft.primary(direction))?;
+    draft.update_frame(direction, vector);
     *pmv = draft;
     Ok((vector, reader.position()))
 }
@@ -248,12 +287,13 @@ fn skip_to_offset(
 #[cfg(test)]
 mod tests {
     use super::{
-        CodedMotionComponent, FrameMotionFCode, MotionVector, PmvState,
-        consume_concealment_motion_vector, read_motion_component, reconstruct_component,
+        CodedMotionComponent, FrameMotionFCode, MotionDirection, MotionVector, PmvState,
+        consume_concealment_motion_vector, consume_frame_motion_vector, read_motion_component,
+        reconstruct_component,
     };
     use crate::{
-        BitReader, DecodeError, MalformedError, MalformedKind, StartCode, StartCodeUnit,
-        StreamPosition, SyntaxContext,
+        BitReader, DecodeError, IncompleteError, MalformedError, MalformedKind, StartCode,
+        StartCodeUnit, StreamPosition, SyntaxContext,
     };
 
     #[derive(Default)]
@@ -390,10 +430,13 @@ mod tests {
             payload: &payload,
         };
         let mut pmv = PmvState::default();
-        pmv.update_forward_frame(MotionVector {
-            horizontal: 7,
-            vertical: -3,
-        });
+        pmv.update_frame(
+            MotionDirection::Forward,
+            MotionVector {
+                horizontal: 7,
+                vertical: -3,
+            },
+        );
         let original = pmv;
         assert_eq!(
             consume_concealment_motion_vector(
@@ -434,7 +477,7 @@ mod tests {
             .expect("first concealment vector and marker are complete");
         assert_eq!(next, 5);
         assert_eq!(
-            pmv.primary_forward(),
+            pmv.primary(MotionDirection::Forward),
             MotionVector {
                 horizontal: 1,
                 vertical: 0,
@@ -445,12 +488,91 @@ mod tests {
             .expect("second concealment vector and marker are complete");
         assert_eq!(next, 8);
         assert_eq!(
-            pmv.primary_forward(),
+            pmv.primary(MotionDirection::Forward),
             MotionVector {
                 horizontal: 1,
                 vertical: 0,
             }
         );
+    }
+
+    #[test]
+    fn frame_vectors_keep_forward_and_backward_predictors_independent() {
+        // Forward is (+1, 0), followed by backward (-1, 0).
+        let payload = [0b0101_0111];
+        let unit = StartCodeUnit {
+            start_code: StartCode {
+                prefix_offset: 96,
+                code: 1,
+                payload_offset: 100,
+            },
+            payload: &payload,
+        };
+        let f_code = FrameMotionFCode::new(1, 1).expect("usable f_code");
+        let mut pmv = PmvState::default();
+
+        let (forward, next) =
+            consume_frame_motion_vector(unit, 0, MotionDirection::Forward, f_code, &mut pmv)
+                .expect("complete forward vector");
+        let (backward, next) =
+            consume_frame_motion_vector(unit, next, MotionDirection::Backward, f_code, &mut pmv)
+                .expect("complete backward vector");
+
+        assert_eq!(next, 8);
+        assert_eq!(
+            forward,
+            MotionVector {
+                horizontal: 1,
+                vertical: 0
+            }
+        );
+        assert_eq!(
+            backward,
+            MotionVector {
+                horizontal: -1,
+                vertical: 0
+            }
+        );
+        assert_eq!(pmv.primary(MotionDirection::Forward), forward);
+        assert_eq!(pmv.primary(MotionDirection::Backward), backward);
+    }
+
+    #[test]
+    fn truncated_second_component_does_not_commit_selected_direction() {
+        // Establish independent predictors, then provide a complete +1
+        // horizontal differential and an incomplete vertical VLC.
+        let payload = [0b0101_0111, 0b0100_0000];
+        let unit = StartCodeUnit {
+            start_code: StartCode {
+                prefix_offset: 96,
+                code: 1,
+                payload_offset: 100,
+            },
+            payload: &payload,
+        };
+        let f_code = FrameMotionFCode::new(1, 1).expect("usable f_code");
+        let mut pmv = PmvState::default();
+        let (_, next) =
+            consume_frame_motion_vector(unit, 0, MotionDirection::Forward, f_code, &mut pmv)
+                .expect("complete forward vector");
+        let (_, next) =
+            consume_frame_motion_vector(unit, next, MotionDirection::Backward, f_code, &mut pmv)
+                .expect("complete backward vector");
+        let original = pmv;
+
+        assert_eq!(
+            consume_frame_motion_vector(unit, next, MotionDirection::Backward, f_code, &mut pmv,),
+            Err(DecodeError::Incomplete(IncompleteError {
+                position: StreamPosition {
+                    byte_offset: 101,
+                    bit_offset: 3,
+                },
+                context: SyntaxContext::MotionVector,
+                needed_bits: 7,
+                remaining_bits: 5,
+            }))
+        );
+        assert_eq!(pmv, original);
     }
 
     #[test]

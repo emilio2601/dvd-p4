@@ -1,8 +1,8 @@
 use dvd_p4_mpeg2::{
     DecodeError, FrameRate, MalformedError, MalformedKind, PictureCodingType, PictureStructure,
-    StartCode, StartCodeUnit, StreamPosition, SyntaxContext, SyntaxField, UnsupportedError,
-    UnsupportedKind, parse_group_header, parse_picture_coding_extension, parse_picture_header,
-    parse_slice_header, validate_group_header, validate_picture_subset,
+    StartCode, StartCodeUnit, StreamPosition, SyntaxContext, SyntaxField, parse_group_header,
+    parse_picture_coding_extension, parse_picture_header, parse_slice_header,
+    validate_group_header, validate_picture_subset,
 };
 
 #[derive(Debug, Default)]
@@ -174,7 +174,7 @@ fn accepts_usable_forward_f_codes_for_intra_concealment_vectors() {
     let picture =
         parse_picture_header(direct_unit(0x00, 12, &picture_bytes)).expect("valid I-picture");
     let payload =
-        coding_payload_with_f_codes_and_options([1, 9, 15, 15], CodingOptions::concealment());
+        coding_payload_with_f_codes_and_options([8, 5, 15, 15], CodingOptions::concealment());
     let coding = parse_picture_coding_extension(direct_unit(0xb5, 20, &payload))
         .expect("valid picture-coding extension");
 
@@ -204,7 +204,7 @@ fn rejects_unused_or_backward_f_codes_for_intra_concealment() {
             kind: MalformedKind::ValueOutOfRange {
                 field: SyntaxField::FCode,
                 minimum: 1,
-                maximum: 9,
+                maximum: 8,
                 actual: 15,
             },
         }))
@@ -411,7 +411,7 @@ fn reports_group_constraints_at_the_signalled_bits() {
 }
 
 #[test]
-fn distinguishes_malformed_picture_syntax_from_unsupported_b_pictures() {
+fn distinguishes_malformed_picture_syntax_from_supported_b_pictures() {
     let reserved_type = picture_payload(0);
     assert_eq!(
         parse_picture_header(direct_unit(0x00, 200, &reserved_type)),
@@ -433,20 +433,62 @@ fn distinguishes_malformed_picture_syntax_from_unsupported_b_pictures() {
     let coding_bytes = coding_payload(15, false);
     let coding = parse_picture_coding_extension(direct_unit(0xb5, 210, &coding_bytes))
         .expect("valid extension");
-    assert_eq!(
-        validate_picture_subset(&b_picture, &coding),
-        Err(DecodeError::Unsupported(UnsupportedError {
-            position: StreamPosition {
-                byte_offset: 201,
-                bit_offset: 2,
+    validate_picture_subset(&b_picture, &coding)
+        .expect("B pictures with both motion directions unused are valid syntax");
+}
+
+#[test]
+fn enforces_main_level_b_picture_f_code_limits_at_each_field() {
+    let picture_bytes = picture_payload(3);
+    let picture = parse_picture_header(direct_unit(0x00, 200, &picture_bytes))
+        .expect("valid B-picture header");
+
+    let valid_bytes =
+        coding_payload_with_f_codes_and_options([8, 5, 15, 15], CodingOptions::scale(false, false));
+    let valid = parse_picture_coding_extension(direct_unit(0xb5, 210, &valid_bytes))
+        .expect("valid extension");
+    validate_picture_subset(&picture, &valid)
+        .expect("Main Level maxima and an unused backward direction are accepted");
+
+    for (f_codes, position, maximum, actual) in [
+        (
+            [9, 5, 15, 15],
+            StreamPosition {
+                byte_offset: 210,
+                bit_offset: 4,
             },
-            context: SyntaxContext::PictureSubset,
-            kind: UnsupportedKind::PictureValue {
-                field: SyntaxField::PictureCodingType,
-                value: 3,
+            8,
+            9,
+        ),
+        ([8, 6, 15, 15], StreamPosition::byte(211), 5, 6),
+        (
+            [15, 15, 9, 5],
+            StreamPosition {
+                byte_offset: 211,
+                bit_offset: 4,
             },
-        }))
-    );
+            8,
+            9,
+        ),
+    ] {
+        let bytes =
+            coding_payload_with_f_codes_and_options(f_codes, CodingOptions::scale(false, false));
+        let coding = parse_picture_coding_extension(direct_unit(0xb5, 210, &bytes))
+            .expect("non-zero f_code syntax parses before subset validation");
+        assert_eq!(
+            validate_picture_subset(&picture, &coding),
+            Err(DecodeError::Malformed(MalformedError {
+                position,
+                context: SyntaxContext::PictureSubset,
+                kind: MalformedKind::ValueOutOfRange {
+                    field: SyntaxField::FCode,
+                    minimum: 1,
+                    maximum,
+                    actual,
+                },
+            }))
+        );
+    }
 }
 
 #[test]

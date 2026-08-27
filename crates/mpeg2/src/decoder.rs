@@ -1,4 +1,4 @@
-//! Streaming reconstruction of progressive Main Profile I/P pictures from
+//! Streaming reconstruction of progressive Main Profile I/P/B pictures from
 //! ITU-T H.262 (02/2000), clauses 6.1.1.4, 6.1.2, 6.1.2.2, 6.2.3.7,
 //! 6.2.3.2, 6.2.4 through 6.2.6, 6.3.11, 6.3.16 through 6.3.18,
 //! 7.1 through 7.4, and Table 8-5.
@@ -9,6 +9,10 @@ use crate::{
     PictureCodingExtension, PictureHeader, PresentationInfo, QuantizerScaleType,
     SequenceParameters, StartCode, StartCodeUnit, StartCodeUnitAssembler, StreamPosition,
     SyntaxContext, VideoFormat,
+    anchor_reorder::{AnchorReorder, ReferenceCompatibility, ReferenceError},
+    b_slice::{
+        BidirectionalReferences, BidirectionalSliceContext, decode_prepared_progressive_b_slice,
+    },
     intra_slice::decode_prepared_intra_slice,
     motion::FrameMotionFCode,
     output::progressive_presentation,
@@ -35,9 +39,9 @@ pub enum StreamingDecodeError<AllocationError> {
     IntraSlice(IntraSliceDecodeError),
     /// A progressive P slice failed during syntax or reconstruction.
     PredictedSlice(crate::PredictedSliceDecodeError),
-    /// A P picture appeared before a complete reference was available.
+    /// A predicted picture appeared before a required anchor was available.
     ReferenceUnavailable {
-        /// Position of the P picture coding type.
+        /// Position of the predicted picture coding type.
         position: StreamPosition,
     },
 }
@@ -90,13 +94,13 @@ pub enum VideoEvent<Frame> {
     EndOfSequence(StreamPosition),
 }
 
-/// Bounded incremental decoder for the supported progressive I/P subset.
+/// Bounded incremental decoder for the supported progressive I/P/B subset.
 ///
 /// Input is assembled into bounded start-code units. Full frames are obtained
 /// through the caller's [`FrameStore`] and remain uniquely writable until a
 /// non-slice start code terminates the current picture. Completion freezes the
-/// storage, retains a shared I/P reference, and transfers another immutable
-/// handle through the output event.
+/// storage. I/P anchors are retained and published in presentation order; B
+/// pictures are published immediately and are never retained as references.
 ///
 /// A decoder must not be reused after any returned error.
 pub struct Mpeg2Decoder<Store>
@@ -194,7 +198,7 @@ where
     header: HeaderState,
     format: Option<VideoFormat>,
     active_picture: Option<ActivePicture<Store::WritableFrame>>,
-    reference: Option<ReferencePicture<Store::SharedFrame>>,
+    anchors: AnchorReorder<Store::SharedFrame>,
 }
 
 impl<Store> DecoderState<Store>
@@ -208,7 +212,7 @@ where
             header: HeaderState::new(limits),
             format: None,
             active_picture: None,
-            reference: None,
+            anchors: AnchorReorder::new(),
         }
     }
 
@@ -222,18 +226,18 @@ where
         match event {
             HeaderTraceEvent::SequenceExtension { parameters, .. } => {
                 let layout = FrameLayout::for_sequence(parameters, self.limits)?;
-                if self
-                    .reference
-                    .as_ref()
-                    .is_some_and(|reference| reference.layout != layout)
-                {
-                    self.reference = None;
-                }
                 let format = VideoFormat::for_sequence(parameters, layout);
-                if self.format != Some(format) {
-                    self.format = Some(format);
-                    emit(VideoEvent::FormatChanged(format));
-                }
+                let compatibility = if self
+                    .format
+                    .is_none_or(|previous| previous.layout == format.layout)
+                {
+                    ReferenceCompatibility::Compatible
+                } else {
+                    ReferenceCompatibility::Incompatible
+                };
+                self.anchors
+                    .sequence(format, parameters.low_delay, compatibility, emit);
+                self.format = Some(format);
             }
             HeaderTraceEvent::PictureCodingExtension {
                 picture,
@@ -268,12 +272,12 @@ where
                     self.complete_picture(next_start_code, emit)?;
                 }
             }
-            HeaderTraceEvent::SequenceEnd(start_code) => emit(VideoEvent::EndOfSequence(
-                StreamPosition::byte(start_code.prefix_offset),
-            )),
+            HeaderTraceEvent::SequenceEnd(start_code) => self
+                .anchors
+                .end(StreamPosition::byte(start_code.prefix_offset), emit),
+            HeaderTraceEvent::Group(group) => self.anchors.group(group),
             HeaderTraceEvent::SequenceHeader(_)
             | HeaderTraceEvent::Picture(_)
-            | HeaderTraceEvent::Group(_)
             | HeaderTraceEvent::UserData { .. } => {}
         }
         Ok(())
@@ -285,10 +289,20 @@ where
         coding: PictureCodingExtension,
         sequence: SequenceParameters,
     ) -> Result<(), StreamingDecodeError<Store::Error>> {
-        if picture.coding_type == crate::PictureCodingType::P && self.reference.is_none() {
-            return Err(StreamingDecodeError::ReferenceUnavailable {
-                position: StreamPosition::from_relative_bits(picture.position.byte_offset, 10),
-            });
+        let reference_position =
+            StreamPosition::from_relative_bits(picture.position.byte_offset, 10);
+        match picture.coding_type {
+            crate::PictureCodingType::I => {}
+            crate::PictureCodingType::P => {
+                self.anchors
+                    .p_reference()
+                    .map_err(|error| reference_error(error, reference_position))?;
+            }
+            crate::PictureCodingType::B => {
+                self.anchors
+                    .b_references()
+                    .map_err(|error| reference_error(error, reference_position))?;
+            }
         }
         let layout = FrameLayout::for_sequence(sequence, self.limits)?;
         let frame = self.frame_store.allocate(layout).map_err(|error| {
@@ -318,6 +332,7 @@ where
         Ok(())
     }
 
+    #[allow(clippy::too_many_lines)]
     fn decode_slice(
         &mut self,
         unit: StartCodeUnit<'_>,
@@ -332,10 +347,9 @@ where
                 let start = parse_intra_slice_start(unit, slice, active.sequence)?;
                 PreparedSlice::Intra(start)
             }
-            crate::PictureCodingType::P => {
+            crate::PictureCodingType::P | crate::PictureCodingType::B => {
                 PreparedSlice::Predicted(parse_predicted_slice_start(unit, slice, active.layout)?)
             }
-            crate::PictureCodingType::B => unreachable!("B pictures fail subset validation"),
         };
         let (first_position, first_address) = prepared.position_and_address();
         if first_address < active.next_uncovered_address {
@@ -384,8 +398,8 @@ where
             }
             crate::PictureCodingType::P => {
                 let reference = self
-                    .reference
-                    .as_ref()
+                    .anchors
+                    .p_reference()
                     .expect("P picture began with a reference");
                 let PreparedSlice::Predicted(start) = prepared else {
                     unreachable!("P picture has prepared P slice state")
@@ -403,11 +417,38 @@ where
                         coding: active.coding,
                     },
                     active.frame.as_mut(),
-                    reference.frame.as_ref(),
+                    reference.as_ref(),
                 )?
                 .last_macroblock_address
             }
-            crate::PictureCodingType::B => unreachable!("B pictures fail subset validation"),
+            crate::PictureCodingType::B => {
+                let references = self
+                    .anchors
+                    .b_references()
+                    .expect("B picture began with a future anchor");
+                let PreparedSlice::Predicted(start) = prepared else {
+                    unreachable!("B picture has prepared predicted slice state")
+                };
+                decode_prepared_progressive_b_slice(
+                    unit,
+                    slice,
+                    start,
+                    BidirectionalSliceContext {
+                        layout: active.layout,
+                        intra_matrix: &active.intra_quantizer_matrix,
+                        non_intra_matrix: &active.non_intra_quantizer_matrix,
+                        scale_type: active.quantizer_scale_type,
+                        options: active.block_coding_options,
+                        coding: active.coding,
+                    },
+                    active.frame.as_mut(),
+                    BidirectionalReferences {
+                        forward: references.past.map(AsRef::as_ref),
+                        backward: references.future.as_ref(),
+                    },
+                )?
+                .last_macroblock_address
+            }
         };
         active.next_uncovered_address = last_address.saturating_add(1);
         active.slice_count = active.slice_count.saturating_add(1);
@@ -435,26 +476,20 @@ where
         }
 
         let frame = self.frame_store.freeze(active.frame);
-        self.reference = Some(ReferencePicture {
-            frame: frame.clone(),
-            layout: active.layout,
-        });
-        emit(VideoEvent::Picture(DecodedPicture {
+        let picture = DecodedPicture {
             picture: active.picture,
             coding: active.coding,
             layout: active.layout,
             frame,
             slice_count: active.slice_count,
             presentation: active.presentation,
-        }));
+        };
+        let position = StreamPosition::from_relative_bits(picture.picture.position.byte_offset, 10);
+        self.anchors
+            .complete_picture(picture, emit)
+            .map_err(|error| reference_error(error, position))?;
         Ok(())
     }
-}
-
-#[derive(Debug)]
-struct ReferencePicture<Frame> {
-    frame: Frame,
-    layout: FrameLayout,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -500,4 +535,11 @@ fn coverage_error<AllocationError>(
         }
         .into(),
     )
+}
+
+fn reference_error<AllocationError>(
+    _error: ReferenceError,
+    position: StreamPosition,
+) -> StreamingDecodeError<AllocationError> {
+    StreamingDecodeError::ReferenceUnavailable { position }
 }

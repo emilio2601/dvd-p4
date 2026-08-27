@@ -2,13 +2,13 @@
 
 use crate::{
     DecodeError, DecodeLimits, GroupHeader, IncompleteError, IntraQuantizerMatrix, MalformedError,
-    MalformedKind, NonIntraQuantizerMatrix, PictureCodingExtension, PictureHeader,
-    SequenceExtension, SequenceHeader, SequenceParameters, SliceHeader, StartCode, StartCodeUnit,
-    StartCodeUnitAssembler, StreamExpectation, StreamPosition, SyntaxContext, UnsupportedError,
-    UnsupportedKind, parse_group_header, parse_picture_coding_extension, parse_picture_header,
-    parse_quant_matrix_extension, parse_sequence_extension, parse_sequence_header,
-    parse_slice_header, validate_group_header, validate_picture_subset,
-    validate_quant_matrix_extension_subset, validate_sequence_subset,
+    MalformedKind, NonIntraQuantizerMatrix, PictureCodingExtension, PictureCodingType,
+    PictureHeader, SequenceExtension, SequenceHeader, SequenceParameters, SliceHeader, StartCode,
+    StartCodeUnit, StartCodeUnitAssembler, StreamExpectation, StreamPosition, SyntaxContext,
+    SyntaxField, UnsupportedError, UnsupportedKind, parse_group_header,
+    parse_picture_coding_extension, parse_picture_header, parse_quant_matrix_extension,
+    parse_sequence_extension, parse_sequence_header, parse_slice_header, validate_group_header,
+    validate_picture_subset, validate_quant_matrix_extension_subset, validate_sequence_subset,
 };
 
 /// One validated event in elementary-stream order.
@@ -148,7 +148,15 @@ pub(crate) struct HeaderState {
     pending_picture: Option<PictureHeader>,
     picture_coding: bool,
     saw_slice: bool,
+    next_picture: NextPicture,
     ended: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum NextPicture {
+    Any,
+    Anchor,
+    Intra,
 }
 
 impl HeaderState {
@@ -160,6 +168,7 @@ impl HeaderState {
             pending_picture: None,
             picture_coding: false,
             saw_slice: false,
+            next_picture: NextPicture::Any,
             ended: false,
         }
     }
@@ -208,6 +217,7 @@ impl HeaderState {
         self.sequence = None;
         self.picture_coding = false;
         self.saw_slice = false;
+        self.next_picture = NextPicture::Anchor;
         Ok(HeaderTraceEvent::SequenceHeader(header))
     }
 
@@ -280,6 +290,7 @@ impl HeaderState {
         validate_group_header(&group, sequence.frame_rate)?;
         self.picture_coding = false;
         self.saw_slice = false;
+        self.next_picture = NextPicture::Intra;
         Ok(HeaderTraceEvent::Group(group))
     }
 
@@ -290,9 +301,46 @@ impl HeaderState {
         self.require_sequence(unit)?;
         self.require_picture_complete(unit)?;
         let picture = parse_picture_header(unit)?;
+        let coding_value = match picture.coding_type {
+            PictureCodingType::I => 1,
+            PictureCodingType::P => 2,
+            PictureCodingType::B => 3,
+        };
+        if self.next_picture == NextPicture::Intra && picture.coding_type != PictureCodingType::I {
+            return Err(MalformedError {
+                position: StreamPosition::from_relative_bits(picture.position.byte_offset, 10),
+                context: SyntaxContext::Stream,
+                kind: MalformedKind::ExpectedValue {
+                    field: SyntaxField::PictureCodingType,
+                    expected: 1,
+                    actual: coding_value,
+                },
+            }
+            .into());
+        }
+        let low_delay = self
+            .sequence
+            .expect("picture header requires validated sequence state")
+            .low_delay;
+        if picture.coding_type == PictureCodingType::B
+            && (self.next_picture == NextPicture::Anchor || low_delay)
+        {
+            return Err(MalformedError {
+                position: StreamPosition::from_relative_bits(picture.position.byte_offset, 10),
+                context: SyntaxContext::Stream,
+                kind: MalformedKind::ValueOutOfRange {
+                    field: SyntaxField::PictureCodingType,
+                    minimum: 1,
+                    maximum: 2,
+                    actual: coding_value,
+                },
+            }
+            .into());
+        }
         self.pending_picture = Some(picture);
         self.picture_coding = false;
         self.saw_slice = false;
+        self.next_picture = NextPicture::Any;
         Ok(HeaderTraceEvent::Picture(picture))
     }
 

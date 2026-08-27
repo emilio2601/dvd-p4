@@ -1,0 +1,273 @@
+use std::{convert::Infallible, sync::Arc};
+
+pub use dvd_p4_mpeg2::{
+    DecodeLimits, DecodedPicture, FrameLayout, FrameStore, GroupHeader, Mpeg2Decoder,
+    PictureCodingType, StreamPosition, TimeCode, VideoEvent, VideoFormat,
+};
+
+#[path = "../src/anchor_reorder.rs"]
+mod anchor_reorder;
+
+use anchor_reorder::{AnchorReorder, ReferenceCompatibility, ReferenceError};
+
+const GRAY_16_HEX: &str = include_str!("../../../testdata/generated/streams/intra-16x16-gray.hex");
+
+#[derive(Clone, Debug)]
+struct SharedFrame(Arc<Vec<u8>>);
+
+impl AsRef<[u8]> for SharedFrame {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct VecStore;
+
+impl FrameStore for VecStore {
+    type WritableFrame = Vec<u8>;
+    type SharedFrame = Vec<u8>;
+    type Error = Infallible;
+
+    fn allocate(&mut self, layout: FrameLayout) -> Result<Self::WritableFrame, Self::Error> {
+        Ok(vec![0; layout.allocation_len()])
+    }
+
+    fn freeze(&mut self, frame: Self::WritableFrame) -> Self::SharedFrame {
+        frame
+    }
+}
+
+fn template() -> DecodedPicture<Vec<u8>> {
+    let bytes = GRAY_16_HEX
+        .split_ascii_whitespace()
+        .map(|byte| u8::from_str_radix(byte, 16).expect("fixture hex is valid"))
+        .collect::<Vec<_>>();
+    let mut decoder = Mpeg2Decoder::new(DecodeLimits::default(), VecStore);
+    let mut picture = None;
+    decoder
+        .push(&bytes, |event| {
+            if let VideoEvent::Picture(decoded) = event {
+                picture = Some(decoded);
+            }
+        })
+        .expect("template stream decodes");
+    decoder
+        .finish(|event| {
+            if let VideoEvent::Picture(decoded) = event {
+                picture = Some(decoded);
+            }
+        })
+        .expect("template stream finishes");
+    picture.expect("template stream emits a picture")
+}
+
+fn picture(
+    template: &DecodedPicture<Vec<u8>>,
+    temporal_reference: u16,
+    coding_type: PictureCodingType,
+) -> DecodedPicture<SharedFrame> {
+    let mut header = template.picture;
+    header.temporal_reference = temporal_reference;
+    header.coding_type = coding_type;
+    DecodedPicture {
+        picture: header,
+        coding: template.coding,
+        layout: template.layout,
+        frame: SharedFrame(Arc::new(vec![
+            u8::try_from(temporal_reference).expect(
+                "test temporal reference fits one byte"
+            );
+            template.frame.len()
+        ])),
+        slice_count: template.slice_count,
+        presentation: template.presentation,
+    }
+}
+
+fn emitted_picture_order(events: &[VideoEvent<SharedFrame>]) -> Vec<u16> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            VideoEvent::Picture(picture) => Some(picture.picture.temporal_reference),
+            VideoEvent::FormatChanged(_) | VideoEvent::EndOfSequence(_) => None,
+        })
+        .collect()
+}
+
+#[test]
+fn coded_i_p_b_b_is_emitted_as_i_b_b_p() {
+    let template = template();
+    let mut reorder = AnchorReorder::new();
+    let mut events = Vec::new();
+
+    for (temporal_reference, coding_type) in [
+        (0, PictureCodingType::I),
+        (3, PictureCodingType::P),
+        (1, PictureCodingType::B),
+        (2, PictureCodingType::B),
+    ] {
+        reorder
+            .complete_picture(
+                picture(&template, temporal_reference, coding_type),
+                &mut |event| events.push(event),
+            )
+            .expect("picture has the required anchors");
+    }
+    reorder.end(StreamPosition::byte(100), &mut |event| events.push(event));
+
+    assert_eq!(emitted_picture_order(&events), [0, 1, 2, 3]);
+    assert!(matches!(events.last(), Some(VideoEvent::EndOfSequence(_))));
+}
+
+#[test]
+fn a_next_anchor_emits_and_rotates_the_previous_future() {
+    let template = template();
+    let mut reorder = AnchorReorder::new();
+    let mut events = Vec::new();
+
+    for (temporal_reference, coding_type) in [
+        (0, PictureCodingType::I),
+        (3, PictureCodingType::P),
+        (1, PictureCodingType::B),
+        (2, PictureCodingType::B),
+        (6, PictureCodingType::P),
+    ] {
+        reorder
+            .complete_picture(
+                picture(&template, temporal_reference, coding_type),
+                &mut |event| events.push(event),
+            )
+            .expect("picture has the required anchors");
+    }
+
+    assert_eq!(emitted_picture_order(&events), [0, 1, 2, 3]);
+    let references = reorder.b_references().expect("rotated pair is available");
+    assert_eq!(references.past.expect("past anchor").as_ref()[0], 3);
+    assert_eq!(references.future.as_ref()[0], 6);
+}
+
+#[test]
+fn sequence_end_flushes_only_the_final_delayed_anchor() {
+    let template = template();
+    let mut reorder = AnchorReorder::new();
+    let mut events = Vec::new();
+    reorder
+        .complete_picture(picture(&template, 0, PictureCodingType::I), &mut |_| {})
+        .expect("I anchor completes");
+
+    reorder.end(StreamPosition::byte(44), &mut |event| events.push(event));
+
+    assert_eq!(emitted_picture_order(&events), [0]);
+    assert!(matches!(events[1], VideoEvent::EndOfSequence(_)));
+    assert!(matches!(
+        reorder.p_reference(),
+        Err(ReferenceError::PreviousAnchorUnavailable)
+    ));
+}
+
+#[test]
+fn emitted_anchor_clone_shares_pixels_with_the_retained_past() {
+    let template = template();
+    let mut reorder = AnchorReorder::new();
+    let i = picture(&template, 0, PictureCodingType::I);
+    let allocation = i.frame.0.clone();
+    reorder
+        .complete_picture(i, &mut |_| {})
+        .expect("I anchor completes");
+    let mut events = Vec::new();
+
+    reorder
+        .complete_picture(picture(&template, 3, PictureCodingType::P), &mut |event| {
+            events.push(event);
+        })
+        .expect("P anchor completes");
+
+    let VideoEvent::Picture(emitted_i) = &events[0] else {
+        panic!("P completion emits the prior I")
+    };
+    let retained_i = reorder
+        .b_references()
+        .expect("I/P pair is retained")
+        .past
+        .expect("I is the past anchor");
+    assert!(Arc::ptr_eq(&allocation, &emitted_i.frame.0));
+    assert!(Arc::ptr_eq(&emitted_i.frame.0, &retained_i.0));
+}
+
+#[test]
+fn closed_and_broken_gops_withhold_the_pre_gop_past_anchor() {
+    let template = template();
+    for (closed_gop, broken_link) in [(true, false), (false, true)] {
+        let mut reorder = AnchorReorder::new();
+        reorder
+            .complete_picture(picture(&template, 9, PictureCodingType::P), &mut |_| {})
+            .expect("old anchor completes");
+        reorder.group(GroupHeader {
+            position: StreamPosition::byte(10),
+            time_code: TimeCode {
+                drop_frame: false,
+                hours: 0,
+                minutes: 0,
+                seconds: 0,
+                pictures: 0,
+            },
+            closed_gop,
+            broken_link,
+        });
+        reorder
+            .complete_picture(picture(&template, 2, PictureCodingType::I), &mut |_| {})
+            .expect("new I completes");
+
+        let references = reorder.b_references().expect("future I is available");
+        assert!(references.past.is_none());
+    }
+}
+
+#[test]
+fn changed_format_flushes_the_old_delayed_anchor_first() {
+    let template = template();
+    let mut reorder = AnchorReorder::new();
+    let format = VideoFormat {
+        layout: template.layout,
+        aspect_ratio: dvd_p4_mpeg2::AspectRatio::Ratio4By3,
+        frame_rate: dvd_p4_mpeg2::ExactFrameRate {
+            numerator: 25,
+            denominator: 1,
+        },
+        progressive_sequence: true,
+        chroma_format: dvd_p4_mpeg2::ChromaFormat::Chroma420,
+    };
+    let mut events = Vec::new();
+    reorder.sequence(
+        format,
+        false,
+        ReferenceCompatibility::Compatible,
+        &mut |event| events.push(event),
+    );
+    reorder
+        .complete_picture(picture(&template, 0, PictureCodingType::I), &mut |event| {
+            events.push(event);
+        })
+        .expect("I completes");
+    let mut changed = format;
+    changed.frame_rate.numerator = 30;
+    reorder.sequence(
+        changed,
+        false,
+        ReferenceCompatibility::Compatible,
+        &mut |event| events.push(event),
+    );
+    assert!(
+        matches!(events[1], VideoEvent::Picture(ref value) if value.picture.temporal_reference == 0)
+    );
+    assert!(matches!(events[2], VideoEvent::FormatChanged(value) if value == changed));
+    reorder
+        .complete_picture(picture(&template, 1, PictureCodingType::P), &mut |event| {
+            events.push(event);
+        })
+        .expect("P completes");
+
+    assert!(matches!(events[0], VideoEvent::FormatChanged(value) if value == format));
+    assert_eq!(emitted_picture_order(&events), [0]);
+}

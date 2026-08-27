@@ -194,7 +194,7 @@ fn truncated_motion_residual_reports_the_first_missing_bit() {
     let payload_offset = append_start_code(&mut bytes, 0x01, &slice.finish());
     let observation = decode_until_error(&finish_stream(bytes));
 
-    assert_eq!(observation.pictures, [0]);
+    assert!(observation.pictures.is_empty());
     assert_eq!(observation.stats.allocations.get(), 2);
     assert_eq!(observation.stats.freezes.get(), 1);
     assert!(matches!(
@@ -223,7 +223,7 @@ fn malformed_coded_block_pattern_reports_its_vlc_start() {
     let payload_offset = append_start_code(&mut bytes, 0x01, &slice.finish());
     let observation = decode_until_error(&finish_stream(bytes));
 
-    assert_eq!(observation.pictures, [0]);
+    assert!(observation.pictures.is_empty());
     assert_eq!(observation.stats.freezes.get(), 1);
     assert!(matches!(
         observation.error,
@@ -256,7 +256,7 @@ fn truncated_non_intra_block_reports_missing_end_of_block() {
     let payload_offset = append_start_code(&mut bytes, 0x01, &slice.finish());
     let observation = decode_until_error(&finish_stream(bytes));
 
-    assert_eq!(observation.pictures, [0]);
+    assert!(observation.pictures.is_empty());
     assert_eq!(observation.stats.freezes.get(), 1);
     assert!(matches!(
         observation.error,
@@ -286,7 +286,7 @@ fn out_of_bounds_prediction_reports_the_motion_syntax_position() {
     let payload_offset = append_start_code(&mut bytes, 0x01, &slice.finish());
     let observation = decode_until_error(&finish_stream(bytes));
 
-    assert_eq!(observation.pictures, [0]);
+    assert!(observation.pictures.is_empty());
     assert_eq!(observation.stats.freezes.get(), 1);
     assert!(matches!(
         observation.error,
@@ -328,7 +328,7 @@ fn later_slice_failure_never_freezes_or_emits_the_partial_p_picture() {
     let second_payload = append_start_code(&mut bytes, 0x02, &second_slice.finish());
     let observation = decode_until_error(&finish_stream(bytes));
 
-    assert_eq!(observation.pictures, [0]);
+    assert!(observation.pictures.is_empty());
     assert_eq!(observation.stats.allocations.get(), 2);
     assert_eq!(observation.stats.freezes.get(), 1);
     assert!(matches!(

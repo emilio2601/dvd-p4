@@ -194,6 +194,11 @@ pub(crate) struct DecodedPredictedSlice {
 pub enum PredictedSliceDecodeError {
     /// Invalid or incomplete syntax.
     Syntax(DecodeError),
+    /// A B macroblock demanded forward prediction without a past anchor.
+    ForwardReferenceUnavailable {
+        /// Position of the macroblock mode that selected forward prediction.
+        position: StreamPosition,
+    },
     /// Invalid quantizer scale during inverse quantization.
     InverseQuantization(InverseQuantizationError),
     /// Current-frame storage cannot hold the validated frame layout.

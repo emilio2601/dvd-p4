@@ -2,7 +2,10 @@
 //! (02/2000), clauses 6.1.3 and 6.3.17, Figure 6-10, and clauses 7.6
 //! and 7.6.8.
 
-use crate::{FrameLayout, SpatialBlock, motion::MotionVector};
+use crate::{
+    FrameLayout, SpatialBlock,
+    motion::{MotionDirection, MotionVector},
+};
 
 const BLOCK_WIDTH: usize = 8;
 const LUMA_BLOCKS: usize = 4;
@@ -65,6 +68,33 @@ pub enum InterMacroblockReconstructionError {
         /// Requested integer source y coordinate.
         source_y: i32,
     },
+}
+
+/// One or both temporal sources for a progressive frame-predicted macroblock.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum FramePrediction<'a> {
+    Forward {
+        reference: &'a [u8],
+        vector: MotionVector,
+    },
+    Backward {
+        reference: &'a [u8],
+        vector: MotionVector,
+    },
+    Bidirectional {
+        forward_reference: &'a [u8],
+        forward_vector: MotionVector,
+        backward_reference: &'a [u8],
+        backward_vector: MotionVector,
+    },
+}
+
+/// Checked B-picture reconstruction failure and the temporal source involved.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct FramePredictionReconstructionError {
+    /// `None` identifies the destination or absolute macroblock address.
+    pub direction: Option<MotionDirection>,
+    pub error: InterMacroblockReconstructionError,
 }
 
 impl From<FrameStorageError> for IntraMacroblockReconstructionError {
@@ -244,6 +274,181 @@ pub(crate) fn reconstruct_inter_macroblock(
     Ok(())
 }
 
+/// Reconstructs one progressive B-picture macroblock from one or two frame
+/// predictions, then adds six spatial residual blocks.
+///
+/// H.262 (02/2000), clauses 7.6.4, 7.6.7.1, and 7.6.8 require each temporal
+/// prediction to be interpolated independently, bidirectional samples to be
+/// rounded to nearest, and residuals to be added only to the combined result.
+/// Every source tap for every active direction is checked before the first
+/// destination sample is written.
+pub(crate) fn reconstruct_frame_predicted_macroblock(
+    layout: FrameLayout,
+    frame: &mut [u8],
+    prediction: FramePrediction<'_>,
+    address: u16,
+    residuals: &[SpatialBlock; BLOCKS_PER_MACROBLOCK],
+) -> Result<(), FramePredictionReconstructionError> {
+    if frame.len() < layout.allocation_len() {
+        return Err(FramePredictionReconstructionError {
+            direction: None,
+            error: InterMacroblockReconstructionError::FrameTooShort {
+                required: layout.allocation_len(),
+                actual: frame.len(),
+            },
+        });
+    }
+    let macroblock_width = usize::from(layout.coded_width) / 16;
+    let macroblock_height = usize::from(layout.coded_height) / 16;
+    let macroblock_count = macroblock_width * macroblock_height;
+    let address_index = usize::from(address);
+    if address_index >= macroblock_count {
+        return Err(FramePredictionReconstructionError {
+            direction: None,
+            error: InterMacroblockReconstructionError::AddressOutOfRange {
+                address,
+                macroblock_count,
+            },
+        });
+    }
+
+    match prediction {
+        FramePrediction::Forward { reference, vector } => {
+            let plans = checked_macroblock_prediction(
+                layout,
+                reference,
+                address_index,
+                vector,
+                MotionDirection::Forward,
+            )?;
+            predict_macroblock_scalar(frame, reference, plans);
+        }
+        FramePrediction::Backward { reference, vector } => {
+            let plans = checked_macroblock_prediction(
+                layout,
+                reference,
+                address_index,
+                vector,
+                MotionDirection::Backward,
+            )?;
+            predict_macroblock_scalar(frame, reference, plans);
+        }
+        FramePrediction::Bidirectional {
+            forward_reference,
+            forward_vector,
+            backward_reference,
+            backward_vector,
+        } => {
+            let forward = checked_macroblock_prediction(
+                layout,
+                forward_reference,
+                address_index,
+                forward_vector,
+                MotionDirection::Forward,
+            )?;
+            let backward = checked_macroblock_prediction(
+                layout,
+                backward_reference,
+                address_index,
+                backward_vector,
+                MotionDirection::Backward,
+            )?;
+            average_macroblock_scalar(
+                frame,
+                forward_reference,
+                forward,
+                backward_reference,
+                backward,
+            );
+        }
+    }
+    add_residual_blocks(layout, frame, address_index, residuals);
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct MacroblockPrediction {
+    luma: PredictionBlock,
+    cb: PredictionBlock,
+    cr: PredictionBlock,
+}
+
+fn checked_macroblock_prediction(
+    layout: FrameLayout,
+    reference: &[u8],
+    address: usize,
+    vector: MotionVector,
+    direction: MotionDirection,
+) -> Result<MacroblockPrediction, FramePredictionReconstructionError> {
+    if reference.len() < layout.allocation_len() {
+        return Err(FramePredictionReconstructionError {
+            direction: Some(direction),
+            error: InterMacroblockReconstructionError::FrameTooShort {
+                required: layout.allocation_len(),
+                actual: reference.len(),
+            },
+        });
+    }
+    let macroblock_width = usize::from(layout.coded_width) / 16;
+    let row = address / macroblock_width;
+    let column = address % macroblock_width;
+    let luma = checked_prediction(
+        0,
+        column * 16,
+        row * 16,
+        16,
+        16,
+        usize::from(layout.coded_width),
+        usize::from(layout.coded_height),
+        layout.y_stride,
+        0,
+        vector,
+    )
+    .map_err(|error| FramePredictionReconstructionError {
+        direction: Some(direction),
+        error,
+    })?;
+    let chroma_vector = MotionVector {
+        horizontal: vector.horizontal / 2,
+        vertical: vector.vertical / 2,
+    };
+    let chroma_width = usize::from(layout.coded_width) / 2;
+    let chroma_height = usize::from(layout.coded_height) / 2;
+    let cb = checked_prediction(
+        1,
+        column * 8,
+        row * 8,
+        8,
+        8,
+        chroma_width,
+        chroma_height,
+        layout.chroma_stride,
+        layout.cb_offset,
+        chroma_vector,
+    )
+    .map_err(|error| FramePredictionReconstructionError {
+        direction: Some(direction),
+        error,
+    })?;
+    let cr = checked_prediction(
+        2,
+        column * 8,
+        row * 8,
+        8,
+        8,
+        chroma_width,
+        chroma_height,
+        layout.chroma_stride,
+        layout.cr_offset,
+        chroma_vector,
+    )
+    .map_err(|error| FramePredictionReconstructionError {
+        direction: Some(direction),
+        error,
+    })?;
+    Ok(MacroblockPrediction { luma, cb, cr })
+}
+
 #[derive(Clone, Copy)]
 struct PredictionBlock {
     destination_origin: usize,
@@ -305,22 +510,69 @@ fn checked_prediction(
 fn predict_halfpel_block_scalar(destination: &mut [u8], reference: &[u8], block: PredictionBlock) {
     for row in 0..block.height {
         for column in 0..block.width {
-            let source = block.source_origin + row * block.stride + column;
-            let a = u16::from(reference[source]);
-            let sample = match (block.half_horizontal, block.half_vertical) {
-                (false, false) => a,
-                (true, false) => (a + u16::from(reference[source + 1]) + 1) >> 1,
-                (false, true) => (a + u16::from(reference[source + block.stride]) + 1) >> 1,
-                (true, true) => {
-                    (a + u16::from(reference[source + 1])
-                        + u16::from(reference[source + block.stride])
-                        + u16::from(reference[source + block.stride + 1])
-                        + 2)
-                        >> 2
-                }
-            };
+            let sample = prediction_sample(reference, block, row, column);
             destination[block.destination_origin + row * block.stride + column] =
                 u8::try_from(sample).unwrap_or(u8::MAX);
+        }
+    }
+}
+
+fn prediction_sample(reference: &[u8], block: PredictionBlock, row: usize, column: usize) -> u16 {
+    let source = block.source_origin + row * block.stride + column;
+    let a = u16::from(reference[source]);
+    match (block.half_horizontal, block.half_vertical) {
+        (false, false) => a,
+        (true, false) => (a + u16::from(reference[source + 1]) + 1) >> 1,
+        (false, true) => (a + u16::from(reference[source + block.stride]) + 1) >> 1,
+        (true, true) => {
+            (a + u16::from(reference[source + 1])
+                + u16::from(reference[source + block.stride])
+                + u16::from(reference[source + block.stride + 1])
+                + 2)
+                >> 2
+        }
+    }
+}
+
+fn predict_macroblock_scalar(
+    destination: &mut [u8],
+    reference: &[u8],
+    prediction: MacroblockPrediction,
+) {
+    predict_halfpel_block_scalar(destination, reference, prediction.luma);
+    predict_halfpel_block_scalar(destination, reference, prediction.cb);
+    predict_halfpel_block_scalar(destination, reference, prediction.cr);
+}
+
+fn average_macroblock_scalar(
+    destination: &mut [u8],
+    forward_reference: &[u8],
+    forward: MacroblockPrediction,
+    backward_reference: &[u8],
+    backward: MacroblockPrediction,
+) {
+    for (forward_block, backward_block) in [
+        (forward.luma, backward.luma),
+        (forward.cb, backward.cb),
+        (forward.cr, backward.cr),
+    ] {
+        debug_assert_eq!(
+            forward_block.destination_origin,
+            backward_block.destination_origin
+        );
+        debug_assert_eq!(forward_block.width, backward_block.width);
+        debug_assert_eq!(forward_block.height, backward_block.height);
+        for row in 0..forward_block.height {
+            for column in 0..forward_block.width {
+                let forward_sample =
+                    prediction_sample(forward_reference, forward_block, row, column);
+                let backward_sample =
+                    prediction_sample(backward_reference, backward_block, row, column);
+                let combined = (forward_sample + backward_sample + 1) >> 1;
+                destination
+                    [forward_block.destination_origin + row * forward_block.stride + column] =
+                    u8::try_from(combined).unwrap_or(u8::MAX);
+            }
         }
     }
 }
@@ -401,11 +653,14 @@ fn saturate_sample(sample: i16) -> u8 {
 mod motion_tests {
     use alloc::{vec, vec::Vec};
 
-    use super::{InterMacroblockReconstructionError, reconstruct_inter_macroblock};
+    use super::{
+        FramePrediction, FramePredictionReconstructionError, InterMacroblockReconstructionError,
+        reconstruct_frame_predicted_macroblock, reconstruct_inter_macroblock,
+    };
     use crate::{
         AspectRatio, DecodeLimits, FrameLayout, FrameRate, IntraQuantizerMatrix,
         NonIntraQuantizerMatrix, SequenceParameters, SpatialBlock, StreamPosition,
-        motion::MotionVector,
+        motion::{MotionDirection, MotionVector},
     };
 
     fn layout() -> FrameLayout {
@@ -519,6 +774,103 @@ mod motion_tests {
                 plane: 0,
                 source_x: -1,
                 source_y: 0,
+            })
+        ));
+        assert_eq!(frame, original);
+    }
+
+    #[test]
+    fn bidirectional_prediction_rounds_then_adds_residual() {
+        let layout = layout();
+        let forward = vec![10_u8; layout.allocation_len()];
+        let backward = vec![11_u8; layout.allocation_len()];
+        let residuals = [SpatialBlock { samples: [1; 64] }; 6];
+        let mut frame = vec![0; layout.allocation_len()];
+
+        reconstruct_frame_predicted_macroblock(
+            layout,
+            &mut frame,
+            FramePrediction::Bidirectional {
+                forward_reference: &forward,
+                forward_vector: MotionVector::default(),
+                backward_reference: &backward,
+                backward_vector: MotionVector::default(),
+            },
+            0,
+            &residuals,
+        )
+        .expect("both zero-vector prediction plans fit");
+
+        assert_eq!(frame[0], 12, "(10 + 11) // 2 is 11, then residual is added");
+        assert_eq!(frame[layout.cb_offset], 12);
+        assert_eq!(frame[layout.cr_offset], 12);
+    }
+
+    #[test]
+    fn bidirectional_prediction_interpolates_each_source_before_averaging() {
+        let layout = layout();
+        let mut forward = vec![0_u8; layout.allocation_len()];
+        for row in 0..16 {
+            forward[row * layout.y_stride + 1] = 1;
+        }
+        let backward = vec![0_u8; layout.allocation_len()];
+        let residuals = [SpatialBlock { samples: [0; 64] }; 6];
+        let mut frame = vec![0; layout.allocation_len()];
+
+        reconstruct_frame_predicted_macroblock(
+            layout,
+            &mut frame,
+            FramePrediction::Bidirectional {
+                forward_reference: &forward,
+                forward_vector: MotionVector {
+                    horizontal: 1,
+                    vertical: 0,
+                },
+                backward_reference: &backward,
+                backward_vector: MotionVector::default(),
+            },
+            0,
+            &residuals,
+        )
+        .expect("both prediction plans fit");
+
+        // Forward interpolation rounds (0 + 1) / 2 to one first. Averaging
+        // that result with backward zero then rounds to one again.
+        assert_eq!(frame[0], 1);
+    }
+
+    #[test]
+    fn validates_both_prediction_plans_before_writing() {
+        let layout = layout();
+        let forward = vec![10_u8; layout.allocation_len()];
+        let backward = vec![11_u8; layout.allocation_len()];
+        let residuals = [SpatialBlock { samples: [0; 64] }; 6];
+        let mut frame = vec![0x5a; layout.allocation_len()];
+        let original = frame.clone();
+
+        assert!(matches!(
+            reconstruct_frame_predicted_macroblock(
+                layout,
+                &mut frame,
+                FramePrediction::Bidirectional {
+                    forward_reference: &forward,
+                    forward_vector: MotionVector::default(),
+                    backward_reference: &backward,
+                    backward_vector: MotionVector {
+                        horizontal: -1,
+                        vertical: 0,
+                    },
+                },
+                0,
+                &residuals,
+            ),
+            Err(FramePredictionReconstructionError {
+                direction: Some(MotionDirection::Backward),
+                error: InterMacroblockReconstructionError::PredictionOutOfBounds {
+                    plane: 0,
+                    source_x: -1,
+                    source_y: 0,
+                },
             })
         ));
         assert_eq!(frame, original);

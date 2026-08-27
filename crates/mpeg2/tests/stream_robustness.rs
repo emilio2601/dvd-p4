@@ -3,8 +3,8 @@ use std::{collections::BTreeSet, fs, path::Path};
 
 use dvd_p4_mpeg2::{
     DecodeLimits, FrameLayout, FrameStore, IntraSliceDecodeError, Mpeg2Decoder,
-    PictureCodingExtension, PictureHeader, PresentationInfo, StreamPosition, StreamingDecodeError,
-    VideoEvent, VideoFormat, hash_visible_frame,
+    PictureCodingExtension, PictureHeader, PredictedSliceDecodeError, PresentationInfo,
+    StreamPosition, StreamingDecodeError, VideoEvent, VideoFormat, hash_visible_frame,
 };
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -239,17 +239,26 @@ fn observe_event(event: VideoEvent<Vec<u8>>) -> EventObservation {
 fn observe_error(error: &StreamingDecodeError<Infallible>) -> ErrorObservation {
     let byte_position = match error {
         StreamingDecodeError::Stream(error) => Some(error.position().byte_offset),
-        StreamingDecodeError::IntraSlice(IntraSliceDecodeError::Syntax(error)) => {
+        StreamingDecodeError::IntraSlice(IntraSliceDecodeError::Syntax(error))
+        | StreamingDecodeError::PredictedSlice(PredictedSliceDecodeError::Syntax(error)) => {
             Some(error.position().byte_offset)
         }
+        StreamingDecodeError::PredictedSlice(
+            PredictedSliceDecodeError::ForwardReferenceUnavailable { position }
+            | PredictedSliceDecodeError::InterReconstruction { position, .. },
+        )
+        | StreamingDecodeError::ReferenceUnavailable { position } => Some(position.byte_offset),
         StreamingDecodeError::Allocation { .. }
-        | StreamingDecodeError::PredictedSlice(_)
+        | StreamingDecodeError::PredictedSlice(
+            PredictedSliceDecodeError::InverseQuantization(_)
+            | PredictedSliceDecodeError::FrameStorage(_)
+            | PredictedSliceDecodeError::IntraReconstruction(_),
+        )
         | StreamingDecodeError::IntraSlice(
             IntraSliceDecodeError::InverseQuantization(_)
             | IntraSliceDecodeError::FrameStorage(_)
             | IntraSliceDecodeError::Reconstruction(_),
         ) => None,
-        StreamingDecodeError::ReferenceUnavailable { position } => Some(position.byte_offset),
     };
     ErrorObservation {
         debug: format!("{error:?}"),

@@ -793,8 +793,8 @@ fn emits_only_when_the_non_slice_boundary_code_is_observed() {
                 record_picture(event, &mut pictures);
             },
         )
-        .expect("the sequence-end code closes and completes the picture");
-    assert_eq!(pictures.len(), 1);
+        .expect("the sequence-end code closes and retains the delayed anchor");
+    assert!(pictures.is_empty());
 
     decoder
         .push(&bytes[sequence_end_offset + 4..], |event| {
@@ -803,7 +803,7 @@ fn emits_only_when_the_non_slice_boundary_code_is_observed() {
         .expect("the fixture has no remaining bytes");
     decoder
         .finish(|event| record_picture(event, &mut pictures))
-        .expect("sequence end completes the stream");
+        .expect("processing sequence end publishes the delayed anchor");
     assert_eq!(pictures.len(), 1);
 }
 

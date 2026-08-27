@@ -3,6 +3,8 @@
 
 extern crate alloc;
 
+mod anchor_reorder;
+mod b_slice;
 mod bitreader;
 mod block;
 mod dc;
