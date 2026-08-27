@@ -78,9 +78,12 @@ pub use reconstruction::{
     reconstruct_intra_macroblock,
 };
 pub use sequence::{
-    AspectRatio, ChromaFormat, FrameRate, IntraQuantizerMatrix, IntraQuantizerMatrixError,
-    NonIntraQuantizerMatrix, NonIntraQuantizerMatrixError, SequenceExtension, SequenceHeader,
-    SequenceParameters, parse_sequence_extension, parse_sequence_header, validate_sequence_subset,
+    AspectRatio, ChromaFormat, ColourDescription, ColourPrimaries, FrameRate, IntraQuantizerMatrix,
+    IntraQuantizerMatrixError, MatrixCoefficients, NonIntraQuantizerMatrix,
+    NonIntraQuantizerMatrixError, SequenceDisplay, SequenceDisplayExtension, SequenceExtension,
+    SequenceHeader, SequenceParameters, SequenceVideoFormat, TransferCharacteristics,
+    parse_sequence_display_extension, parse_sequence_extension, parse_sequence_header,
+    validate_sequence_subset,
 };
 pub use start_code::{StartCode, StartCodeKind, StartCodeScanner};
 pub use stream::{HeaderTraceEvent, Mpeg2HeaderParser};

@@ -251,6 +251,9 @@ fn format_trace_event(event: &HeaderTraceEvent) -> String {
             parameters.frame_rate_extension_n,
             parameters.frame_rate_extension_d
         ),
+        HeaderTraceEvent::SequenceDisplayExtension(extension) => {
+            format_sequence_display_extension(extension)
+        }
         HeaderTraceEvent::Group(group) => format!(
             "group prefix={} payload={} time_code={:02}:{:02}:{:02}:{:02} drop_frame={} closed={} broken={}",
             group.position.byte_offset.saturating_sub(4),
@@ -313,6 +316,18 @@ fn format_trace_event(event: &HeaderTraceEvent) -> String {
             start_code.prefix_offset, start_code.payload_offset
         ),
     }
+}
+
+fn format_sequence_display_extension(extension: &dvd_p4_mpeg2::SequenceDisplayExtension) -> String {
+    format!(
+        "sequence_display_extension prefix={} payload={} video_format={:?} colour={:?} display={}x{}",
+        extension.position.byte_offset.saturating_sub(4),
+        extension.position.byte_offset,
+        extension.display.video_format,
+        extension.display.colour_description,
+        extension.display.display_horizontal_size,
+        extension.display.display_vertical_size,
+    )
 }
 
 fn format_quant_matrix_event(event: &HeaderTraceEvent) -> String {

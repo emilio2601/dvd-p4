@@ -3,17 +3,21 @@
 ## Normative basis
 
 Picture cadence and exact sequence rate are derived from **ITU-T
-Recommendation H.262 (02/2000), second edition**, clauses 6.3.3 and 6.3.10.
+Recommendation H.262 (02/2000), second edition**, clauses 6.3.3, 6.3.6, and
+6.3.10.
 Clause 6.3.3 defines the frame-rate extension ratio. Clause 6.3.10 defines the
 progressive-sequence meaning of `repeat_first_field` and `top_field_first`: the
 reconstructed progressive frame is output once, twice, or three times.
+Clause 6.3.6 defines optional source video format, colour-description, and
+intended display rectangle metadata. The decoder validates Tables 6-6 through
+6-9 and carries the metadata without applying a colour conversion or crop.
 
 ## Event boundary
 
 The elementary decoder emits ordered `VideoEvent` values:
 
-- `FormatChanged` establishes checked layout, aspect ratio, chroma format, and
-  exact extended frame rate;
+- `FormatChanged` establishes checked layout, aspect ratio, chroma format,
+  exact extended frame rate, and any sequence-display metadata;
 - `Picture` is emitted in normative presentation order and owns one immutable
   frame handle plus parsed headers, reconstruction diagnostics, and exact
   presentation duration;
@@ -22,6 +26,11 @@ The elementary decoder emits ordered `VideoEvent` values:
 Repeated presentation never duplicates reconstruction or pixel storage. One
 picture event carries a progressive-frame repetition count and a reduced
 rational duration in seconds.
+
+Format publication waits through the sequence extension/user-data window so an
+optional sequence-display extension is included in the first and only format
+event for that sequence. It is still emitted before the first group or picture
+is acted on.
 
 The elementary decoder does not create PTS values or use a platform clock.
 Future program-stream routing associates PES timestamps with picture start

@@ -3,12 +3,13 @@
 use crate::{
     DecodeError, DecodeLimits, GroupHeader, IncompleteError, IntraQuantizerMatrix, MalformedError,
     MalformedKind, NonIntraQuantizerMatrix, PictureCodingExtension, PictureCodingType,
-    PictureHeader, SequenceExtension, SequenceHeader, SequenceParameters, SliceHeader, StartCode,
-    StartCodeUnit, StartCodeUnitAssembler, StreamExpectation, StreamPosition, SyntaxContext,
-    SyntaxField, UnsupportedError, UnsupportedKind, parse_group_header,
-    parse_picture_coding_extension, parse_picture_header, parse_quant_matrix_extension,
-    parse_sequence_extension, parse_sequence_header, parse_slice_header, validate_group_header,
-    validate_picture_subset, validate_quant_matrix_extension_subset, validate_sequence_subset,
+    PictureHeader, SequenceDisplayExtension, SequenceExtension, SequenceHeader, SequenceParameters,
+    SliceHeader, StartCode, StartCodeUnit, StartCodeUnitAssembler, StreamExpectation,
+    StreamPosition, SyntaxContext, SyntaxField, UnsupportedError, UnsupportedKind,
+    parse_group_header, parse_picture_coding_extension, parse_picture_header,
+    parse_quant_matrix_extension, parse_sequence_display_extension, parse_sequence_extension,
+    parse_sequence_header, parse_slice_header, validate_group_header, validate_picture_subset,
+    validate_quant_matrix_extension_subset, validate_sequence_subset,
 };
 
 /// One validated event in elementary-stream order.
@@ -23,6 +24,8 @@ pub enum HeaderTraceEvent {
         /// Validated combined sequence parameters.
         parameters: SequenceParameters,
     },
+    /// Parsed optional display and colour metadata for the active sequence.
+    SequenceDisplayExtension(SequenceDisplayExtension),
     /// Parsed group-of-pictures header.
     Group(GroupHeader),
     /// Parsed picture header, pending its required coding extension.
@@ -146,6 +149,7 @@ pub(crate) struct HeaderState {
     pending_sequence: Option<SequenceHeader>,
     sequence: Option<SequenceParameters>,
     pending_picture: Option<PictureHeader>,
+    sequence_display_window: SequenceDisplayWindow,
     picture_coding: bool,
     saw_slice: bool,
     next_picture: NextPicture,
@@ -159,6 +163,12 @@ enum NextPicture {
     Intra,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SequenceDisplayWindow {
+    Closed,
+    Open,
+}
+
 impl HeaderState {
     pub(crate) const fn new(limits: DecodeLimits) -> Self {
         Self {
@@ -166,6 +176,7 @@ impl HeaderState {
             pending_sequence: None,
             sequence: None,
             pending_picture: None,
+            sequence_display_window: SequenceDisplayWindow::Closed,
             picture_coding: false,
             saw_slice: false,
             next_picture: NextPicture::Any,
@@ -215,6 +226,7 @@ impl HeaderState {
         let header = parse_sequence_header(unit)?;
         self.pending_sequence = Some(header);
         self.sequence = None;
+        self.sequence_display_window = SequenceDisplayWindow::Closed;
         self.picture_coding = false;
         self.saw_slice = false;
         self.next_picture = NextPicture::Anchor;
@@ -230,6 +242,7 @@ impl HeaderState {
             let parameters = validate_sequence_subset(&header, &extension, self.limits)?;
             self.pending_sequence = None;
             self.sequence = Some(parameters);
+            self.sequence_display_window = SequenceDisplayWindow::Open;
             return Ok(HeaderTraceEvent::SequenceExtension {
                 extension,
                 parameters,
@@ -251,6 +264,10 @@ impl HeaderState {
         }
 
         let identifier = extension_identifier(unit)?;
+        if self.sequence_display_window == SequenceDisplayWindow::Open && identifier == 2 {
+            let extension = parse_sequence_display_extension(unit)?;
+            return Ok(HeaderTraceEvent::SequenceDisplayExtension(extension));
+        }
         if self.picture_coding && !self.saw_slice && identifier == 3 {
             let extension = parse_quant_matrix_extension(unit)?;
             let load_flags = u8::from(extension.intra_quantizer_matrix.is_some())
@@ -286,6 +303,7 @@ impl HeaderState {
     fn process_group(&mut self, unit: StartCodeUnit<'_>) -> Result<HeaderTraceEvent, DecodeError> {
         let sequence = self.require_sequence(unit)?;
         self.require_picture_complete(unit)?;
+        self.sequence_display_window = SequenceDisplayWindow::Closed;
         let group = parse_group_header(unit)?;
         validate_group_header(&group, sequence.frame_rate)?;
         self.picture_coding = false;
@@ -300,6 +318,7 @@ impl HeaderState {
     ) -> Result<HeaderTraceEvent, DecodeError> {
         self.require_sequence(unit)?;
         self.require_picture_complete(unit)?;
+        self.sequence_display_window = SequenceDisplayWindow::Closed;
         let picture = parse_picture_header(unit)?;
         let coding_value = match picture.coding_type {
             PictureCodingType::I => 1,
@@ -371,6 +390,7 @@ impl HeaderState {
     ) -> Result<HeaderTraceEvent, DecodeError> {
         self.require_sequence(unit)?;
         self.require_picture_complete(unit)?;
+        self.sequence_display_window = SequenceDisplayWindow::Closed;
         if let Some(index) = unit.payload.iter().position(|byte| *byte != 0) {
             return Err(MalformedError {
                 position: StreamPosition::byte(

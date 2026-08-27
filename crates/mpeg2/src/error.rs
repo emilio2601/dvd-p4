@@ -47,6 +47,8 @@ pub enum SyntaxContext {
     SequenceHeader,
     /// Sequence extension syntax.
     SequenceExtension,
+    /// Sequence-display extension syntax.
+    SequenceDisplayExtension,
     /// Initial supported-subset validation.
     SequenceSubset,
     /// Group-of-pictures header syntax.
@@ -110,6 +112,14 @@ pub enum SyntaxField {
     ProgressiveSequence,
     /// `chroma_format`.
     ChromaFormat,
+    /// `video_format`.
+    VideoFormat,
+    /// `colour_primaries`.
+    ColourPrimaries,
+    /// `transfer_characteristics`.
+    TransferCharacteristics,
+    /// `matrix_coefficients`.
+    MatrixCoefficients,
     /// Sequence quantizer-matrix flags and data.
     QuantizerMatrix,
     /// Group time-code hours.

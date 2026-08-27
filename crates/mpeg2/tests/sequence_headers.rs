@@ -1,9 +1,10 @@
 use dvd_p4_mpeg2::{
-    AspectRatio, ChromaFormat, DecodeError, DecodeLimits, FrameRate, IncompleteError, LimitError,
-    LimitKind, MalformedError, MalformedKind, SequenceExtension, SequenceHeader, StartCode,
-    StartCodeUnit, StartCodeUnitAssembler, StreamPosition, SyntaxContext, SyntaxField,
-    UnsupportedError, UnsupportedKind, parse_sequence_extension, parse_sequence_header,
-    validate_sequence_subset,
+    AspectRatio, ChromaFormat, ColourDescription, ColourPrimaries, DecodeError, DecodeLimits,
+    FrameRate, IncompleteError, LimitError, LimitKind, MalformedError, MalformedKind,
+    MatrixCoefficients, SequenceDisplay, SequenceExtension, SequenceHeader, SequenceVideoFormat,
+    StartCode, StartCodeUnit, StartCodeUnitAssembler, StreamPosition, SyntaxContext, SyntaxField,
+    TransferCharacteristics, UnsupportedError, UnsupportedKind, parse_sequence_display_extension,
+    parse_sequence_extension, parse_sequence_header, validate_sequence_subset,
 };
 
 const FIXTURE_HEX: &str =
@@ -137,6 +138,28 @@ fn ordered_intra_matrix() -> [u8; 64] {
     matrix
 }
 
+fn sequence_display_payload(
+    video_format: u8,
+    colour: Option<(u8, u8, u8)>,
+    horizontal_size: u16,
+    vertical_size: u16,
+) -> Vec<u8> {
+    let mut bits = FixtureBits::default();
+    bits.push(2, 4);
+    bits.push(u32::from(video_format), 3);
+    bits.push(u32::from(colour.is_some()), 1);
+    if let Some((primaries, transfer, matrix)) = colour {
+        bits.push(u32::from(primaries), 8);
+        bits.push(u32::from(transfer), 8);
+        bits.push(u32::from(matrix), 8);
+    }
+    bits.push(u32::from(horizontal_size), 14);
+    bits.push(1, 1);
+    bits.push(u32::from(vertical_size), 14);
+    bits.push(0, 3);
+    bits.finish()
+}
+
 #[test]
 fn parses_and_validates_the_independent_pal_fixture() {
     let bytes = fixture_bytes();
@@ -265,6 +288,114 @@ fn classifies_another_extension_without_parsing_it_as_a_sequence_extension() {
             position: StreamPosition::byte(16),
             context: SyntaxContext::SequenceExtension,
             kind: UnsupportedKind::Extension { identifier: 2 },
+        }))
+    );
+}
+
+#[test]
+fn parses_sequence_display_metadata_with_and_without_colour_description() {
+    let colour_payload = sequence_display_payload(5, Some((1, 1, 5)), 720, 480);
+    let extension = parse_sequence_display_extension(direct_unit(0xb5, 200, &colour_payload))
+        .expect("H.262 display metadata is valid");
+    assert_eq!(extension.position, StreamPosition::byte(200));
+    assert_eq!(
+        extension.display,
+        SequenceDisplay {
+            video_format: SequenceVideoFormat::Unspecified,
+            colour_description: Some(ColourDescription {
+                primaries: ColourPrimaries::Bt709,
+                transfer_characteristics: TransferCharacteristics::Bt709,
+                matrix_coefficients: MatrixCoefficients::Bt470SystemsBg,
+            }),
+            display_horizontal_size: 720,
+            display_vertical_size: 480,
+        }
+    );
+
+    let plain_payload = sequence_display_payload(2, None, 704, 480);
+    let plain = parse_sequence_display_extension(direct_unit(0xb5, 300, &plain_payload))
+        .expect("colour description is optional");
+    assert_eq!(plain.display.video_format, SequenceVideoFormat::Ntsc);
+    assert_eq!(plain.display.colour_description, None);
+    assert_eq!(
+        (
+            plain.display.display_horizontal_size,
+            plain.display.display_vertical_size,
+        ),
+        (704, 480)
+    );
+}
+
+#[test]
+fn sequence_display_errors_are_strict_and_positional() {
+    let payload = sequence_display_payload(5, Some((1, 1, 5)), 720, 480);
+    for length in 0..payload.len() {
+        assert!(
+            matches!(
+                parse_sequence_display_extension(direct_unit(0xb5, 400, &payload[..length])),
+                Err(DecodeError::Incomplete(IncompleteError { .. }))
+            ),
+            "payload truncation at byte {length} must be incomplete"
+        );
+    }
+
+    let reserved_video = sequence_display_payload(6, None, 720, 480);
+    assert_eq!(
+        parse_sequence_display_extension(direct_unit(0xb5, 500, &reserved_video)),
+        Err(DecodeError::Malformed(MalformedError {
+            position: StreamPosition {
+                byte_offset: 500,
+                bit_offset: 4,
+            },
+            context: SyntaxContext::SequenceDisplayExtension,
+            kind: MalformedKind::ReservedValue {
+                field: SyntaxField::VideoFormat,
+                value: 6,
+            },
+        }))
+    );
+
+    for (colour, relative_bits, field, value) in [
+        ((0, 1, 5), 8, SyntaxField::ColourPrimaries, 0),
+        ((1, 3, 5), 16, SyntaxField::TransferCharacteristics, 3),
+        ((1, 1, 8), 24, SyntaxField::MatrixCoefficients, 8),
+    ] {
+        let reserved = sequence_display_payload(5, Some(colour), 720, 480);
+        assert_eq!(
+            parse_sequence_display_extension(direct_unit(0xb5, 600, &reserved)),
+            Err(DecodeError::Malformed(MalformedError {
+                position: StreamPosition::from_relative_bits(600, relative_bits),
+                context: SyntaxContext::SequenceDisplayExtension,
+                kind: MalformedKind::ReservedValue { field, value },
+            }))
+        );
+    }
+
+    let mut bad_marker = payload.clone();
+    bad_marker[5] &= !0x02;
+    assert_eq!(
+        parse_sequence_display_extension(direct_unit(0xb5, 700, &bad_marker)),
+        Err(DecodeError::Malformed(MalformedError {
+            position: StreamPosition {
+                byte_offset: 705,
+                bit_offset: 6,
+            },
+            context: SyntaxContext::SequenceDisplayExtension,
+            kind: MalformedKind::ExpectedMarkerBit,
+        }))
+    );
+
+    let mut nonzero_padding = payload;
+    *nonzero_padding.last_mut().expect("payload is non-empty") |= 1;
+    assert_eq!(
+        parse_sequence_display_extension(direct_unit(0xb5, 800, &nonzero_padding)),
+        Err(DecodeError::Malformed(MalformedError {
+            position: StreamPosition {
+                byte_offset: 807,
+                bit_offset: 7,
+            },
+            context: SyntaxContext::SequenceDisplayExtension,
+            kind: MalformedKind::NonZeroPadding,
         }))
     );
 }

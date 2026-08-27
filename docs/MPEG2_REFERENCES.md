@@ -30,6 +30,7 @@ Main Profile/Main Level subset unless a design note explicitly adds them.
 | Sequence-header quantizer matrices | 6.2.2.1; 6.3.3; 6.3.11; 7.3.1; 7.4.1–7.4.5; Figure 7-2; Tables 7-4–7-6 | Presence flags, complete 64-byte reads, DC/non-zero constraints, default-zigzag download order, reset-to-default behavior, and retained common intra/non-intra weights used by I/P/B reconstruction; see `docs/MPEG2_QUANTIZER_MATRICES.md` |
 | Picture-level quantizer-matrix updates | 6.2.3.2; 6.3.11; 7.3.1; 7.4.1–7.4.5; Figure 7-2; Tables 7-4–7-6; Annex E Table E.9 | Extension ordering, complete optional matrix reads, common 4:2:0 intra/non-intra replacement and persistence, current-picture application, and chroma-flag constraints; see `docs/MPEG2_QUANTIZER_MATRICES.md` |
 | Sequence extension | 6.2.2.3; 6.3.5; Table 6-2 | Extension identifier, profile/level byte, size and rate extensions, chroma format, and progressive flag |
+| Sequence display extension | 6.2.2.4; 6.3.6; Tables 6-6 through 6-9 | Optional source video format, colour description, and intended display rectangle |
 | Group and picture headers | 6.2.2.6, 6.2.3; 6.3.8 through 6.3.10; Tables 6-11 through 6-14 | Time code, picture type, VBV delay, and picture-coding controls |
 | Slice header | 6.2.4; 6.3.16 | Vertical position, quantizer scale, optional slice identity, and first-macroblock bit position |
 | Initial intra macroblock syntax | 6.1.2, 6.2.5, 6.3.17, 7.2.1; Annex B Tables B.1–B.2 | Slice address reset, address increment and escape, I-picture macroblock mode, quantizer update, and DC predictor reset |

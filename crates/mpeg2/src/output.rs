@@ -1,7 +1,10 @@
 //! Decoded-picture format and presentation metadata from ITU-T H.262
-//! (02/2000), second edition, clauses 6.3.3 and 6.3.10.
+//! (02/2000), second edition, clauses 6.3.3, 6.3.6, and 6.3.10.
 
-use crate::{AspectRatio, ChromaFormat, FrameLayout, PictureCodingExtension, SequenceParameters};
+use crate::{
+    AspectRatio, ChromaFormat, FrameLayout, PictureCodingExtension, SequenceDisplay,
+    SequenceParameters,
+};
 
 /// Exact sequence frame rate in frames per second.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -53,16 +56,23 @@ pub struct VideoFormat {
     pub progressive_sequence: bool,
     /// Accepted chroma sampling format.
     pub chroma_format: ChromaFormat,
+    /// Optional intended-display and source-colour metadata.
+    pub sequence_display: Option<SequenceDisplay>,
 }
 
 impl VideoFormat {
-    pub(crate) fn for_sequence(sequence: SequenceParameters, layout: FrameLayout) -> Self {
+    pub(crate) fn for_sequence(
+        sequence: SequenceParameters,
+        layout: FrameLayout,
+        sequence_display: Option<SequenceDisplay>,
+    ) -> Self {
         Self {
             layout,
             aspect_ratio: sequence.aspect_ratio,
             frame_rate: exact_frame_rate(sequence),
             progressive_sequence: true,
             chroma_format: ChromaFormat::Chroma420,
+            sequence_display,
         }
     }
 }

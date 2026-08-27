@@ -1,6 +1,7 @@
 use dvd_p4_mpeg2::{
-    DecodeError, DecodeLimits, HeaderTraceEvent, MalformedError, MalformedKind, Mpeg2HeaderParser,
-    StreamExpectation, StreamPosition, SyntaxContext, UnsupportedError, UnsupportedKind,
+    ColourPrimaries, DecodeError, DecodeLimits, HeaderTraceEvent, MalformedError, MalformedKind,
+    MatrixCoefficients, Mpeg2HeaderParser, SequenceVideoFormat, StreamExpectation, StreamPosition,
+    SyntaxContext, TransferCharacteristics, UnsupportedError, UnsupportedKind,
 };
 
 const FIXTURE_HEX: &str =
@@ -37,6 +38,36 @@ fn start_code_offsets(bytes: &[u8]) -> Vec<usize> {
         .collect()
 }
 
+fn sequence_display_unit() -> Vec<u8> {
+    let mut unit = vec![0, 0, 1, 0xb5];
+    let mut payload = Vec::new();
+    let mut bit_len = 0_usize;
+    for (value, width) in [
+        (2_u32, 4_u8),
+        (5, 3),
+        (1, 1),
+        (1, 8),
+        (1, 8),
+        (5, 8),
+        (720, 14),
+        (1, 1),
+        (480, 14),
+        (0, 3),
+    ] {
+        for shift in (0..width).rev() {
+            if bit_len.is_multiple_of(8) {
+                payload.push(0);
+            }
+            if ((value >> shift) & 1) != 0 {
+                payload[bit_len / 8] |= 1 << (7 - (bit_len % 8));
+            }
+            bit_len += 1;
+        }
+    }
+    unit.extend_from_slice(&payload);
+    unit
+}
+
 #[test]
 fn parses_the_independent_ordered_header_fixture() {
     let bytes = fixture_bytes();
@@ -68,6 +99,76 @@ fn parses_the_independent_ordered_header_fixture() {
         panic!("final event must be sequence end");
     };
     assert_eq!(end.prefix_offset, 52);
+}
+
+#[test]
+fn accepts_sequence_display_metadata_in_its_sequence_extension_window() {
+    let bytes = fixture_bytes();
+    let group_offset = start_code_offsets(&bytes)[2];
+    let display_unit = sequence_display_unit();
+    let mut with_display = Vec::with_capacity(bytes.len() + display_unit.len());
+    with_display.extend_from_slice(&bytes[..group_offset]);
+    with_display.extend_from_slice(&display_unit);
+    with_display.extend_from_slice(&bytes[group_offset..]);
+
+    let events = collect_trace(&[&with_display], 64).expect("display metadata is supported");
+    assert_eq!(events.len(), 8);
+    let HeaderTraceEvent::SequenceDisplayExtension(extension) = events[2] else {
+        panic!("display extension must follow the sequence extension");
+    };
+    assert_eq!(
+        extension.display.video_format,
+        SequenceVideoFormat::Unspecified
+    );
+    let colour = extension
+        .display
+        .colour_description
+        .expect("fixture includes explicit colour metadata");
+    assert_eq!(colour.primaries, ColourPrimaries::Bt709);
+    assert_eq!(
+        colour.transfer_characteristics,
+        TransferCharacteristics::Bt709
+    );
+    assert_eq!(
+        colour.matrix_coefficients,
+        MatrixCoefficients::Bt470SystemsBg
+    );
+    assert_eq!(
+        (
+            extension.display.display_horizontal_size,
+            extension.display.display_vertical_size,
+        ),
+        (720, 480)
+    );
+
+    for split in 0..=with_display.len() {
+        assert_eq!(
+            collect_trace(&[&with_display[..split], &with_display[split..]], 64)
+                .expect("chunking cannot change display syntax"),
+            events,
+            "split at byte {split}"
+        );
+    }
+}
+
+#[test]
+fn rejects_sequence_display_metadata_after_the_window_closes() {
+    let bytes = fixture_bytes();
+    let picture_offset = start_code_offsets(&bytes)[3];
+    let display_unit = sequence_display_unit();
+    let mut misplaced = Vec::with_capacity(bytes.len() + display_unit.len());
+    misplaced.extend_from_slice(&bytes[..picture_offset]);
+    misplaced.extend_from_slice(&display_unit);
+    misplaced.extend_from_slice(&bytes[picture_offset..]);
+
+    assert!(matches!(
+        collect_trace(&[&misplaced], 64),
+        Err(DecodeError::Unsupported(UnsupportedError {
+            context: SyntaxContext::Stream,
+            kind: UnsupportedKind::Extension { identifier: 2 },
+            ..
+        }))
+    ));
 }
 
 #[test]

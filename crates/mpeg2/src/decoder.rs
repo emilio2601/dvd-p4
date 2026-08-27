@@ -197,6 +197,7 @@ where
     frame_store: Store,
     header: HeaderState,
     format: Option<VideoFormat>,
+    pending_format: Option<PendingFormat>,
     active_picture: Option<ActivePicture<Store::WritableFrame>>,
     anchors: AnchorReorder<Store::SharedFrame>,
 }
@@ -211,6 +212,7 @@ where
             frame_store,
             header: HeaderState::new(limits),
             format: None,
+            pending_format: None,
             active_picture: None,
             anchors: AnchorReorder::new(),
         }
@@ -223,21 +225,28 @@ where
         emit: &mut impl FnMut(VideoEvent<Store::SharedFrame>),
     ) -> Result<(), StreamingDecodeError<Store::Error>> {
         let event = self.header.process_unit(unit)?;
+        if !matches!(
+            event,
+            HeaderTraceEvent::SequenceExtension { .. }
+                | HeaderTraceEvent::SequenceDisplayExtension(_)
+                | HeaderTraceEvent::UserData { .. }
+        ) {
+            self.activate_pending_format(emit);
+        }
         match event {
             HeaderTraceEvent::SequenceExtension { parameters, .. } => {
                 let layout = FrameLayout::for_sequence(parameters, self.limits)?;
-                let format = VideoFormat::for_sequence(parameters, layout);
-                let compatibility = if self
+                self.pending_format = Some(PendingFormat {
+                    format: VideoFormat::for_sequence(parameters, layout, None),
+                    low_delay: parameters.low_delay,
+                });
+            }
+            HeaderTraceEvent::SequenceDisplayExtension(extension) => {
+                self.pending_format
+                    .as_mut()
+                    .expect("display extension follows a validated sequence extension")
                     .format
-                    .is_none_or(|previous| previous.layout == format.layout)
-                {
-                    ReferenceCompatibility::Compatible
-                } else {
-                    ReferenceCompatibility::Incompatible
-                };
-                self.anchors
-                    .sequence(format, parameters.low_delay, compatibility, emit);
-                self.format = Some(format);
+                    .sequence_display = Some(extension.display);
             }
             HeaderTraceEvent::PictureCodingExtension {
                 picture,
@@ -281,6 +290,23 @@ where
             | HeaderTraceEvent::UserData { .. } => {}
         }
         Ok(())
+    }
+
+    fn activate_pending_format(&mut self, emit: &mut impl FnMut(VideoEvent<Store::SharedFrame>)) {
+        let Some(pending) = self.pending_format.take() else {
+            return;
+        };
+        let compatibility = if self
+            .format
+            .is_none_or(|previous| previous.layout == pending.format.layout)
+        {
+            ReferenceCompatibility::Compatible
+        } else {
+            ReferenceCompatibility::Incompatible
+        };
+        self.anchors
+            .sequence(pending.format, pending.low_delay, compatibility, emit);
+        self.format = Some(pending.format);
     }
 
     fn begin_picture(
@@ -490,6 +516,12 @@ where
             .map_err(|error| reference_error(error, position))?;
         Ok(())
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PendingFormat {
+    format: VideoFormat,
+    low_delay: bool,
 }
 
 #[derive(Clone, Copy, Debug)]

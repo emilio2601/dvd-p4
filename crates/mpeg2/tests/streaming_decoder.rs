@@ -2,9 +2,10 @@ use core::convert::Infallible;
 use std::sync::Arc;
 
 use dvd_p4_mpeg2::{
-    DecodeError, DecodeLimits, DecodedPicture, ExactFrameRate, FrameLayout, FrameStore,
-    IntraDcPrecision, IntraSliceDecodeError, MalformedError, MalformedKind, Mpeg2Decoder,
-    PictureDuration, PresentationCadence, StreamingDecodeError, SyntaxContext, VideoEvent,
+    ColourPrimaries, DecodeError, DecodeLimits, DecodedPicture, ExactFrameRate, FrameLayout,
+    FrameStore, IntraDcPrecision, IntraSliceDecodeError, MalformedError, MalformedKind,
+    MatrixCoefficients, Mpeg2Decoder, PictureDuration, PresentationCadence, SequenceVideoFormat,
+    StreamingDecodeError, SyntaxContext, TransferCharacteristics, VideoEvent,
 };
 
 const GRAY_16_HEX: &str = include_str!("../../../testdata/generated/streams/intra-16x16-gray.hex");
@@ -253,6 +254,37 @@ fn append_start_code(bytes: &mut Vec<u8>, code: u8, payload: &[u8]) {
     bytes.extend_from_slice(payload);
 }
 
+fn with_sequence_display(bytes: &[u8]) -> Vec<u8> {
+    let sequence_extension = bytes
+        .windows(5)
+        .position(|window| window[..4] == [0, 0, 1, 0xb5] && window[4] >> 4 == 1)
+        .expect("fixture contains a sequence extension");
+    let insertion = start_code_offsets(bytes)
+        .into_iter()
+        .find(|offset| *offset > sequence_extension)
+        .expect("another unit follows the sequence extension");
+
+    let mut display = GeneratedBits::default();
+    display.push(2, 4); // sequence_display_extension identifier
+    display.push(5, 3); // unspecified video format
+    display.push(1, 1); // colour_description
+    display.push(1, 8); // BT.709 primaries
+    display.push(1, 8); // BT.709 transfer
+    display.push(5, 8); // BT.470 B/G matrix
+    display.push(720, 14);
+    display.push(1, 1); // marker_bit
+    display.push(480, 14);
+    let display = display.finish();
+
+    let mut result = Vec::with_capacity(bytes.len() + display.len() + 9);
+    result.extend_from_slice(&bytes[..insertion]);
+    // H.262 extension_and_user_data(0) permits user data before the display extension.
+    append_start_code(&mut result, 0xb2, &[0x44]);
+    append_start_code(&mut result, 0xb5, &display);
+    result.extend_from_slice(&bytes[insertion..]);
+    result
+}
+
 fn append_zero_motion_p_picture(bytes: &mut Vec<u8>, with_pattern: bool) {
     let mut picture = GeneratedBits::default();
     picture.push(1, 10); // temporal_reference
@@ -408,11 +440,17 @@ fn with_zero_concealment_vector(mut bytes: Vec<u8>, marker: bool) -> Vec<u8> {
 }
 
 fn decode_events(bytes: &[u8]) -> Vec<VideoEvent<Vec<u8>>> {
+    decode_event_chunks(&[bytes])
+}
+
+fn decode_event_chunks(chunks: &[&[u8]]) -> Vec<VideoEvent<Vec<u8>>> {
     let mut decoder = Mpeg2Decoder::new(DecodeLimits::default(), VecFrameStore);
     let mut events = Vec::new();
-    decoder
-        .push(bytes, |event| events.push(event))
-        .expect("fixture bytes are valid");
+    for chunk in chunks {
+        decoder
+            .push(chunk, |event| events.push(event))
+            .expect("fixture bytes are valid");
+    }
     decoder
         .finish(|event| events.push(event))
         .expect("fixture stream is complete");
@@ -582,6 +620,47 @@ fn emits_owned_format_picture_and_end_events_in_order() {
     assert_eq!(picture.frame.len(), picture.layout.allocation_len());
     assert!(picture.frame.iter().all(|sample| *sample == 128));
     assert!(matches!(events[2], VideoEvent::EndOfSequence(_)));
+}
+
+#[test]
+fn publishes_sequence_display_metadata_in_one_complete_format_event() {
+    let bytes = with_sequence_display(&fixture_bytes(GRAY_16_HEX));
+    let events = decode_events(&bytes);
+    assert_eq!(events.len(), 3);
+
+    let VideoEvent::FormatChanged(format) = events[0] else {
+        panic!("format must be published before the picture");
+    };
+    let display = format
+        .sequence_display
+        .expect("sequence display metadata must reach the public format");
+    assert_eq!(display.video_format, SequenceVideoFormat::Unspecified);
+    let colour = display
+        .colour_description
+        .expect("explicit colour metadata must be retained");
+    assert_eq!(colour.primaries, ColourPrimaries::Bt709);
+    assert_eq!(
+        colour.transfer_characteristics,
+        TransferCharacteristics::Bt709
+    );
+    assert_eq!(
+        colour.matrix_coefficients,
+        MatrixCoefficients::Bt470SystemsBg
+    );
+    assert_eq!(
+        (
+            display.display_horizontal_size,
+            display.display_vertical_size,
+        ),
+        (720, 480)
+    );
+    assert!(matches!(events[1], VideoEvent::Picture(_)));
+    assert!(matches!(events[2], VideoEvent::EndOfSequence(_)));
+
+    for split in 0..=bytes.len() {
+        let actual = decode_event_chunks(&[&bytes[..split], &bytes[split..]]);
+        assert_eq!(actual, events, "split at byte {split}");
+    }
 }
 
 #[test]

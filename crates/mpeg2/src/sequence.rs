@@ -1,5 +1,5 @@
 //! MPEG-2 sequence syntax from ITU-T H.262 (02/2000), clauses 6.2.2.1,
-//! 6.2.2.3, 6.3.3, 6.3.5, and 8.
+//! 6.2.2.3, 6.2.2.4, 6.3.3, 6.3.5, 6.3.6, and 8.
 
 use crate::{
     BitReader, BitReaderError, DecodeError, DecodeLimits, IncompleteError, LimitError, LimitKind,
@@ -10,6 +10,7 @@ use crate::{
 const SEQUENCE_HEADER_CODE: u8 = 0xb3;
 const EXTENSION_START_CODE: u8 = 0xb5;
 const SEQUENCE_EXTENSION_IDENTIFIER: u8 = 1;
+const SEQUENCE_DISPLAY_EXTENSION_IDENTIFIER: u8 = 2;
 const MAIN_PROFILE_MAIN_LEVEL: u8 = 0x48;
 const MPML_MAX_WIDTH: u16 = 720;
 const MPML_MAX_HEIGHT: u16 = 576;
@@ -243,6 +244,109 @@ pub struct SequenceExtension {
     pub frame_rate_extension_n: u8,
     /// Frame-rate denominator extension.
     pub frame_rate_extension_d: u8,
+}
+
+/// Source video representation signalled by a sequence-display extension.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SequenceVideoFormat {
+    /// Component video.
+    Component,
+    /// PAL source representation.
+    Pal,
+    /// NTSC source representation.
+    Ntsc,
+    /// SECAM source representation.
+    Secam,
+    /// MAC source representation.
+    Mac,
+    /// Source representation is unspecified.
+    Unspecified,
+}
+
+/// Source colour primaries from H.262 Table 6-7.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ColourPrimaries {
+    /// Recommendation ITU-R BT.709.
+    Bt709,
+    /// Source primaries are unspecified.
+    Unspecified,
+    /// Recommendation ITU-R BT.470-2 System M.
+    Bt470SystemM,
+    /// Recommendation ITU-R BT.470-2 Systems B and G.
+    Bt470SystemsBg,
+    /// SMPTE 170M.
+    Smpte170M,
+    /// SMPTE 240M (1987).
+    Smpte240M,
+}
+
+/// Source transfer characteristic from H.262 Table 6-8.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TransferCharacteristics {
+    /// Recommendation ITU-R BT.709.
+    Bt709,
+    /// Source transfer characteristic is unspecified.
+    Unspecified,
+    /// Recommendation ITU-R BT.470-2 System M.
+    Bt470SystemM,
+    /// Recommendation ITU-R BT.470-2 Systems B and G.
+    Bt470SystemsBg,
+    /// SMPTE 170M.
+    Smpte170M,
+    /// SMPTE 240M (1987).
+    Smpte240M,
+    /// Linear transfer characteristic.
+    Linear,
+}
+
+/// Luma/chroma matrix coefficients from H.262 Table 6-9.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MatrixCoefficients {
+    /// Recommendation ITU-R BT.709.
+    Bt709,
+    /// Matrix coefficients are unspecified.
+    Unspecified,
+    /// FCC matrix coefficients.
+    Fcc,
+    /// Recommendation ITU-R BT.470-2 Systems B and G.
+    Bt470SystemsBg,
+    /// SMPTE 170M.
+    Smpte170M,
+    /// SMPTE 240M (1987).
+    Smpte240M,
+}
+
+/// Explicit source colour-description fields.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ColourDescription {
+    /// Source chromaticity coordinates.
+    pub primaries: ColourPrimaries,
+    /// Source opto-electronic transfer characteristic.
+    pub transfer_characteristics: TransferCharacteristics,
+    /// Matrix used to derive luminance and chrominance signals.
+    pub matrix_coefficients: MatrixCoefficients,
+}
+
+/// Position-independent display metadata associated with a sequence.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SequenceDisplay {
+    /// Representation of the pictures before MPEG-2 coding.
+    pub video_format: SequenceVideoFormat,
+    /// Explicit colour description, when present.
+    pub colour_description: Option<ColourDescription>,
+    /// Width of the intended display active region, in luma samples.
+    pub display_horizontal_size: u16,
+    /// Height of the intended display active region, in lines.
+    pub display_vertical_size: u16,
+}
+
+/// Parsed MPEG-2 sequence-display-extension payload.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SequenceDisplayExtension {
+    /// Absolute position of `extension_start_code_identifier`.
+    pub position: StreamPosition,
+    /// Display metadata carried by the extension.
+    pub display: SequenceDisplay,
 }
 
 /// Combined sequence values accepted by the initial decoder subset.
@@ -501,6 +605,146 @@ pub fn parse_sequence_extension(unit: StartCodeUnit<'_>) -> Result<SequenceExten
         frame_rate_extension_n,
         frame_rate_extension_d,
     })
+}
+
+/// Parses and validates a sequence-display-extension start-code unit.
+///
+/// # Errors
+///
+/// Returns a positional [`DecodeError::Incomplete`] or
+/// [`DecodeError::Malformed`] for truncated, forbidden, or reserved syntax,
+/// and [`DecodeError::Unsupported`] when the unit contains another extension.
+pub fn parse_sequence_display_extension(
+    unit: StartCodeUnit<'_>,
+) -> Result<SequenceDisplayExtension, DecodeError> {
+    const CONTEXT: SyntaxContext = SyntaxContext::SequenceDisplayExtension;
+
+    require_start_code(unit, EXTENSION_START_CODE, CONTEXT)?;
+    let base_offset = unit.start_code.payload_offset;
+    let mut reader = BitReader::new(unit.payload);
+
+    let identifier = read_u8(&mut reader, 4, base_offset, CONTEXT)?;
+    if identifier != SEQUENCE_DISPLAY_EXTENSION_IDENTIFIER {
+        return Err(UnsupportedError {
+            position: StreamPosition::byte(base_offset),
+            context: CONTEXT,
+            kind: UnsupportedKind::Extension { identifier },
+        }
+        .into());
+    }
+
+    let video_format_value = read_u8(&mut reader, 3, base_offset, CONTEXT)?;
+    let video_format = match video_format_value {
+        0 => SequenceVideoFormat::Component,
+        1 => SequenceVideoFormat::Pal,
+        2 => SequenceVideoFormat::Ntsc,
+        3 => SequenceVideoFormat::Secam,
+        4 => SequenceVideoFormat::Mac,
+        5 => SequenceVideoFormat::Unspecified,
+        value => {
+            return Err(malformed_reserved(
+                base_offset,
+                4,
+                CONTEXT,
+                SyntaxField::VideoFormat,
+                u32::from(value),
+            ));
+        }
+    };
+
+    let colour_description = read_colour_description(&mut reader, base_offset, CONTEXT)?;
+
+    let display_horizontal_size = read_u16(&mut reader, 14, base_offset, CONTEXT)?;
+    read_marker(&mut reader, base_offset, CONTEXT)?;
+    let display_vertical_size = read_u16(&mut reader, 14, base_offset, CONTEXT)?;
+    require_zero_tail(&mut reader, base_offset, CONTEXT)?;
+
+    Ok(SequenceDisplayExtension {
+        position: StreamPosition::byte(base_offset),
+        display: SequenceDisplay {
+            video_format,
+            colour_description,
+            display_horizontal_size,
+            display_vertical_size,
+        },
+    })
+}
+
+fn read_colour_description(
+    reader: &mut BitReader<'_>,
+    base_offset: u64,
+    context: SyntaxContext,
+) -> Result<Option<ColourDescription>, DecodeError> {
+    if !read_bool(reader, base_offset, context)? {
+        return Ok(None);
+    }
+
+    let primaries_position = reader.position();
+    let primaries_value = read_u8(reader, 8, base_offset, context)?;
+    let primaries = match primaries_value {
+        1 => ColourPrimaries::Bt709,
+        2 => ColourPrimaries::Unspecified,
+        4 => ColourPrimaries::Bt470SystemM,
+        5 => ColourPrimaries::Bt470SystemsBg,
+        6 => ColourPrimaries::Smpte170M,
+        7 => ColourPrimaries::Smpte240M,
+        value => {
+            return Err(malformed_reserved(
+                base_offset,
+                primaries_position,
+                context,
+                SyntaxField::ColourPrimaries,
+                u32::from(value),
+            ));
+        }
+    };
+
+    let transfer_position = reader.position();
+    let transfer_value = read_u8(reader, 8, base_offset, context)?;
+    let transfer_characteristics = match transfer_value {
+        1 => TransferCharacteristics::Bt709,
+        2 => TransferCharacteristics::Unspecified,
+        4 => TransferCharacteristics::Bt470SystemM,
+        5 => TransferCharacteristics::Bt470SystemsBg,
+        6 => TransferCharacteristics::Smpte170M,
+        7 => TransferCharacteristics::Smpte240M,
+        8 => TransferCharacteristics::Linear,
+        value => {
+            return Err(malformed_reserved(
+                base_offset,
+                transfer_position,
+                context,
+                SyntaxField::TransferCharacteristics,
+                u32::from(value),
+            ));
+        }
+    };
+
+    let matrix_position = reader.position();
+    let matrix_value = read_u8(reader, 8, base_offset, context)?;
+    let matrix_coefficients = match matrix_value {
+        1 => MatrixCoefficients::Bt709,
+        2 => MatrixCoefficients::Unspecified,
+        4 => MatrixCoefficients::Fcc,
+        5 => MatrixCoefficients::Bt470SystemsBg,
+        6 => MatrixCoefficients::Smpte170M,
+        7 => MatrixCoefficients::Smpte240M,
+        value => {
+            return Err(malformed_reserved(
+                base_offset,
+                matrix_position,
+                context,
+                SyntaxField::MatrixCoefficients,
+                u32::from(value),
+            ));
+        }
+    };
+
+    Ok(Some(ColourDescription {
+        primaries,
+        transfer_characteristics,
+        matrix_coefficients,
+    }))
 }
 
 /// Validates and combines sequence fields accepted by the progressive decoder subset.

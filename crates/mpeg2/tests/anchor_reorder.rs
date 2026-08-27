@@ -237,6 +237,7 @@ fn changed_format_flushes_the_old_delayed_anchor_first() {
         },
         progressive_sequence: true,
         chroma_format: dvd_p4_mpeg2::ChromaFormat::Chroma420,
+        sequence_display: None,
     };
     let mut events = Vec::new();
     reorder.sequence(
