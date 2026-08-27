@@ -162,12 +162,13 @@ where
         assembly_result.map_err(StreamingDecodeError::Stream)
     }
 
-    /// Finishes a complete elementary stream and processes its final unit.
+    /// Finishes an elementary stream and processes its final unit.
     ///
     /// # Errors
     ///
-    /// Returns a typed error for truncated syntax, a missing sequence end,
-    /// incomplete picture coverage, allocation failure, or slice failure.
+    /// EOF after a complete coded picture acts as an implicit sequence end.
+    /// Returns a typed error for truncated syntax, incomplete picture coverage,
+    /// allocation failure, or slice failure.
     pub fn finish(
         self,
         mut emit: impl FnMut(VideoEvent<Store::SharedFrame>),
@@ -187,6 +188,15 @@ where
         }
         assembly_result.map_err(StreamingDecodeError::Stream)?;
         state.header.finish(position)?;
+        if !state.header.ended() {
+            if state.active_picture.is_some() {
+                state.complete_picture(StreamPosition::byte(position), &mut emit)?;
+            }
+            state
+                .anchors
+                .end(StreamPosition::byte(position), &mut emit)
+                .map_err(cadence_error)?;
+        }
         Ok(())
     }
 }
@@ -280,7 +290,10 @@ where
                 if let Some(next_start_code) = boundary
                     && !(0x01..=0xaf).contains(&next_start_code.code)
                 {
-                    self.complete_picture(next_start_code, emit)?;
+                    self.complete_picture(
+                        StreamPosition::byte(next_start_code.prefix_offset),
+                        emit,
+                    )?;
                 }
             }
             HeaderTraceEvent::SequenceEnd(start_code) => self
@@ -497,7 +510,7 @@ where
 
     fn complete_picture(
         &mut self,
-        boundary: StartCode,
+        boundary: StreamPosition,
         emit: &mut impl FnMut(VideoEvent<Store::SharedFrame>),
     ) -> Result<(), StreamingDecodeError<Store::Error>> {
         let active = self
@@ -507,7 +520,7 @@ where
         let macroblock_count = (active.layout.coded_width / 16) * (active.layout.coded_height / 16);
         if active.next_uncovered_address != macroblock_count {
             return Err(coverage_error(
-                StreamPosition::byte(boundary.prefix_offset),
+                boundary,
                 MalformedKind::MissingMacroblocks {
                     first_address: active.next_uncovered_address,
                     count: macroblock_count - active.next_uncovered_address,

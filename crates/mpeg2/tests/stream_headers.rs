@@ -210,16 +210,30 @@ fn trace_is_invariant_at_every_boundary_and_random_partition() {
 }
 
 #[test]
-fn every_stream_truncation_is_typed_incomplete() {
+fn truncation_is_incomplete_until_a_complete_slice_header() {
     let bytes = fixture_bytes();
-    for length in 0..bytes.len() {
+    let slice_payload = start_code_offsets(&bytes)[5] + 4;
+    for length in 0..=slice_payload {
         let error = collect_trace(&[&bytes[..length]], 64)
-            .expect_err("every proper prefix omits required syntax or sequence end");
+            .expect_err("the final slice header is still incomplete");
         assert!(
             matches!(error, DecodeError::Incomplete(_)),
             "length {length}: {error:?}"
         );
     }
+}
+
+#[test]
+fn accepts_clean_eof_without_a_sequence_end_code() {
+    let bytes = fixture_bytes();
+    let sequence_end = *start_code_offsets(&bytes)
+        .last()
+        .expect("fixture contains sequence_end_code");
+    let events = collect_trace(&[&bytes[..sequence_end]], 64)
+        .expect("EOF after a complete slice header is a valid parser boundary");
+
+    assert_eq!(events.len(), 6);
+    assert!(matches!(events.last(), Some(HeaderTraceEvent::Slice(_))));
 }
 
 #[test]

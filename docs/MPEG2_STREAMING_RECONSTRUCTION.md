@@ -61,17 +61,21 @@ platform, chunking, or slice partitioning.
 ## Completion and failure boundary
 
 A fully covered picture is emitted only when the following non-slice start code
-is observed. Complete coverage alone is insufficient because another slice
-could still violate overlap or ordering rules. The decoder keeps the completed
-frame private until `FrameStore::freeze` converts it to an immutable owned
-handle. The callback receives that handle by value and may retain or enqueue it
-after the decoder call returns without copying pixel storage.
+is observed or `finish` confirms clean EOF after decoding the final slice.
+During streaming, complete coverage alone is insufficient because another
+slice could still violate overlap or ordering rules. At EOF, final-slice syntax
+and complete raster coverage provide the equivalent terminal boundary. The
+decoder keeps the completed frame private until `FrameStore::freeze` converts
+it to an immutable owned handle. The callback receives that handle by value and
+may retain or enqueue it after the decoder call returns without copying pixel
+storage.
 
 For a complete I/P picture, the decoder installs the frozen handle as the future
 anchor. Completing the next I/P emits the previous future and rotates it to the
 past role. A complete B picture is frozen and emitted immediately without being
-retained. Sequence end flushes the final delayed anchor before `EndOfSequence`.
-All publication and rotation occur only at successful completion boundaries.
+retained. An explicit sequence end or accepted clean EOF flushes the final
+delayed anchor before `EndOfSequence`. All publication and rotation occur only
+at successful completion boundaries.
 
 An invalid header, allocation failure, malformed or truncated slice, overlap,
 or missing region prevents emission of the current picture. Macroblocks

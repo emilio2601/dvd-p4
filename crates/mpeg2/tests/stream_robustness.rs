@@ -102,29 +102,44 @@ fn output_and_errors_are_invariant_across_chunk_partitions() {
 }
 
 #[test]
-fn truncations_fail_with_bounded_positions_and_no_partial_picture() {
+fn truncations_fail_unless_eof_follows_a_complete_picture() {
     for fixture in fixtures() {
         let complete = decode_partition(&fixture.bytes, &[fixture.bytes.len()]);
         let cuts = truncation_points(&fixture);
         for cut in cuts {
             let prefix = &fixture.bytes[..cut];
             let observation = decode_partition(prefix, &[prefix.len()]);
-            let error = observation
-                .result
-                .as_ref()
-                .expect_err("truncation must fail");
-            if let Some(position) = error.byte_position {
-                assert!(
-                    position <= cut as u64,
-                    "{} cut {cut} reported byte {position}",
-                    fixture.name
-                );
+            match &observation.result {
+                Ok(()) => {
+                    assert!(
+                        observation
+                            .events
+                            .iter()
+                            .any(|event| matches!(event, EventObservation::Picture { .. })),
+                        "{} cut {cut} accepted EOF without a complete picture",
+                        fixture.name
+                    );
+                    assert!(matches!(
+                        observation.events.last(),
+                        Some(EventObservation::EndOfSequence(position))
+                            if *position == StreamPosition::byte(cut as u64)
+                    ));
+                }
+                Err(error) => {
+                    if let Some(position) = error.byte_position {
+                        assert!(
+                            position <= cut as u64,
+                            "{} cut {cut} reported byte {position}",
+                            fixture.name
+                        );
+                    }
+                    assert!(
+                        complete.events.starts_with(&observation.events),
+                        "{} cut {cut} emitted a non-prefix event",
+                        fixture.name
+                    );
+                }
             }
-            assert!(
-                complete.events.starts_with(&observation.events),
-                "{} cut {cut} emitted a non-prefix event",
-                fixture.name
-            );
 
             if fixture.exhaustive {
                 let one_byte = (1..=prefix.len()).collect::<Vec<_>>();

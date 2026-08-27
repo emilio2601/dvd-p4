@@ -26,6 +26,7 @@ Main Profile/Main Level subset unless a design note explicitly adds them.
 | Repository area | H.262 (02/2000) clauses and tables | Use |
 | --- | --- | --- |
 | Start-code scanning and units | 6.2.1, Table 6-1; 6.3.2 | Prefix recognition, code classification, and unit boundaries |
+| Video-sequence termination | 6.2.2 | Normative `sequence_end_code` handling plus the documented interoperability policy that treats clean EOF after a complete coded picture as an implicit output boundary |
 | Sequence header | 6.2.2.1; 6.3.3 | Field order, marker bit, dimensions, rates, buffer parameters, and matrix presence flags |
 | Sequence-header quantizer matrices | 6.2.2.1; 6.3.3; 6.3.11; 7.3.1; 7.4.1–7.4.5; Figure 7-2; Tables 7-4–7-6 | Presence flags, complete 64-byte reads, DC/non-zero constraints, default-zigzag download order, reset-to-default behavior, and retained common intra/non-intra weights used by I/P/B reconstruction; see `docs/MPEG2_QUANTIZER_MATRICES.md` |
 | Picture-level quantizer-matrix updates | 6.2.3.2; 6.3.11; 7.3.1; 7.4.1–7.4.5; Figure 7-2; Tables 7-4–7-6; Annex E Table E.9 | Extension ordering, complete optional matrix reads, common 4:2:0 intra/non-intra replacement and persistence, current-picture application, and chroma-flag constraints; see `docs/MPEG2_QUANTIZER_MATRICES.md` |

@@ -122,7 +122,10 @@ impl Mpeg2HeaderParser {
     /// # Errors
     ///
     /// Returns a typed positional error for a truncated prefix or header, a
-    /// missing required unit, an absent sequence end, or any validation error.
+    /// missing required unit, or any validation error. EOF after a valid final
+    /// slice header is accepted even when no sequence-end code is present; the
+    /// reconstructing decoder separately validates the complete slice payload
+    /// and picture coverage.
     pub fn finish(self, mut emit: impl FnMut(HeaderTraceEvent)) -> Result<(), DecodeError> {
         let position = self.assembler.position();
         let mut state = self.state;
@@ -446,10 +449,14 @@ impl HeaderState {
         if self.picture_coding && !self.saw_slice {
             return Err(incomplete_stream(position, StreamExpectation::Slice));
         }
-        if !self.ended {
+        if !(self.ended || self.picture_coding && self.saw_slice) {
             return Err(incomplete_stream(position, StreamExpectation::EndOfStream));
         }
         Ok(())
+    }
+
+    pub(crate) const fn ended(&self) -> bool {
+        self.ended
     }
 }
 

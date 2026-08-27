@@ -624,6 +624,33 @@ fn emits_owned_format_picture_and_end_events_in_order() {
 }
 
 #[test]
+fn clean_eof_completes_the_picture_and_emits_an_implicit_end() {
+    let mut bytes = fixture_bytes(GRAY_16_HEX);
+    let sequence_end = bytes
+        .windows(4)
+        .position(|window| window == [0, 0, 1, 0xb7])
+        .expect("fixture contains sequence_end_code");
+    bytes.truncate(sequence_end);
+
+    let events = decode_events(&bytes);
+    assert_eq!(events.len(), 3);
+    assert!(matches!(events[0], VideoEvent::FormatChanged(_)));
+    assert!(matches!(events[1], VideoEvent::Picture(_)));
+    assert_eq!(
+        events[2],
+        VideoEvent::EndOfSequence(StreamPosition::byte(bytes.len() as u64))
+    );
+
+    for split in 0..=bytes.len() {
+        assert_eq!(
+            decode_event_chunks(&[&bytes[..split], &bytes[split..]]),
+            events,
+            "split at byte {split}"
+        );
+    }
+}
+
+#[test]
 fn publishes_sequence_display_metadata_in_one_complete_format_event() {
     let bytes = with_sequence_display(&fixture_bytes(GRAY_16_HEX));
     let events = decode_events(&bytes);

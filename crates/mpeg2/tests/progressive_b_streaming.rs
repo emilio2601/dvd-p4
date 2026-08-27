@@ -232,6 +232,23 @@ fn coded_i_p_b_b_is_published_as_i_b_b_p_at_every_split() {
     }
 }
 
+#[test]
+fn clean_eof_flushes_the_same_i_b_b_p_order_as_sequence_end() {
+    let mut bytes = coded_i_p_b_b();
+    bytes.truncate(bytes.len() - 4);
+    let expected = [
+        (0, PictureCodingType::I),
+        (1, PictureCodingType::B),
+        (2, PictureCodingType::B),
+        (3, PictureCodingType::P),
+    ];
+
+    assert_eq!(decode_order(&bytes, None), expected);
+    for split in 0..=bytes.len() {
+        assert_eq!(decode_order(&bytes, Some(split)), expected, "split {split}");
+    }
+}
+
 #[derive(Default)]
 struct StoreCounts {
     allocations: usize,
