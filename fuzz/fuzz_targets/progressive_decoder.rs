@@ -3,6 +3,10 @@
 mod support;
 
 use core::convert::Infallible;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 
 use dvd_p4_mpeg2::{
     DecodeLimits, FrameLayout, FrameStore, Mpeg2Decoder, PictureCodingExtension, PictureHeader,
@@ -12,20 +16,106 @@ use libfuzzer_sys::fuzz_target;
 
 use support::{ChunkPlan, chunks, plans};
 
-#[derive(Clone, Copy, Debug, Default)]
-struct VecFrameStore;
+#[derive(Debug, Default)]
+struct StoreStats {
+    allocations: AtomicUsize,
+    freezes: AtomicUsize,
+    live: AtomicUsize,
+    peak_live: AtomicUsize,
+}
 
-impl FrameStore for VecFrameStore {
-    type WritableFrame = Vec<u8>;
-    type SharedFrame = Vec<u8>;
+impl StoreStats {
+    fn acquire(&self) {
+        let live = self.live.fetch_add(1, Ordering::SeqCst) + 1;
+        self.peak_live.fetch_max(live, Ordering::SeqCst);
+    }
+
+    fn release(&self) {
+        self.live.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    fn observation(&self) -> StoreObservation {
+        StoreObservation {
+            allocations: self.allocations.load(Ordering::SeqCst),
+            freezes: self.freezes.load(Ordering::SeqCst),
+            peak_live: self.peak_live.load(Ordering::SeqCst),
+            live_after_decode: self.live.load(Ordering::SeqCst),
+        }
+    }
+}
+
+struct WritableFrame {
+    pixels: Option<Vec<u8>>,
+    stats: Arc<StoreStats>,
+    live: bool,
+}
+
+impl AsMut<[u8]> for WritableFrame {
+    fn as_mut(&mut self) -> &mut [u8] {
+        self.pixels
+            .as_mut()
+            .expect("writable pixels exist before freeze")
+    }
+}
+
+impl Drop for WritableFrame {
+    fn drop(&mut self) {
+        if self.live {
+            self.stats.release();
+        }
+    }
+}
+
+struct FrozenFrame {
+    pixels: Vec<u8>,
+    stats: Arc<StoreStats>,
+}
+
+impl Drop for FrozenFrame {
+    fn drop(&mut self) {
+        self.stats.release();
+    }
+}
+
+#[derive(Clone)]
+struct SharedFrame(Arc<FrozenFrame>);
+
+impl AsRef<[u8]> for SharedFrame {
+    fn as_ref(&self) -> &[u8] {
+        self.0.pixels.as_slice()
+    }
+}
+
+#[derive(Clone, Debug)]
+struct InstrumentedFrameStore(Arc<StoreStats>);
+
+impl FrameStore for InstrumentedFrameStore {
+    type WritableFrame = WritableFrame;
+    type SharedFrame = SharedFrame;
     type Error = Infallible;
 
     fn allocate(&mut self, layout: FrameLayout) -> Result<Self::WritableFrame, Self::Error> {
-        Ok(vec![0; layout.allocation_len()])
+        self.0.allocations.fetch_add(1, Ordering::SeqCst);
+        self.0.acquire();
+        Ok(WritableFrame {
+            pixels: Some(vec![0; layout.allocation_len()]),
+            stats: self.0.clone(),
+            live: true,
+        })
     }
 
     fn freeze(&mut self, frame: Self::WritableFrame) -> Self::SharedFrame {
-        frame
+        self.0.freezes.fetch_add(1, Ordering::SeqCst);
+        let mut frame = frame;
+        let pixels = frame
+            .pixels
+            .take()
+            .expect("freeze consumes writable pixels once");
+        frame.live = false;
+        SharedFrame(Arc::new(FrozenFrame {
+            pixels,
+            stats: self.0.clone(),
+        }))
     }
 }
 
@@ -47,6 +137,15 @@ enum EventObservation {
 struct Observation {
     events: Vec<EventObservation>,
     result: Result<(), String>,
+    store: StoreObservation,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct StoreObservation {
+    allocations: usize,
+    freezes: usize,
+    peak_live: usize,
+    live_after_decode: usize,
 }
 
 fuzz_target!(|input: &[u8]| {
@@ -62,23 +161,30 @@ fn observe(bytes: &[u8], plan: ChunkPlan) -> Observation {
         max_unit_bytes: 64 * 1_024,
         ..DecodeLimits::default()
     };
-    let mut decoder = Mpeg2Decoder::new(limits, VecFrameStore);
+    let stats = Arc::new(StoreStats::default());
+    let mut decoder = Mpeg2Decoder::new(limits, InstrumentedFrameStore(stats.clone()));
     let mut events = Vec::new();
     for chunk in chunks(bytes, plan) {
         if let Err(error) = decoder.push(chunk, |event| events.push(observe_event(event))) {
+            drop(decoder);
             return Observation {
                 events,
                 result: Err(format!("{error:?}")),
+                store: stats.observation(),
             };
         }
     }
     let result = decoder
         .finish(|event| events.push(observe_event(event)))
         .map_err(|error| format!("{error:?}"));
-    Observation { events, result }
+    Observation {
+        events,
+        result,
+        store: stats.observation(),
+    }
 }
 
-fn observe_event(event: VideoEvent<Vec<u8>>) -> EventObservation {
+fn observe_event(event: VideoEvent<SharedFrame>) -> EventObservation {
     match event {
         VideoEvent::FormatChanged(format) => EventObservation::FormatChanged(format),
         VideoEvent::Picture(picture) => EventObservation::Picture {

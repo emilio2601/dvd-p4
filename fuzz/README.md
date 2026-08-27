@@ -33,7 +33,9 @@ renamed decoder target, so existing discoveries continue to contribute coverage.
 Both targets compare whole-input, one-byte, and full-input-derived variable
 chunk partitions. The `progressive_decoder` target exercises the complete
 supported progressive decoder, including I-picture concealment-vector syntax,
-P-picture prediction, reference transitions, and missing-reference errors. A
+P/B prediction, two-anchor transitions, presentation reordering, and
+missing-reference errors. Its no-copy instrumented frame store also compares
+allocation, freeze, and peak-live-slot observations. A
 panic or difference in ordered format, picture, or end events, completed frame
 hashes, metadata, or typed error diagnostics is a failure. Inputs are capped at
 128 KiB, start-code units at 64 KiB, and frames by the decoder's normal
