@@ -4,7 +4,9 @@
 use crate::{
     BitReader, DecodeError, IncompleteError, MalformedError, MalformedKind, SequenceParameters,
     SliceHeader, StartCodeUnit, StreamPosition, SyntaxContext, SyntaxField, VlcEntry, VlcReadError,
-    VlcTable, sequence::read_u8,
+    VlcTable,
+    reconstruction::LumaDctType,
+    sequence::{read_bool, read_u8},
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -76,6 +78,8 @@ pub struct IntraMacroblockHeader {
     pub quantizer_scale_code: u8,
     /// Whether macroblock type carried a replacement quantizer scale code.
     pub quantizer_updated: bool,
+    /// Frame- or field-organised luma transform placement.
+    pub(crate) dct_type: LumaDctType,
     /// Payload-relative bit position of the first luma block.
     pub block_bit_offset: usize,
 }
@@ -108,11 +112,37 @@ pub fn parse_intra_slice_start(
     slice: SliceHeader,
     sequence: SequenceParameters,
 ) -> Result<IntraSliceStart, DecodeError> {
-    parse_intra_slice_start_with_dimensions(
+    let macroblock_height = if sequence.progressive_sequence {
+        sequence.height.div_ceil(16)
+    } else {
+        sequence.height.div_ceil(32) * 2
+    };
+    parse_intra_slice_start_with_dimensions_and_dct(
         unit,
         slice,
         sequence.width.div_ceil(16),
-        sequence.height.div_ceil(16),
+        macroblock_height,
+        false,
+    )
+}
+
+pub(crate) fn parse_intra_slice_start_for_picture(
+    unit: StartCodeUnit<'_>,
+    slice: SliceHeader,
+    sequence: SequenceParameters,
+    dct_type_present: bool,
+) -> Result<IntraSliceStart, DecodeError> {
+    let macroblock_height = if sequence.progressive_sequence {
+        sequence.height.div_ceil(16)
+    } else {
+        sequence.height.div_ceil(32) * 2
+    };
+    parse_intra_slice_start_with_dimensions_and_dct(
+        unit,
+        slice,
+        sequence.width.div_ceil(16),
+        macroblock_height,
+        dct_type_present,
     )
 }
 
@@ -121,6 +151,22 @@ pub(crate) fn parse_intra_slice_start_with_dimensions(
     slice: SliceHeader,
     macroblock_width: u16,
     macroblock_height: u16,
+) -> Result<IntraSliceStart, DecodeError> {
+    parse_intra_slice_start_with_dimensions_and_dct(
+        unit,
+        slice,
+        macroblock_width,
+        macroblock_height,
+        false,
+    )
+}
+
+fn parse_intra_slice_start_with_dimensions_and_dct(
+    unit: StartCodeUnit<'_>,
+    slice: SliceHeader,
+    macroblock_width: u16,
+    macroblock_height: u16,
+    dct_type_present: bool,
 ) -> Result<IntraSliceStart, DecodeError> {
     let base_offset = unit.start_code.payload_offset;
     if slice.position != StreamPosition::byte(base_offset) {
@@ -162,8 +208,12 @@ pub(crate) fn parse_intra_slice_start_with_dimensions(
         ));
     };
 
-    let (quantizer_scale_code, quantizer_updated) =
-        read_intra_mode(&mut reader, base_offset, slice.quantizer_scale_code)?;
+    let (quantizer_scale_code, quantizer_updated, dct_type) = read_intra_mode(
+        &mut reader,
+        base_offset,
+        slice.quantizer_scale_code,
+        dct_type_present,
+    )?;
 
     Ok(IntraSliceStart {
         macroblock: IntraMacroblockHeader {
@@ -173,6 +223,7 @@ pub(crate) fn parse_intra_slice_start_with_dimensions(
             column,
             quantizer_scale_code,
             quantizer_updated,
+            dct_type,
             block_bit_offset: reader.position(),
         },
         macroblock_width,
@@ -189,6 +240,7 @@ pub(crate) fn parse_next_intra_macroblock(
     quantizer_scale_code: u8,
     macroblock_width: u16,
     macroblock_row: u16,
+    dct_type_present: bool,
 ) -> Result<IntraMacroblockHeader, DecodeError> {
     let base_offset = unit.start_code.payload_offset;
     let mut reader = BitReader::new(unit.payload);
@@ -226,8 +278,12 @@ pub(crate) fn parse_next_intra_macroblock(
             SyntaxField::MacroblockAddress,
         )
     })?;
-    let (quantizer_scale_code, quantizer_updated) =
-        read_intra_mode(&mut reader, base_offset, quantizer_scale_code)?;
+    let (quantizer_scale_code, quantizer_updated, dct_type) = read_intra_mode(
+        &mut reader,
+        base_offset,
+        quantizer_scale_code,
+        dct_type_present,
+    )?;
 
     Ok(IntraMacroblockHeader {
         position,
@@ -236,6 +292,7 @@ pub(crate) fn parse_next_intra_macroblock(
         column: address % macroblock_width,
         quantizer_scale_code,
         quantizer_updated,
+        dct_type,
         block_bit_offset: reader.position(),
     })
 }
@@ -244,16 +301,23 @@ fn read_intra_mode(
     reader: &mut BitReader<'_>,
     base_offset: u64,
     quantizer_scale_code: u8,
-) -> Result<(u8, bool), DecodeError> {
+    dct_type_present: bool,
+) -> Result<(u8, bool, LumaDctType), DecodeError> {
     let mode = read_vlc(
         reader,
         base_offset,
         SyntaxField::MacroblockType,
         INTRA_MODES,
     )?;
+    let dct_type = if dct_type_present && read_bool(reader, base_offset, SyntaxContext::Macroblock)?
+    {
+        LumaDctType::Field
+    } else {
+        LumaDctType::Frame
+    };
     let quantizer_updated = mode == IntraMode::IntraQuant;
     if !quantizer_updated {
-        return Ok((quantizer_scale_code, false));
+        return Ok((quantizer_scale_code, false, dct_type));
     }
 
     let relative_bits = reader.position();
@@ -268,7 +332,7 @@ fn read_intra_mode(
         }
         .into());
     }
-    Ok((value, true))
+    Ok((value, true, dct_type))
 }
 
 pub(crate) fn read_address_increment(

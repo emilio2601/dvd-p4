@@ -63,7 +63,8 @@ pub use inverse_quantization::{
 };
 pub use macroblock::{IntraMacroblockHeader, IntraSliceStart, parse_intra_slice_start};
 pub use output::{
-    ExactFrameRate, PictureDuration, PresentationCadence, PresentationInfo, VideoFormat,
+    ExactFrameRate, FieldParity, PictureDuration, PresentationCadence, PresentationInfo,
+    VideoFormat,
 };
 pub use p_slice::PredictedSliceDecodeError;
 pub use picture::{
@@ -171,7 +172,13 @@ impl FrameLayout {
         limits: DecodeLimits,
     ) -> Result<Self, DecodeError> {
         let coded_width = round_up_to_macroblock(sequence.width);
-        let coded_height = round_up_to_macroblock(sequence.height);
+        // H.262 (02/2000), second edition, clause 6.3.3: interlaced
+        // frame-picture storage contains an even number of macroblock rows.
+        let coded_height = if sequence.progressive_sequence {
+            round_up_to_macroblock(sequence.height)
+        } else {
+            round_up_to_interlaced_frame(sequence.height)
+        };
         let y_stride = usize::from(coded_width);
         let chroma_stride = y_stride / 2;
         let y_len = y_stride * usize::from(coded_height);
@@ -250,6 +257,10 @@ const fn round_up_to_macroblock(value: u16) -> u16 {
     (value + 15) & !15
 }
 
+const fn round_up_to_interlaced_frame(value: u16) -> u16 {
+    (value + 31) & !31
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -267,6 +278,7 @@ mod tests {
             intra_quantizer_matrix: super::IntraQuantizerMatrix::DEFAULT,
             non_intra_quantizer_matrix: super::NonIntraQuantizerMatrix::DEFAULT,
             aspect_ratio: AspectRatio::Ratio4By3,
+            progressive_sequence: true,
             frame_rate: FrameRate::Fps25,
             frame_rate_extension_n: 0,
             frame_rate_extension_d: 0,
@@ -303,6 +315,17 @@ mod tests {
             ),
             (9, 9)
         );
+    }
+
+    #[test]
+    fn interlaced_frame_storage_has_an_even_macroblock_row_count() {
+        let mut sequence = parameters(17, 33);
+        sequence.progressive_sequence = false;
+        let layout = FrameLayout::for_sequence(sequence, DecodeLimits::default())
+            .expect("tiny interlaced layout is valid");
+        assert_eq!((layout.visible_width, layout.visible_height), (17, 33));
+        assert_eq!((layout.coded_width, layout.coded_height), (32, 64));
+        assert_eq!(layout.allocation_len(), 3_072);
     }
 
     #[test]

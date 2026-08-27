@@ -2,7 +2,6 @@
 
 mod support;
 
-use core::convert::Infallible;
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
@@ -86,26 +85,35 @@ impl AsRef<[u8]> for SharedFrame {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct AllocationError;
+
 #[derive(Clone, Debug)]
-struct InstrumentedFrameStore(Arc<StoreStats>);
+struct InstrumentedFrameStore {
+    stats: Arc<StoreStats>,
+    fail_at: Option<usize>,
+}
 
 impl FrameStore for InstrumentedFrameStore {
     type WritableFrame = WritableFrame;
     type SharedFrame = SharedFrame;
-    type Error = Infallible;
+    type Error = AllocationError;
 
     fn allocate(&mut self, layout: FrameLayout) -> Result<Self::WritableFrame, Self::Error> {
-        self.0.allocations.fetch_add(1, Ordering::SeqCst);
-        self.0.acquire();
+        let allocation = self.stats.allocations.fetch_add(1, Ordering::SeqCst) + 1;
+        if self.fail_at == Some(allocation) {
+            return Err(AllocationError);
+        }
+        self.stats.acquire();
         Ok(WritableFrame {
             pixels: Some(vec![0; layout.allocation_len()]),
-            stats: self.0.clone(),
+            stats: self.stats.clone(),
             live: true,
         })
     }
 
     fn freeze(&mut self, frame: Self::WritableFrame) -> Self::SharedFrame {
-        self.0.freezes.fetch_add(1, Ordering::SeqCst);
+        self.stats.freezes.fetch_add(1, Ordering::SeqCst);
         let mut frame = frame;
         let pixels = frame
             .pixels
@@ -114,7 +122,7 @@ impl FrameStore for InstrumentedFrameStore {
         frame.live = false;
         SharedFrame(Arc::new(FrozenFrame {
             pixels,
-            stats: self.0.clone(),
+            stats: self.stats.clone(),
         }))
     }
 }
@@ -150,19 +158,41 @@ struct StoreObservation {
 
 fuzz_target!(|input: &[u8]| {
     let bytes = &input[..input.len().min(128 * 1_024)];
-    let expected = observe(bytes, ChunkPlan::Whole);
+    let expected = observe(bytes, ChunkPlan::Whole, None);
     for plan in plans(bytes).into_iter().skip(1) {
-        assert_eq!(observe(bytes, plan), expected, "chunk plan {plan:?}");
+        assert_eq!(observe(bytes, plan, None), expected, "chunk plan {plan:?}");
+    }
+
+    // Exercise a deterministic allocation failure without multiplying every
+    // input by all possible failure indices. The same selected attempt must
+    // produce identical events, errors, and live-slot cleanup under every
+    // partition plan.
+    let fail_at = Some(usize::from(
+        bytes.first().copied().unwrap_or_default() % 4 + 1,
+    ));
+    let failed = observe(bytes, ChunkPlan::Whole, fail_at);
+    for plan in plans(bytes).into_iter().skip(1) {
+        assert_eq!(
+            observe(bytes, plan, fail_at),
+            failed,
+            "allocation failure {fail_at:?}, chunk plan {plan:?}"
+        );
     }
 });
 
-fn observe(bytes: &[u8], plan: ChunkPlan) -> Observation {
+fn observe(bytes: &[u8], plan: ChunkPlan, fail_at: Option<usize>) -> Observation {
     let limits = DecodeLimits {
         max_unit_bytes: 64 * 1_024,
         ..DecodeLimits::default()
     };
     let stats = Arc::new(StoreStats::default());
-    let mut decoder = Mpeg2Decoder::new(limits, InstrumentedFrameStore(stats.clone()));
+    let mut decoder = Mpeg2Decoder::new(
+        limits,
+        InstrumentedFrameStore {
+            stats: stats.clone(),
+            fail_at,
+        },
+    );
     let mut events = Vec::new();
     for chunk in chunks(bytes, plan) {
         if let Err(error) = decoder.push(chunk, |event| events.push(observe_event(event))) {

@@ -4,7 +4,8 @@ use crate::{
     DecodeError, FrameLayout, IntraDcComponent, IntraMacroblockReconstructionError,
     IntraQuantizerMatrix, InverseQuantizationError, PictureBlockCodingOptions, QuantizerScaleType,
     SpatialBlock, StartCodeUnit, decode_intra_block_with_options, inverse_dct,
-    inverse_quantize_intra_block_with_precision_and_quantization, reconstruct_intra_macroblock,
+    inverse_quantize_intra_block_with_precision_and_quantization,
+    reconstruction::{LumaDctType, reconstruct_intra_macroblock_with_dct_type},
 };
 
 const BLOCK_COMPONENTS: [IntraDcComponent; 6] = [
@@ -55,13 +56,16 @@ pub(crate) struct IntraMacroblockContext<'a> {
 /// The caller owns slice-specific predictor reset, concealment-vector, address,
 /// and completion policy. No destination sample is changed unless every block
 /// decodes, inverse-quantizes, and transforms successfully.
-pub(crate) fn decode_and_reconstruct_intra_macroblock(
+/// Decodes all six intra blocks transactionally and places luma samples using
+/// the frame picture's selected DCT organisation.
+pub(crate) fn decode_and_reconstruct_intra_macroblock_with_dct_type(
     context: IntraMacroblockContext<'_>,
     unit: StartCodeUnit<'_>,
     bit_offset: usize,
     address: u16,
     dc_predictors: &mut [i16; 3],
     frame: &mut [u8],
+    dct_type: LumaDctType,
 ) -> Result<usize, IntraMacroblockDecodeError> {
     let mut blocks = [SpatialBlock { samples: [0; 64] }; 6];
     let mut next_bit_offset = bit_offset;
@@ -83,6 +87,6 @@ pub(crate) fn decode_and_reconstruct_intra_macroblock(
         )?;
         *spatial = inverse_dct(&coefficients);
     }
-    reconstruct_intra_macroblock(context.layout, frame, address, &blocks)?;
+    reconstruct_intra_macroblock_with_dct_type(context.layout, frame, address, &blocks, dct_type)?;
     Ok(next_bit_offset)
 }

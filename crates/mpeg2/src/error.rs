@@ -172,6 +172,12 @@ pub enum SyntaxField {
     MacroblockAddress,
     /// `macroblock_type`.
     MacroblockType,
+    /// Frame-picture `motion_type`.
+    MotionType,
+    /// Reference-field selector preceding a field-format motion vector.
+    FieldSelect,
+    /// Frame-picture transform organization selector.
+    DctType,
     /// Six-bit `coded_block_pattern`.
     CodedBlockPattern,
     /// One signed `motion_code` VLC and sign bit.

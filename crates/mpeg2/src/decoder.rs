@@ -1,4 +1,4 @@
-//! Streaming reconstruction of progressive Main Profile I/P/B pictures from
+//! Streaming reconstruction of Main Profile 4:2:0 frame I/P/B pictures from
 //! ITU-T H.262 (02/2000), clauses 6.1.1.4, 6.1.2, 6.1.2.2, 6.2.3.7,
 //! 6.2.3.2, 6.2.4 through 6.2.6, 6.3.11, 6.3.16 through 6.3.18,
 //! 7.1 through 7.4, and Table 8-5.
@@ -9,17 +9,19 @@ use crate::{
     PictureCodingExtension, PictureHeader, PresentationInfo, QuantizerScaleType,
     SequenceParameters, StartCode, StartCodeUnit, StartCodeUnitAssembler, StreamPosition,
     SyntaxContext, VideoFormat,
-    anchor_reorder::{AnchorReorder, ReferenceCompatibility, ReferenceError},
+    anchor_reorder::{
+        AnchorReorder, CadenceError, CompletePictureError, ReferenceCompatibility, ReferenceError,
+    },
     b_slice::{
         BidirectionalReferences, BidirectionalSliceContext, decode_prepared_progressive_b_slice,
     },
     intra_slice::decode_prepared_intra_slice,
+    macroblock::parse_intra_slice_start_for_picture,
     motion::FrameMotionFCode,
-    output::progressive_presentation,
+    output::frame_presentation,
     p_slice::{
         PredictedSliceContext, decode_prepared_progressive_p_slice, parse_predicted_slice_start,
     },
-    parse_intra_slice_start,
     stream::HeaderState,
 };
 
@@ -37,7 +39,7 @@ pub enum StreamingDecodeError<AllocationError> {
     },
     /// Slice coefficient decoding or macroblock reconstruction failed.
     IntraSlice(IntraSliceDecodeError),
-    /// A progressive P slice failed during syntax or reconstruction.
+    /// A predicted frame-picture slice failed during syntax or reconstruction.
     PredictedSlice(crate::PredictedSliceDecodeError),
     /// A predicted picture appeared before a required anchor was available.
     ReferenceUnavailable {
@@ -79,7 +81,7 @@ pub struct DecodedPicture<Frame> {
     pub frame: Frame,
     /// Number of slices contributing to this picture.
     pub slice_count: u16,
-    /// Normative progressive output cadence and exact duration.
+    /// Normative output cadence and exact duration.
     pub presentation: PresentationInfo,
 }
 
@@ -94,7 +96,7 @@ pub enum VideoEvent<Frame> {
     EndOfSequence(StreamPosition),
 }
 
-/// Bounded incremental decoder for the supported progressive I/P/B subset.
+/// Bounded incremental decoder for the supported frame-picture I/P/B subset.
 ///
 /// Input is assembled into bounded start-code units. Full frames are obtained
 /// through the caller's [`FrameStore`] and remain uniquely writable until a
@@ -231,7 +233,7 @@ where
                 | HeaderTraceEvent::SequenceDisplayExtension(_)
                 | HeaderTraceEvent::UserData { .. }
         ) {
-            self.activate_pending_format(emit);
+            self.activate_pending_format(emit)?;
         }
         match event {
             HeaderTraceEvent::SequenceExtension { parameters, .. } => {
@@ -283,7 +285,8 @@ where
             }
             HeaderTraceEvent::SequenceEnd(start_code) => self
                 .anchors
-                .end(StreamPosition::byte(start_code.prefix_offset), emit),
+                .end(StreamPosition::byte(start_code.prefix_offset), emit)
+                .map_err(cadence_error)?,
             HeaderTraceEvent::Group(group) => self.anchors.group(group),
             HeaderTraceEvent::SequenceHeader(_)
             | HeaderTraceEvent::Picture(_)
@@ -292,9 +295,12 @@ where
         Ok(())
     }
 
-    fn activate_pending_format(&mut self, emit: &mut impl FnMut(VideoEvent<Store::SharedFrame>)) {
+    fn activate_pending_format(
+        &mut self,
+        emit: &mut impl FnMut(VideoEvent<Store::SharedFrame>),
+    ) -> Result<(), StreamingDecodeError<Store::Error>> {
         let Some(pending) = self.pending_format.take() else {
-            return;
+            return Ok(());
         };
         let compatibility = if self
             .format
@@ -305,8 +311,10 @@ where
             ReferenceCompatibility::Incompatible
         };
         self.anchors
-            .sequence(pending.format, pending.low_delay, compatibility, emit);
+            .sequence(pending.format, pending.low_delay, compatibility, emit)
+            .map_err(cadence_error)?;
         self.format = Some(pending.format);
+        Ok(())
     }
 
     fn begin_picture(
@@ -353,7 +361,7 @@ where
             frame,
             next_uncovered_address: 0,
             slice_count: 0,
-            presentation: progressive_presentation(sequence, coding),
+            presentation: frame_presentation(sequence, coding),
         });
         Ok(())
     }
@@ -370,7 +378,12 @@ where
             .expect("header state emits slices only after picture coding");
         let prepared = match active.picture.coding_type {
             crate::PictureCodingType::I => {
-                let start = parse_intra_slice_start(unit, slice, active.sequence)?;
+                let start = parse_intra_slice_start_for_picture(
+                    unit,
+                    slice,
+                    active.sequence,
+                    !active.coding.flags.frame_pred_frame_dct(),
+                )?;
                 PreparedSlice::Intra(start)
             }
             crate::PictureCodingType::P | crate::PictureCodingType::B => {
@@ -417,6 +430,7 @@ where
                     &active.intra_quantizer_matrix,
                     active.quantizer_scale_type,
                     active.block_coding_options,
+                    !active.coding.flags.frame_pred_frame_dct(),
                     concealment_f_code,
                     active.frame.as_mut(),
                 )?
@@ -513,7 +527,7 @@ where
         let position = StreamPosition::from_relative_bits(picture.picture.position.byte_offset, 10);
         self.anchors
             .complete_picture(picture, emit)
-            .map_err(|error| reference_error(error, position))?;
+            .map_err(|error| complete_picture_error(error, position))?;
         Ok(())
     }
 }
@@ -574,4 +588,36 @@ fn reference_error<AllocationError>(
     position: StreamPosition,
 ) -> StreamingDecodeError<AllocationError> {
     StreamingDecodeError::ReferenceUnavailable { position }
+}
+
+fn complete_picture_error<AllocationError>(
+    error: CompletePictureError,
+    reference_position: StreamPosition,
+) -> StreamingDecodeError<AllocationError> {
+    match error {
+        CompletePictureError::Reference(error) => reference_error(error, reference_position),
+        CompletePictureError::Cadence(error) => cadence_error(error),
+    }
+}
+
+fn cadence_error<AllocationError>(error: CadenceError) -> StreamingDecodeError<AllocationError> {
+    StreamingDecodeError::Stream(
+        MalformedError {
+            position: error.position,
+            context: SyntaxContext::PictureSubset,
+            kind: MalformedKind::ExpectedValue {
+                field: crate::SyntaxField::TopFieldFirst,
+                expected: parity_value(error.expected),
+                actual: parity_value(error.actual),
+            },
+        }
+        .into(),
+    )
+}
+
+const fn parity_value(parity: crate::FieldParity) -> u32 {
+    match parity {
+        crate::FieldParity::Top => 1,
+        crate::FieldParity::Bottom => 0,
+    }
 }

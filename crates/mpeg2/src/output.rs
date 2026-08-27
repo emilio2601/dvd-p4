@@ -1,5 +1,5 @@
 //! Decoded-picture format and presentation metadata from ITU-T H.262
-//! (02/2000), second edition, clauses 6.3.3, 6.3.6, and 6.3.10.
+//! (02/2000), second edition, clauses 6.3.3, 6.3.6, 6.3.10, and 7.12.
 
 use crate::{
     AspectRatio, ChromaFormat, FrameLayout, PictureCodingExtension, SequenceDisplay,
@@ -24,6 +24,15 @@ pub struct PictureDuration {
     pub denominator: u32,
 }
 
+/// Parity of the first field in an interlaced-sequence output pattern.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FieldParity {
+    /// The top field is output first.
+    Top,
+    /// The bottom field is output first.
+    Bottom,
+}
+
 /// Normative output cadence for one reconstructed picture.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PresentationCadence {
@@ -31,6 +40,15 @@ pub enum PresentationCadence {
     ProgressiveFrames {
         /// Number of identical progressive-frame outputs.
         count: u8,
+    },
+    /// A frame picture in an interlaced sequence is output as consecutive fields.
+    InterlacedFields {
+        /// Parity of the first output field.
+        first: FieldParity,
+        /// Number of output fields, including a repeated first field if present.
+        count: u8,
+        /// Whether both fields originated from the same source time instant.
+        progressive_frame: bool,
     },
 }
 
@@ -70,17 +88,38 @@ impl VideoFormat {
             layout,
             aspect_ratio: sequence.aspect_ratio,
             frame_rate: exact_frame_rate(sequence),
-            progressive_sequence: true,
+            progressive_sequence: sequence.progressive_sequence,
             chroma_format: ChromaFormat::Chroma420,
             sequence_display,
         }
     }
 }
 
-pub(crate) fn progressive_presentation(
+pub(crate) fn frame_presentation(
     sequence: SequenceParameters,
     coding: PictureCodingExtension,
 ) -> PresentationInfo {
+    if !sequence.progressive_sequence {
+        let count = if coding.flags.repeat_first_field() {
+            3
+        } else {
+            2
+        };
+        let rate = exact_frame_rate(sequence);
+        return PresentationInfo {
+            cadence: PresentationCadence::InterlacedFields {
+                first: if coding.flags.top_field_first() {
+                    FieldParity::Top
+                } else {
+                    FieldParity::Bottom
+                },
+                count,
+                progressive_frame: coding.flags.progressive_frame(),
+            },
+            duration: reduced_duration(rate.denominator * u32::from(count), rate.numerator * 2),
+        };
+    }
+
     let count = if !coding.flags.repeat_first_field() {
         1
     } else if coding.flags.top_field_first() {
@@ -130,7 +169,7 @@ mod tests {
         SequenceParameters, StreamPosition,
         output::{
             ExactFrameRate, PictureDuration, PresentationCadence, exact_frame_rate,
-            progressive_presentation,
+            frame_presentation,
         },
         picture::{PictureCodingExtension, PictureCodingFlags},
     };
@@ -145,6 +184,7 @@ mod tests {
             intra_quantizer_matrix: IntraQuantizerMatrix::DEFAULT,
             non_intra_quantizer_matrix: crate::NonIntraQuantizerMatrix::DEFAULT,
             aspect_ratio: AspectRatio::Ratio4By3,
+            progressive_sequence: true,
             frame_rate: FrameRate::Fps29_97,
             frame_rate_extension_n: 1,
             frame_rate_extension_d: 3,
@@ -173,7 +213,7 @@ mod tests {
             flags: PictureCodingFlags::from_test_bits((1 << 0) | (1 << 6)),
             composite_display: None,
         };
-        let presentation = progressive_presentation(sequence(), coding);
+        let presentation = frame_presentation(sequence(), coding);
         assert_eq!(
             presentation.cadence,
             PresentationCadence::ProgressiveFrames { count: 3 }
@@ -183,6 +223,88 @@ mod tests {
             PictureDuration {
                 numerator: 1_001,
                 denominator: 5_000,
+            }
+        );
+    }
+
+    #[test]
+    fn derives_interlaced_frame_picture_field_cadence_exactly() {
+        let mut sequence = sequence();
+        sequence.progressive_sequence = false;
+        let coding = PictureCodingExtension {
+            position: StreamPosition::byte(0),
+            f_code: [[15; 2]; 2],
+            intra_dc_precision: IntraDcPrecision::EightBit,
+            picture_structure: PictureStructure::Frame,
+            flags: PictureCodingFlags::from_test_bits(1 << 0),
+            composite_display: None,
+        };
+        let presentation = frame_presentation(sequence, coding);
+        assert_eq!(
+            presentation.cadence,
+            PresentationCadence::InterlacedFields {
+                first: super::FieldParity::Top,
+                count: 2,
+                progressive_frame: false,
+            }
+        );
+        assert_eq!(
+            presentation.duration,
+            PictureDuration {
+                numerator: 1_001,
+                denominator: 15_000,
+            }
+        );
+    }
+
+    #[test]
+    fn format_reports_the_retained_sequence_scan_mode() {
+        let progressive = sequence();
+        let progressive_layout =
+            crate::FrameLayout::for_sequence(progressive, crate::DecodeLimits::default())
+                .expect("progressive test layout fits");
+        assert!(
+            super::VideoFormat::for_sequence(progressive, progressive_layout, None)
+                .progressive_sequence
+        );
+
+        let mut interlaced = progressive;
+        interlaced.progressive_sequence = false;
+        let interlaced_layout =
+            crate::FrameLayout::for_sequence(interlaced, crate::DecodeLimits::default())
+                .expect("interlaced test layout fits");
+        assert!(
+            !super::VideoFormat::for_sequence(interlaced, interlaced_layout, None)
+                .progressive_sequence
+        );
+    }
+
+    #[test]
+    fn derives_repeated_progressive_frame_in_interlaced_sequence() {
+        let mut sequence = sequence();
+        sequence.progressive_sequence = false;
+        let coding = PictureCodingExtension {
+            position: StreamPosition::byte(0),
+            f_code: [[15; 2]; 2],
+            intra_dc_precision: IntraDcPrecision::EightBit,
+            picture_structure: PictureStructure::Frame,
+            flags: PictureCodingFlags::from_test_bits((1 << 6) | (1 << 8)),
+            composite_display: None,
+        };
+        let presentation = frame_presentation(sequence, coding);
+        assert_eq!(
+            presentation.cadence,
+            PresentationCadence::InterlacedFields {
+                first: super::FieldParity::Bottom,
+                count: 3,
+                progressive_frame: true,
+            }
+        );
+        assert_eq!(
+            presentation.duration,
+            PictureDuration {
+                numerator: 1_001,
+                denominator: 10_000,
             }
         );
     }

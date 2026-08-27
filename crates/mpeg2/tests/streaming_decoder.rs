@@ -5,7 +5,8 @@ use dvd_p4_mpeg2::{
     ColourPrimaries, DecodeError, DecodeLimits, DecodedPicture, ExactFrameRate, FrameLayout,
     FrameStore, IntraDcPrecision, IntraSliceDecodeError, MalformedError, MalformedKind,
     MatrixCoefficients, Mpeg2Decoder, PictureDuration, PresentationCadence, SequenceVideoFormat,
-    StreamingDecodeError, SyntaxContext, TransferCharacteristics, VideoEvent,
+    StreamPosition, StreamingDecodeError, SyntaxContext, SyntaxField, TransferCharacteristics,
+    VideoEvent,
 };
 
 const GRAY_16_HEX: &str = include_str!("../../../testdata/generated/streams/intra-16x16-gray.hex");
@@ -709,31 +710,55 @@ fn completed_frame_handles_remain_owned_and_share_without_pixel_copies() {
 }
 
 #[test]
-fn progressive_repeat_flags_scale_exact_picture_duration() {
+fn main_level_progressive_sequence_rejects_repeat_first_field() {
     let base = fixture_bytes(GRAY_16_HEX);
-    for (top_field_first, repeat_first_field, count) in
-        [(false, false, 1), (false, true, 2), (true, true, 3)]
-    {
-        let bytes = with_progressive_repetition(base.clone(), top_field_first, repeat_first_field);
-        let events = decode_events(&bytes);
-        let picture = events
-            .iter()
-            .find_map(|event| match event {
-                VideoEvent::Picture(picture) => Some(picture),
-                VideoEvent::FormatChanged(_) | VideoEvent::EndOfSequence(_) => None,
+    let events = decode_events(&with_progressive_repetition(base.clone(), false, false));
+    let picture = events
+        .iter()
+        .find_map(|event| match event {
+            VideoEvent::Picture(picture) => Some(picture),
+            VideoEvent::FormatChanged(_) | VideoEvent::EndOfSequence(_) => None,
+        })
+        .expect("fixture emits one picture");
+    assert_eq!(
+        picture.presentation.cadence,
+        PresentationCadence::ProgressiveFrames { count: 1 }
+    );
+    assert_eq!(
+        picture.presentation.duration,
+        PictureDuration {
+            numerator: 1,
+            denominator: 25,
+        }
+    );
+
+    for top_field_first in [false, true] {
+        let bytes = with_progressive_repetition(base.clone(), top_field_first, true);
+        let mut decoder = Mpeg2Decoder::new(DecodeLimits::default(), VecFrameStore);
+        let mut pictures = 0;
+        let error = decoder
+            .push(&bytes, |event| {
+                if matches!(event, VideoEvent::Picture(_)) {
+                    pictures += 1;
+                }
             })
-            .expect("fixture emits one picture");
-        assert_eq!(
-            picture.presentation.cadence,
-            PresentationCadence::ProgressiveFrames { count }
-        );
-        assert_eq!(
-            picture.presentation.duration,
-            PictureDuration {
-                numerator: u32::from(count),
-                denominator: 25,
-            }
-        );
+            .expect_err("25 Hz progressive Main Profile cannot repeat a frame");
+        assert!(matches!(
+            error,
+            StreamingDecodeError::Stream(DecodeError::Malformed(MalformedError {
+                position: StreamPosition {
+                    byte_offset: 37,
+                    bit_offset: 6,
+                },
+                context: SyntaxContext::PictureSubset,
+                kind: MalformedKind::ExpectedValue {
+                    field: SyntaxField::RepeatFirstField,
+                    expected: 0,
+                    actual: 1,
+                },
+            }))
+        ));
+        assert_eq!(pictures, 0);
     }
 }
 

@@ -4,10 +4,17 @@
 
 Picture cadence and exact sequence rate are derived from **ITU-T
 Recommendation H.262 (02/2000), second edition**, clauses 6.3.3, 6.3.6, and
-6.3.10.
+6.3.10, 7.1, 7.12, and 8.2.1, plus Tables 8-5 and 8-7.
 Clause 6.3.3 defines the frame-rate extension ratio. Clause 6.3.10 defines the
-progressive-sequence meaning of `repeat_first_field` and `top_field_first`: the
-reconstructed progressive frame is output once, twice, or three times.
+meaning of `repeat_first_field` and `top_field_first` for progressive and
+interlaced sequences. Clause 7.12 requires output fields to alternate after
+presentation reordering. Clause 8.2.1 constrains repetition by sequence scan,
+rate, dimensions, and picture coding type.
+Because Main Level admits at most 30 Hz while Table 8-7 permits repetition in
+a progressive sequence only at 60000/1001 or 60 Hz, every accepted progressive
+sequence picture has a one-frame cadence. Interlaced sequences may use the
+Table 8-7 field repetition cases documented in
+`docs/MPEG2_INTERLACED_FRAME_PICTURES.md`.
 Clause 6.3.6 defines optional source video format, colour-description, and
 intended display rectangle metadata. The decoder validates Tables 6-6 through
 6-9 and carries the metadata without applying a colour conversion or crop.
@@ -24,8 +31,10 @@ The elementary decoder emits ordered `VideoEvent` values:
 - `EndOfSequence` records the elementary-stream boundary.
 
 Repeated presentation never duplicates reconstruction or pixel storage. One
-picture event carries a progressive-frame repetition count and a reduced
-rational duration in seconds.
+picture event carries either a progressive-frame count or an interlaced field
+pattern, plus a reduced rational duration in seconds. Interlaced cadence is
+checked in presentation order, including across delayed anchors and immediate
+B-picture output. Deinterlacing, bobbing, and weaving remain consumer policy.
 
 Format publication waits through the sequence extension/user-data window so an
 optional sequence-display extension is included in the first and only format

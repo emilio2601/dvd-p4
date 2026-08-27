@@ -12,16 +12,16 @@ must not produce approximate pixels.
 | Stream | MPEG-2 video elementary stream |
 | Profile/level | Main Profile/Main Level |
 | Chroma | 4:2:0 |
-| Sequence | progressive sequence, at most 720x576 |
-| Picture | I, P, or B picture, frame picture, progressive frame |
-| DCT mode | frame prediction/frame DCT |
+| Sequence | progressive or interlaced sequence, at most 720x576 |
+| Picture | I, P, or B frame picture; progressive or interlaced frame |
+| DCT mode | frame-picture frame or field DCT |
 | Quant matrices | MPEG-2 defaults or common intra and non-intra downloads |
 | Quantizer scale | linear or non-linear mapping |
 | Intra VLC | default or alternate table |
 | Scan | zigzag or alternate vertical scan |
 | Intra DC precision | syntax values 0 through 3 (8- through 11-bit precision) |
-| Motion/concealment | progressive forward, backward, and bidirectional frame prediction; P/B skips; syntax-only intra concealment vectors; no damaged-stream recovery |
-| Timing | progressive `repeat_first_field`/`top_field_first` cadence |
+| Motion/concealment | forward, backward, and bidirectional frame- or field-based prediction in frame pictures; P/B skips; syntax-only intra concealment vectors; no damaged-stream recovery |
+| Timing | one output per progressive frame; legal interlaced field-order and repeat-first-field cadence |
 | Output | owned immutable planar 8-bit YUV420 frame handles |
 
 GOP headers and harmless user data may be present. Known metadata extensions are
@@ -38,7 +38,7 @@ anchors.
 ## Outside the current subset
 
 - MPEG-1 sequences and scalable extensions.
-- Field pictures, field DCT, 16x8, dual-prime, and interlaced prediction.
+- Field pictures, 16x8 prediction, and dual-prime prediction.
 - Separate chroma quantizer matrices and damaged-stream concealment policy.
 - 4:2:2, 4:4:4, scalable profiles, or dimensions above configured limits.
 
@@ -73,3 +73,6 @@ Notable correctness traps include slice DC-predictor resets, the initial
 macroblock address within a slice row, MPEG-2 rather than MPEG-1 escape semantics,
 signed inverse-quantization truncation, coefficient-63 mismatch adjustment,
 macroblock-rounded storage, and excluding padding from hashes.
+
+Interlaced frame-picture syntax, addressing, transaction, and output policy is
+specified in `docs/MPEG2_INTERLACED_FRAME_PICTURES.md`.

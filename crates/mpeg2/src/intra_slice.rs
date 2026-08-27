@@ -8,7 +8,8 @@ use crate::{
     SliceHeader, StartCodeUnit,
     dc::intra_dc_predictor_reset_value,
     intra_macroblock::{
-        IntraMacroblockContext, IntraMacroblockDecodeError, decode_and_reconstruct_intra_macroblock,
+        IntraMacroblockContext, IntraMacroblockDecodeError,
+        decode_and_reconstruct_intra_macroblock_with_dct_type,
     },
     macroblock::{parse_intra_slice_start_with_dimensions, parse_next_intra_macroblock},
     motion::{FrameMotionFCode, PmvState, consume_concealment_motion_vector},
@@ -216,6 +217,7 @@ pub(crate) fn decode_intra_slice_with_picture_options(
         intra_quantizer_matrix,
         quantizer_scale_type,
         options,
+        false,
         concealment_f_code,
         frame,
     )
@@ -229,6 +231,7 @@ pub(crate) fn decode_prepared_intra_slice(
     intra_quantizer_matrix: &IntraQuantizerMatrix,
     quantizer_scale_type: QuantizerScaleType,
     options: PictureBlockCodingOptions,
+    dct_type_present: bool,
     concealment_f_code: Option<FrameMotionFCode>,
     frame: &mut [u8],
 ) -> Result<DecodedIntraSlice, IntraSliceDecodeError> {
@@ -244,7 +247,7 @@ pub(crate) fn decode_prepared_intra_slice(
         if let Some(f_code) = concealment_f_code {
             bit_offset = consume_concealment_motion_vector(unit, bit_offset, f_code, &mut pmv)?;
         }
-        bit_offset = decode_and_reconstruct_intra_macroblock(
+        bit_offset = decode_and_reconstruct_intra_macroblock_with_dct_type(
             IntraMacroblockContext {
                 layout,
                 matrix: intra_quantizer_matrix,
@@ -257,6 +260,7 @@ pub(crate) fn decode_prepared_intra_slice(
             header.address,
             &mut predictors,
             frame,
+            header.dct_type,
         )?;
         macroblock_count += 1;
 
@@ -277,6 +281,7 @@ pub(crate) fn decode_prepared_intra_slice(
             header.quantizer_scale_code,
             start.macroblock_width,
             start.macroblock_row,
+            dct_type_present,
         )?;
     }
 }

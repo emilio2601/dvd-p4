@@ -190,6 +190,7 @@ fn parses_and_validates_the_independent_pal_fixture() {
     let parameters = validate_sequence_subset(&header, &extension, DecodeLimits::default())
         .expect("fixture is in the initial subset");
     assert_eq!((parameters.width, parameters.height), (720, 576));
+    assert!(parameters.progressive_sequence);
     assert_eq!(parameters.bit_rate_value, 15_000);
     assert_eq!(parameters.vbv_buffer_size_value, 112);
     assert_eq!(parameters.frame_rate.ratio(), (25, 1));
@@ -206,6 +207,16 @@ fn parses_and_validates_the_independent_pal_fixture() {
             payload_offset: 26,
         }
     );
+}
+
+#[test]
+fn accepts_and_retains_an_interlaced_main_profile_sequence() {
+    let (header, mut extension) = parsed_fixture();
+    extension.progressive_sequence = false;
+    let parameters = validate_sequence_subset(&header, &extension, DecodeLimits::default())
+        .expect("interlaced Main Profile 4:2:0 sequence signalling is supported");
+    assert!(!parameters.progressive_sequence);
+    assert_eq!((parameters.width, parameters.height), (720, 576));
 }
 
 #[test]
@@ -629,6 +640,28 @@ fn enforces_main_level_parameter_limits_before_configured_limits() {
                 field: SyntaxField::BitRate,
                 value: 37_501,
                 maximum: 37_500,
+            },
+        }))
+    );
+}
+
+#[test]
+fn requires_25_hz_for_main_level_sequences_taller_than_480_lines() {
+    let (mut header, extension) = parsed_fixture();
+    header.frame_rate = FrameRate::Fps29_97;
+
+    assert_eq!(
+        validate_sequence_subset(&header, &extension, DecodeLimits::default()),
+        Err(DecodeError::Malformed(MalformedError {
+            position: StreamPosition {
+                byte_offset: 7,
+                bit_offset: 4,
+            },
+            context: SyntaxContext::SequenceSubset,
+            kind: MalformedKind::ExpectedValue {
+                field: SyntaxField::FrameRateCode,
+                expected: 3,
+                actual: 4,
             },
         }))
     );

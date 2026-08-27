@@ -349,7 +349,7 @@ pub struct SequenceDisplayExtension {
     pub display: SequenceDisplay,
 }
 
-/// Combined sequence values accepted by the initial decoder subset.
+/// Combined sequence values accepted by the decoder subset.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SequenceParameters {
     /// Absolute position of the sequence dimensions.
@@ -368,6 +368,8 @@ pub struct SequenceParameters {
     pub non_intra_quantizer_matrix: NonIntraQuantizerMatrix,
     /// Display aspect ratio.
     pub aspect_ratio: AspectRatio,
+    /// Whether every picture in the sequence is progressive.
+    pub progressive_sequence: bool,
     /// Base frame rate before extension scaling.
     pub frame_rate: FrameRate,
     /// Frame-rate numerator extension.
@@ -747,7 +749,7 @@ fn read_colour_description(
     }))
 }
 
-/// Validates and combines sequence fields accepted by the progressive decoder subset.
+/// Validates and combines sequence fields accepted by the decoder subset.
 ///
 /// # Errors
 ///
@@ -803,6 +805,7 @@ pub fn validate_sequence_subset(
         intra_quantizer_matrix,
         non_intra_quantizer_matrix,
         aspect_ratio: header.aspect_ratio,
+        progressive_sequence: extension.progressive_sequence,
         frame_rate: header.frame_rate,
         frame_rate_extension_n: extension.frame_rate_extension_n,
         frame_rate_extension_d: extension.frame_rate_extension_d,
@@ -844,14 +847,6 @@ fn validate_sequence_features(
             kind: UnsupportedKind::ProfileAndLevel {
                 indication: extension.profile_and_level_indication,
             },
-        }
-        .into());
-    }
-    if !extension.progressive_sequence {
-        return Err(UnsupportedError {
-            position: position_from(extension.position, 12),
-            context: SyntaxContext::SequenceSubset,
-            kind: UnsupportedKind::InterlacedSequence,
         }
         .into());
     }
@@ -1006,6 +1001,19 @@ fn validate_mpml_parameters(
         ));
     }
 
+    if height > 480 && header.frame_rate != FrameRate::Fps25 {
+        return Err(MalformedError {
+            position: position_from(header.position, 28),
+            context: SyntaxContext::SequenceSubset,
+            kind: MalformedKind::ExpectedValue {
+                field: SyntaxField::FrameRateCode,
+                expected: frame_rate_code(FrameRate::Fps25),
+                actual: frame_rate_code(header.frame_rate),
+            },
+        }
+        .into());
+    }
+
     let (frame_rate_numerator, frame_rate_denominator) = header.frame_rate.ratio();
     if frame_rate_numerator > MPML_MAX_FRAME_RATE * frame_rate_denominator {
         return Err(profile_limit_error(
@@ -1029,6 +1037,19 @@ fn validate_mpml_parameters(
         ));
     }
     Ok(())
+}
+
+const fn frame_rate_code(frame_rate: FrameRate) -> u32 {
+    match frame_rate {
+        FrameRate::Fps23_976 => 1,
+        FrameRate::Fps24 => 2,
+        FrameRate::Fps25 => 3,
+        FrameRate::Fps29_97 => 4,
+        FrameRate::Fps30 => 5,
+        FrameRate::Fps50 => 6,
+        FrameRate::Fps59_94 => 7,
+        FrameRate::Fps60 => 8,
+    }
 }
 
 pub(crate) fn require_start_code(

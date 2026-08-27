@@ -4,8 +4,8 @@
 
 use crate::{
     BitReader, DecodeError, FrameRate, IntraQuantizerMatrix, MalformedError, MalformedKind,
-    NonIntraQuantizerMatrix, PictureCodingType, PictureStructure, StartCodeUnit, StreamPosition,
-    SyntaxContext, SyntaxField, UnsupportedError, UnsupportedKind,
+    NonIntraQuantizerMatrix, PictureCodingType, PictureStructure, SequenceParameters,
+    StartCodeUnit, StreamPosition, SyntaxContext, SyntaxField, UnsupportedError, UnsupportedKind,
     sequence::{
         malformed_reserved, malformed_zero, position_from, read_bits, read_bool, read_marker,
         read_matrix, read_u8, read_u16, require_start_code, require_zero_tail,
@@ -666,7 +666,8 @@ fn read_composite_display(
     })
 }
 
-/// Validates picture fields accepted by the progressive I/P/B subset.
+/// Validates picture fields accepted by the frame-picture I/P/B subset in the
+/// context of its validated sequence.
 ///
 /// # Errors
 ///
@@ -675,6 +676,16 @@ fn read_composite_display(
 pub fn validate_picture_subset(
     picture: &PictureHeader,
     coding: &PictureCodingExtension,
+    sequence: SequenceParameters,
+) -> Result<(), DecodeError> {
+    validate_frame_picture_subset(picture, coding, sequence.progressive_sequence)?;
+    validate_repeat_first_field_profile(picture, coding, sequence)
+}
+
+fn validate_frame_picture_subset(
+    picture: &PictureHeader,
+    coding: &PictureCodingExtension,
+    progressive_sequence: bool,
 ) -> Result<(), DecodeError> {
     if coding.picture_structure != PictureStructure::Frame {
         return Err(unsupported_picture_value(
@@ -683,13 +694,40 @@ pub fn validate_picture_subset(
             picture_structure_value(coding.picture_structure),
         ));
     }
-    validate_progressive_picture_flags(coding)?;
+    validate_frame_picture_flags(coding, progressive_sequence)?;
     match picture.coding_type {
         PictureCodingType::I => validate_intra_f_codes(coding)?,
         PictureCodingType::P => validate_predicted_f_codes(coding)?,
         PictureCodingType::B => validate_bidirectional_f_codes(coding)?,
     }
     Ok(())
+}
+
+fn validate_repeat_first_field_profile(
+    picture: &PictureHeader,
+    coding: &PictureCodingExtension,
+    sequence: SequenceParameters,
+) -> Result<(), DecodeError> {
+    if !coding.flags.repeat_first_field() {
+        return Ok(());
+    }
+    let allowed_by_rate = if sequence.progressive_sequence {
+        matches!(sequence.frame_rate, FrameRate::Fps59_94 | FrameRate::Fps60)
+    } else {
+        !matches!(sequence.frame_rate, FrameRate::Fps23_976 | FrameRate::Fps24)
+    };
+    let b_picture_allowed = picture.coding_type != PictureCodingType::B
+        || (sequence.height <= 480 && sequence.frame_rate != FrameRate::Fps25);
+    if allowed_by_rate && b_picture_allowed {
+        return Ok(());
+    }
+    Err(expected_value_error(
+        position_from(coding.position, 30),
+        SyntaxContext::PictureSubset,
+        SyntaxField::RepeatFirstField,
+        0,
+        1,
+    ))
 }
 
 /// Parses slice fields through the terminating `extra_bit_slice` zero.
@@ -792,8 +830,12 @@ pub fn parse_slice_header(
     })
 }
 
-fn validate_progressive_picture_flags(coding: &PictureCodingExtension) -> Result<(), DecodeError> {
-    if coding.flags.top_field_first() && !coding.flags.repeat_first_field() {
+fn validate_frame_picture_flags(
+    coding: &PictureCodingExtension,
+    progressive_sequence: bool,
+) -> Result<(), DecodeError> {
+    if progressive_sequence && coding.flags.top_field_first() && !coding.flags.repeat_first_field()
+    {
         return Err(expected_value_error(
             position_from(coding.position, 24),
             SyntaxContext::PictureSubset,
@@ -802,7 +844,7 @@ fn validate_progressive_picture_flags(coding: &PictureCodingExtension) -> Result
             1,
         ));
     }
-    if !coding.flags.frame_pred_frame_dct() {
+    if progressive_sequence && !coding.flags.frame_pred_frame_dct() {
         return Err(expected_value_error(
             position_from(coding.position, 25),
             SyntaxContext::PictureSubset,
@@ -811,20 +853,29 @@ fn validate_progressive_picture_flags(coding: &PictureCodingExtension) -> Result
             0,
         ));
     }
-    if !coding.flags.progressive_frame() {
+    if progressive_sequence && !coding.flags.progressive_frame() {
         return Err(unsupported_picture_value(
             position_from(coding.position, 32),
             SyntaxField::ProgressiveFrame,
             0,
         ));
     }
-    if !coding.flags.chroma_420_type() {
+    if coding.flags.chroma_420_type() != coding.flags.progressive_frame() {
         return Err(expected_value_error(
             position_from(coding.position, 31),
             SyntaxContext::PictureSubset,
             SyntaxField::Chroma420Type,
-            1,
+            u32::from(coding.flags.progressive_frame()),
+            u32::from(coding.flags.chroma_420_type()),
+        ));
+    }
+    if !coding.flags.progressive_frame() && coding.flags.repeat_first_field() {
+        return Err(expected_value_error(
+            position_from(coding.position, 30),
+            SyntaxContext::PictureSubset,
+            SyntaxField::RepeatFirstField,
             0,
+            1,
         ));
     }
     Ok(())
@@ -1024,5 +1075,140 @@ const fn picture_structure_value(picture_structure: PictureStructure) -> u32 {
         PictureStructure::TopField => 1,
         PictureStructure::BottomField => 2,
         PictureStructure::Frame => 3,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        AspectRatio, DecodeError, FrameRate, IntraDcPrecision, IntraQuantizerMatrix,
+        MalformedError, MalformedKind, NonIntraQuantizerMatrix, PictureCodingType,
+        PictureStructure, SequenceParameters, StreamPosition, SyntaxContext, SyntaxField,
+    };
+
+    use super::{
+        PictureCodingExtension, PictureCodingFlags, PictureHeader,
+        validate_repeat_first_field_profile,
+    };
+
+    fn sequence(
+        progressive_sequence: bool,
+        frame_rate: FrameRate,
+        height: u16,
+    ) -> SequenceParameters {
+        SequenceParameters {
+            position: StreamPosition::byte(0),
+            width: 16,
+            height,
+            bit_rate_value: 1,
+            vbv_buffer_size_value: 1,
+            intra_quantizer_matrix: IntraQuantizerMatrix::DEFAULT,
+            non_intra_quantizer_matrix: NonIntraQuantizerMatrix::DEFAULT,
+            aspect_ratio: AspectRatio::Ratio4By3,
+            progressive_sequence,
+            frame_rate,
+            frame_rate_extension_n: 0,
+            frame_rate_extension_d: 0,
+            low_delay: false,
+        }
+    }
+
+    fn picture(coding_type: PictureCodingType) -> PictureHeader {
+        PictureHeader {
+            position: StreamPosition::byte(0),
+            temporal_reference: 0,
+            coding_type,
+            vbv_delay: 0xffff,
+            extra_information_bytes: 0,
+        }
+    }
+
+    fn repeated_progressive_frame() -> PictureCodingExtension {
+        PictureCodingExtension {
+            position: StreamPosition::byte(40),
+            f_code: [[1; 2]; 2],
+            intra_dc_precision: IntraDcPrecision::EightBit,
+            picture_structure: PictureStructure::Frame,
+            flags: PictureCodingFlags::from_test_bits((1 << 1) | (1 << 6) | (1 << 7) | (1 << 8)),
+            composite_display: None,
+        }
+    }
+
+    fn repeat_first_field_error() -> DecodeError {
+        DecodeError::Malformed(MalformedError {
+            position: StreamPosition {
+                byte_offset: 43,
+                bit_offset: 6,
+            },
+            context: SyntaxContext::PictureSubset,
+            kind: MalformedKind::ExpectedValue {
+                field: SyntaxField::RepeatFirstField,
+                expected: 0,
+                actual: 1,
+            },
+        })
+    }
+
+    #[test]
+    fn enforces_main_profile_repeat_first_field_rate_table() {
+        let coding = repeated_progressive_frame();
+        assert_eq!(
+            validate_repeat_first_field_profile(
+                &picture(PictureCodingType::I),
+                &coding,
+                sequence(false, FrameRate::Fps24, 480),
+            ),
+            Err(repeat_first_field_error())
+        );
+        assert_eq!(
+            validate_repeat_first_field_profile(
+                &picture(PictureCodingType::I),
+                &coding,
+                sequence(false, FrameRate::Fps25, 576),
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            validate_repeat_first_field_profile(
+                &picture(PictureCodingType::I),
+                &coding,
+                sequence(true, FrameRate::Fps29_97, 480),
+            ),
+            Err(repeat_first_field_error())
+        );
+        assert_eq!(
+            validate_repeat_first_field_profile(
+                &picture(PictureCodingType::I),
+                &coding,
+                sequence(true, FrameRate::Fps59_94, 480),
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn forbids_repeated_b_picture_at_25_hz_or_above_480_lines() {
+        let coding = repeated_progressive_frame();
+        for sequence in [
+            sequence(false, FrameRate::Fps25, 480),
+            sequence(false, FrameRate::Fps29_97, 576),
+        ] {
+            assert_eq!(
+                validate_repeat_first_field_profile(
+                    &picture(PictureCodingType::B),
+                    &coding,
+                    sequence,
+                ),
+                Err(repeat_first_field_error())
+            );
+        }
+        assert_eq!(
+            validate_repeat_first_field_profile(
+                &picture(PictureCodingType::B),
+                &coding,
+                sequence(false, FrameRate::Fps29_97, 480),
+            ),
+            Ok(())
+        );
     }
 }

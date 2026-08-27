@@ -1,4 +1,4 @@
-//! Progressive frame B-picture macroblock and slice reconstruction from
+//! Frame-picture B macroblock and slice reconstruction from
 //! ITU-T H.262 (02/2000), clauses 6.2.5 through 6.2.6, 7.2, 7.6.3,
 //! 7.6.6.4, 7.6.7.1, 7.6.8, and Annex B Tables B.1, B.4, B.9, B.10,
 //! and B.14.
@@ -10,18 +10,24 @@ use crate::{
     dc::intra_dc_predictor_reset_value,
     decode_non_intra_block,
     intra_macroblock::{
-        IntraMacroblockContext, IntraMacroblockDecodeError, decode_and_reconstruct_intra_macroblock,
+        IntraMacroblockContext, IntraMacroblockDecodeError,
+        decode_and_reconstruct_intra_macroblock_with_dct_type,
     },
     inverse_dct_non_intra, inverse_quantize_non_intra_block,
     macroblock::{address_range_error, read_address_increment, read_vlc, skip_to_macroblock},
     motion::{
-        FrameMotionFCode, MotionDirection, MotionVector, PmvState,
-        consume_concealment_motion_vector, consume_frame_motion_vector,
+        FrameMotionFCode, FrameMotionType, FramePictureMotion, MotionDirection, MotionVector,
+        PmvState, consume_concealment_motion_vector, consume_frame_picture_motion,
     },
-    p_slice::{DecodedPredictedSlice, PredictedSliceDecodeError, PredictedSliceStart},
+    p_slice::{
+        DecodedPredictedSlice, PredictedSliceDecodeError, PredictedSliceStart,
+        read_frame_motion_type, read_luma_dct_type,
+    },
     reconstruction::{
-        FramePrediction, FramePredictionReconstructionError,
-        reconstruct_frame_predicted_macroblock, validate_frame_len,
+        FieldBasedFramePrediction, FieldMotion, FieldPrediction, FramePrediction,
+        FramePredictionReconstructionError, LumaDctType,
+        reconstruct_field_predicted_frame_macroblock,
+        reconstruct_frame_predicted_macroblock_with_dct_type, validate_frame_len,
     },
     sequence::{position_from, read_u8},
 };
@@ -188,7 +194,7 @@ struct DirectionPositions {
     backward: StreamPosition,
 }
 
-/// Decodes and reconstructs one prepared progressive B-picture slice.
+/// Decodes and reconstructs one prepared frame-picture B slice.
 ///
 /// The slice owns independent forward/backward PMVs and the last explicit
 /// inter direction needed by skipped macroblocks. The first and last
@@ -254,6 +260,22 @@ pub(crate) fn decode_prepared_progressive_b_slice(
                 position: mode_position,
             });
         }
+        let motion_type = match mode.kind {
+            BMacroblockKind::Inter { .. } if coding.flags.frame_pred_frame_dct() => {
+                FrameMotionType::Frame
+            }
+            BMacroblockKind::Inter { .. } => read_frame_motion_type(&mut reader, base_offset)?,
+            BMacroblockKind::Intra => FrameMotionType::Frame,
+        };
+        let dct_type = read_luma_dct_type(
+            &mut reader,
+            base_offset,
+            !coding.flags.frame_pred_frame_dct()
+                && match mode.kind {
+                    BMacroblockKind::Intra => true,
+                    BMacroblockKind::Inter { pattern, .. } => pattern,
+                },
+        )?;
 
         let mut draft_quantizer_scale_code = quantizer_scale_code;
         if mode.quantizer {
@@ -288,7 +310,7 @@ pub(crate) fn decode_prepared_progressive_b_slice(
                 } else {
                     draft_pmv.reset();
                 }
-                let next = decode_and_reconstruct_intra_macroblock(
+                let next = decode_and_reconstruct_intra_macroblock_with_dct_type(
                     IntraMacroblockContext {
                         layout,
                         matrix: intra_matrix,
@@ -301,6 +323,7 @@ pub(crate) fn decode_prepared_progressive_b_slice(
                     address,
                     &mut draft_dc_predictors,
                     frame,
+                    dct_type,
                 )
                 .map_err(map_intra_error)?;
                 reader = reader_at(unit, next)?;
@@ -311,7 +334,7 @@ pub(crate) fn decode_prepared_progressive_b_slice(
                 pattern,
             } => {
                 draft_dc_predictors = [reset; 3];
-                let mut vectors = DirectionVectors::default();
+                let mut motions = DirectionMotions::default();
                 let mut positions = DirectionPositions {
                     forward: mode_position,
                     backward: mode_position,
@@ -320,28 +343,30 @@ pub(crate) fn decode_prepared_progressive_b_slice(
                     positions.forward =
                         StreamPosition::from_relative_bits(base_offset, reader.position());
                     let f_code = required_f_code(coding, MotionDirection::Forward)?;
-                    let (vector, next) = consume_frame_motion_vector(
+                    let (motion, next) = consume_frame_picture_motion(
                         unit,
                         reader.position(),
                         MotionDirection::Forward,
                         f_code,
+                        motion_type,
                         &mut draft_pmv,
                     )?;
-                    vectors.forward = vector;
+                    motions.forward = Some(motion);
                     reader = reader_at(unit, next)?;
                 }
                 if uses_direction(prediction, MotionDirection::Backward) {
                     positions.backward =
                         StreamPosition::from_relative_bits(base_offset, reader.position());
                     let f_code = required_f_code(coding, MotionDirection::Backward)?;
-                    let (vector, next) = consume_frame_motion_vector(
+                    let (motion, next) = consume_frame_picture_motion(
                         unit,
                         reader.position(),
                         MotionDirection::Backward,
                         f_code,
+                        motion_type,
                         &mut draft_pmv,
                     )?;
-                    vectors.backward = vector;
+                    motions.backward = Some(motion);
                     reader = reader_at(unit, next)?;
                 }
                 let coded_pattern = if pattern {
@@ -363,13 +388,8 @@ pub(crate) fn decode_prepared_progressive_b_slice(
                     scale_type,
                     options,
                 )?;
-                let frame_prediction = make_prediction(prediction, vectors, references);
-                reconstruct_frame_predicted_macroblock(
-                    layout,
-                    frame,
-                    frame_prediction,
-                    address,
-                    &residuals,
+                reconstruct_b_macroblock(
+                    layout, frame, prediction, motions, references, address, &residuals, dct_type,
                 )
                 .map_err(|error| map_prediction_error(error, positions))?;
                 Some(prediction)
@@ -427,12 +447,13 @@ pub(crate) fn decode_prepared_progressive_b_slice(
             };
             for skipped in (u32::from(address) + 1)..target {
                 let skipped = u16::try_from(skipped).expect("row address fits u16");
-                reconstruct_frame_predicted_macroblock(
+                reconstruct_frame_predicted_macroblock_with_dct_type(
                     layout,
                     frame,
                     make_prediction(prediction, vectors, references),
                     skipped,
                     &zero_residuals,
+                    LumaDctType::Frame,
                 )
                 .map_err(|error| map_prediction_error(error, positions))?;
                 dc_predictors = [reset; 3];
@@ -447,6 +468,12 @@ pub(crate) fn decode_prepared_progressive_b_slice(
 struct DirectionVectors {
     forward: MotionVector,
     backward: MotionVector,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct DirectionMotions {
+    forward: Option<FramePictureMotion>,
+    backward: Option<FramePictureMotion>,
 }
 
 const fn uses_direction(prediction: FramePredictionMode, direction: MotionDirection) -> bool {
@@ -481,6 +508,147 @@ fn make_prediction(
             forward_vector: vectors.forward,
             backward_reference: references.backward,
             backward_vector: vectors.backward,
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn reconstruct_b_macroblock(
+    layout: crate::FrameLayout,
+    frame: &mut [u8],
+    prediction: FramePredictionMode,
+    motions: DirectionMotions,
+    references: BidirectionalReferences<'_>,
+    address: u16,
+    residuals: &[SpatialBlock; 6],
+    dct_type: LumaDctType,
+) -> Result<(), FramePredictionReconstructionError> {
+    match prediction {
+        FramePredictionMode::Forward => match motions
+            .forward
+            .expect("forward macroblock decoded forward motion")
+        {
+            FramePictureMotion::Frame(vector) => {
+                reconstruct_frame_predicted_macroblock_with_dct_type(
+                    layout,
+                    frame,
+                    FramePrediction::Forward {
+                        reference: references
+                            .forward
+                            .expect("forward availability checked at macroblock mode"),
+                        vector,
+                    },
+                    address,
+                    residuals,
+                    dct_type,
+                )
+            }
+            FramePictureMotion::Field(fields) => reconstruct_field_predicted_frame_macroblock(
+                layout,
+                frame,
+                FieldBasedFramePrediction::Forward(make_field_prediction(
+                    references
+                        .forward
+                        .expect("forward availability checked at macroblock mode"),
+                    fields,
+                )),
+                address,
+                residuals,
+                dct_type,
+            ),
+        },
+        FramePredictionMode::Backward => match motions
+            .backward
+            .expect("backward macroblock decoded backward motion")
+        {
+            FramePictureMotion::Frame(vector) => {
+                reconstruct_frame_predicted_macroblock_with_dct_type(
+                    layout,
+                    frame,
+                    FramePrediction::Backward {
+                        reference: references.backward,
+                        vector,
+                    },
+                    address,
+                    residuals,
+                    dct_type,
+                )
+            }
+            FramePictureMotion::Field(fields) => reconstruct_field_predicted_frame_macroblock(
+                layout,
+                frame,
+                FieldBasedFramePrediction::Backward(make_field_prediction(
+                    references.backward,
+                    fields,
+                )),
+                address,
+                residuals,
+                dct_type,
+            ),
+        },
+        FramePredictionMode::Bidirectional => {
+            let forward = motions
+                .forward
+                .expect("bidirectional macroblock decoded forward motion");
+            let backward = motions
+                .backward
+                .expect("bidirectional macroblock decoded backward motion");
+            match (forward, backward) {
+                (
+                    FramePictureMotion::Frame(forward_vector),
+                    FramePictureMotion::Frame(backward_vector),
+                ) => reconstruct_frame_predicted_macroblock_with_dct_type(
+                    layout,
+                    frame,
+                    FramePrediction::Bidirectional {
+                        forward_reference: references
+                            .forward
+                            .expect("forward availability checked at macroblock mode"),
+                        forward_vector,
+                        backward_reference: references.backward,
+                        backward_vector,
+                    },
+                    address,
+                    residuals,
+                    dct_type,
+                ),
+                (FramePictureMotion::Field(forward), FramePictureMotion::Field(backward)) => {
+                    reconstruct_field_predicted_frame_macroblock(
+                        layout,
+                        frame,
+                        FieldBasedFramePrediction::Bidirectional {
+                            forward: make_field_prediction(
+                                references
+                                    .forward
+                                    .expect("forward availability checked at macroblock mode"),
+                                forward,
+                            ),
+                            backward: make_field_prediction(references.backward, backward),
+                        },
+                        address,
+                        residuals,
+                        dct_type,
+                    )
+                }
+                _ => unreachable!("one macroblock has one common frame_motion_type"),
+            }
+        }
+    }
+}
+
+fn make_field_prediction(
+    reference: &[u8],
+    fields: [crate::motion::SelectedFieldMotion; 2],
+) -> FieldPrediction<'_> {
+    FieldPrediction {
+        reference,
+        top: FieldMotion {
+            source: fields[0].field,
+            vector: fields[0].vector,
+        },
+        bottom: FieldMotion {
+            source: fields[1].field,
+            vector: fields[1].vector,
         },
     }
 }
@@ -622,6 +790,7 @@ mod tests {
                 intra_quantizer_matrix: IntraQuantizerMatrix::DEFAULT,
                 non_intra_quantizer_matrix: NonIntraQuantizerMatrix::DEFAULT,
                 aspect_ratio: AspectRatio::Ratio4By3,
+                progressive_sequence: true,
                 frame_rate: FrameRate::Fps25,
                 frame_rate_extension_n: 0,
                 frame_rate_extension_d: 0,

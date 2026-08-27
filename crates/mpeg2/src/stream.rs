@@ -8,8 +8,8 @@ use crate::{
     StreamPosition, SyntaxContext, SyntaxField, UnsupportedError, UnsupportedKind,
     parse_group_header, parse_picture_coding_extension, parse_picture_header,
     parse_quant_matrix_extension, parse_sequence_display_extension, parse_sequence_extension,
-    parse_sequence_header, parse_slice_header, validate_group_header, validate_picture_subset,
-    validate_quant_matrix_extension_subset, validate_sequence_subset,
+    parse_sequence_header, parse_slice_header, picture::validate_picture_subset,
+    validate_group_header, validate_quant_matrix_extension_subset, validate_sequence_subset,
 };
 
 /// One validated event in elementary-stream order.
@@ -250,12 +250,12 @@ impl HeaderState {
         }
         if let Some(picture) = self.pending_picture {
             let coding = parse_picture_coding_extension(unit)?;
-            validate_picture_subset(&picture, &coding)?;
-            self.pending_picture = None;
-            self.picture_coding = true;
             let parameters = self
                 .sequence
                 .expect("picture header requires validated sequence state");
+            validate_picture_subset(&picture, &coding, parameters)?;
+            self.pending_picture = None;
+            self.picture_coding = true;
             return Ok(HeaderTraceEvent::PictureCodingExtension {
                 picture,
                 coding,

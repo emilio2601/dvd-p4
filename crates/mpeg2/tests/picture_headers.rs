@@ -1,8 +1,10 @@
 use dvd_p4_mpeg2::{
-    DecodeError, FrameRate, MalformedError, MalformedKind, PictureCodingType, PictureStructure,
-    StartCode, StartCodeUnit, StreamPosition, SyntaxContext, SyntaxField, parse_group_header,
-    parse_picture_coding_extension, parse_picture_header, parse_slice_header,
-    validate_group_header, validate_picture_subset,
+    AspectRatio, DecodeError, FrameRate, IntraQuantizerMatrix, MalformedError, MalformedKind,
+    NonIntraQuantizerMatrix, PictureCodingExtension, PictureCodingType, PictureHeader,
+    PictureStructure, SequenceParameters, StartCode, StartCodeUnit, StreamPosition, SyntaxContext,
+    SyntaxField, parse_group_header, parse_picture_coding_extension, parse_picture_header,
+    parse_slice_header, validate_group_header,
+    validate_picture_subset as validate_picture_subset_with_sequence,
 };
 
 #[derive(Debug, Default)]
@@ -45,6 +47,31 @@ fn direct_unit(code: u8, payload_offset: u64, payload: &[u8]) -> StartCodeUnit<'
         },
         payload,
     }
+}
+
+fn progressive_sequence() -> SequenceParameters {
+    SequenceParameters {
+        position: StreamPosition::byte(0),
+        width: 16,
+        height: 16,
+        bit_rate_value: 1,
+        vbv_buffer_size_value: 1,
+        intra_quantizer_matrix: IntraQuantizerMatrix::DEFAULT,
+        non_intra_quantizer_matrix: NonIntraQuantizerMatrix::DEFAULT,
+        aspect_ratio: AspectRatio::Ratio4By3,
+        progressive_sequence: true,
+        frame_rate: FrameRate::Fps25,
+        frame_rate_extension_n: 0,
+        frame_rate_extension_d: 0,
+        low_delay: false,
+    }
+}
+
+fn validate_picture_subset(
+    picture: &PictureHeader,
+    coding: &PictureCodingExtension,
+) -> Result<(), DecodeError> {
+    validate_picture_subset_with_sequence(picture, coding, progressive_sequence())
 }
 
 fn group_payload(drop_frame: bool, hours: u8) -> Vec<u8> {
@@ -237,12 +264,30 @@ fn validates_progressive_repeat_first_field_combinations() {
     let picture =
         parse_picture_header(direct_unit(0x00, 12, &picture_bytes)).expect("valid I-picture");
 
-    for (top_field_first, repeat_first_field) in [(false, false), (false, true), (true, true)] {
-        let payload = coding_payload_with_presentation(15, top_field_first, repeat_first_field);
+    let payload = coding_payload_with_presentation(15, false, false);
+    let coding = parse_picture_coding_extension(direct_unit(0xb5, 20, &payload))
+        .expect("valid picture-coding syntax");
+    validate_picture_subset(&picture, &coding).expect("single-frame presentation is supported");
+
+    for top_field_first in [false, true] {
+        let payload = coding_payload_with_presentation(15, top_field_first, true);
         let coding = parse_picture_coding_extension(direct_unit(0xb5, 20, &payload))
             .expect("valid picture-coding syntax");
-        validate_picture_subset(&picture, &coding)
-            .expect("normative progressive repetition combination is supported");
+        assert_eq!(
+            validate_picture_subset(&picture, &coding),
+            Err(DecodeError::Malformed(MalformedError {
+                position: StreamPosition {
+                    byte_offset: 23,
+                    bit_offset: 6,
+                },
+                context: SyntaxContext::PictureSubset,
+                kind: MalformedKind::ExpectedValue {
+                    field: SyntaxField::RepeatFirstField,
+                    expected: 0,
+                    actual: 1,
+                },
+            }))
+        );
     }
 
     let payload = coding_payload_with_presentation(15, true, false);

@@ -52,6 +52,7 @@ fn parameters(width: u16, height: u16) -> SequenceParameters {
         intra_quantizer_matrix: dvd_p4_mpeg2::IntraQuantizerMatrix::DEFAULT,
         non_intra_quantizer_matrix: dvd_p4_mpeg2::NonIntraQuantizerMatrix::DEFAULT,
         aspect_ratio: AspectRatio::Ratio4By3,
+        progressive_sequence: true,
         frame_rate: FrameRate::Fps25,
         frame_rate_extension_n: 0,
         frame_rate_extension_d: 0,

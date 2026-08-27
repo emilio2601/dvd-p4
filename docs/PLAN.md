@@ -29,7 +29,8 @@ features fail with a typed reason.
 ## Milestone M2 — progressive intra pictures
 
 Status: complete. The milestone name records the original implementation slice;
-the portable decoder has since advanced through progressive P frame pictures.
+the portable decoder has since advanced through progressive and interlaced
+frame I/P/B pictures.
 
 - Slice state and DC predictor resets.
 - Macroblock address increment and intra macroblock modes.
@@ -42,9 +43,11 @@ Initial M2 constraints were MPEG-2 Main Profile/Main Level, 4:2:0, progressive
 sequence, frame I-pictures, and frame DCT. The portable decoder now also accepts
 validated common intra and non-intra matrices from sequence headers and
 picture-level quant-matrix extensions, both quantizer-scale mappings, both intra
-coefficient VLCs and scans, and all four intra DC precisions. Progressive P frame
-pictures apply the active non-intra matrix to coded residuals and use the last
-complete I/P anchors for forward, backward, or bidirectional prediction.
+coefficient VLCs and scans, and all four intra DC precisions. Progressive P
+frame pictures apply the active non-intra matrix to coded residuals and use the
+last complete I/P anchors for forward, backward, or bidirectional prediction.
+Interlaced-sequence frame pictures additionally support macroblock-adaptive
+frame/field prediction, frame/field DCT, and field-order cadence metadata.
 Separate chroma matrices remain deferred.
 
 Exit: tiny generated streams and applicable conformance material match their
@@ -69,13 +72,17 @@ memory use and reported throughput. Real-time speed is measured, not yet require
 
 ## Video slices after M2
 
-1. Complete: remaining progressive intra variants and repeat-first-field timing.
+1. Complete: remaining progressive intra variants and cadence validation;
+   Main Level progressive sequences reject repeat-first-field as required by
+   H.262 Table 8-7.
 2. Complete for the current progressive frame scope: P pictures, skipped
    macroblocks, half-pixel forward prediction, residuals, and reference ownership.
 3. Complete: progressive B pictures, two-anchor ownership, and presentation
    reordering.
-4. Later: field pictures and interlaced prediction/DCT modes.
-5. Later: sequence changes, damaged streams, MPEG-1 compatibility, and broader
+4. Complete for frame pictures: interlaced geometry and cadence, frame/field
+   prediction, and frame/field DCT. Field pictures, 16x8, and dual-prime remain
+   later slices.
+5. Later: sequence changes, damaged-stream recovery, MPEG-1 compatibility, and broader
    PAL/NTSC coverage.
 
 Program Stream, audio, DVD filesystem/navigation, and display work begins only

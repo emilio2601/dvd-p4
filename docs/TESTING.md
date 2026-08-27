@@ -69,7 +69,8 @@ relying on an unvalidated descriptive record.
 ## Fuzzing
 
 The isolated `fuzz/` package contains bounded libFuzzer targets for header
-parsing and full supported progressive I/P/B picture decoding. Both compare
+parsing and full supported progressive or interlaced frame I/P/B picture
+decoding. Both compare
 whole-input execution with one-byte and full-input-derived variable partitions,
 so a change in ordered format, picture, or end events, picture hashes, metadata,
 or error diagnostics is a failure in addition to crashes and panics.

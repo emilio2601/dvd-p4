@@ -1,9 +1,10 @@
-//! Fixed-state reference ownership and presentation reordering for progressive
-//! frame pictures from ITU-T H.262 (02/2000), second edition, clauses 6.1.1.11,
+//! Fixed-state reference ownership and presentation reordering for frame
+//! pictures from ITU-T H.262 (02/2000), second edition, clauses 6.1.1.11,
 //! 6.3.8 through 6.3.10, and 7.12.
 
 use crate::{
-    DecodedPicture, GroupHeader, PictureCodingType, StreamPosition, VideoEvent, VideoFormat,
+    DecodedPicture, FieldParity, GroupHeader, PictureCodingType, PresentationCadence,
+    StreamPosition, VideoEvent, VideoFormat,
 };
 
 /// Whether a repeated sequence permits prediction from the retained anchor.
@@ -27,6 +28,21 @@ pub(crate) enum ReferenceError {
     LowDelayBPicture,
     PreviousAnchorUnavailable,
     FutureAnchorUnavailable,
+}
+
+/// Why a reconstructed picture cannot follow the already published fields.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct CadenceError {
+    pub(crate) position: StreamPosition,
+    pub(crate) expected: FieldParity,
+    pub(crate) actual: FieldParity,
+}
+
+/// Failure while completing a picture in presentation order.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CompletePictureError {
+    Reference(ReferenceError),
+    Cadence(CadenceError),
 }
 
 /// Borrowed anchors for one B-picture reconstruction.
@@ -57,6 +73,7 @@ pub(crate) struct AnchorReorder<Frame> {
     active_format: Option<VideoFormat>,
     pending_gop: Option<GopReferencePolicy>,
     leading_b_policy: Option<GopReferencePolicy>,
+    next_output_field: Option<FieldParity>,
 }
 
 impl<Frame> AnchorReorder<Frame>
@@ -71,6 +88,7 @@ where
             active_format: None,
             pending_gop: None,
             leading_b_policy: None,
+            next_output_field: None,
         }
     }
 
@@ -82,7 +100,16 @@ where
         low_delay: bool,
         compatibility: ReferenceCompatibility,
         emit: &mut impl FnMut(VideoEvent<Frame>),
-    ) {
+    ) -> Result<(), CadenceError> {
+        if self.active_format != Some(format)
+            && let Some(future) = self.future.as_ref()
+            && future.pending_output
+        {
+            let next_output_field = checked_cadence(self.next_output_field, &future.picture)?;
+            emit(VideoEvent::Picture(future.picture.clone()));
+            self.next_output_field = next_output_field;
+        }
+
         self.low_delay = low_delay;
         self.past = None;
         self.leading_b_policy = None;
@@ -95,17 +122,18 @@ where
         }
 
         if self.active_format == Some(format) {
-            return;
+            return Ok(());
         }
 
         if let Some(future) = self.future.as_mut()
             && future.pending_output
         {
-            emit(VideoEvent::Picture(future.picture.clone()));
             future.pending_output = false;
         }
+        self.next_output_field = None;
         self.active_format = Some(format);
         emit(VideoEvent::FormatChanged(format));
+        Ok(())
     }
 
     /// Records how the next leading B pictures may use the pre-GOP anchor.
@@ -156,15 +184,16 @@ where
         &mut self,
         picture: DecodedPicture<Frame>,
         emit: &mut impl FnMut(VideoEvent<Frame>),
-    ) -> Result<(), ReferenceError> {
+    ) -> Result<(), CompletePictureError> {
         match picture.picture.coding_type {
-            PictureCodingType::I | PictureCodingType::P => {
-                self.complete_anchor(picture, emit);
-                Ok(())
-            }
+            PictureCodingType::I | PictureCodingType::P => self.complete_anchor(picture, emit),
             PictureCodingType::B => {
-                self.b_references()?;
+                self.b_references()
+                    .map_err(CompletePictureError::Reference)?;
+                let next_output_field = checked_cadence(self.next_output_field, &picture)
+                    .map_err(CompletePictureError::Cadence)?;
                 emit(VideoEvent::Picture(picture));
+                self.next_output_field = next_output_field;
                 Ok(())
             }
         }
@@ -175,24 +204,48 @@ where
         &mut self,
         position: StreamPosition,
         emit: &mut impl FnMut(VideoEvent<Frame>),
-    ) {
-        self.past = None;
+    ) -> Result<(), CadenceError> {
+        let pending_cadence = self
+            .future
+            .as_ref()
+            .filter(|anchor| anchor.pending_output)
+            .map(|anchor| checked_cadence(self.next_output_field, &anchor.picture))
+            .transpose()?;
         if let Some(anchor) = self.future.take()
             && anchor.pending_output
         {
             emit(VideoEvent::Picture(anchor.picture));
+            self.next_output_field =
+                pending_cadence.expect("pending anchor cadence was checked before taking it");
         }
+        self.past = None;
         self.pending_gop = None;
         self.leading_b_policy = None;
+        self.next_output_field = None;
         emit(VideoEvent::EndOfSequence(position));
+        Ok(())
     }
 
     fn complete_anchor(
         &mut self,
         picture: DecodedPicture<Frame>,
         emit: &mut impl FnMut(VideoEvent<Frame>),
-    ) {
+    ) -> Result<(), CompletePictureError> {
         let coding_type = picture.picture.coding_type;
+        let previous = self.future.as_ref();
+
+        let mut next_output_field = self.next_output_field;
+        if let Some(anchor) = previous
+            && anchor.pending_output
+        {
+            next_output_field = checked_cadence(next_output_field, &anchor.picture)
+                .map_err(CompletePictureError::Cadence)?;
+        }
+        if self.low_delay {
+            next_output_field = checked_cadence(next_output_field, &picture)
+                .map_err(CompletePictureError::Cadence)?;
+        }
+
         let previous = self.future.take();
 
         if let Some(anchor) = previous.as_ref()
@@ -224,5 +277,38 @@ where
             self.leading_b_policy = None;
         }
         self.future = Some(next);
+        self.next_output_field = next_output_field;
+        Ok(())
+    }
+}
+
+fn checked_cadence<Frame>(
+    current: Option<FieldParity>,
+    picture: &DecodedPicture<Frame>,
+) -> Result<Option<FieldParity>, CadenceError> {
+    let PresentationCadence::InterlacedFields { first, count, .. } = picture.presentation.cadence
+    else {
+        return Ok(current);
+    };
+    if let Some(expected) = current
+        && expected != first
+    {
+        return Err(CadenceError {
+            position: StreamPosition::from_relative_bits(picture.coding.position.byte_offset, 24),
+            expected,
+            actual: first,
+        });
+    }
+    Ok(Some(if count % 2 == 0 {
+        first
+    } else {
+        opposite(first)
+    }))
+}
+
+const fn opposite(parity: FieldParity) -> FieldParity {
+    match parity {
+        FieldParity::Top => FieldParity::Bottom,
+        FieldParity::Bottom => FieldParity::Top,
     }
 }

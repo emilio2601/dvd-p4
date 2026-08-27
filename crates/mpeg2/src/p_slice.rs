@@ -1,4 +1,4 @@
-//! Progressive frame P-picture macroblock and slice reconstruction from
+//! Frame-picture P macroblock and slice reconstruction from
 //! ITU-T H.262 (02/2000), clauses 6.2.5 through 6.2.6, 7.2, 7.6.3,
 //! 7.6.6, and Annex B Tables B.1, B.3, B.9, B.10, and B.14.
 
@@ -7,20 +7,25 @@ use crate::{
     IntraMacroblockReconstructionError, IntraQuantizerMatrix, InverseQuantizationError,
     MalformedError, MalformedKind, NonIntraQuantizerMatrix, PictureBlockCodingOptions,
     PictureCodingExtension, QuantizerScaleType, SliceHeader, SpatialBlock, StartCodeUnit,
-    StreamPosition, SyntaxContext, SyntaxField, VlcEntry,
+    StreamPosition, SyntaxContext, SyntaxField, UnsupportedError, UnsupportedKind, VlcEntry,
     dc::intra_dc_predictor_reset_value,
     decode_non_intra_block,
     intra_macroblock::{
-        IntraMacroblockContext, IntraMacroblockDecodeError, decode_and_reconstruct_intra_macroblock,
+        IntraMacroblockContext, IntraMacroblockDecodeError,
+        decode_and_reconstruct_intra_macroblock_with_dct_type,
     },
     inverse_dct_non_intra, inverse_quantize_non_intra_block,
     macroblock::{address_range_error, read_address_increment, read_vlc, skip_to_macroblock},
     motion::{
-        FrameMotionFCode, MotionVector, PmvState, consume_concealment_motion_vector,
-        consume_forward_motion_vector,
+        FrameMotionFCode, FrameMotionType, FramePictureMotion, MotionDirection, MotionVector,
+        PmvState, consume_concealment_motion_vector, consume_frame_picture_motion,
     },
-    reconstruction::{reconstruct_inter_macroblock, validate_frame_len},
-    sequence::read_u8,
+    reconstruction::{
+        FieldBasedFramePrediction, FieldMotion, FieldPrediction, FramePrediction, LumaDctType,
+        reconstruct_field_predicted_frame_macroblock,
+        reconstruct_frame_predicted_macroblock_with_dct_type, validate_frame_len,
+    },
+    sequence::{read_bool, read_u8},
 };
 
 #[allow(clippy::struct_excessive_bools)]
@@ -174,7 +179,7 @@ const CODED_BLOCK_PATTERNS: &[VlcEntry<u8>] = &[
     VlcEntry::new(0b000000010, 9, 39),
 ];
 
-/// Summary of one reconstructed progressive P slice.
+/// Summary of one reconstructed frame-picture P slice.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct DecodedPredictedSlice {
     /// First explicitly coded macroblock address.
@@ -189,7 +194,7 @@ pub(crate) struct DecodedPredictedSlice {
     pub next_bit_offset: usize,
 }
 
-/// Failure while decoding or reconstructing one progressive P slice.
+/// Failure while decoding or reconstructing one frame-picture P slice.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PredictedSliceDecodeError {
     /// Invalid or incomplete syntax.
@@ -337,6 +342,48 @@ pub(crate) struct PredictedSliceContext<'a> {
     pub coding: PictureCodingExtension,
 }
 
+pub(crate) fn read_frame_motion_type(
+    reader: &mut BitReader<'_>,
+    base_offset: u64,
+) -> Result<FrameMotionType, DecodeError> {
+    let position = StreamPosition::from_relative_bits(base_offset, reader.position());
+    let value = read_u8(reader, 2, base_offset, SyntaxContext::Macroblock)?;
+    match value {
+        1 => Ok(FrameMotionType::Field),
+        2 => Ok(FrameMotionType::Frame),
+        3 => Err(UnsupportedError {
+            position,
+            context: SyntaxContext::Macroblock,
+            kind: UnsupportedKind::PictureValue {
+                field: SyntaxField::MotionType,
+                value: u32::from(value),
+            },
+        }
+        .into()),
+        _ => Err(MalformedError {
+            position,
+            context: SyntaxContext::Macroblock,
+            kind: MalformedKind::ReservedValue {
+                field: SyntaxField::MotionType,
+                value: u32::from(value),
+            },
+        }
+        .into()),
+    }
+}
+
+pub(crate) fn read_luma_dct_type(
+    reader: &mut BitReader<'_>,
+    base_offset: u64,
+    present: bool,
+) -> Result<LumaDctType, DecodeError> {
+    if present && read_bool(reader, base_offset, SyntaxContext::Macroblock)? {
+        Ok(LumaDctType::Field)
+    } else {
+        Ok(LumaDctType::Frame)
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 pub(crate) fn decode_prepared_progressive_p_slice(
     unit: StartCodeUnit<'_>,
@@ -389,10 +436,27 @@ pub(crate) fn decode_prepared_progressive_p_slice(
             })
             .into());
         }
+        let motion_type = if mode.forward {
+            if coding.flags.frame_pred_frame_dct() {
+                FrameMotionType::Frame
+            } else {
+                read_frame_motion_type(&mut reader, base_offset)?
+            }
+        } else {
+            FrameMotionType::Frame
+        };
+        let dct_type = read_luma_dct_type(
+            &mut reader,
+            base_offset,
+            !coding.flags.frame_pred_frame_dct() && (mode.intra || mode.pattern),
+        )?;
+
+        let mut draft_quantizer_scale_code = quantizer_scale_code;
         if mode.quantizer {
             let position = reader.position();
-            quantizer_scale_code = read_u8(&mut reader, 5, base_offset, SyntaxContext::Macroblock)?;
-            if quantizer_scale_code == 0 {
+            draft_quantizer_scale_code =
+                read_u8(&mut reader, 5, base_offset, SyntaxContext::Macroblock)?;
+            if draft_quantizer_scale_code == 0 {
                 return Err(DecodeError::from(MalformedError {
                     position: StreamPosition::from_relative_bits(base_offset, position),
                     context: SyntaxContext::Macroblock,
@@ -404,46 +468,59 @@ pub(crate) fn decode_prepared_progressive_p_slice(
             }
         }
 
+        let mut draft_pmv = pmv;
+        let mut draft_dc_predictors = dc_predictors;
         if mode.intra {
             if coding.flags.concealment_motion_vectors() {
                 let f_code = required_forward_f_code(
                     coding,
                     StreamPosition::from_relative_bits(base_offset, reader.position()),
                 )?;
-                let next =
-                    consume_concealment_motion_vector(unit, reader.position(), f_code, &mut pmv)?;
+                let next = consume_concealment_motion_vector(
+                    unit,
+                    reader.position(),
+                    f_code,
+                    &mut draft_pmv,
+                )?;
                 reader = reader_at(unit, next)?;
             } else {
-                pmv.reset();
+                draft_pmv.reset();
             }
-            let next_bit_offset = decode_and_reconstruct_intra_macroblock(
+            let next_bit_offset = decode_and_reconstruct_intra_macroblock_with_dct_type(
                 IntraMacroblockContext {
                     layout,
                     matrix: intra_matrix,
-                    quantizer_scale_code,
+                    quantizer_scale_code: draft_quantizer_scale_code,
                     scale_type,
                     options,
                 },
                 unit,
                 reader.position(),
                 address,
-                &mut dc_predictors,
+                &mut draft_dc_predictors,
                 frame,
+                dct_type,
             )?;
             reader = reader_at(unit, next_bit_offset)?;
         } else {
-            dc_predictors = [reset; 3];
+            draft_dc_predictors = [reset; 3];
             let motion_position =
                 StreamPosition::from_relative_bits(base_offset, reader.position());
-            let vector = if mode.forward {
+            let motion = if mode.forward {
                 let f_code = required_forward_f_code(coding, motion_position)?;
-                let (vector, next) =
-                    consume_forward_motion_vector(unit, reader.position(), f_code, &mut pmv)?;
+                let (motion, next) = consume_frame_picture_motion(
+                    unit,
+                    reader.position(),
+                    MotionDirection::Forward,
+                    f_code,
+                    motion_type,
+                    &mut draft_pmv,
+                )?;
                 reader = reader_at(unit, next)?;
-                vector
+                motion
             } else {
-                pmv.reset();
-                MotionVector::default()
+                draft_pmv.reset();
+                FramePictureMotion::Frame(MotionVector::default())
             };
             let pattern = if mode.pattern {
                 read_vlc(
@@ -462,23 +539,28 @@ pub(crate) fn decode_prepared_progressive_p_slice(
                     reader = reader_at(unit, block.next_bit_offset)?;
                     let coefficients = inverse_quantize_non_intra_block(
                         &block,
-                        quantizer_scale_code,
+                        draft_quantizer_scale_code,
                         non_intra_matrix,
                         scale_type,
                     )?;
                     *residual = inverse_dct_non_intra(&coefficients);
                 }
             }
-            reconstruct_inter_macroblock(layout, frame, reference, address, vector, &residuals)
-                .map_err(|error| PredictedSliceDecodeError::InterReconstruction {
-                    position: if mode.forward {
-                        motion_position
-                    } else {
-                        mode_position
-                    },
-                    error,
-                })?;
+            reconstruct_p_macroblock(
+                layout, frame, reference, address, motion, &residuals, dct_type,
+            )
+            .map_err(|error| PredictedSliceDecodeError::InterReconstruction {
+                position: if mode.forward {
+                    motion_position
+                } else {
+                    mode_position
+                },
+                error: error.error,
+            })?;
         }
+        quantizer_scale_code = draft_quantizer_scale_code;
+        pmv = draft_pmv;
+        dc_predictors = draft_dc_predictors;
         count = count.saturating_add(1);
         if crate::slice_data::slice_ends_after(unit, reader.position())? {
             return Ok(DecodedPredictedSlice {
@@ -507,21 +589,61 @@ pub(crate) fn decode_prepared_progressive_p_slice(
             let skipped = u16::try_from(skipped).expect("row address fits u16");
             dc_predictors = [reset; 3];
             pmv.reset();
-            reconstruct_inter_macroblock(
+            reconstruct_p_macroblock(
                 layout,
                 frame,
                 reference,
                 skipped,
-                MotionVector::default(),
+                FramePictureMotion::Frame(MotionVector::default()),
                 &zero_residuals,
+                LumaDctType::Frame,
             )
             .map_err(|error| PredictedSliceDecodeError::InterReconstruction {
                 position: increment_position,
-                error,
+                error: error.error,
             })?;
             count = count.saturating_add(1);
         }
         address = u16::try_from(target).expect("row address fits u16");
+    }
+}
+
+fn reconstruct_p_macroblock(
+    layout: FrameLayout,
+    frame: &mut [u8],
+    reference: &[u8],
+    address: u16,
+    motion: FramePictureMotion,
+    residuals: &[SpatialBlock; 6],
+    dct_type: LumaDctType,
+) -> Result<(), crate::reconstruction::FramePredictionReconstructionError> {
+    match motion {
+        FramePictureMotion::Frame(vector) => reconstruct_frame_predicted_macroblock_with_dct_type(
+            layout,
+            frame,
+            FramePrediction::Forward { reference, vector },
+            address,
+            residuals,
+            dct_type,
+        ),
+        FramePictureMotion::Field(fields) => reconstruct_field_predicted_frame_macroblock(
+            layout,
+            frame,
+            FieldBasedFramePrediction::Forward(FieldPrediction {
+                reference,
+                top: FieldMotion {
+                    source: fields[0].field,
+                    vector: fields[0].vector,
+                },
+                bottom: FieldMotion {
+                    source: fields[1].field,
+                    vector: fields[1].vector,
+                },
+            }),
+            address,
+            residuals,
+            dct_type,
+        ),
     }
 }
 
@@ -558,13 +680,16 @@ fn reader_at(unit: StartCodeUnit<'_>, bit_offset: usize) -> Result<BitReader<'_>
 mod tests {
     use alloc::{vec, vec::Vec};
 
-    use super::{CODED_BLOCK_PATTERNS, PREDICTED_MODES, decode_progressive_p_slice};
+    use super::{
+        CODED_BLOCK_PATTERNS, PREDICTED_MODES, decode_progressive_p_slice, read_frame_motion_type,
+    };
     use crate::{
-        AspectRatio, BitReader, DecodeLimits, FrameLayout, FrameRate, IntraDcPrecision,
-        IntraQuantizerMatrix, NonIntraQuantizerMatrix, PictureBlockCodingOptions,
-        PictureCodingExtension, PictureCodingFlags, PictureStructure, QuantizerScaleType,
-        SequenceParameters, StartCode, StartCodeUnit, StreamPosition, SyntaxField,
-        macroblock::read_vlc, parse_slice_header,
+        AspectRatio, BitReader, DecodeError, DecodeLimits, FrameLayout, FrameRate,
+        IntraDcPrecision, IntraQuantizerMatrix, MalformedKind, NonIntraQuantizerMatrix,
+        PictureBlockCodingOptions, PictureCodingExtension, PictureCodingFlags, PictureStructure,
+        QuantizerScaleType, SequenceParameters, StartCode, StartCodeUnit, StreamPosition,
+        SyntaxContext, SyntaxField, UnsupportedKind, macroblock::read_vlc, motion::FrameMotionType,
+        parse_slice_header,
     };
 
     #[derive(Default)]
@@ -624,6 +749,48 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn classifies_every_frame_motion_type_at_its_controlling_bits() {
+        for (value, expected) in [(1, FrameMotionType::Field), (2, FrameMotionType::Frame)] {
+            let bytes = [value << 6];
+            let mut reader = BitReader::new(&bytes);
+            assert_eq!(read_frame_motion_type(&mut reader, 100), Ok(expected));
+            assert_eq!(reader.position(), 2);
+        }
+
+        let mut reserved = BitReader::new(&[0]);
+        assert!(matches!(
+            read_frame_motion_type(&mut reserved, 100),
+            Err(DecodeError::Malformed(crate::MalformedError {
+                position: StreamPosition {
+                    byte_offset: 100,
+                    bit_offset: 0
+                },
+                context: SyntaxContext::Macroblock,
+                kind: MalformedKind::ReservedValue {
+                    field: SyntaxField::MotionType,
+                    value: 0
+                }
+            }))
+        ));
+
+        let mut dual_prime = BitReader::new(&[0b1100_0000]);
+        assert!(matches!(
+            read_frame_motion_type(&mut dual_prime, 100),
+            Err(DecodeError::Unsupported(crate::UnsupportedError {
+                position: StreamPosition {
+                    byte_offset: 100,
+                    bit_offset: 0
+                },
+                context: SyntaxContext::Macroblock,
+                kind: UnsupportedKind::PictureValue {
+                    field: SyntaxField::MotionType,
+                    value: 3
+                }
+            }))
+        ));
     }
 
     #[allow(clippy::unreadable_literal)]
@@ -711,6 +878,7 @@ mod tests {
             intra_quantizer_matrix: IntraQuantizerMatrix::DEFAULT,
             non_intra_quantizer_matrix: NonIntraQuantizerMatrix::DEFAULT,
             aspect_ratio: AspectRatio::Ratio4By3,
+            progressive_sequence: true,
             frame_rate: FrameRate::Fps25,
             frame_rate_extension_n: 0,
             frame_rate_extension_d: 0,

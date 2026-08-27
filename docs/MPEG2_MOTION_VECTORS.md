@@ -1,10 +1,11 @@
-# MPEG-2 progressive frame motion vectors
+# MPEG-2 frame-picture motion vectors
 
 ## Normative basis
 
 The implementation is derived from **ITU-T Recommendation H.262 (02/2000),
 second edition**, clauses 4.1, 6.2.5, 6.2.5.2.1, 6.3.10, 7.6.3.1,
-7.6.3.3, 7.6.3.4, and 7.6.3.9, plus Annex B Table B.10. The ITU
+7.6.3.3, 7.6.3.4, and 7.6.3.9, Tables 7-7 through 7-10, plus Annex B
+Table B.10. The ITU
 publication remains external:
 <https://www.itu.int/rec/T-REC-H.262-200002-S/en>.
 
@@ -18,7 +19,10 @@ Otherwise the differential magnitude is
 `((abs(motion_code) - 1) * f) + motion_residual + 1`, with the decoded sign.
 The differential is added to the predictor and wrapped once into
 `[-16 * f, 16 * f - 1]`. A progressive frame vector updates both frame PMV
-slots of its selected direction. P pictures use the forward bank; B pictures
+slots of its selected direction. For field-format vectors in a frame picture,
+the vertical predictor is `PMV DIV 2` using floor division; the reconstructed
+field-unit vertical value is stored into PMV multiplied by two. The two
+field-format vectors update their slots independently. P pictures use the forward bank; B pictures
 update forward and backward independently and preserve the inactive bank across
 direction changes.
 
@@ -36,8 +40,8 @@ Without concealment vectors, an I picture still requires all `f_code` values to
 be 15. With concealment vectors, the forward values must satisfy the Main Level
 axis limits: horizontal 1 through 8 and vertical 1 through 5. Both unused
 backward values remain 15.
-The guaranteed profile remains progressive Main Profile/Main Level 4:2:0 frame
-pictures. Existing correctly implemented syntax extensions, including 11-bit
+The guaranteed profile is Main Profile/Main Level 4:2:0 frame pictures in
+progressive or interlaced sequences. Existing correctly implemented syntax extensions, including 11-bit
 intra DC precision, remain accepted but are not newly claimed as Main Profile.
 
 Progressive P frame pictures reuse the same syntax and predictor machinery while

@@ -78,6 +78,7 @@ fn parses_the_independent_ordered_header_fixture() {
         panic!("second event must validate the sequence extension");
     };
     assert_eq!((parameters.width, parameters.height), (720, 576));
+    assert!(parameters.progressive_sequence);
 
     let HeaderTraceEvent::Group(group) = events[2] else {
         panic!("third event must be a group header");
