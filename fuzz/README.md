@@ -15,17 +15,33 @@ fixtures, then run from this directory:
 
 ```sh
 sh prepare-corpus.sh
-cargo fuzz run stream_parser corpus/stream_parser -- \
+cargo fuzz run stream_parser \
+  corpus/stream_parser corpus/generated/stream_parser -- \
   -max_len=131072 -max_total_time=600
-cargo fuzz run intra_decoder corpus/intra_decoder -- \
+cargo fuzz run progressive_decoder \
+  corpus/progressive_decoder corpus/generated/progressive_decoder \
+  corpus/intra_decoder -- \
   -max_len=131072 -max_total_time=600
 ```
 
-Both targets compare whole-input and content-selected chunked execution. The
-historically named `intra_decoder` target exercises the complete supported
-progressive decoder, including I-picture concealment-vector syntax, P-picture
-prediction, reference transitions, and missing-reference errors. A panic,
-allocator-bound violation, or difference in ordered events, completed frame
-hashes, or typed error diagnostics is a failure. Inputs are capped at 128 KiB,
-start-code units at 64 KiB, and frames by the decoder's normal PAL-sized limits.
-Generated corpus mutations and crash artifacts are gitignored.
+`prepare-corpus.sh` rebuilds only `corpus/generated/` from tracked fixtures via
+a complete staging directory. It leaves the writable learned corpora under
+`corpus/stream_parser/` and `corpus/progressive_decoder/` untouched. The legacy
+`corpus/intra_decoder/` directory remains an additional read-only input to the
+renamed decoder target, so existing discoveries continue to contribute coverage.
+
+Both targets compare whole-input, one-byte, and full-input-derived variable
+chunk partitions. The `progressive_decoder` target exercises the complete
+supported progressive decoder, including I-picture concealment-vector syntax,
+P-picture prediction, reference transitions, and missing-reference errors. A
+panic or difference in ordered format, picture, or end events, completed frame
+hashes, metadata, or typed error diagnostics is a failure. Inputs are capped at
+128 KiB, start-code units at 64 KiB, and frames by the decoder's normal
+PAL-sized limits. Generated corpus mutations and crash artifacts are gitignored.
+
+The fuzz package is a separate workspace. Compile both targets without starting
+a campaign using the same check run by CI:
+
+```sh
+cargo check --all-targets --locked
+```

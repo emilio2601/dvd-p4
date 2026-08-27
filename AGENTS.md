@@ -37,4 +37,11 @@ cargo test --workspace --all-targets --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 ```
 
+The host-only fuzz package is a separate workspace. Compile its targets from
+`fuzz/` without starting a campaign:
+
+```sh
+cargo check --all-targets --locked
+```
+
 Run ESP commands from `platform/esp32p4` so its toolchain and target apply.
