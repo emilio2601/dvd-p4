@@ -1,6 +1,6 @@
 mod common;
 
-use std::fs;
+use std::{fs, panic};
 
 use common::{ManifestCatalog, SchemaVersion};
 
@@ -10,8 +10,8 @@ fn every_generated_stream_has_one_valid_typed_manifest() {
     for manifest in catalog.manifests() {
         assert_eq!(
             manifest.schema_version(),
-            SchemaVersion::V2,
-            "{} has not migrated to schema version 2",
+            SchemaVersion::V3,
+            "{} has not migrated to schema version 3",
             manifest.path().display()
         );
     }
@@ -19,31 +19,56 @@ fn every_generated_stream_has_one_valid_typed_manifest() {
 }
 
 #[test]
-fn schema_v1_digest_and_picture_aliases_remain_readable() {
+fn older_schema_versions_are_rejected() {
     let catalog = ManifestCatalog::load();
     let source = catalog
         .manifests()
         .iter()
         .find(|manifest| manifest.path().ends_with("progressive-p-32x32-motion.txt"))
-        .expect("representative schema version 2 manifest is present");
+        .expect("representative schema version 3 manifest is present");
     let text = fs::read_to_string(source.path()).expect("manifest is readable");
-    let v1 = text
-        .replacen("schema_version=2", "schema_version=1", 1)
-        .replacen("stream_sha256=", "decoded_stream_sha256=", 1)
-        .replacen(
-            "expected_final_picture_sha256=",
-            "expected_frame_sha256=",
-            1,
-        )
-        .replacen("picture_count=", "frame_count=", 1);
-    let parsed = catalog.parse_text_for_compatibility_test(source.path(), &v1);
+    for version in ["1", "2"] {
+        let legacy = text.replacen("schema_version=3", &format!("schema_version={version}"), 1);
+        assert!(
+            panic::catch_unwind(|| catalog.parse_text_for_test(source.path(), &legacy)).is_err(),
+            "schema version {version} must be rejected"
+        );
+    }
+}
 
-    assert_eq!(parsed.schema_version(), SchemaVersion::V1);
-    assert_eq!(parsed.stream_path(), source.stream_path());
-    assert_eq!(
-        parsed.expected_final_picture_sha256(),
-        source.expected_final_picture_sha256()
-    );
-    assert_eq!(parsed.decoder_evidence(), source.decoder_evidence());
-    assert_eq!(parsed.oracle_evidence(), source.oracle_evidence());
+#[test]
+fn schema_rejects_unknown_duplicate_and_missing_fields() {
+    let catalog = ManifestCatalog::load();
+    let source = catalog
+        .manifests()
+        .iter()
+        .find(|manifest| manifest.path().ends_with("intra-16x16-gray.txt"))
+        .expect("representative manifest is present");
+    let text = fs::read_to_string(source.path()).expect("manifest is readable");
+    let invalid = [
+        format!("{text}unknown_field=value\n"),
+        format!("{text}schema_version=3\n"),
+        text.replacen("coded_picture_order=g0:I:0\n", "", 1),
+    ];
+    for record in invalid {
+        assert!(
+            panic::catch_unwind(|| catalog.parse_text_for_test(source.path(), &record)).is_err(),
+            "strict field validation must reject the record"
+        );
+    }
+}
+
+#[test]
+fn negative_records_allow_zero_emitted_pictures() {
+    let catalog = ManifestCatalog::load();
+    for manifest in catalog.manifests().iter().filter(|manifest| {
+        manifest
+            .stream_path()
+            .to_string_lossy()
+            .contains("/malformed/")
+    }) {
+        assert!(manifest.output_picture_order().is_empty());
+        assert!(!manifest.coded_picture_order().is_empty());
+        assert!(manifest.decoder_evidence().is_none());
+    }
 }

@@ -1,4 +1,4 @@
-schema_version=2
+schema_version=3
 stream_path=testdata/generated/streams/intra-32x32-alternate-vlc.m2v
 stream_encoding=binary MPEG-2 video elementary stream
 stream_sha256=90335242e4eb6c254972252ec2751d424e35f1a07f52957cbd7163250a9cfa3c
@@ -10,6 +10,12 @@ generator_arguments=/opt/homebrew/bin/ffmpeg -hide_banner -loglevel error -f lav
 input_digest=not applicable; deterministic lavfi source has no file input
 output_layout=one progressive 32x32 MPEG-2 Main Profile/Main Level I frame, two slices, normal scan, alternate intra VLC, and 8-bit intra DC precision
 supported_subset_expectation=one complete progressive 4:2:0 frame I picture exercising intra_vlc_format=1 with AC-rich blocks
+coded_picture_order=g0:I:0
+output_picture_order=g0:I:0
+expected_video_events=format,picture:g0:I:0,end
+expected_error=none
+expected_error_position=none
+sample_evidence_order=presentation
 comparison_mode=oracle-pixel-metrics
 comparison_details=portable decoder output compared sample by sample with FFmpeg black-box decoder output; all observed differences are at most one sample value
 oracle_name=FFmpeg MPEG-2 decoder used only as a black-box oracle

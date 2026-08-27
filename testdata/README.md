@@ -22,28 +22,46 @@ the same ordered events and visible-plane hashes.
 
 ## Manifest schema
 
-Tracked manifests use schema version 2. The principal digest fields have
-deliberately distinct meanings:
+Tracked manifests use the single supported schema version 3. Picture identities
+use `g<group-index>:<coding-type>:<temporal-reference>`, for example
+`g0:I:0` or `g0:B:1`. `none` represents an empty order. The principal order and
+evidence fields are:
+
+- `coded_picture_order` records picture identities in elementary-stream coded
+  order. `output_picture_order` records the same successfully decoded pictures
+  in normative presentation order. Successful records must describe the same
+  multiset of pictures; malformed records may have parsed coded pictures but no
+  emitted pictures.
+- `expected_video_events` records `format`, `picture:<identity>`, and `end`
+  events in callback order. Parser-only records use `not-applicable` because
+  their `expected_trace` describes header-parser events instead.
+- `expected_error` and `expected_error_position` record a stable typed error
+  path and absolute `byte:bit` position. Successful records use `none`;
+  parser-only records use `not-applicable`.
+- `picture_count` is the number of emitted picture events and may be zero for a
+  malformed fixture.
+- `sample_evidence_order=presentation` states explicitly that expected hashes,
+  decoder and oracle output digests, and pixel metrics follow
+  `output_picture_order`. Records without sample evidence use `not-applicable`.
+
+The digest fields have deliberately distinct meanings:
 
 - `stream_sha256` hashes the encoded elementary-stream bytes after decoding the
-  fixture's storage encoding. Version 1 called this `decoded_stream_sha256`;
-  the test-only reader continues to accept that name for version 1 records.
+  fixture's storage encoding.
 - `decoder_output_sha256` hashes all visible Y, Cb, and Cr picture samples
-  emitted by the portable decoder, concatenated in decode order. It is a
+  emitted by the portable decoder, concatenated in presentation order. It is a
   regression observation, not an independent expected-picture value.
 - `expected_picture_sha256`, when present, is a comma-separated ordered list of
-  independently derived visible-picture hashes. Its count must equal
-  `picture_count`.
+  independently derived visible-picture hashes in `output_picture_order`. Its
+  count must equal `picture_count`.
 - `expected_final_picture_sha256`, when present, is an independently derived
-  hash for only the final visible picture. Version 1 called this
-  `expected_frame_sha256`.
+  hash for only the final presented visible picture.
 - `oracle_output_sha256` hashes the black-box oracle's concatenated visible
-  output, while `oracle_metrics` points to the separately recorded sample-level
-  comparison. Neither is inferred from decoder output.
+  presentation-order output, while `oracle_metrics` points to the separately
+  recorded sample-level comparison. Neither is inferred from decoder output.
 
-Schema version 2 also calls the number of decoded pictures `picture_count`;
-the reader accepts version 1's `frame_count` alias. Oracle identity, version,
-binary digest, exact command, output layout, comparison details, and metrics
-remain separate required evidence fields for `oracle-pixel-metrics` records.
-The manifest gate parses each metrics record and checks its picture count,
-ordered plane rows, sample totals, and numeric field bounds against the manifest.
+Oracle identity, version, binary digest, exact command, output layout,
+comparison details, and metrics remain separate required evidence fields for
+`oracle-pixel-metrics` records. The manifest gate parses each metrics record and
+checks its presentation-order picture count, ordered plane rows, sample totals,
+and numeric field bounds against the manifest.

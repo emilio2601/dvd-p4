@@ -11,6 +11,8 @@ use std::{
 
 use sha2::{Digest as _, Sha256};
 
+use dvd_p4_mpeg2::StreamPosition;
+
 const COMMON_FIELDS: &[&str] = &[
     "schema_version",
     "stream_path",
@@ -23,6 +25,13 @@ const COMMON_FIELDS: &[&str] = &[
     "input_digest",
     "output_layout",
     "supported_subset_expectation",
+    "coded_picture_order",
+    "output_picture_order",
+    "expected_video_events",
+    "expected_error",
+    "expected_error_position",
+    "sample_evidence_order",
+    "picture_count",
     "comparison_mode",
     "redistribution_classification",
 ];
@@ -32,7 +41,6 @@ const ALLOWED_FIELDS: &[&str] = &[
     "stream_path",
     "stream_encoding",
     "stream_sha256",
-    "decoded_stream_sha256",
     "source_kind",
     "generator_name",
     "generator_version",
@@ -41,6 +49,12 @@ const ALLOWED_FIELDS: &[&str] = &[
     "input_digest",
     "output_layout",
     "supported_subset_expectation",
+    "coded_picture_order",
+    "output_picture_order",
+    "expected_video_events",
+    "expected_error",
+    "expected_error_position",
+    "sample_evidence_order",
     "comparison_mode",
     "comparison_details",
     "redistribution_classification",
@@ -48,7 +62,6 @@ const ALLOWED_FIELDS: &[&str] = &[
     "expected_result",
     "expected_picture_sha256",
     "expected_final_picture_sha256",
-    "expected_frame_sha256",
     "hash_oracle",
     "hash_oracle_command",
     "oracle_name",
@@ -60,14 +73,56 @@ const ALLOWED_FIELDS: &[&str] = &[
     "oracle_metrics",
     "decoder_output_sha256",
     "picture_count",
-    "frame_count",
     "visible_dimensions",
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SchemaVersion {
-    V1,
-    V2,
+    V3,
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct PictureIdentity {
+    group: u32,
+    coding_type: char,
+    temporal_reference: u16,
+}
+
+impl PictureIdentity {
+    pub fn group(&self) -> u32 {
+        self.group
+    }
+
+    pub fn coding_type(&self) -> char {
+        self.coding_type
+    }
+
+    pub fn temporal_reference(&self) -> u16 {
+        self.temporal_reference
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ExpectedVideoEvent {
+    FormatChanged,
+    Picture(PictureIdentity),
+    EndOfSequence,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExpectedDecodeErrorKind {
+    None,
+    NotApplicable,
+    StreamMissingMacroblocks,
+    StreamOverlappingSlice,
+    IntraSliceNonZeroPadding,
+    IntraSliceIncompleteBlock,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ExpectedDecodeError {
+    pub kind: ExpectedDecodeErrorKind,
+    pub position: Option<StreamPosition>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -154,6 +209,10 @@ pub struct Manifest {
     stream_path: PathBuf,
     stream_encoding: StreamEncoding,
     stream_sha256: Sha256Digest,
+    coded_picture_order: Vec<PictureIdentity>,
+    output_picture_order: Vec<PictureIdentity>,
+    expected_video_events: Option<Vec<ExpectedVideoEvent>>,
+    expected_error: ExpectedDecodeError,
     expected_picture_sha256: Vec<Sha256Digest>,
     expected_final_picture_sha256: Option<Sha256Digest>,
     decoder: Option<DecoderEvidence>,
@@ -179,20 +238,13 @@ impl Manifest {
         }
 
         let schema_version = match required(path, &fields, "schema_version") {
-            "1" => SchemaVersion::V1,
-            "2" => SchemaVersion::V2,
+            "3" => SchemaVersion::V3,
             version => panic!(
                 "{} has unsupported schema_version {version}",
                 path.display()
             ),
         };
-        let stream_digest_field = versioned_field(
-            path,
-            &fields,
-            schema_version,
-            "decoded_stream_sha256",
-            "stream_sha256",
-        );
+        let stream_digest_field = "stream_sha256";
         let stream_sha256 = Sha256Digest::parse(
             path,
             stream_digest_field,
@@ -216,28 +268,66 @@ impl Manifest {
             _ => panic!("{} has inconsistent stream_encoding", path.display()),
         }
 
+        let coded_picture_order = parse_picture_order(
+            path,
+            "coded_picture_order",
+            required(path, &fields, "coded_picture_order"),
+        );
+        let output_picture_order = parse_picture_order(
+            path,
+            "output_picture_order",
+            required(path, &fields, "output_picture_order"),
+        );
+        let picture_count = parse_u64(
+            path,
+            "picture_count",
+            required(path, &fields, "picture_count"),
+        );
+        assert_eq!(
+            output_picture_order.len(),
+            usize::try_from(picture_count).expect("picture count fits usize"),
+            "{} output_picture_order count differs from picture_count",
+            path.display()
+        );
+        let expected_video_events =
+            parse_expected_video_events(path, required(path, &fields, "expected_video_events"));
+        if let Some(expected_video_events) = expected_video_events.as_ref() {
+            let expected_event_pictures = expected_video_events
+                .iter()
+                .filter_map(|event| match event {
+                    ExpectedVideoEvent::Picture(identity) => Some(identity.clone()),
+                    ExpectedVideoEvent::FormatChanged | ExpectedVideoEvent::EndOfSequence => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                expected_event_pictures,
+                output_picture_order,
+                "{} picture events differ from output_picture_order",
+                path.display()
+            );
+        }
+        let expected_error = parse_error_evidence(
+            path,
+            required(path, &fields, "expected_error"),
+            required(path, &fields, "expected_error_position"),
+        );
+        let sample_evidence_order = required(path, &fields, "sample_evidence_order");
+        assert!(
+            matches!(sample_evidence_order, "presentation" | "not-applicable"),
+            "{} has invalid sample_evidence_order",
+            path.display()
+        );
+
         let expected_picture_sha256 =
             fields
                 .get("expected_picture_sha256")
                 .map_or_else(Vec::new, |digests| {
-                    assert_eq!(
-                        schema_version,
-                        SchemaVersion::V2,
-                        "{} uses expected_picture_sha256 before schema version 2",
-                        path.display()
-                    );
                     digests
                         .split(',')
                         .map(|digest| Sha256Digest::parse(path, "expected_picture_sha256", digest))
                         .collect()
                 });
-        let final_digest_field = versioned_field(
-            path,
-            &fields,
-            schema_version,
-            "expected_frame_sha256",
-            "expected_final_picture_sha256",
-        );
+        let final_digest_field = "expected_final_picture_sha256";
         let expected_final_picture_sha256 = fields
             .get(final_digest_field)
             .map(|digest| Sha256Digest::parse(path, final_digest_field, digest));
@@ -245,10 +335,23 @@ impl Manifest {
         let comparison_mode = match required(path, &fields, "comparison_mode") {
             "parser-only" => {
                 validate_referenced_file(root, path, &fields, "expected_trace");
+                assert!(
+                    expected_video_events.is_none(),
+                    "{} parser-only record has decoder video events",
+                    path.display()
+                );
+                assert_eq!(expected_error.kind, ExpectedDecodeErrorKind::NotApplicable);
+                assert_eq!(sample_evidence_order, "not-applicable");
+                assert_eq!(picture_count, 0);
                 ComparisonMode::ParserOnly
             }
             "exact" => {
                 required(path, &fields, "expected_result");
+                assert!(
+                    expected_video_events.is_some(),
+                    "{} exact record lacks decoder video events",
+                    path.display()
+                );
                 if expected_final_picture_sha256.is_some() || !expected_picture_sha256.is_empty() {
                     required(path, &fields, "hash_oracle");
                     required(path, &fields, "hash_oracle_command");
@@ -260,22 +363,8 @@ impl Manifest {
         };
 
         let has_decoder_evidence = fields.contains_key("decoder_output_sha256")
-            || fields.contains_key("picture_count")
-            || fields.contains_key("frame_count")
             || fields.contains_key("visible_dimensions");
         let decoder = if has_decoder_evidence {
-            let picture_count_field = versioned_field(
-                path,
-                &fields,
-                schema_version,
-                "frame_count",
-                "picture_count",
-            );
-            let picture_count = parse_nonzero_u64(
-                path,
-                picture_count_field,
-                required(path, &fields, picture_count_field),
-            );
             let visible_dimensions =
                 parse_visible_dimensions(path, required(path, &fields, "visible_dimensions"));
             Some(DecoderEvidence {
@@ -329,6 +418,13 @@ impl Manifest {
         };
 
         if comparison_mode == ComparisonMode::OraclePixelMetrics {
+            assert_eq!(sample_evidence_order, "presentation");
+            assert_eq!(expected_error.kind, ExpectedDecodeErrorKind::None);
+            assert!(
+                expected_video_events.is_some(),
+                "{} oracle record lacks decoder video events",
+                path.display()
+            );
             assert!(
                 decoder.is_some(),
                 "{} lacks decoder evidence required by oracle-pixel-metrics",
@@ -350,13 +446,34 @@ impl Manifest {
             );
         }
 
-        if let Some(decoder) = &decoder
-            && !expected_picture_sha256.is_empty()
-        {
+        if comparison_mode != ComparisonMode::ParserOnly {
+            if expected_error.kind == ExpectedDecodeErrorKind::None {
+                assert_eq!(sample_evidence_order, "presentation");
+                assert_eq!(
+                    picture_identity_multiset(&coded_picture_order),
+                    picture_identity_multiset(&output_picture_order),
+                    "{} successful coded and output orders describe different pictures",
+                    path.display()
+                );
+            } else {
+                assert_eq!(sample_evidence_order, "not-applicable");
+                assert_ne!(expected_error.kind, ExpectedDecodeErrorKind::NotApplicable);
+            }
+        }
+
+        if !expected_picture_sha256.is_empty() {
             assert_eq!(
                 expected_picture_sha256.len(),
-                usize::try_from(decoder.picture_count).expect("picture count fits usize"),
+                usize::try_from(picture_count).expect("picture count fits usize"),
                 "{} expected_picture_sha256 count differs from picture_count",
+                path.display()
+            );
+        }
+        if expected_final_picture_sha256.is_some() {
+            assert_ne!(
+                picture_count,
+                0,
+                "{} has a final picture digest with zero pictures",
                 path.display()
             );
         }
@@ -378,6 +495,10 @@ impl Manifest {
             stream_path,
             stream_encoding,
             stream_sha256,
+            coded_picture_order,
+            output_picture_order,
+            expected_video_events,
+            expected_error,
             expected_picture_sha256,
             expected_final_picture_sha256,
             decoder,
@@ -402,6 +523,22 @@ impl Manifest {
 
     pub fn stream_path(&self) -> &Path {
         &self.stream_path
+    }
+
+    pub fn coded_picture_order(&self) -> &[PictureIdentity] {
+        &self.coded_picture_order
+    }
+
+    pub fn output_picture_order(&self) -> &[PictureIdentity] {
+        &self.output_picture_order
+    }
+
+    pub fn expected_video_events(&self) -> Option<&[ExpectedVideoEvent]> {
+        self.expected_video_events.as_deref()
+    }
+
+    pub fn expected_error(&self) -> ExpectedDecodeError {
+        self.expected_error
     }
 
     pub fn read_stream(&self) -> Vec<u8> {
@@ -494,7 +631,7 @@ impl ManifestCatalog {
         );
     }
 
-    pub fn parse_text_for_compatibility_test(&self, path: &Path, text: &str) -> Manifest {
+    pub fn parse_text_for_test(&self, path: &Path, text: &str) -> Manifest {
         Manifest::parse(&self.root, path, text)
     }
 }
@@ -524,37 +661,167 @@ fn parse_fields(path: &Path, text: &str) -> BTreeMap<String, String> {
     fields
 }
 
-fn versioned_field<'a>(
-    path: &Path,
-    fields: &BTreeMap<String, String>,
-    version: SchemaVersion,
-    v1: &'a str,
-    v2: &'a str,
-) -> &'a str {
-    let (required_field, forbidden_field) = match version {
-        SchemaVersion::V1 => (v1, v2),
-        SchemaVersion::V2 => (v2, v1),
-    };
-    assert!(
-        !fields.contains_key(forbidden_field),
-        "{} uses {forbidden_field} with the wrong schema version",
-        path.display()
-    );
-    required_field
-}
-
 fn required<'a>(path: &Path, fields: &'a BTreeMap<String, String>, field: &str) -> &'a str {
     fields
         .get(field)
         .unwrap_or_else(|| panic!("{} is missing field {field}", path.display()))
 }
 
-fn parse_nonzero_u64(path: &Path, field: &str, value: &str) -> u64 {
-    let parsed = value
+fn parse_u64(path: &Path, field: &str, value: &str) -> u64 {
+    value
         .parse::<u64>()
-        .unwrap_or_else(|error| panic!("{} has invalid {field}: {error}", path.display()));
-    assert_ne!(parsed, 0, "{} has zero {field}", path.display());
-    parsed
+        .unwrap_or_else(|error| panic!("{} has invalid {field}: {error}", path.display()))
+}
+
+fn parse_picture_order(path: &Path, field: &str, value: &str) -> Vec<PictureIdentity> {
+    if value == "none" {
+        return Vec::new();
+    }
+    value
+        .split(',')
+        .map(|identity| parse_picture_identity(path, field, identity))
+        .collect()
+}
+
+fn parse_picture_identity(path: &Path, field: &str, value: &str) -> PictureIdentity {
+    let mut parts = value.split(':');
+    let group = parts
+        .next()
+        .and_then(|value| value.strip_prefix('g'))
+        .filter(|value| !value.is_empty())
+        .and_then(|value| value.parse::<u32>().ok())
+        .unwrap_or_else(|| panic!("{} has invalid {field} identity {value}", path.display()));
+    let coding_type = match parts.next() {
+        Some("I") => 'I',
+        Some("P") => 'P',
+        Some("B") => 'B',
+        _ => panic!("{} has invalid {field} identity {value}", path.display()),
+    };
+    let temporal_reference = parts
+        .next()
+        .filter(|value| !value.is_empty())
+        .and_then(|value| value.parse::<u16>().ok())
+        .filter(|value| *value <= 1023)
+        .unwrap_or_else(|| panic!("{} has invalid {field} identity {value}", path.display()));
+    assert!(
+        parts.next().is_none(),
+        "{} has invalid {field} identity {value}",
+        path.display()
+    );
+    PictureIdentity {
+        group,
+        coding_type,
+        temporal_reference,
+    }
+}
+
+fn parse_expected_video_events(path: &Path, value: &str) -> Option<Vec<ExpectedVideoEvent>> {
+    if value == "not-applicable" {
+        return None;
+    }
+    let mut events = Vec::new();
+    let mut saw_format = false;
+    let mut format_active = false;
+    for event in value.split(',') {
+        match event {
+            "format" => {
+                saw_format = true;
+                format_active = true;
+                events.push(ExpectedVideoEvent::FormatChanged);
+            }
+            "end" => {
+                assert!(
+                    format_active,
+                    "{} places an end event before a format",
+                    path.display()
+                );
+                format_active = false;
+                events.push(ExpectedVideoEvent::EndOfSequence);
+            }
+            _ => {
+                let identity = event.strip_prefix("picture:").unwrap_or_else(|| {
+                    panic!(
+                        "{} has invalid expected_video_events token {event}",
+                        path.display()
+                    )
+                });
+                assert!(
+                    format_active,
+                    "{} places a picture event before a format or after end",
+                    path.display()
+                );
+                events.push(ExpectedVideoEvent::Picture(parse_picture_identity(
+                    path,
+                    "expected_video_events",
+                    identity,
+                )));
+            }
+        }
+    }
+    assert!(
+        saw_format,
+        "{} lacks an expected format event",
+        path.display()
+    );
+    Some(events)
+}
+
+fn parse_error_evidence(path: &Path, error: &str, position: &str) -> ExpectedDecodeError {
+    let kind = match error {
+        "none" => ExpectedDecodeErrorKind::None,
+        "not-applicable" => ExpectedDecodeErrorKind::NotApplicable,
+        "stream.malformed.picture-data.missing-macroblocks" => {
+            ExpectedDecodeErrorKind::StreamMissingMacroblocks
+        }
+        "stream.malformed.picture-data.overlapping-slice" => {
+            ExpectedDecodeErrorKind::StreamOverlappingSlice
+        }
+        "intra-slice.syntax.malformed.macroblock.nonzero-padding" => {
+            ExpectedDecodeErrorKind::IntraSliceNonZeroPadding
+        }
+        "intra-slice.syntax.incomplete.block" => ExpectedDecodeErrorKind::IntraSliceIncompleteBlock,
+        _ => panic!("{} has unsupported expected_error {error}", path.display()),
+    };
+    let position = match kind {
+        ExpectedDecodeErrorKind::None => {
+            assert_eq!(position, "none");
+            None
+        }
+        ExpectedDecodeErrorKind::NotApplicable => {
+            assert_eq!(position, "not-applicable");
+            None
+        }
+        _ => {
+            let (byte, bit) = position.split_once(':').unwrap_or_else(|| {
+                panic!("{} has invalid expected_error_position", path.display())
+            });
+            let byte_offset = parse_u64(path, "expected_error_position byte", byte);
+            let bit_offset = bit.parse::<u8>().unwrap_or_else(|error| {
+                panic!(
+                    "{} has invalid expected_error_position bit: {error}",
+                    path.display()
+                )
+            });
+            assert!(
+                bit_offset < 8,
+                "{} has invalid expected_error_position bit",
+                path.display()
+            );
+            Some(StreamPosition {
+                byte_offset,
+                bit_offset,
+            })
+        }
+    };
+    ExpectedDecodeError { kind, position }
+}
+
+fn picture_identity_multiset(order: &[PictureIdentity]) -> BTreeMap<PictureIdentity, usize> {
+    let mut counts = BTreeMap::new();
+    for identity in order {
+        *counts.entry(identity.clone()).or_default() += 1;
+    }
+    counts
 }
 
 fn parse_visible_dimensions(path: &Path, value: &str) -> VisibleDimensions {
