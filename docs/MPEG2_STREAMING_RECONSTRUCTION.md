@@ -8,9 +8,10 @@ second edition**, clauses 6.1.1.4, 6.1.2 through 6.1.2.2, 6.2.3.7,
 The official publication remains external:
 <https://www.itu.int/rec/T-REC-H.262-200002-S/en>.
 
-The additional H.262 clauses and tables for quantizer matrices and progressive P
-prediction/reference behavior are indexed in `docs/MPEG2_QUANTIZER_MATRICES.md`
-and `docs/MPEG2_PROGRESSIVE_P_PICTURES.md`.
+The additional H.262 clauses and tables for quantizer matrices and progressive
+P/B prediction/reference behavior are indexed in
+`docs/MPEG2_QUANTIZER_MATRICES.md`, `docs/MPEG2_PROGRESSIVE_P_PICTURES.md`, and
+`docs/MPEG2_PROGRESSIVE_B_PICTURES.md`.
 
 Clause 6.1.2 defines a slice as one or more consecutive macroblocks, forbids
 slice overlap, confines the first and last macroblocks to one row, and orders
@@ -33,15 +34,15 @@ from the current sequence and requests exactly one unique writable frame through
 the caller's `FrameStore`. The active picture also snapshots the sequence's
 fixed-size, raster-order intra and non-intra matrices. Each slice is independently
 initialized and reconstructed into that same frame through the applicable scalar
-I- or P-picture path.
+I-, P-, or B-picture path.
 
 A common intra or non-intra download in a quantizer-matrix extension is accepted
 only after the picture-coding extension and before the first slice. It replaces
 the applicable matrix in both active-picture and persistent sequence state. The
 active picture also stores the picture's linear or non-linear quantizer scale
 mapping; macroblock scale-code updates use that same mapping without adding
-per-macroblock storage. P-picture motion, residual, and predictor rules are
-specified in `docs/MPEG2_PROGRESSIVE_P_PICTURES.md`.
+per-macroblock storage. P/B motion, residual, and predictor rules are specified
+in the corresponding progressive-picture design notes.
 
 Because accepted slices are consecutive, non-overlapping, raster ordered, and
 must cover the picture, coverage is represented by one bounded
@@ -66,10 +67,11 @@ frame private until `FrameStore::freeze` converts it to an immutable owned
 handle. The callback receives that handle by value and may retain or enqueue it
 after the decoder call returns without copying pixel storage.
 
-For a complete I or P picture, the decoder retains one clone of that frozen
-handle as the next forward reference and emits another clone. The retained
-reference is replaced only at this successful completion boundary; a compatible
-repeated sequence header preserves it, while a layout change clears it.
+For a complete I/P picture, the decoder installs the frozen handle as the future
+anchor. Completing the next I/P emits the previous future and rotates it to the
+past role. A complete B picture is frozen and emitted immediately without being
+retained. Sequence end flushes the final delayed anchor before `EndOfSequence`.
+All publication and rotation occur only at successful completion boundaries.
 
 An invalid header, allocation failure, malformed or truncated slice, overlap,
 or missing region prevents emission of the current picture. Macroblocks

@@ -44,8 +44,8 @@ validated common intra and non-intra matrices from sequence headers and
 picture-level quant-matrix extensions, both quantizer-scale mappings, both intra
 coefficient VLCs and scans, and all four intra DC precisions. Progressive P frame
 pictures apply the active non-intra matrix to coded residuals and use the last
-complete I or P picture as their forward reference. Separate chroma matrices
-remain deferred.
+complete I/P anchors for forward, backward, or bidirectional prediction.
+Separate chroma matrices remain deferred.
 
 Exit: tiny generated streams and applicable conformance material match their
 reference results under the declared exact/tolerant comparison mode.
@@ -72,7 +72,8 @@ memory use and reported throughput. Real-time speed is measured, not yet require
 1. Complete: remaining progressive intra variants and repeat-first-field timing.
 2. Complete for the current progressive frame scope: P pictures, skipped
    macroblocks, half-pixel forward prediction, residuals, and reference ownership.
-3. Next: B pictures and decode/display reordering.
+3. Complete: progressive B pictures, two-anchor ownership, and presentation
+   reordering.
 4. Later: field pictures and interlaced prediction/DCT modes.
 5. Later: sequence changes, damaged streams, MPEG-1 compatibility, and broader
    PAL/NTSC coverage.

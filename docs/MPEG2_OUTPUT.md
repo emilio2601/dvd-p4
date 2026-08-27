@@ -34,8 +34,10 @@ owned while slices reconstruct the current picture. `freeze` consumes it and
 returns a cloneable `SharedFrame` that exposes pixels read-only. Freezing must
 retain the original pixel allocation rather than copying it.
 
-This supports two future owners without changing the codec boundary: the
-decoder can retain I/P frames for motion compensation while a display or output
-task holds another immutable handle. Host storage uses shared ownership of the
-original vector. The ESP implementation may use bounded PSRAM slots whose RAII
-handles maintain generation and reference counts.
+This supports multiple owners without changing the codec boundary: the decoder
+can retain two I/P anchors while a display or output task holds another
+immutable handle. B output is not retained by the decoder. Host storage uses
+shared ownership of the original vector. The ESP implementation may use bounded
+PSRAM slots whose RAII handles maintain generation and reference counts. Three
+slots cover two anchors plus one writable candidate; each distinct queued or
+consumer-retained frame requires another slot.

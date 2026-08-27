@@ -18,8 +18,9 @@ Otherwise the differential magnitude is
 `((abs(motion_code) - 1) * f) + motion_residual + 1`, with the decoded sign.
 The differential is added to the predictor and wrapped once into
 `[-16 * f, 16 * f - 1]`. A progressive frame vector updates both frame PMV
-slots. The implementation keeps forward and backward slots separate even
-though the initial consumers use only forward frame vectors.
+slots of its selected direction. P pictures use the forward bank; B pictures
+update forward and backward independently and preserve the inactive bank across
+direction changes.
 
 ## Initial consumers and accepted syntax
 
@@ -32,8 +33,9 @@ a reference frame, change reconstructed intra samples, or attempt damaged-stream
 recovery.
 
 Without concealment vectors, an I picture still requires all `f_code` values to
-be 15. With concealment vectors, the forward horizontal and vertical values
-must be usable values 1 through 9 and both unused backward values remain 15.
+be 15. With concealment vectors, the forward values must satisfy the Main Level
+axis limits: horizontal 1 through 8 and vertical 1 through 5. Both unused
+backward values remain 15.
 The guaranteed profile remains progressive Main Profile/Main Level 4:2:0 frame
 pictures. Existing correctly implemented syntax extensions, including 11-bit
 intra DC precision, remain accepted but are not newly claimed as Main Profile.
@@ -42,6 +44,12 @@ Progressive P frame pictures reuse the same syntax and predictor machinery while
 keeping macroblock-mode parsing, reference ownership, prediction kernels, and
 error-concealment policy in separate modules. See
 `docs/MPEG2_PROGRESSIVE_P_PICTURES.md`.
+
+Progressive B pictures decode forward syntax before backward syntax, commit both
+direction updates only after the full macroblock succeeds, and keep skipped
+macroblocks from modifying either bank. A skipped B macroblock inherits the
+previous explicit inter direction and current vector values. See
+`docs/MPEG2_PROGRESSIVE_B_PICTURES.md`.
 
 ## Transaction and memory boundary
 

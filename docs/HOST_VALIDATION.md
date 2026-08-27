@@ -1,6 +1,6 @@
 # Host MPEG-2 validation
 
-The host application can decode the supported progressive I/P frame-picture
+The host application can decode the supported progressive I/P/B frame-picture
 subset to packed visible planar YUV420, compare it sample by sample with a raw
 reference, and benchmark the portable decoder with hashing disabled and enabled.
 
@@ -14,10 +14,11 @@ cargo run --release -p dvd-p4-host -- \
   decode-m2v input.m2v decoded.yuv
 ```
 
-Each frame contains its visible Y rows, then visible Cb rows, then visible Cr
-rows. Rows are tightly packed. Macroblock-rounded columns, bottom padding, and
-allocator stride padding are omitted. Success requires a complete supported
-elementary stream, including its terminating sequence syntax.
+Frames are written in normative presentation order. Each frame contains its
+visible Y rows, then visible Cb rows, then visible Cr rows. Rows are tightly
+packed. Macroblock-rounded columns, bottom padding, and allocator stride padding
+are omitted. Success requires a complete supported elementary stream, including
+its terminating sequence syntax.
 
 Raw files deliberately carry no dimensions or frame rate. Record those values
 in the validation manifest and obtain them from `inspect-m2v` when needed.
@@ -46,9 +47,10 @@ difference can invalidate an exact frame digest while remaining visible in the
 reported distribution here.
 
 Record the oracle name and version, executable digest, exact command, input
-digest, output layout, dimensions, frame count, and comparison mode in a local
-or checked-in redistributable manifest. Never commit restricted input or decoded
-derivatives.
+digest, output layout, coded picture order, presentation order, dimensions,
+picture count, and comparison mode in a local or checked-in redistributable
+manifest. Oracle raw samples, hashes, and metrics are interpreted in
+presentation order. Never commit restricted input or decoded derivatives.
 
 ## Benchmark
 

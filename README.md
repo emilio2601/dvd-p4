@@ -3,7 +3,7 @@
 Independent Rust DVD-Video player targeting hosts and ESP32-P4 via ESP-IDF.
 
 Current decoder scope: constrained progressive Main Profile/Main Level MPEG-2
-frame I and P pictures in 4:2:0, with exact host validation and fuzz coverage.
+frame I, P, and B pictures in 4:2:0, with exact host validation and fuzz coverage.
 ESP32-P4 hash parity remains deferred until hardware is available.
 
 The decoder and media contracts are `no_std`; platform applications use `std`

@@ -13,10 +13,12 @@
 
 ## Picture hash definition
 
-Pictures are numbered in decode/display order. Hash only visible samples, row by row: all
-Y rows, then Cb rows, then Cr rows. Exclude stride padding. Record visible size,
-chroma format, bit depth, and SHA-256. Optional per-plane CRC-32 values support a
-lighter embedded diagnostic path.
+Pictures are identified separately in coded order and normative presentation
+order. Expected-picture lists, decoder-output digests, oracle-output digests,
+and pixel metrics use presentation order. Hash only visible samples, row by row:
+all Y rows, then Cb rows, then Cr rows. Exclude stride padding. Record visible
+size, chroma format, bit depth, and SHA-256. Optional per-plane CRC-32 values
+support a lighter embedded diagnostic path.
 
 The SHA-256 input contains only sample bytes: no row delimiters, plane labels,
 dimensions, or metadata. For 4:2:0, visible chroma dimensions are half the
@@ -39,7 +41,10 @@ stream path and SHA-256
 source kind: generated | conformance | owned-disc
 generator/oracle name, version, binary digest, and exact arguments
 supported-subset expectations
-picture order, dimensions, plane layout, and independent expected hashes
+machine-readable coded and presentation picture orders
+ordered video-event and typed error evidence, including exact error position
+explicit presentation-order classification for hashes and pixel metrics
+picture count, dimensions, plane layout, and independent expected hashes
 decoder-output digest, when retained as regression evidence
 oracle identity, output digest, metrics, and exact command, when applicable
 comparison classification: exact | oracle-pixel-metrics | conformance-tolerance | parser-only
@@ -51,19 +56,20 @@ in a separately provisioned job and must never be uploaded as artifacts.
 
 ## Manifest enforcement
 
-The host manifest integration test requires exactly one schema-version-two
+The host manifest integration test requires exactly one schema-version-three
 manifest for every tracked `.hex` or `.m2v` file under `generated/streams/` and
 `generated/malformed/`. It verifies encoded-stream SHA-256 values, rejects
 unknown or duplicate fields, checks referenced expected files, and validates
-independent picture expectations, decoder observations, and black-box oracle
-evidence separately. The reader retains explicit schema-version-one aliases so
-old records remain interpretable during migration. New fixtures must pass this
-gate rather than relying on an unvalidated descriptive record.
+machine-readable coded/output order, presentation-order picture expectations,
+ordered event evidence, typed error evidence, decoder observations, and
+black-box oracle evidence separately. Schema versions one and two and their
+legacy field aliases are rejected. New fixtures must pass this gate rather than
+relying on an unvalidated descriptive record.
 
 ## Fuzzing
 
 The isolated `fuzz/` package contains bounded libFuzzer targets for header
-parsing and full supported progressive I/P picture decoding. Both compare
+parsing and full supported progressive I/P/B picture decoding. Both compare
 whole-input execution with one-byte and full-input-derived variable partitions,
 so a change in ordered format, picture, or end events, picture hashes, metadata,
 or error diagnostics is a failure in addition to crashes and panics.

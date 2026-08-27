@@ -13,30 +13,31 @@ must not produce approximate pixels.
 | Profile/level | Main Profile/Main Level |
 | Chroma | 4:2:0 |
 | Sequence | progressive sequence, at most 720x576 |
-| Picture | I or P picture, frame picture, progressive frame |
+| Picture | I, P, or B picture, frame picture, progressive frame |
 | DCT mode | frame prediction/frame DCT |
 | Quant matrices | MPEG-2 defaults or common intra and non-intra downloads |
 | Quantizer scale | linear or non-linear mapping |
 | Intra VLC | default or alternate table |
 | Scan | zigzag or alternate vertical scan |
 | Intra DC precision | syntax values 0 through 3 (8- through 11-bit precision) |
-| Motion/concealment | progressive frame forward prediction, skipped P macroblocks, and syntax-only intra concealment vectors; no damaged-stream recovery |
+| Motion/concealment | progressive forward, backward, and bidirectional frame prediction; P/B skips; syntax-only intra concealment vectors; no damaged-stream recovery |
 | Timing | progressive `repeat_first_field`/`top_field_first` cadence |
 | Output | owned immutable planar 8-bit YUV420 frame handles |
 
 GOP headers and harmless user data may be present. Known metadata extensions are
 consumed and preserved or reported even when they do not affect pixels.
 
-The decoder retains at most one complete I or P picture as its forward reference.
-A P picture without that reference returns `ReferenceUnavailable` before frame
-allocation. A successful complete picture replaces the retained reference;
-compatible repeated sequence headers preserve it, while a layout change clears
-it. A failed picture candidate is never published or retained.
+The decoder retains at most two complete I/P anchors plus one writable
+candidate. A P picture requires the latest anchor before allocation. B pictures
+use the retained past/future pair, with an optional past anchor for valid
+backward-only or intra leading pictures. A completed B is emitted immediately
+and never retained. I/P output is delayed and rotated according to H.262
+clause 6.1.1.11. A failed candidate is never published or allowed to rotate
+anchors.
 
 ## Outside the current subset
 
 - MPEG-1 sequences and scalable extensions.
-- B pictures and bidirectional prediction.
 - Field pictures, field DCT, 16x8, dual-prime, and interlaced prediction.
 - Separate chroma quantizer matrices and damaged-stream concealment policy.
 - 4:2:2, 4:4:4, scalable profiles, or dimensions above configured limits.

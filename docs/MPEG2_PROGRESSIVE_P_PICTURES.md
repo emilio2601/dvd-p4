@@ -11,8 +11,9 @@ bounds use clause 8 and Tables 8-5 and 8-8. The ITU publication remains external
 
 The accepted pixel-producing scope is progressive Main Profile/Main Level 4:2:0
 frame I and P pictures with `frame_pred_frame_dct` set. Field prediction, field
-DCT, dual-prime, B pictures, scalable modes, and damaged-stream concealment are
-not approximated.
+DCT, dual-prime, scalable modes, and damaged-stream concealment are not
+approximated. B-picture behavior is specified separately in
+`docs/MPEG2_PROGRESSIVE_B_PICTURES.md`.
 
 ## Syntax and state
 
@@ -42,14 +43,12 @@ toward zero to obtain the chroma vector. A checked wrapper validates all source
 taps and destinations before the allocation-free scalar kernel writes pixels.
 Architecture-specific optimized kernels must match this scalar reference.
 
-The streaming decoder retains a clone of every complete I or P frame and emits
-another clone of the same immutable allocation. A P picture requires that
-reference before allocation and otherwise returns `ReferenceUnavailable`.
-The retained reference changes only after complete picture coverage and a
-successful no-copy freeze. Compatible repeated sequence headers preserve it;
-a layout change clears it. Thus decoding owns at most one frozen reference and
-one writable current frame, while output consumers control any additional pool
-leases.
+The streaming decoder installs every complete I/P frame as its latest anchor. A
+P picture requires that anchor before allocation and otherwise returns
+`ReferenceUnavailable`. In a non-low-delay sequence, anchor publication is
+coordinated with the two-anchor reorder state described in
+`docs/MPEG2_PROGRESSIVE_B_PICTURES.md`. Rotation occurs only after complete
+coverage and a successful no-copy freeze.
 
 ## Independent validation
 

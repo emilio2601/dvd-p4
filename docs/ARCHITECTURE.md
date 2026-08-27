@@ -62,7 +62,7 @@ Implemented portable crates:
 
 - `media-io`: sequential, random-access, and block-device contracts.
 - `mpeg2`: MPEG-2 video elementary-stream syntax and reconstruction for the
-  documented progressive I/P subset.
+  documented progressive I/P/B subset.
 
 Planned boundaries, to be added only when their milestones require them:
 
@@ -93,9 +93,12 @@ fuzzing. The ESP package disables it, leaving hashing and its dependencies out o
 firmware until a hardware diagnostic path needs them.
 
 Owned output handles may cross a bounded task queue while the decoder retains
-another handle for future I/P prediction. Pixel storage is recycled only after
-decoder and presentation ownership are both released. The portable API does not
-require a particular reference-counting mechanism or thread policy.
+up to two I/P anchors for B prediction and one writable candidate. B pictures
+are never retained as references. Pixel storage is recycled only after decoder
+and presentation ownership are both released. Three slots cover decoder-owned
+work; queued or consumer-retained distinct pictures require additional slots.
+The portable API does not require a particular reference-counting mechanism or
+thread policy.
 
 ## Error model
 

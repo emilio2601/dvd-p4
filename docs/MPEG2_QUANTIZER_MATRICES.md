@@ -23,9 +23,9 @@ until another download or sequence-header reset. Repeated extensions before the
 first slice are bounded state replacements, so the final signalled common intra
 matrix is effective.
 
-The progressive I/P subset reads, validates, inverse-scans, and retains a
-signalled common non-intra matrix. P-picture inverse quantization applies those
-weights to coded non-intra residuals. Separate
+The progressive I/P/B subset reads, validates, inverse-scans, and retains a
+signalled common non-intra matrix. P- and B-picture inverse quantization applies
+those weights to coded non-intra residuals. Separate
 chroma load flags are rejected as malformed for the accepted 4:2:0 sequence,
 as required by clause 6.3.11.
 
