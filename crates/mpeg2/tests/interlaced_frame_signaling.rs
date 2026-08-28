@@ -10,9 +10,10 @@ use dvd_p4_mpeg2::{
 };
 
 use interlaced_fixture_support::{
-    FramePictureFixture, RejectedPictureControl, mismatched_output_field_parity_stream,
-    neutral_i_frame_stream, neutral_i_p_b_b_field_prediction_stream,
-    neutral_i_p_field_prediction_skip_stream, neutral_i_p_field_prediction_stream,
+    FramePictureFixture, RejectedPictureControl, frame_dual_prime_followed_by_b_stream,
+    mismatched_output_field_parity_stream, neutral_i_frame_stream,
+    neutral_i_p_b_b_field_prediction_stream, neutral_i_p_field_prediction_skip_stream,
+    neutral_i_p_field_prediction_stream, neutral_i_p_frame_dual_prime_stream,
     neutral_i_p_frame_prediction_stream, patterned_i_frame_stream,
     patterned_i_p_b_b_field_prediction_stream, patterned_i_p_b_field_prediction_skip_stream,
     patterned_i_p_field_prediction_stream, patterned_i_p_intra_concealment_stream,
@@ -521,6 +522,59 @@ fn b_frame_field_prediction_preserves_presentation_order() {
             expected,
             "split {split}"
         );
+    }
+}
+
+#[test]
+fn frame_dual_prime_decodes_for_both_field_orders_at_every_split() {
+    let expected = vec![(0, vec![128; 768]), (1, vec![128; 768])];
+    for top_field_first in [false, true] {
+        let bytes = neutral_i_p_frame_dual_prime_stream(top_field_first);
+        assert_eq!(decode_picture_samples(&bytes, None), expected);
+        for split in 0..=bytes.len() {
+            assert_eq!(
+                decode_picture_samples(&bytes, Some(split)),
+                expected,
+                "top_field_first {top_field_first}, split {split}"
+            );
+        }
+    }
+}
+
+#[test]
+fn b_after_frame_dual_prime_is_rejected_before_publication() {
+    let (bytes, (byte_offset, bit_offset)) = frame_dual_prime_followed_by_b_stream();
+    let expected = DecodeError::Malformed(MalformedError {
+        position: StreamPosition {
+            byte_offset,
+            bit_offset,
+        },
+        context: SyntaxContext::PictureSubset,
+        kind: MalformedKind::ForbiddenValue {
+            field: SyntaxField::PictureCodingType,
+            value: 3,
+        },
+    });
+
+    for split in 0..=bytes.len() {
+        let mut decoder = Mpeg2Decoder::new(DecodeLimits::default(), VecStore);
+        let mut pictures = 0;
+        let mut observe = |event: VideoEvent<Vec<u8>>| {
+            pictures += usize::from(matches!(event, VideoEvent::Frame(_)));
+        };
+        let error = match decoder.push(&bytes[..split], &mut observe) {
+            Err(error) => error,
+            Ok(()) => decoder
+                .push(&bytes[split..], &mut observe)
+                .expect_err("B after a dual-prime anchor is forbidden"),
+        };
+        match error {
+            StreamingDecodeError::Stream(error) => {
+                assert_eq!(error, expected, "split {split}");
+            }
+            other => panic!("expected stream error at split {split}, got {other:?}"),
+        }
+        assert_eq!(pictures, 1, "only the preceding I anchor is published");
     }
 }
 

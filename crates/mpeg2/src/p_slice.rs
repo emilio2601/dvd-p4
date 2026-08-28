@@ -7,7 +7,7 @@ use crate::{
     IntraMacroblockReconstructionError, IntraQuantizerMatrix, InverseQuantizationError,
     MalformedError, MalformedKind, NonIntraQuantizerMatrix, PictureBlockCodingOptions,
     PictureCodingExtension, QuantizerScaleType, SliceHeader, SpatialBlock, StartCodeUnit,
-    StreamPosition, SyntaxContext, SyntaxField, UnsupportedError, UnsupportedKind, VlcEntry,
+    StreamPosition, SyntaxContext, SyntaxField, VlcEntry,
     dc::intra_dc_predictor_reset_value,
     decode_non_intra_block,
     intra_macroblock::{
@@ -17,8 +17,9 @@ use crate::{
     inverse_dct_non_intra, inverse_quantize_non_intra_block,
     macroblock::{address_range_error, read_address_increment, read_vlc, skip_to_macroblock},
     motion::{
-        FrameMotionFCode, FrameMotionType, FramePictureMotion, MotionDirection, MotionVector,
-        PmvState, consume_concealment_motion_vector, consume_frame_picture_motion,
+        FrameDualPrimeMotion, FrameMotionFCode, FrameMotionType, FramePictureMotion,
+        MotionDirection, MotionVector, PmvState, consume_concealment_motion_vector,
+        consume_frame_dual_prime_motion, consume_frame_picture_motion,
     },
     reconstruction::{
         FieldBasedFramePrediction, FieldMotion, FieldPrediction, FramePrediction, LumaDctType,
@@ -353,15 +354,7 @@ pub(crate) fn read_frame_motion_type(
     match value {
         1 => Ok(FrameMotionType::Field),
         2 => Ok(FrameMotionType::Frame),
-        3 => Err(UnsupportedError {
-            position,
-            context: SyntaxContext::Macroblock,
-            kind: UnsupportedKind::PictureValue {
-                field: SyntaxField::MotionType,
-                value: u32::from(value),
-            },
-        }
-        .into()),
+        3 => Ok(FrameMotionType::DualPrime),
         _ => Err(MalformedError {
             position,
             context: SyntaxContext::Macroblock,
@@ -372,6 +365,12 @@ pub(crate) fn read_frame_motion_type(
         }
         .into()),
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PFramePictureMotion {
+    Ordinary(FramePictureMotion),
+    DualPrime(FrameDualPrimeMotion),
 }
 
 pub(crate) fn read_luma_dct_type(
@@ -416,6 +415,7 @@ pub(crate) fn decode_prepared_progressive_p_slice(
     let mut dc_predictors = [reset; 3];
     let mut pmv = PmvState::default();
     let mut count = 0_u16;
+    let mut dual_prime_count = 0_u16;
     let zero_residuals = [SpatialBlock { samples: [0; 64] }; 6];
 
     loop {
@@ -511,19 +511,34 @@ pub(crate) fn decode_prepared_progressive_p_slice(
                 StreamPosition::from_relative_bits(base_offset, reader.position());
             let motion = if mode.forward {
                 let f_code = required_forward_f_code(coding, motion_position)?;
-                let (motion, next) = consume_frame_picture_motion(
-                    unit,
-                    reader.position(),
-                    MotionDirection::Forward,
-                    f_code,
-                    motion_type,
-                    &mut draft_pmv,
-                )?;
+                let (motion, next) = match motion_type {
+                    FrameMotionType::Frame | FrameMotionType::Field => {
+                        let (motion, next) = consume_frame_picture_motion(
+                            unit,
+                            reader.position(),
+                            MotionDirection::Forward,
+                            f_code,
+                            motion_type,
+                            &mut draft_pmv,
+                        )?;
+                        (PFramePictureMotion::Ordinary(motion), next)
+                    }
+                    FrameMotionType::DualPrime => {
+                        let (motion, next) = consume_frame_dual_prime_motion(
+                            unit,
+                            reader.position(),
+                            f_code,
+                            coding.flags.top_field_first(),
+                            &mut draft_pmv,
+                        )?;
+                        (PFramePictureMotion::DualPrime(motion), next)
+                    }
+                };
                 reader = reader_at(unit, next)?;
                 motion
             } else {
                 draft_pmv.reset();
-                FramePictureMotion::Frame(MotionVector::default())
+                PFramePictureMotion::Ordinary(FramePictureMotion::Frame(MotionVector::default()))
             };
             let pattern = if mode.pattern {
                 read_vlc(
@@ -560,6 +575,9 @@ pub(crate) fn decode_prepared_progressive_p_slice(
                 },
                 error: error.error,
             })?;
+            if matches!(motion, PFramePictureMotion::DualPrime(_)) {
+                dual_prime_count = dual_prime_count.saturating_add(1);
+            }
         }
         quantizer_scale_code = draft_quantizer_scale_code;
         pmv = draft_pmv;
@@ -572,7 +590,7 @@ pub(crate) fn decode_prepared_progressive_p_slice(
                 macroblock_count: count,
                 quantizer_scale_code,
                 next_bit_offset: reader.position(),
-                dual_prime_macroblock_count: 0,
+                dual_prime_macroblock_count: dual_prime_count,
             });
         }
 
@@ -598,7 +616,7 @@ pub(crate) fn decode_prepared_progressive_p_slice(
                 frame,
                 reference,
                 skipped,
-                FramePictureMotion::Frame(MotionVector::default()),
+                PFramePictureMotion::Ordinary(FramePictureMotion::Frame(MotionVector::default())),
                 &zero_residuals,
                 LumaDctType::Frame,
             )
@@ -617,33 +635,68 @@ fn reconstruct_p_macroblock(
     frame: &mut [u8],
     reference: &[u8],
     address: u16,
-    motion: FramePictureMotion,
+    motion: PFramePictureMotion,
     residuals: &[SpatialBlock; 6],
     dct_type: LumaDctType,
 ) -> Result<(), crate::reconstruction::FramePredictionReconstructionError> {
     match motion {
-        FramePictureMotion::Frame(vector) => reconstruct_frame_predicted_macroblock_with_dct_type(
+        PFramePictureMotion::Ordinary(FramePictureMotion::Frame(vector)) => {
+            reconstruct_frame_predicted_macroblock_with_dct_type(
+                layout,
+                frame,
+                FramePrediction::Forward { reference, vector },
+                address,
+                residuals,
+                dct_type,
+            )
+        }
+        PFramePictureMotion::Ordinary(FramePictureMotion::Field(fields)) => {
+            reconstruct_field_predicted_frame_macroblock(
+                layout,
+                frame,
+                FieldBasedFramePrediction::Forward(FieldPrediction {
+                    reference,
+                    top: FieldMotion {
+                        source: fields[0].field,
+                        vector: fields[0].vector,
+                    },
+                    bottom: FieldMotion {
+                        source: fields[1].field,
+                        vector: fields[1].vector,
+                    },
+                }),
+                address,
+                residuals,
+                dct_type,
+            )
+        }
+        PFramePictureMotion::DualPrime(motion) => reconstruct_field_predicted_frame_macroblock(
             layout,
             frame,
-            FramePrediction::Forward { reference, vector },
-            address,
-            residuals,
-            dct_type,
-        ),
-        FramePictureMotion::Field(fields) => reconstruct_field_predicted_frame_macroblock(
-            layout,
-            frame,
-            FieldBasedFramePrediction::Forward(FieldPrediction {
-                reference,
-                top: FieldMotion {
-                    source: fields[0].field,
-                    vector: fields[0].vector,
+            FieldBasedFramePrediction::DualPrime {
+                same: FieldPrediction {
+                    reference,
+                    top: FieldMotion {
+                        source: crate::FieldParity::Top,
+                        vector: motion.same,
+                    },
+                    bottom: FieldMotion {
+                        source: crate::FieldParity::Bottom,
+                        vector: motion.same,
+                    },
                 },
-                bottom: FieldMotion {
-                    source: fields[1].field,
-                    vector: fields[1].vector,
+                opposite: FieldPrediction {
+                    reference,
+                    top: FieldMotion {
+                        source: crate::FieldParity::Bottom,
+                        vector: motion.opposite_top,
+                    },
+                    bottom: FieldMotion {
+                        source: crate::FieldParity::Top,
+                        vector: motion.opposite_bottom,
+                    },
                 },
-            }),
+            },
             address,
             residuals,
             dct_type,
@@ -695,7 +748,7 @@ mod tests {
         IntraDcPrecision, IntraQuantizerMatrix, MalformedKind, NonIntraQuantizerMatrix,
         PictureBlockCodingOptions, PictureCodingExtension, PictureCodingFlags, PictureStructure,
         QuantizerScaleType, SequenceParameters, StartCode, StartCodeUnit, StreamPosition,
-        SyntaxContext, SyntaxField, UnsupportedKind, macroblock::read_vlc, motion::FrameMotionType,
+        SyntaxContext, SyntaxField, macroblock::read_vlc, motion::FrameMotionType,
         parse_slice_header,
     };
 
@@ -783,21 +836,12 @@ mod tests {
             }))
         ));
 
-        let mut dual_prime = BitReader::new(&[0b1100_0000]);
-        assert!(matches!(
-            read_frame_motion_type(&mut dual_prime, 100),
-            Err(DecodeError::Unsupported(crate::UnsupportedError {
-                position: StreamPosition {
-                    byte_offset: 100,
-                    bit_offset: 0
-                },
-                context: SyntaxContext::Macroblock,
-                kind: UnsupportedKind::PictureValue {
-                    field: SyntaxField::MotionType,
-                    value: 3
-                }
-            }))
-        ));
+        let mut p_dual_prime = BitReader::new(&[0b1100_0000]);
+        assert_eq!(
+            read_frame_motion_type(&mut p_dual_prime, 100),
+            Ok(FrameMotionType::DualPrime)
+        );
+        assert_eq!(p_dual_prime.position(), 2);
     }
 
     #[allow(clippy::unreadable_literal)]
@@ -946,5 +990,102 @@ mod tests {
         );
         assert_eq!(decoded.macroblock_count, 3);
         assert_eq!(frame, reference);
+    }
+
+    #[test]
+    fn reconstructs_literal_frame_dual_prime_and_reports_anchor_usage() {
+        let parameters = SequenceParameters {
+            position: StreamPosition::byte(0),
+            width: 16,
+            height: 48,
+            bit_rate_value: 1,
+            vbv_buffer_size_value: 1,
+            intra_quantizer_matrix: IntraQuantizerMatrix::DEFAULT,
+            non_intra_quantizer_matrix: NonIntraQuantizerMatrix::DEFAULT,
+            aspect_ratio: AspectRatio::Ratio4By3,
+            progressive_sequence: false,
+            frame_rate: FrameRate::Fps25,
+            frame_rate_extension_n: 0,
+            frame_rate_extension_d: 0,
+            low_delay: false,
+        };
+        let layout = FrameLayout::for_sequence(parameters, DecodeLimits::default())
+            .expect("16 by 48 fixture fits");
+        let mut bits = FixtureBits::default();
+        bits.push(8, 5); // quantiser_scale_code
+        bits.push(0, 1); // extra_bit_slice
+        bits.push(1, 1); // macroblock_address_increment = 1, Table B.1
+        bits.push(0b001, 3); // forward motion, no pattern, Table B.3
+        bits.push(0b11, 2); // dual-prime frame_motion_type, Table 6-17
+        bits.push(1, 1); // horizontal motion_code = 0, Table B.10
+        bits.push(0, 1); // horizontal dmvector = 0, Table B.11
+        bits.push(1, 1); // vertical motion_code = 0, Table B.10
+        bits.push(0, 1); // vertical dmvector = 0, Table B.11
+        let payload = bits.finish();
+        let unit = StartCodeUnit {
+            start_code: StartCode {
+                prefix_offset: 96,
+                code: 2,
+                payload_offset: 100,
+            },
+            payload: &payload,
+        };
+        let slice = parse_slice_header(unit, 48).expect("literal second-row slice header");
+        let coding = PictureCodingExtension {
+            position: StreamPosition::byte(0),
+            f_code: [[1, 1], [15, 15]],
+            intra_dc_precision: IntraDcPrecision::EightBit,
+            picture_structure: PictureStructure::Frame,
+            flags: PictureCodingFlags::from_test_bits(1), // top_field_first
+            composite_display: None,
+        };
+        let mut reference = vec![0_u8; layout.allocation_len()];
+        for y in 0..usize::from(layout.coded_height) {
+            let value = if y.is_multiple_of(2) { 10 } else { 30 };
+            reference[y * layout.y_stride..y * layout.y_stride + 16].fill(value);
+        }
+        for plane_offset in [layout.cb_offset, layout.cr_offset] {
+            for y in 0..usize::from(layout.coded_height) / 2 {
+                let value = if y.is_multiple_of(2) { 10 } else { 30 };
+                reference[plane_offset + y * layout.chroma_stride
+                    ..plane_offset + y * layout.chroma_stride + 8]
+                    .fill(value);
+            }
+        }
+        let mut frame = vec![0; layout.allocation_len()];
+
+        let decoded = decode_progressive_p_slice(
+            unit,
+            slice,
+            layout,
+            &IntraQuantizerMatrix::DEFAULT,
+            &NonIntraQuantizerMatrix::DEFAULT,
+            QuantizerScaleType::Linear,
+            PictureBlockCodingOptions::DEFAULT,
+            coding,
+            &mut frame,
+            &reference,
+        )
+        .expect("literal frame dual-prime macroblock decodes");
+
+        assert_eq!(decoded.first_macroblock_address, 1);
+        assert_eq!(decoded.last_macroblock_address, 1);
+        assert_eq!(decoded.macroblock_count, 1);
+        assert_eq!(decoded.dual_prime_macroblock_count, 1);
+        for y in 16..32 {
+            assert_eq!(
+                &frame[y * layout.y_stride..y * layout.y_stride + 16],
+                &[20; 16]
+            );
+        }
+        for plane_offset in [layout.cb_offset, layout.cr_offset] {
+            for y in 8..16 {
+                assert_eq!(
+                    &frame[plane_offset + y * layout.chroma_stride
+                        ..plane_offset + y * layout.chroma_stride + 8],
+                    &[20; 8]
+                );
+            }
+        }
     }
 }

@@ -260,6 +260,8 @@ pub(crate) fn decode_prepared_progressive_b_slice(
                 position: mode_position,
             });
         }
+        let motion_type_position =
+            StreamPosition::from_relative_bits(base_offset, reader.position());
         let motion_type = match mode.kind {
             BMacroblockKind::Inter { .. } if coding.flags.frame_pred_frame_dct() => {
                 FrameMotionType::Frame
@@ -267,6 +269,17 @@ pub(crate) fn decode_prepared_progressive_b_slice(
             BMacroblockKind::Inter { .. } => read_frame_motion_type(&mut reader, base_offset)?,
             BMacroblockKind::Intra => FrameMotionType::Frame,
         };
+        if motion_type == FrameMotionType::DualPrime {
+            return Err(DecodeError::from(MalformedError {
+                position: motion_type_position,
+                context: SyntaxContext::Macroblock,
+                kind: MalformedKind::ForbiddenValue {
+                    field: SyntaxField::MotionType,
+                    value: 3,
+                },
+            })
+            .into());
+        }
         let dct_type = read_luma_dct_type(
             &mut reader,
             base_offset,
@@ -1074,6 +1087,69 @@ mod tests {
         assert_eq!(decoded.macroblock_count, 1);
         assert_eq!(frame[0], 99);
         assert_eq!(frame[16], 0, "slice end does not imply trailing skips");
+    }
+
+    #[test]
+    fn rejects_frame_dual_prime_in_b_picture_at_motion_type_bits() {
+        let layout = layout();
+        let mut bits = FixtureBits::default();
+        bits.push(8, 5); // slice quantizer
+        bits.push(0, 1); // extra_bit_slice
+        bits.push(1, 1); // first address increment
+        bits.push(0b0010, 4); // forward, no pattern, Table B.4
+        bits.push(0b11, 2); // forbidden B-picture frame_motion_type
+        let payload = bits.finish();
+        let unit = StartCodeUnit {
+            start_code: StartCode {
+                prefix_offset: 0,
+                payload_offset: 4,
+                code: 0x01,
+            },
+            payload: &payload,
+        };
+        let slice = parse_slice_header(unit, 16).expect("fixture slice header");
+        let start = parse_predicted_slice_start(unit, slice, layout).expect("first macroblock");
+        let forward = vec![23_u8; layout.allocation_len()];
+        let backward = vec![99_u8; layout.allocation_len()];
+        let mut frame = vec![0x5a; layout.allocation_len()];
+        let original = frame.clone();
+        let mut coding = coding();
+        coding.flags = PictureCodingFlags::from_test_bits(0b1_1000_0000);
+
+        assert_eq!(
+            decode_prepared_progressive_b_slice(
+                unit,
+                slice,
+                start,
+                BidirectionalSliceContext {
+                    layout,
+                    intra_matrix: &IntraQuantizerMatrix::DEFAULT,
+                    non_intra_matrix: &NonIntraQuantizerMatrix::DEFAULT,
+                    scale_type: QuantizerScaleType::Linear,
+                    options: PictureBlockCodingOptions::DEFAULT,
+                    coding,
+                },
+                &mut frame,
+                BidirectionalReferences {
+                    forward: Some(&forward),
+                    backward: &backward,
+                },
+            ),
+            Err(PredictedSliceDecodeError::Syntax(DecodeError::Malformed(
+                MalformedError {
+                    position: StreamPosition {
+                        byte_offset: 5,
+                        bit_offset: 3,
+                    },
+                    context: SyntaxContext::Macroblock,
+                    kind: MalformedKind::ForbiddenValue {
+                        field: SyntaxField::MotionType,
+                        value: 3,
+                    },
+                },
+            )))
+        );
+        assert_eq!(frame, original);
     }
 
     #[test]

@@ -209,6 +209,51 @@ pub fn neutral_i_p_frame_prediction_stream() -> Vec<u8> {
     stream
 }
 
+/// Packs an interlaced I0/P1 stream whose P macroblocks use frame-picture
+/// dual-prime. The coded vector and horizontal `dmvector` are zero; vertical
+/// `dmvector` is +1 so both derived vectors remain inside the 16x32 anchor.
+pub fn neutral_i_p_frame_dual_prime_stream(top_field_first: bool) -> Vec<u8> {
+    let config = FramePictureFixture {
+        top_field_first,
+        ..FramePictureFixture::INTERLACED_EXPLICIT_FRAME_DCT
+    };
+    let mut stream = Vec::new();
+    append_unit(&mut stream, 0xb3, &sequence_header());
+    append_unit(&mut stream, 0xb5, &sequence_extension(false));
+    append_unit(&mut stream, 0x00, &i_picture_header());
+    append_unit(&mut stream, 0xb5, &picture_coding_extension(config));
+    append_unit(&mut stream, 0x01, &neutral_i_slice(config));
+    append_unit(&mut stream, 0x02, &neutral_i_slice(config));
+    append_unit(&mut stream, 0x00, &p_picture_header(1));
+    append_unit(
+        &mut stream,
+        0xb5,
+        &p_picture_coding_extension_with_top_field_first(top_field_first),
+    );
+    append_unit(&mut stream, 0x01, &neutral_p_dual_prime_slice(true));
+    append_unit(&mut stream, 0x02, &neutral_p_dual_prime_slice(false));
+    append_unit(&mut stream, 0xb7, &[]);
+    stream
+}
+
+/// Appends a B picture after a frame-dual-prime P anchor. H.262 clause 7.6.1
+/// forbids a B picture temporally between that anchor and its reference.
+pub fn frame_dual_prime_followed_by_b_stream() -> (Vec<u8>, (u64, u8)) {
+    let mut stream = neutral_i_p_frame_dual_prime_stream(true);
+    stream.truncate(stream.len() - 4); // replace sequence_end_code
+    let picture_prefix = stream.len();
+    append_unit(&mut stream, 0x00, &b_picture_header(2));
+    append_unit(&mut stream, 0xb5, &b_picture_coding_extension());
+    append_unit(&mut stream, 0xb7, &[]);
+    (
+        stream,
+        (
+            u64::try_from(picture_prefix + 5).expect("fixture position fits u64"),
+            2,
+        ),
+    )
+}
+
 /// Packs a field-DCT I0 anchor followed by a zero-vector, field-predicted P1.
 /// The I anchor's top and bottom luma fields have distinct constant values, so
 /// the selected-field bits materially determine every P luma output line.
@@ -784,6 +829,22 @@ fn neutral_p_frame_slice() -> Vec<u8> {
     bits.push(0b10, 2); // frame-picture motion_type: frame prediction
     bits.push(1, 1); // horizontal motion_code = 0, Table B.10
     bits.push(1, 1); // vertical motion_code = 0, Table B.10
+    bits.finish()
+}
+
+fn neutral_p_dual_prime_slice(top_macroblock_row: bool) -> Vec<u8> {
+    let mut bits = LiteralBits::default();
+    bits.push(8, 5); // quantiser_scale_code
+    bits.push(0, 1); // extra_bit_slice
+    bits.push(1, 1); // macroblock_address_increment = 1, Table B.1
+    bits.push(0b001, 3); // P macroblock: forward motion, Table B.3
+    bits.push(0b11, 2); // frame-picture dual-prime, Table 6-17
+    bits.push(1, 1); // horizontal motion_code = 0, Table B.10
+    bits.push(0, 1); // horizontal dmvector = 0, Table B.11
+    bits.push(1, 1); // vertical motion_code = 0, Table B.10
+    bits.push(if top_macroblock_row { 0b10 } else { 0b11 }, 2);
+    // Vertical dmvector is +1 on the top row and -1 on the bottom row,
+    // Table B.11, keeping each derived edge prediction in the coded frame.
     bits.finish()
 }
 

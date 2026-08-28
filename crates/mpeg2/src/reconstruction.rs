@@ -47,6 +47,11 @@ pub(crate) enum FieldBasedFramePrediction<'a> {
         forward: FieldPrediction<'a>,
         backward: FieldPrediction<'a>,
     },
+    /// Dual-prime average of same- and opposite-parity forward predictions.
+    DualPrime {
+        same: FieldPrediction<'a>,
+        opposite: FieldPrediction<'a>,
+    },
 }
 
 /// Reference storage selected by one field-picture motion vector.
@@ -616,6 +621,27 @@ pub(crate) fn reconstruct_field_predicted_frame_macroblock(
                 &forward_plans,
                 backward.reference,
                 &backward_plans,
+            );
+        }
+        FieldBasedFramePrediction::DualPrime { same, opposite } => {
+            let same_plans = checked_field_macroblock_prediction(
+                layout,
+                same,
+                address_index,
+                MotionDirection::Forward,
+            )?;
+            let opposite_plans = checked_field_macroblock_prediction(
+                layout,
+                opposite,
+                address_index,
+                MotionDirection::Forward,
+            )?;
+            average_field_macroblock_scalar(
+                frame,
+                same.reference,
+                &same_plans,
+                opposite.reference,
+                &opposite_plans,
             );
         }
     }
@@ -1414,11 +1440,13 @@ mod motion_tests {
     use alloc::{vec, vec::Vec};
 
     use super::{
-        FramePrediction, FramePredictionReconstructionError, InterMacroblockReconstructionError,
-        reconstruct_frame_predicted_macroblock, reconstruct_inter_macroblock,
+        FieldBasedFramePrediction, FieldMotion, FieldPrediction, FramePrediction,
+        FramePredictionReconstructionError, InterMacroblockReconstructionError,
+        reconstruct_field_predicted_frame_macroblock, reconstruct_frame_predicted_macroblock,
+        reconstruct_inter_macroblock,
     };
     use crate::{
-        AspectRatio, DecodeLimits, FrameLayout, FrameRate, IntraQuantizerMatrix,
+        AspectRatio, DecodeLimits, FieldParity, FrameLayout, FrameRate, IntraQuantizerMatrix,
         NonIntraQuantizerMatrix, SequenceParameters, SpatialBlock, StreamPosition,
         motion::{MotionDirection, MotionVector},
     };
@@ -1635,5 +1663,77 @@ mod motion_tests {
             })
         ));
         assert_eq!(frame, original);
+    }
+
+    #[test]
+    fn frame_dual_prime_averages_same_and_opposite_reference_fields() {
+        let layout = layout();
+        let mut reference = vec![0_u8; layout.allocation_len()];
+        for y in 0..usize::from(layout.coded_height) {
+            let value = if y.is_multiple_of(2) { 10 } else { 30 };
+            reference[y * layout.y_stride..y * layout.y_stride + usize::from(layout.coded_width)]
+                .fill(value);
+        }
+        for plane_offset in [layout.cb_offset, layout.cr_offset] {
+            for y in 0..usize::from(layout.coded_height) / 2 {
+                let value = if y.is_multiple_of(2) { 10 } else { 30 };
+                reference[plane_offset + y * layout.chroma_stride
+                    ..plane_offset
+                        + y * layout.chroma_stride
+                        + usize::from(layout.coded_width) / 2]
+                    .fill(value);
+            }
+        }
+        let residuals = [SpatialBlock { samples: [0; 64] }; 6];
+        let mut frame = vec![0; layout.allocation_len()];
+
+        reconstruct_field_predicted_frame_macroblock(
+            layout,
+            &mut frame,
+            FieldBasedFramePrediction::DualPrime {
+                same: FieldPrediction {
+                    reference: &reference,
+                    top: FieldMotion {
+                        source: FieldParity::Top,
+                        vector: MotionVector::default(),
+                    },
+                    bottom: FieldMotion {
+                        source: FieldParity::Bottom,
+                        vector: MotionVector::default(),
+                    },
+                },
+                opposite: FieldPrediction {
+                    reference: &reference,
+                    top: FieldMotion {
+                        source: FieldParity::Bottom,
+                        vector: MotionVector::default(),
+                    },
+                    bottom: FieldMotion {
+                        source: FieldParity::Top,
+                        vector: MotionVector::default(),
+                    },
+                },
+            },
+            0,
+            &residuals,
+            super::LumaDctType::Frame,
+        )
+        .expect("all four field predictions fit");
+
+        for y in 0..16 {
+            assert_eq!(
+                &frame[y * layout.y_stride..y * layout.y_stride + 16],
+                &[20; 16]
+            );
+        }
+        for plane_offset in [layout.cb_offset, layout.cr_offset] {
+            for y in 0..8 {
+                assert_eq!(
+                    &frame[plane_offset + y * layout.chroma_stride
+                        ..plane_offset + y * layout.chroma_stride + 8],
+                    &[20; 8]
+                );
+            }
+        }
     }
 }

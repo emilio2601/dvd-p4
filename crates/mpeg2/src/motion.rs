@@ -46,6 +46,8 @@ pub(crate) enum FrameMotionType {
     Frame,
     /// Two field-format vectors predict the top and bottom destination fields.
     Field,
+    /// One coded field-format vector plus `dmvector`s predicts both fields.
+    DualPrime,
 }
 
 /// One field-format vector and its selected reference-field parity.
@@ -82,6 +84,14 @@ pub(crate) struct FieldPictureMotionSyntax {
 pub(crate) struct FieldDualPrimeMotion {
     pub(crate) same: MotionVector,
     pub(crate) opposite: MotionVector,
+}
+
+/// Same-parity and two opposite-parity vectors for frame dual-prime.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct FrameDualPrimeMotion {
+    pub(crate) same: MotionVector,
+    pub(crate) opposite_top: MotionVector,
+    pub(crate) opposite_bottom: MotionVector,
 }
 
 /// Temporal prediction direction used to select one independent PMV bank.
@@ -249,9 +259,16 @@ pub(crate) fn consume_frame_picture_motion(
     motion_type: FrameMotionType,
     pmv: &mut PmvState,
 ) -> Result<(FramePictureMotion, usize), DecodeError> {
-    if motion_type == FrameMotionType::Frame {
-        let (vector, next) = consume_frame_motion_vector(unit, bit_offset, direction, f_code, pmv)?;
-        return Ok((FramePictureMotion::Frame(vector), next));
+    match motion_type {
+        FrameMotionType::Frame => {
+            let (vector, next) =
+                consume_frame_motion_vector(unit, bit_offset, direction, f_code, pmv)?;
+            return Ok((FramePictureMotion::Frame(vector), next));
+        }
+        FrameMotionType::Field => {}
+        FrameMotionType::DualPrime => {
+            unreachable!("dual-prime has interleaved dmvector syntax and a dedicated parser")
+        }
     }
 
     let base_offset = unit.start_code.payload_offset;
@@ -407,6 +424,58 @@ pub(crate) fn consume_field_dual_prime_motion(
     Ok((FieldDualPrimeMotion { same, opposite }, reader.position()))
 }
 
+/// Parses one frame-picture dual-prime vector and derives both opposite-parity
+/// vectors. H.262 (02/2000), clauses 6.2.5.2.1 and 7.6.3.6 require the two
+/// `dmvector` components to be interleaved with the coded components. The
+/// coded vector is field-format, so its vertical predictor is divided by two
+/// and the reconstructed value is doubled when stored back in both PMV slots.
+pub(crate) fn consume_frame_dual_prime_motion(
+    unit: StartCodeUnit<'_>,
+    bit_offset: usize,
+    f_code: FrameMotionFCode,
+    top_field_first: bool,
+    pmv: &mut PmvState,
+) -> Result<(FrameDualPrimeMotion, usize), DecodeError> {
+    let base_offset = unit.start_code.payload_offset;
+    let mut reader = BitReader::new(unit.payload);
+    skip_to_offset(&mut reader, bit_offset, base_offset)?;
+    let predictor = pmv.vector(MotionDirection::Forward, PRIMARY_VECTOR);
+
+    let horizontal = read_motion_component(&mut reader, base_offset, f_code.horizontal)?;
+    let differential_horizontal = read_dmvector(&mut reader, base_offset)?;
+    let vertical = read_motion_component(&mut reader, base_offset, f_code.vertical)?;
+    let differential_vertical = read_dmvector(&mut reader, base_offset)?;
+    let same = MotionVector {
+        horizontal: reconstruct_component(horizontal, f_code.horizontal, predictor.horizontal),
+        vertical: reconstruct_component(
+            vertical,
+            f_code.vertical,
+            predictor.vertical.div_euclid(2),
+        ),
+    };
+    let differential = MotionVector {
+        horizontal: differential_horizontal,
+        vertical: differential_vertical,
+    };
+    let (top_multiplier, bottom_multiplier) = if top_field_first { (1, 3) } else { (3, 1) };
+    let opposite_top = derive_frame_dual_prime_vector(same, differential, top_multiplier, -1);
+    let opposite_bottom = derive_frame_dual_prime_vector(same, differential, bottom_multiplier, 1);
+
+    let stored = MotionVector {
+        horizontal: same.horizontal,
+        vertical: same.vertical * 2,
+    };
+    pmv.vectors[MotionDirection::Forward.index()] = [stored; 2];
+    Ok((
+        FrameDualPrimeMotion {
+            same,
+            opposite_top,
+            opposite_bottom,
+        },
+        reader.position(),
+    ))
+}
+
 fn decode_frame_motion_vector(
     reader: &mut BitReader<'_>,
     base_offset: u64,
@@ -483,6 +552,26 @@ const fn derive_field_dual_prime_vector(
         horizontal: round_half_away_from_zero(same.horizontal) + differential.horizontal,
         vertical: round_half_away_from_zero(same.vertical) + parity_offset + differential.vertical,
     }
+}
+
+const fn derive_frame_dual_prime_vector(
+    same: MotionVector,
+    differential: MotionVector,
+    multiplier: i16,
+    parity_offset: i16,
+) -> MotionVector {
+    MotionVector {
+        horizontal: round_scaled_half_away_from_zero(same.horizontal, multiplier)
+            + differential.horizontal,
+        vertical: round_scaled_half_away_from_zero(same.vertical, multiplier)
+            + parity_offset
+            + differential.vertical,
+    }
+}
+
+const fn round_scaled_half_away_from_zero(value: i16, multiplier: i16) -> i16 {
+    let scaled = value * multiplier;
+    round_half_away_from_zero(scaled)
 }
 
 const fn round_half_away_from_zero(value: i16) -> i16 {
@@ -604,8 +693,8 @@ mod tests {
         CodedMotionComponent, FrameMotionFCode, FrameMotionType, FramePictureMotion,
         MotionDirection, MotionVector, PmvState, consume_concealment_motion_vector,
         consume_field_concealment_motion_vector, consume_field_dual_prime_motion,
-        consume_field_picture_motion, consume_frame_motion_vector, consume_frame_picture_motion,
-        read_motion_component, reconstruct_component,
+        consume_field_picture_motion, consume_frame_dual_prime_motion, consume_frame_motion_vector,
+        consume_frame_picture_motion, read_motion_component, reconstruct_component,
     };
     use crate::{
         BitReader, DecodeError, FieldParity, IncompleteError, MalformedError, MalformedKind,
@@ -1169,6 +1258,119 @@ mod tests {
             }
         );
         assert_eq!(pmv.vectors[0], [motion.same; 2]);
+    }
+
+    #[test]
+    fn frame_dual_prime_uses_top_field_first_multipliers_and_field_pmv_units() {
+        let mut bits = FixtureBits::default();
+        bits.push(0b0001, 4); // horizontal magnitude 3, Table B.10
+        bits.push(0, 1); // positive
+        bits.push(0b10, 2); // dmvector horizontal +1, Table B.11
+        bits.push(0b0001, 4); // vertical magnitude 3, Table B.10
+        bits.push(1, 1); // negative
+        bits.push(0b11, 2); // dmvector vertical -1, Table B.11
+        let unit = StartCodeUnit {
+            start_code: StartCode {
+                prefix_offset: 96,
+                code: 1,
+                payload_offset: 100,
+            },
+            payload: bits.as_bytes(),
+        };
+
+        for (top_field_first, expected_top, expected_bottom) in [
+            (
+                true,
+                MotionVector {
+                    horizontal: 3,
+                    vertical: -4,
+                },
+                MotionVector {
+                    horizontal: 6,
+                    vertical: -5,
+                },
+            ),
+            (
+                false,
+                MotionVector {
+                    horizontal: 6,
+                    vertical: -7,
+                },
+                MotionVector {
+                    horizontal: 3,
+                    vertical: -2,
+                },
+            ),
+        ] {
+            let mut pmv = PmvState::default();
+            let (motion, next) = consume_frame_dual_prime_motion(
+                unit,
+                0,
+                FrameMotionFCode::new(1, 1).expect("usable f_code"),
+                top_field_first,
+                &mut pmv,
+            )
+            .expect("complete frame dual-prime vector syntax");
+
+            assert_eq!(next, 14);
+            assert_eq!(
+                motion.same,
+                MotionVector {
+                    horizontal: 3,
+                    vertical: -3,
+                }
+            );
+            assert_eq!(motion.opposite_top, expected_top);
+            assert_eq!(motion.opposite_bottom, expected_bottom);
+            assert_eq!(
+                pmv.vectors[0],
+                [MotionVector {
+                    horizontal: 3,
+                    vertical: -6,
+                }; 2]
+            );
+        }
+    }
+
+    #[test]
+    fn truncated_frame_dual_prime_dmvector_does_not_commit_pmv_state() {
+        // At bit 4: horizontal zero, horizontal dmvector zero, vertical zero,
+        // then only the prefix of the vertical dmvector.
+        let payload = [0b0000_1011];
+        let unit = StartCodeUnit {
+            start_code: StartCode {
+                prefix_offset: 96,
+                code: 1,
+                payload_offset: 100,
+            },
+            payload: &payload,
+        };
+        let mut pmv = PmvState::default();
+        pmv.update_frame(
+            MotionDirection::Forward,
+            MotionVector {
+                horizontal: 4,
+                vertical: -6,
+            },
+        );
+        let original = pmv;
+
+        assert_eq!(
+            consume_frame_dual_prime_motion(
+                unit,
+                4,
+                FrameMotionFCode::new(1, 1).expect("usable f_code"),
+                true,
+                &mut pmv,
+            ),
+            Err(DecodeError::Incomplete(IncompleteError {
+                position: StreamPosition::byte(101),
+                context: SyntaxContext::MotionVector,
+                needed_bits: 1,
+                remaining_bits: 0,
+            }))
+        );
+        assert_eq!(pmv, original);
     }
 
     #[test]
