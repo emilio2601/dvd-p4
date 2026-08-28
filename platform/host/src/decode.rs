@@ -5,10 +5,11 @@ use std::{
 };
 
 use dvd_p4_mpeg2::{
-    DecodeLimits, DecodedFrame, FrameLayout, Mpeg2Decoder, StreamingDecodeError, VideoEvent,
+    DecodeLimits, DecodeStatus, DecodedFrame, FinishProgress, FrameLayout, Mpeg2Decoder,
+    StreamingDecodeError, VideoEvent,
 };
 
-use crate::{HostFrame, HostFrameStore};
+use crate::{HostFrame, HostFrameStore, io_retry::read_retrying_interrupted};
 
 /// One owned decoded picture produced by the host frame store.
 pub type HostDecodedFrame = DecodedFrame<HostFrame>;
@@ -21,7 +22,7 @@ pub const DEFAULT_CHUNK_BYTES: usize = 64 * 1_024;
 /// Totals from one complete elementary-stream decode.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct DecodeReport {
-    pub pictures: u64,
+    pub frames: u64,
     pub visible_luma_pixels: u64,
     pub visible_samples: u64,
 }
@@ -34,6 +35,7 @@ pub enum HostDecodeError {
     Input(io::Error),
     Reference(io::Error),
     EventConsumer(io::Error),
+    FrameUnavailable(FrameLayout),
     Decoder(StreamingDecodeError<std::collections::TryReserveError>),
 }
 
@@ -47,6 +49,12 @@ impl fmt::Display for HostDecodeError {
             Self::Input(error) => write!(formatter, "input error: {error}"),
             Self::Reference(error) => write!(formatter, "reference error: {error}"),
             Self::EventConsumer(error) => write!(formatter, "event consumer error: {error}"),
+            Self::FrameUnavailable(layout) => {
+                write!(
+                    formatter,
+                    "frame storage temporarily unavailable for {layout:?}"
+                )
+            }
             Self::Decoder(error) => write!(formatter, "MPEG-2 decode error: {error:?}"),
         }
     }
@@ -56,7 +64,10 @@ impl Error for HostDecodeError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Input(error) | Self::Reference(error) | Self::EventConsumer(error) => Some(error),
-            Self::InvalidChunkSize | Self::InvalidBenchmarkIterations | Self::Decoder(_) => None,
+            Self::InvalidChunkSize
+            | Self::InvalidBenchmarkIterations
+            | Self::FrameUnavailable(_)
+            | Self::Decoder(_) => None,
         }
     }
 }
@@ -73,8 +84,8 @@ pub fn decode_m2v(
     mut emit: impl FnMut(HostDecodedFrame) -> io::Result<()>,
 ) -> Result<DecodeReport, HostDecodeError> {
     drive_m2v_events(input, chunk_bytes, |event| match event {
-        VideoEvent::Frame(picture) => emit(picture),
-        VideoEvent::FormatChanged(_) | VideoEvent::EndOfSequence(_) => Ok(()),
+        VideoEvent::Frame(frame) => emit(frame),
+        VideoEvent::FormatChanged(_) | VideoEvent::StreamEnded { .. } => Ok(()),
     })
 }
 
@@ -105,7 +116,7 @@ pub fn drive_m2v_events(
         }
         push_and_emit(&mut decoder, &buffer[..read], &mut report, &mut emit)?;
     }
-    finish_and_emit(decoder, &mut report, &mut emit)?;
+    finish_and_emit(&mut decoder, &mut report, &mut emit)?;
     Ok(report)
 }
 
@@ -121,8 +132,8 @@ pub fn decode_m2v_bytes(
     mut emit: impl FnMut(HostDecodedFrame) -> io::Result<()>,
 ) -> Result<DecodeReport, HostDecodeError> {
     drive_m2v_bytes_events(bytes, chunk_bytes, |event| match event {
-        VideoEvent::Frame(picture) => emit(picture),
-        VideoEvent::FormatChanged(_) | VideoEvent::EndOfSequence(_) => Ok(()),
+        VideoEvent::Frame(frame) => emit(frame),
+        VideoEvent::FormatChanged(_) | VideoEvent::StreamEnded { .. } => Ok(()),
     })
 }
 
@@ -147,7 +158,7 @@ pub fn drive_m2v_bytes_events(
     for chunk in bytes.chunks(chunk_bytes) {
         push_and_emit(&mut decoder, chunk, &mut report, &mut emit)?;
     }
-    finish_and_emit(decoder, &mut report, &mut emit)?;
+    finish_and_emit(&mut decoder, &mut report, &mut emit)?;
     Ok(report)
 }
 
@@ -213,55 +224,56 @@ fn push_and_emit(
     report: &mut DecodeReport,
     emit: &mut impl FnMut(HostVideoEvent) -> io::Result<()>,
 ) -> Result<(), HostDecodeError> {
-    let mut output_error = None;
-    let result = decoder.push(bytes, |event| {
-        record_emission(event, report, emit, &mut output_error);
-    });
-    if let Some(error) = output_error {
-        return Err(HostDecodeError::EventConsumer(error));
+    let mut remaining = bytes;
+    loop {
+        let progress = decoder.step(remaining).map_err(HostDecodeError::Decoder)?;
+        remaining = &remaining[progress.consumed..];
+        match progress.status {
+            DecodeStatus::Event(event) => record_emission(event, report, emit)?,
+            DecodeStatus::NeedFrame(layout) => {
+                return Err(HostDecodeError::FrameUnavailable(layout));
+            }
+            DecodeStatus::NeedInput => {
+                debug_assert!(remaining.is_empty());
+                return Ok(());
+            }
+        }
     }
-    result.map_err(HostDecodeError::Decoder)
 }
 
 fn finish_and_emit(
-    decoder: Mpeg2Decoder<HostFrameStore>,
+    decoder: &mut Mpeg2Decoder<HostFrameStore>,
     report: &mut DecodeReport,
     emit: &mut impl FnMut(HostVideoEvent) -> io::Result<()>,
 ) -> Result<(), HostDecodeError> {
-    let mut output_error = None;
-    let result = decoder.finish(|event| {
-        record_emission(event, report, emit, &mut output_error);
-    });
-    if let Some(error) = output_error {
-        return Err(HostDecodeError::EventConsumer(error));
+    loop {
+        match decoder.finish_step().map_err(HostDecodeError::Decoder)? {
+            FinishProgress::Event(event) => record_emission(event, report, emit)?,
+            FinishProgress::NeedFrame(layout) => {
+                return Err(HostDecodeError::FrameUnavailable(layout));
+            }
+            FinishProgress::Finished => return Ok(()),
+        }
     }
-    result.map_err(HostDecodeError::Decoder)
 }
 
 fn record_emission(
     event: HostVideoEvent,
     report: &mut DecodeReport,
     emit: &mut impl FnMut(HostVideoEvent) -> io::Result<()>,
-    output_error: &mut Option<io::Error>,
-) {
-    if output_error.is_some() {
-        return;
-    }
-    let picture_layout = match &event {
-        VideoEvent::Frame(picture) => Some(picture.layout),
-        VideoEvent::FormatChanged(_) | VideoEvent::EndOfSequence(_) => None,
+) -> Result<(), HostDecodeError> {
+    let frame_layout = match &event {
+        VideoEvent::Frame(frame) => Some(frame.layout),
+        VideoEvent::FormatChanged(_) | VideoEvent::StreamEnded { .. } => None,
     };
-    match emit(event) {
-        Ok(()) => {
-            if let Some(layout) = picture_layout {
-                report.pictures += 1;
-                report.visible_luma_pixels +=
-                    u64::from(layout.visible_width) * u64::from(layout.visible_height);
-                report.visible_samples += visible_sample_count(layout);
-            }
-        }
-        Err(error) => *output_error = Some(error),
+    emit(event).map_err(HostDecodeError::EventConsumer)?;
+    if let Some(layout) = frame_layout {
+        report.frames += 1;
+        report.visible_luma_pixels +=
+            u64::from(layout.visible_width) * u64::from(layout.visible_height);
+        report.visible_samples += visible_sample_count(layout);
     }
+    Ok(())
 }
 
 fn write_plane(
@@ -277,13 +289,4 @@ fn write_plane(
         output.write_all(&frame[start..start + visible_width])?;
     }
     Ok(())
-}
-
-fn read_retrying_interrupted(input: &mut impl Read, dst: &mut [u8]) -> io::Result<usize> {
-    loop {
-        match input.read(dst) {
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            result => return result,
-        }
-    }
 }

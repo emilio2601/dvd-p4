@@ -2,7 +2,10 @@ use std::io::{self, Read};
 
 use dvd_p4_mpeg2::FrameLayout;
 
-use crate::{DecodeReport, HostDecodeError, HostDecodedFrame, decode_m2v};
+use crate::{
+    DecodeReport, HostDecodeError, HostDecodedFrame, decode_m2v,
+    io_retry::read_retrying_interrupted,
+};
 
 /// Aggregate error measurements for one visible sample plane.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -206,15 +209,6 @@ fn compare_plane(
         }
     }
     Ok(())
-}
-
-fn read_retrying_interrupted(input: &mut impl Read, dst: &mut [u8]) -> io::Result<usize> {
-    loop {
-        match input.read(dst) {
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            result => return result,
-        }
-    }
 }
 
 const fn max_u8(left: u8, right: u8) -> u8 {

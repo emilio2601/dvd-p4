@@ -2,10 +2,14 @@ use std::{
     env,
     error::Error,
     fs::{self, File},
-    io::{self, BufWriter, Read, Write},
+    io::{self, BufWriter, Write},
     path::Path,
     time::Instant,
 };
+
+mod io_retry;
+
+use io_retry::read_retrying_interrupted;
 
 use dvd_p4_host::{
     DEFAULT_CHUNK_BYTES, PlaneMetrics, benchmark_m2v, compare_m2v, decode_m2v, write_visible_frame,
@@ -90,8 +94,8 @@ fn decode_to_raw(input_path: &Path, output_path: &Path) -> Result<(), Box<dyn Er
     })?;
     output.flush()?;
     eprintln!(
-        "pictures={} visible_samples={} output_bytes={}",
-        report.pictures, report.visible_samples, report.visible_samples
+        "frames={} visible_samples={} output_bytes={}",
+        report.frames, report.visible_samples, report.visible_samples
     );
     Ok(())
 }
@@ -100,7 +104,7 @@ fn compare_to_raw(input_path: &Path, reference_path: &Path) -> Result<(), Box<dy
     let mut input = File::open(input_path)?;
     let mut reference = File::open(reference_path)?;
     let report = compare_m2v(&mut input, &mut reference, DEFAULT_CHUNK_BYTES)?;
-    println!("pictures={}", report.decode.pictures);
+    println!("frames={}", report.decode.frames);
     print_plane_metrics("Y", report.y);
     print_plane_metrics("Cb", report.cb);
     print_plane_metrics("Cr", report.cr);
@@ -156,10 +160,10 @@ fn print_benchmark_run(
     iterations: u32,
 ) {
     println!(
-        "mode={name} iterations={iterations} pictures={} seconds={:.6} pictures_per_second={:.3} megapixels_per_second={:.3} input_mib_per_second={:.3}",
-        run.decode.pictures,
+        "mode={name} iterations={iterations} frames={} seconds={:.6} frames_per_second={:.3} megapixels_per_second={:.3} input_mib_per_second={:.3}",
+        run.decode.frames,
         run.elapsed.as_secs_f64(),
-        run.pictures_per_second(),
+        run.frames_per_second(),
         run.megapixels_per_second(),
         input_bytes as f64 * f64::from(iterations) / (1024.0 * 1024.0) / run.elapsed.as_secs_f64()
     );
@@ -194,15 +198,6 @@ fn inspect_m2v(path: &Path) -> Result<(), Box<dyn Error>> {
     io::stdout().flush()?;
     eprintln!("header_events={count} bytes={bytes}");
     Ok(())
-}
-
-fn read_retrying_interrupted(file: &mut File, dst: &mut [u8]) -> io::Result<usize> {
-    loop {
-        match file.read(dst) {
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            result => return result,
-        }
-    }
 }
 
 fn invalid_mpeg2(error: DecodeError) -> io::Error {
@@ -484,7 +479,9 @@ mod tests {
         format_trace_event,
     };
     use dvd_p4_host::HostFrameStore;
-    use dvd_p4_mpeg2::{FrameLayout, FrameStore, SequenceParameters, StreamPosition};
+    use dvd_p4_mpeg2::{
+        FrameAllocation, FrameLayout, FrameStore, SequenceParameters, StreamPosition,
+    };
 
     const FIXTURE_HEX: &str =
         include_str!("../../../testdata/generated/streams/header-trace-progressive-intra.hex");
@@ -534,7 +531,12 @@ mod tests {
         let layout = FrameLayout::for_sequence(sequence, DecodeLimits::default())
             .expect("tiny checked layout");
         let mut store = HostFrameStore;
-        let frame = store.allocate(layout).expect("host allocation succeeds");
+        let FrameAllocation::Ready(frame) = store
+            .try_allocate(layout)
+            .expect("host allocation succeeds")
+        else {
+            panic!("host allocation is never temporarily unavailable")
+        };
         assert_eq!(frame.len(), 1_536);
         assert!(frame.iter().all(|sample| *sample == 0));
         let pixel_address = frame.as_ptr();

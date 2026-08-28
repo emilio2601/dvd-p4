@@ -1,10 +1,11 @@
 use std::sync::Arc;
 
-use dvd_p4_mpeg2::{FrameLayout, FrameStore};
+use dvd_p4_mpeg2::{FrameAllocation, FrameLayout, FrameStore};
 
 mod benchmark;
 mod compare;
 mod decode;
+mod io_retry;
 
 pub use benchmark::{BenchmarkReport, BenchmarkRun, benchmark_m2v};
 pub use compare::{ComparisonReport, PlaneMetrics, compare_m2v};
@@ -32,11 +33,14 @@ impl FrameStore for HostFrameStore {
     type SharedFrame = HostFrame;
     type Error = std::collections::TryReserveError;
 
-    fn allocate(&mut self, layout: FrameLayout) -> Result<Self::WritableFrame, Self::Error> {
+    fn try_allocate(
+        &mut self,
+        layout: FrameLayout,
+    ) -> Result<FrameAllocation<Self::WritableFrame>, Self::Error> {
         let mut frame = Vec::new();
         frame.try_reserve_exact(layout.allocation_len())?;
         frame.resize(layout.allocation_len(), 0);
-        Ok(frame)
+        Ok(FrameAllocation::Ready(frame))
     }
 
     fn freeze(&mut self, frame: Self::WritableFrame) -> Self::SharedFrame {

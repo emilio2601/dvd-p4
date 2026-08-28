@@ -13,8 +13,8 @@ pub struct BenchmarkRun {
 impl BenchmarkRun {
     #[must_use]
     #[allow(clippy::cast_precision_loss)]
-    pub fn pictures_per_second(self) -> f64 {
-        self.decode.pictures as f64 / self.elapsed.as_secs_f64()
+    pub fn frames_per_second(self) -> f64 {
+        self.decode.frames as f64 / self.elapsed.as_secs_f64()
     }
 
     #[must_use]
@@ -71,7 +71,7 @@ fn time_iterations(
             }
             Ok(())
         })?;
-        total.pictures += report.pictures;
+        total.frames += report.frames;
         total.visible_luma_pixels += report.visible_luma_pixels;
         total.visible_samples += report.visible_samples;
     }
