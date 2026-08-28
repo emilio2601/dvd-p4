@@ -83,11 +83,12 @@ memory use and reported throughput. Real-time speed is measured, not yet require
    frame/field prediction and DCT for frame pictures, complete-frame I/I field
    assembly, simple I/P, P/P, and B/B field prediction with second-field
    self-reference, 16x8 prediction, field-picture dual-prime, and intact-stream
-   field concealment-vector syntax. Damaged-stream recovery and frame-picture
-   dual-prime remain explicit unsupported boundaries. See
+   field concealment-vector syntax. Frame-picture dual-prime and typed
+   picture-display/copyright metadata are also complete. Damaged-stream
+   recovery remains an explicit unsupported boundary. See
    `docs/MPEG2_FIELD_PICTURES.md`.
-5. Later: sequence changes, damaged-stream recovery, MPEG-1 compatibility, and broader
-   PAL/NTSC coverage.
+5. Later: camera/ITU-T extension tolerance, damaged-stream recovery, MPEG-1
+   compatibility, and broader PAL/NTSC coverage.
 
 Program Stream, audio, DVD filesystem/navigation, and display work begins only
 after the elementary decoder has trustworthy regression and conformance results.

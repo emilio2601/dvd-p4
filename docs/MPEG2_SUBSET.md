@@ -13,19 +13,20 @@ must not produce approximate pixels.
 | Profile/level | Main Profile/Main Level |
 | Chroma | 4:2:0 |
 | Sequence | progressive or interlaced sequence, at most 720x576 |
-| Picture | I, P, or B frame picture; progressive or interlaced frame |
+| Picture | I, P, or B frame picture, or a legal I/I, I/P, P/P, or B/B field pair |
 | DCT mode | frame-picture frame or field DCT |
 | Quant matrices | MPEG-2 defaults or common intra and non-intra downloads |
 | Quantizer scale | linear or non-linear mapping |
 | Intra VLC | default or alternate table |
 | Scan | zigzag or alternate vertical scan |
 | Intra DC precision | syntax values 0 through 3 (8- through 11-bit precision) |
-| Motion/concealment | forward, backward, and bidirectional frame- or field-based prediction in frame pictures; P/B skips; syntax-only intra concealment vectors; no damaged-stream recovery |
+| Motion/concealment | forward, backward, and bidirectional frame- or field-based prediction; field-picture 16x8; frame- and field-picture dual-prime; P/B skips; syntax-only intra concealment vectors; no damaged-stream recovery |
 | Timing | one output per progressive frame; legal interlaced field-order and repeat-first-field cadence |
 | Output | owned immutable planar 8-bit YUV420 frame handles |
 
-GOP headers and harmless user data may be present. Known metadata extensions are
-consumed and preserved or reported even when they do not affect pixels.
+GOP headers and harmless user data may be present. Sequence-display,
+picture-display, copyright, and quant-matrix extensions are consumed and
+preserved or reported even when they do not affect pixels.
 
 The decoder retains at most two complete I/P anchors plus one writable
 candidate. A P picture requires the latest anchor before allocation. B pictures
@@ -38,9 +39,15 @@ anchors.
 ## Outside the current subset
 
 - MPEG-1 sequences and scalable extensions.
-- Field pictures, 16x8 prediction, and dual-prime prediction.
-- Separate chroma quantizer matrices and damaged-stream concealment policy.
+- Camera-parameters and ITU-T extensions, plus future reserved extension IDs.
+- Damaged-stream concealment and resynchronization policy.
 - 4:2:2, 4:4:4, scalable profiles, or dimensions above configured limits.
+
+This is an MPEG-2 elementary-stream implementation claim, not a universal Main
+Profile decoder-conformance claim. H.262 clause 8.1 also requires legacy MPEG-1
+decoding, which remains outside the project. For 4:2:0,
+`load_chroma_*_quantiser_matrix` is normatively zero; separate chroma matrix
+downloads are therefore not an MP@ML gap.
 
 Intra matrix downloads are validated for a DC weight of eight and non-zero
 weights, then converted from their transmitted default-zigzag order to

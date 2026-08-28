@@ -4,8 +4,8 @@
 
 The implementation is derived from **ITU-T Recommendation H.262 (02/2000),
 second edition**, clauses 4.1, 6.2.5, 6.2.5.2.1, 6.3.10, 7.6.3.1,
-7.6.3.3, 7.6.3.4, and 7.6.3.9, Tables 7-7 through 7-10, plus Annex B
-Table B.10. The ITU
+7.6.3.3, 7.6.3.4, 7.6.3.6, and 7.6.3.9, Tables 7-7 through 7-12 and
+7-14, plus Annex B Tables B.10 and B.11. The ITU
 publication remains external:
 <https://www.itu.int/rec/T-REC-H.262-200002-S/en>.
 
@@ -25,6 +25,13 @@ field-unit vertical value is stored into PMV multiplied by two. The two
 field-format vectors update their slots independently. P pictures use the forward bank; B pictures
 update forward and backward independently and preserve the inactive bank across
 direction changes.
+
+Frame-picture dual-prime in P pictures uses one field-format encoded vector and
+two interleaved `dmvector` values. Its same-parity vector and two
+`top_field_first`-dependent opposite-parity vectors update both forward PMV
+slots only after complete syntax. The scalar reconstruction validates and
+averages both parity sources independently for the top and bottom destination
+fields. B-picture motion type `11` is forbidden at its controlling bits.
 
 ## Initial consumers and accepted syntax
 

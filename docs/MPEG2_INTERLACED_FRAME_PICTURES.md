@@ -5,9 +5,8 @@
 The accepted interlaced milestone is Main Profile/Main Level 4:2:0 frame
 pictures in an interlaced sequence. It includes I, P, and B pictures, frame-
 and field-based prediction, frame and field DCT, skipped macroblocks, and
-frame-level presentation reordering. Frame-picture dual-prime remains
-unsupported and fails at its controlling syntax. Field-picture assembly and
-its field-based, 16x8, and dual-prime prediction modes are specified separately
+frame-level presentation reordering, including P-frame dual-prime prediction.
+Field-picture assembly and its field-based, 16x8, and dual-prime modes are specified separately
 in `docs/MPEG2_FIELD_PICTURES.md`.
 
 The implementation is derived from **ITU-T Recommendation H.262 (02/2000),
@@ -47,8 +46,9 @@ picture's `top_field_first` bit before that picture is published.
 
 For a macroblock with forward or backward motion, `frame_motion_type` is read
 when `frame_pred_frame_dct == 0`. Value `01` selects field prediction, `10`
-selects frame prediction, `00` is reserved, and `11` is unsupported
-dual-prime. When `frame_pred_frame_dct == 1`, frame prediction is implied.
+selects frame prediction, `00` is reserved, and `11` selects dual-prime in a P
+picture. The same value is forbidden in B pictures. When
+`frame_pred_frame_dct == 1`, frame prediction is implied.
 
 `dct_type` is read after the conditional motion type and before the quantizer
 when all of these hold:
@@ -82,6 +82,22 @@ the preceding sample and interpolate forward. No edge clamping is performed.
 Forward and backward predictions are interpolated independently. Their final
 samples are combined as `(forward + backward + 1) >> 1`; residual is then
 added once and saturated to `[0, 255]`.
+
+## Frame-picture dual-prime
+
+A dual-prime P macroblock carries one field-format forward vector with
+interleaved horizontal and vertical `dmvector` values and no field-selection
+bit. The encoded vector predicts each destination field from the same-parity
+field of the most recent reference frame. A second vector predicts from the
+opposite parity and is derived with the `top_field_first`-selected multipliers
+from Tables 7-11 and 7-12, nearest-half rounding away from zero, the parity
+vertical adjustment, and the transmitted `dmvector`.
+
+The reconstructed field-unit vertical component is stored in both forward PMV
+slots multiplied by two. All four source plans are validated before either
+destination field is written; same- and opposite-parity predictions are then
+averaged before residual addition. Use is P-only and records a reference-frame
+constraint that rejects an intervening B picture before allocation.
 
 ## Field DCT
 

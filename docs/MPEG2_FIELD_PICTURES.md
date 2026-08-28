@@ -5,8 +5,8 @@
 This note records the accepted design for Main Profile/Main Level 4:2:0 field
 pictures in an interlaced sequence. Field-picture stages M1 through M4 are
 implemented, including intact-stream field concealment-vector syntax.
-Damaged-stream recovery and frame-picture dual-prime remain explicit
-unsupported subset boundaries.
+Damaged-stream recovery remains an explicit unsupported subset boundary;
+frame-picture dual-prime is covered by the interlaced-frame design note.
 
 The complete-frame API remains the public boundary. Two coded field pictures
 are reconstructed into one frame, frozen once, and published as one
