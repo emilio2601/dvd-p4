@@ -1,6 +1,6 @@
-//! Frame-picture motion-vector syntax and predictor reconstruction from ITU-T
+//! Frame- and field-picture motion-vector syntax and predictor reconstruction from ITU-T
 //! H.262 (02/2000), clauses 6.2.5.2.1, 7.6.3.1, 7.6.3.3, 7.6.3.4,
-//! Tables 7-7 through 7-10, and Annex B Table B.10.
+//! 7.6.3.6, Tables 7-7 through 7-10, Annex B Tables B.10 and B.11.
 
 use crate::{
     BitReader, DecodeError, FieldParity, IncompleteError, MalformedError, MalformedKind,
@@ -75,6 +75,13 @@ pub(crate) enum FieldPictureMotionVectors {
 pub(crate) struct FieldPictureMotionSyntax {
     pub(crate) vectors: FieldPictureMotionVectors,
     pub(crate) selector_positions: [StreamPosition; 2],
+}
+
+/// Same- and opposite-parity vectors reconstructed for field dual-prime.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct FieldDualPrimeMotion {
+    pub(crate) same: MotionVector,
+    pub(crate) opposite: MotionVector,
 }
 
 /// Temporal prediction direction used to select one independent PMV bank.
@@ -175,6 +182,34 @@ pub(crate) fn consume_concealment_motion_vector(
     Ok(reader.position())
 }
 
+/// Consumes one implicit field-based intra concealment vector and marker.
+/// The reference-field selector and reconstructed vector are intentionally
+/// discarded after their syntax and PMV effects have been validated.
+pub(crate) fn consume_field_concealment_motion_vector(
+    unit: StartCodeUnit<'_>,
+    bit_offset: usize,
+    f_code: FrameMotionFCode,
+    pmv: &mut PmvState,
+) -> Result<usize, DecodeError> {
+    let base_offset = unit.start_code.payload_offset;
+    let mut reader = BitReader::new(unit.payload);
+    skip_to_offset(&mut reader, bit_offset, base_offset)?;
+
+    let mut draft = *pmv;
+    let _field_select = read_bool(&mut reader, base_offset, SyntaxContext::MotionVector)?;
+    let vector = decode_field_picture_motion_vector(
+        &mut reader,
+        base_offset,
+        f_code,
+        draft.vector(MotionDirection::Forward, PRIMARY_VECTOR),
+    )?;
+    draft.vectors[MotionDirection::Forward.index()] = [vector; 2];
+    read_marker(&mut reader, base_offset, SyntaxContext::MotionVector)?;
+
+    *pmv = draft;
+    Ok(reader.position())
+}
+
 /// Parses, reconstructs, and commits one frame-format motion vector.
 ///
 /// Forward and backward predictors are independent. A complete horizontal and
@@ -236,7 +271,7 @@ pub(crate) fn consume_frame_picture_motion(
 
     for (slot, field_motion) in selected.iter_mut().enumerate() {
         let bottom = read_bool(&mut reader, base_offset, SyntaxContext::MotionVector)?;
-        let (vector, stored) = decode_field_motion_vector(
+        let (vector, stored) = decode_frame_picture_field_motion_vector(
             &mut reader,
             base_offset,
             f_code,
@@ -279,13 +314,13 @@ pub(crate) fn consume_field_picture_motion(
         for (slot, field_motion) in selected.iter_mut().enumerate() {
             positions[slot] = StreamPosition::from_relative_bits(base_offset, reader.position());
             let bottom = read_bool(&mut reader, base_offset, SyntaxContext::MotionVector)?;
-            let (vector, stored) = decode_field_motion_vector(
+            let vector = decode_field_picture_motion_vector(
                 &mut reader,
                 base_offset,
                 f_code,
                 draft.vector(direction, slot),
             )?;
-            draft.vectors[direction.index()][slot] = stored;
+            draft.vectors[direction.index()][slot] = vector;
             *field_motion = SelectedFieldMotion {
                 field: if bottom {
                     FieldParity::Bottom
@@ -310,13 +345,13 @@ pub(crate) fn consume_field_picture_motion(
     skip_to_offset(&mut reader, bit_offset, base_offset)?;
     let mut draft = *pmv;
     let bottom = read_bool(&mut reader, base_offset, SyntaxContext::MotionVector)?;
-    let (vector, stored) = decode_field_motion_vector(
+    let vector = decode_field_picture_motion_vector(
         &mut reader,
         base_offset,
         f_code,
         draft.vector(direction, PRIMARY_VECTOR),
     )?;
-    draft.vectors[direction.index()] = [stored; 2];
+    draft.vectors[direction.index()] = [vector; 2];
     *pmv = draft;
     Ok((
         FieldPictureMotionSyntax {
@@ -337,6 +372,41 @@ pub(crate) fn consume_field_picture_motion(
     ))
 }
 
+/// Parses interleaved motion-vector and dmvector syntax and derives the
+/// opposite-parity vector for one field-picture dual-prime prediction.
+pub(crate) fn consume_field_dual_prime_motion(
+    unit: StartCodeUnit<'_>,
+    bit_offset: usize,
+    f_code: FrameMotionFCode,
+    destination: FieldParity,
+    pmv: &mut PmvState,
+) -> Result<(FieldDualPrimeMotion, usize), DecodeError> {
+    let base_offset = unit.start_code.payload_offset;
+    let mut reader = BitReader::new(unit.payload);
+    skip_to_offset(&mut reader, bit_offset, base_offset)?;
+    let predictor = pmv.vector(MotionDirection::Forward, PRIMARY_VECTOR);
+
+    let horizontal = read_motion_component(&mut reader, base_offset, f_code.horizontal)?;
+    let differential_horizontal = read_dmvector(&mut reader, base_offset)?;
+    let vertical = read_motion_component(&mut reader, base_offset, f_code.vertical)?;
+    let differential_vertical = read_dmvector(&mut reader, base_offset)?;
+    let same = MotionVector {
+        horizontal: reconstruct_component(horizontal, f_code.horizontal, predictor.horizontal),
+        vertical: reconstruct_component(vertical, f_code.vertical, predictor.vertical),
+    };
+    let opposite = derive_field_dual_prime_vector(
+        same,
+        MotionVector {
+            horizontal: differential_horizontal,
+            vertical: differential_vertical,
+        },
+        destination,
+    );
+
+    pmv.vectors[MotionDirection::Forward.index()] = [same; 2];
+    Ok((FieldDualPrimeMotion { same, opposite }, reader.position()))
+}
+
 fn decode_frame_motion_vector(
     reader: &mut BitReader<'_>,
     base_offset: u64,
@@ -351,7 +421,7 @@ fn decode_frame_motion_vector(
     })
 }
 
-fn decode_field_motion_vector(
+fn decode_frame_picture_field_motion_vector(
     reader: &mut BitReader<'_>,
     base_offset: u64,
     f_code: FrameMotionFCode,
@@ -371,6 +441,56 @@ fn decode_field_motion_vector(
         vertical: field_vertical * 2,
     };
     Ok((vector, stored))
+}
+
+fn decode_field_picture_motion_vector(
+    reader: &mut BitReader<'_>,
+    base_offset: u64,
+    f_code: FrameMotionFCode,
+    predictor: MotionVector,
+) -> Result<MotionVector, DecodeError> {
+    let horizontal = read_motion_component(reader, base_offset, f_code.horizontal)?;
+    let vertical = read_motion_component(reader, base_offset, f_code.vertical)?;
+    Ok(MotionVector {
+        horizontal: reconstruct_component(horizontal, f_code.horizontal, predictor.horizontal),
+        vertical: reconstruct_component(vertical, f_code.vertical, predictor.vertical),
+    })
+}
+
+fn read_dmvector(reader: &mut BitReader<'_>, base_offset: u64) -> Result<i16, DecodeError> {
+    if !read_bool(reader, base_offset, SyntaxContext::MotionVector)? {
+        return Ok(0);
+    }
+    Ok(
+        if read_bool(reader, base_offset, SyntaxContext::MotionVector)? {
+            -1
+        } else {
+            1
+        },
+    )
+}
+
+const fn derive_field_dual_prime_vector(
+    same: MotionVector,
+    differential: MotionVector,
+    destination: FieldParity,
+) -> MotionVector {
+    let parity_offset = match destination {
+        FieldParity::Top => -1,
+        FieldParity::Bottom => 1,
+    };
+    MotionVector {
+        horizontal: round_half_away_from_zero(same.horizontal) + differential.horizontal,
+        vertical: round_half_away_from_zero(same.vertical) + parity_offset + differential.vertical,
+    }
+}
+
+const fn round_half_away_from_zero(value: i16) -> i16 {
+    if value < 0 {
+        (value - 1) / 2
+    } else {
+        (value + 1) / 2
+    }
 }
 
 fn read_motion_component(
@@ -483,8 +603,9 @@ mod tests {
     use super::{
         CodedMotionComponent, FrameMotionFCode, FrameMotionType, FramePictureMotion,
         MotionDirection, MotionVector, PmvState, consume_concealment_motion_vector,
-        consume_frame_motion_vector, consume_frame_picture_motion, read_motion_component,
-        reconstruct_component,
+        consume_field_concealment_motion_vector, consume_field_dual_prime_motion,
+        consume_field_picture_motion, consume_frame_motion_vector, consume_frame_picture_motion,
+        read_motion_component, reconstruct_component,
     };
     use crate::{
         BitReader, DecodeError, FieldParity, IncompleteError, MalformedError, MalformedKind,
@@ -692,6 +813,115 @@ mod tests {
     }
 
     #[test]
+    fn field_concealment_vectors_consume_selectors_and_carry_field_pmv() {
+        // First: top selector, (+1,0), marker. Second: bottom selector,
+        // zero differentials, marker. The selector does not alter PMV carry.
+        let payload = [0b0010_1111, 0b1100_0000];
+        let unit = StartCodeUnit {
+            start_code: StartCode {
+                prefix_offset: 96,
+                code: 1,
+                payload_offset: 100,
+            },
+            payload: &payload,
+        };
+        let f_code = FrameMotionFCode::new(1, 1).expect("usable f_code");
+        let mut pmv = PmvState::default();
+
+        let next = consume_field_concealment_motion_vector(unit, 0, f_code, &mut pmv)
+            .expect("first field concealment vector");
+        assert_eq!(next, 6);
+        assert_eq!(
+            pmv.primary(MotionDirection::Forward),
+            MotionVector {
+                horizontal: 1,
+                vertical: 0,
+            }
+        );
+
+        let next = consume_field_concealment_motion_vector(unit, next, f_code, &mut pmv)
+            .expect("second field concealment vector");
+        assert_eq!(next, 10);
+        assert_eq!(
+            pmv.primary(MotionDirection::Forward),
+            MotionVector {
+                horizontal: 1,
+                vertical: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn field_concealment_marker_failure_does_not_commit_pmv() {
+        let payload = [0b0110_0000]; // top selector, zero vector, marker zero
+        let unit = StartCodeUnit {
+            start_code: StartCode {
+                prefix_offset: 96,
+                code: 1,
+                payload_offset: 100,
+            },
+            payload: &payload,
+        };
+        let mut pmv = PmvState::default();
+        pmv.update_frame(
+            MotionDirection::Forward,
+            MotionVector {
+                horizontal: 3,
+                vertical: -2,
+            },
+        );
+        let original = pmv;
+
+        assert_eq!(
+            consume_field_concealment_motion_vector(
+                unit,
+                0,
+                FrameMotionFCode::new(1, 1).expect("usable f_code"),
+                &mut pmv,
+            ),
+            Err(DecodeError::Malformed(MalformedError {
+                position: StreamPosition {
+                    byte_offset: 100,
+                    bit_offset: 3,
+                },
+                context: SyntaxContext::MotionVector,
+                kind: MalformedKind::ExpectedMarkerBit,
+            }))
+        );
+        assert_eq!(pmv, original);
+    }
+
+    #[test]
+    fn truncated_field_concealment_marker_reports_first_missing_bit() {
+        let payload = [0b0000_0011]; // at bit 5: top selector and zero vector
+        let unit = StartCodeUnit {
+            start_code: StartCode {
+                prefix_offset: 96,
+                code: 1,
+                payload_offset: 100,
+            },
+            payload: &payload,
+        };
+        let mut pmv = PmvState::default();
+
+        assert_eq!(
+            consume_field_concealment_motion_vector(
+                unit,
+                5,
+                FrameMotionFCode::new(1, 1).expect("usable f_code"),
+                &mut pmv,
+            ),
+            Err(DecodeError::Incomplete(IncompleteError {
+                position: StreamPosition::byte(101),
+                context: SyntaxContext::MotionVector,
+                needed_bits: 1,
+                remaining_bits: 0,
+            }))
+        );
+        assert_eq!(pmv, PmvState::default());
+    }
+
+    #[test]
     fn frame_vectors_keep_forward_and_backward_predictors_independent() {
         // Forward is (+1, 0), followed by backward (-1, 0).
         let payload = [0b0101_0111];
@@ -847,5 +1077,136 @@ mod tests {
         );
         assert_eq!(pmv.vectors[0][0].vertical, -2);
         assert_eq!(pmv.vectors[0][1].vertical, 0);
+    }
+
+    #[test]
+    fn field_picture_vertical_predictors_remain_in_field_units() {
+        // First selected-field vector is (0,+1). The next selected-field
+        // vector has zero differentials and must inherit +1 without the
+        // frame-picture divide/store scaling rule from clause 7.6.3.1.
+        let payload = [0b0101_0011];
+        let unit = StartCodeUnit {
+            start_code: StartCode {
+                prefix_offset: 96,
+                code: 1,
+                payload_offset: 100,
+            },
+            payload: &payload,
+        };
+        let f_code = FrameMotionFCode::new(1, 1).expect("usable f_code");
+        let mut pmv = PmvState::default();
+
+        let (first, next) = consume_field_picture_motion(
+            unit,
+            0,
+            MotionDirection::Forward,
+            f_code,
+            false,
+            &mut pmv,
+        )
+        .expect("first field-picture vector");
+        let (second, next) = consume_field_picture_motion(
+            unit,
+            next,
+            MotionDirection::Forward,
+            f_code,
+            false,
+            &mut pmv,
+        )
+        .expect("second field-picture vector");
+
+        assert_eq!(next, 8);
+        for syntax in [first, second] {
+            let super::FieldPictureMotionVectors::Field(vector) = syntax.vectors else {
+                panic!("fixture uses one field vector")
+            };
+            assert_eq!(vector.vector.vertical, 1);
+        }
+        assert_eq!(pmv.primary(MotionDirection::Forward).vertical, 1);
+    }
+
+    #[test]
+    fn dual_prime_decodes_literal_dmvectors_and_signed_rounding() {
+        let mut bits = FixtureBits::default();
+        bits.push(0b0001, 4); // horizontal magnitude 3, Table B.10
+        bits.push(0, 1); // positive
+        bits.push(0b10, 2); // dmvector horizontal +1, Table B.11
+        bits.push(0b0001, 4); // vertical magnitude 3, Table B.10
+        bits.push(1, 1); // negative
+        bits.push(0b11, 2); // dmvector vertical -1, Table B.11
+        let unit = StartCodeUnit {
+            start_code: StartCode {
+                prefix_offset: 96,
+                code: 1,
+                payload_offset: 100,
+            },
+            payload: bits.as_bytes(),
+        };
+        let mut pmv = PmvState::default();
+
+        let (motion, next) = consume_field_dual_prime_motion(
+            unit,
+            0,
+            FrameMotionFCode::new(1, 1).expect("usable f_code"),
+            FieldParity::Top,
+            &mut pmv,
+        )
+        .expect("complete dual-prime vector syntax");
+
+        assert_eq!(next, 14);
+        assert_eq!(
+            motion.same,
+            MotionVector {
+                horizontal: 3,
+                vertical: -3,
+            }
+        );
+        assert_eq!(
+            motion.opposite,
+            MotionVector {
+                horizontal: 3,
+                vertical: -4,
+            }
+        );
+        assert_eq!(pmv.vectors[0], [motion.same; 2]);
+    }
+
+    #[test]
+    fn truncated_dmvector_does_not_commit_pmv_state() {
+        let payload = [0b0000_0011]; // at bit 6: motion_code zero, dmvector prefix one
+        let unit = StartCodeUnit {
+            start_code: StartCode {
+                prefix_offset: 96,
+                code: 1,
+                payload_offset: 100,
+            },
+            payload: &payload,
+        };
+        let mut pmv = PmvState::default();
+        pmv.update_frame(
+            MotionDirection::Forward,
+            MotionVector {
+                horizontal: 4,
+                vertical: -5,
+            },
+        );
+        let original = pmv;
+
+        assert_eq!(
+            consume_field_dual_prime_motion(
+                unit,
+                6,
+                FrameMotionFCode::new(1, 1).expect("usable f_code"),
+                FieldParity::Bottom,
+                &mut pmv,
+            ),
+            Err(DecodeError::Incomplete(IncompleteError {
+                position: StreamPosition::byte(101),
+                context: SyntaxContext::MotionVector,
+                needed_bits: 1,
+                remaining_bits: 0,
+            }))
+        );
+        assert_eq!(pmv, original);
     }
 }

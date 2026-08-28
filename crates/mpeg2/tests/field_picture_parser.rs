@@ -3,7 +3,7 @@ mod field_picture_fixture_support;
 use dvd_p4_mpeg2::{
     DecodeError, DecodeLimits, HeaderTraceEvent, IncompleteCodedFrameError, MalformedKind,
     Mpeg2HeaderParser, PictureCodingType, PictureStructure, StreamExpectation, StreamPosition,
-    SyntaxContext, SyntaxField, UnsupportedError, UnsupportedKind,
+    SyntaxContext, SyntaxField,
 };
 
 use field_picture_fixture_support::{
@@ -18,6 +18,8 @@ struct ObservedField {
     temporal_reference: u16,
     coding_type: PictureCodingType,
     picture_structure: PictureStructure,
+    concealment_motion_vectors: bool,
+    f_code: [[u8; 2]; 2],
 }
 
 fn parse_fields(chunks: &[&[u8]]) -> Result<Vec<ObservedField>, DecodeError> {
@@ -32,6 +34,8 @@ fn parse_fields(chunks: &[&[u8]]) -> Result<Vec<ObservedField>, DecodeError> {
                 temporal_reference: picture.temporal_reference,
                 coding_type: picture.coding_type,
                 picture_structure: coding.picture_structure,
+                concealment_motion_vectors: coding.flags.concealment_motion_vectors(),
+                f_code: coding.f_code,
             });
         }
     };
@@ -236,23 +240,17 @@ fn field_only_flags_fail_at_their_controlling_bits() {
 }
 
 #[test]
-fn field_concealment_vectors_are_staged_as_unsupported_at_their_flag() {
+fn field_concealment_vectors_are_accepted_with_usable_forward_f_codes() {
     let flags = FieldFlags {
         concealment_motion_vectors: true,
         ..FieldFlags::default()
     };
     let fixture = parser_i_i_with_flags(LiteralFieldParity::Top, FieldFlags::default(), flags);
-    assert_eq!(
-        parse_error(&fixture.bytes),
-        DecodeError::Unsupported(UnsupportedError {
-            position: StreamPosition::from_relative_bits(fixture.positions.second_coding, 26),
-            context: SyntaxContext::PictureSubset,
-            kind: UnsupportedKind::PictureValue {
-                field: SyntaxField::ConcealmentMotionVectors,
-                value: 1,
-            },
-        })
-    );
+    let fields = parse_fields(&[&fixture.bytes]).expect("field concealment flag is supported");
+    assert_eq!(fields.len(), 2);
+    assert!(!fields[0].concealment_motion_vectors);
+    assert!(fields[1].concealment_motion_vectors);
+    assert_eq!(fields[1].f_code, [[1, 1], [15, 15]]);
 }
 
 #[test]

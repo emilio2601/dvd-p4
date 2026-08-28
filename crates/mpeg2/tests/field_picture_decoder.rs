@@ -10,8 +10,8 @@ use dvd_p4_mpeg2::{
 };
 
 use field_picture_fixture_support::{
-    LiteralFieldParity, missing_first_field_tail_stream, neutral_first_i_field,
-    neutral_i_i_16x64_stream, neutral_i_i_stream,
+    LiteralFieldParity, concealment_i_i_stream, missing_first_field_tail_stream,
+    neutral_first_i_field, neutral_i_i_16x64_stream, neutral_i_i_stream,
 };
 
 #[derive(Clone, Debug)]
@@ -155,6 +155,115 @@ fn reconstructs_i_i_into_one_neutral_frame_with_one_allocation_and_freeze() {
                 LiteralFieldParity::Bottom => PictureStructure::BottomField,
             }
         );
+    }
+}
+
+#[test]
+fn field_i_i_concealment_vectors_are_syntax_only_at_every_split() {
+    for parity in [LiteralFieldParity::Top, LiteralFieldParity::Bottom] {
+        let fixture = concealment_i_i_stream(parity, true);
+        for split in 0..=fixture.bytes.len() {
+            let counts = StoreCounts::default();
+            let mut decoder =
+                Mpeg2Decoder::new(DecodeLimits::default(), CountingStore(counts.clone()));
+            let mut frames = Vec::new();
+            let mut observe = |event: VideoEvent<SharedFrame>| {
+                if let VideoEvent::Frame(frame) = event {
+                    frames.push(frame);
+                }
+            };
+            decoder
+                .push(&fixture.bytes[..split], &mut observe)
+                .unwrap_or_else(|error| panic!("first chunk {parity:?}/{split}: {error:?}"));
+            decoder
+                .push(&fixture.bytes[split..], &mut observe)
+                .unwrap_or_else(|error| panic!("second chunk {parity:?}/{split}: {error:?}"));
+            decoder
+                .finish(&mut observe)
+                .unwrap_or_else(|error| panic!("finish {parity:?}/{split}: {error:?}"));
+
+            assert_eq!(counts.allocations.get(), 1, "{parity:?}, split {split}");
+            assert_eq!(counts.freezes.get(), 1, "{parity:?}, split {split}");
+            assert_eq!(frames.len(), 1, "{parity:?}, split {split}");
+            assert_eq!(frames[0].frame.as_ref(), &[128; 768]);
+            let CodedFrameSyntax::Fields { first, second } = frames[0].syntax else {
+                panic!("concealment I/I output retains both field headers")
+            };
+            for field in [first, second] {
+                assert!(field.coding.flags.concealment_motion_vectors());
+                assert_eq!(field.coding.f_code, [[1, 1], [15, 15]]);
+            }
+        }
+    }
+}
+
+#[test]
+fn checked_in_field_concealment_stream_matches_the_literal_builder() {
+    let text = include_str!("../../../testdata/generated/streams/field-i-i-concealment-16x32.hex");
+    let digits: String = text
+        .chars()
+        .filter(|character| !character.is_whitespace())
+        .collect();
+    let (pairs, remainder) = digits.as_bytes().as_chunks::<2>();
+    assert!(
+        remainder.is_empty(),
+        "fixture contains complete byte tokens"
+    );
+    let bytes = pairs
+        .iter()
+        .map(|pair| {
+            let text = core::str::from_utf8(pair).expect("fixture hex is ASCII");
+            u8::from_str_radix(text, 16).expect("fixture contains lowercase hexadecimal bytes")
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        bytes,
+        concealment_i_i_stream(LiteralFieldParity::Top, true).bytes
+    );
+}
+
+#[test]
+fn bad_second_field_concealment_marker_discards_the_pair() {
+    for parity in [LiteralFieldParity::Top, LiteralFieldParity::Bottom] {
+        let fixture = concealment_i_i_stream(parity, false);
+        for split in 0..=fixture.bytes.len() {
+            let counts = StoreCounts::default();
+            let mut decoder =
+                Mpeg2Decoder::new(DecodeLimits::default(), CountingStore(counts.clone()));
+            let mut frames = 0;
+            let mut observe = |event: VideoEvent<SharedFrame>| {
+                frames += usize::from(matches!(event, VideoEvent::Frame(_)));
+            };
+            let mut error = decoder.push(&fixture.bytes[..split], &mut observe).err();
+            if error.is_none() {
+                error = decoder.push(&fixture.bytes[split..], &mut observe).err();
+            }
+            if error.is_none() {
+                error = decoder.finish(&mut observe).err();
+            }
+
+            assert!(
+                matches!(
+                    error,
+                    Some(StreamingDecodeError::IntraSlice(
+                        dvd_p4_mpeg2::IntraSliceDecodeError::Syntax(
+                            DecodeError::Malformed(MalformedError {
+                                position,
+                                context: SyntaxContext::MotionVector,
+                                kind: MalformedKind::ExpectedMarkerBit,
+                            })
+                        )
+                    )) if position == StreamPosition::from_relative_bits(
+                        fixture.second_slice_payload,
+                        fixture.second_marker_bit,
+                    )
+                ),
+                "{parity:?}, split {split}: {error:?}"
+            );
+            assert_eq!(counts.allocations.get(), 1, "{parity:?}, split {split}");
+            assert_eq!(counts.freezes.get(), 0, "{parity:?}, split {split}");
+            assert_eq!(frames, 0, "{parity:?}, split {split}");
+        }
     }
 }
 

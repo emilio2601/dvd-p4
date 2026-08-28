@@ -80,6 +80,11 @@ pub(crate) enum FieldPicturePrediction<'a> {
         forward: FieldPictureDirection<'a>,
         backward: FieldPictureDirection<'a>,
     },
+    /// Dual-prime average of same- and opposite-parity forward predictions.
+    DualPrime {
+        same: FieldPictureDirection<'a>,
+        opposite: FieldPictureDirection<'a>,
+    },
 }
 
 /// Frame storage that cannot satisfy a validated layout.
@@ -693,6 +698,28 @@ pub(crate) fn reconstruct_field_picture_macroblock(
                 address_index,
                 backward,
                 MotionDirection::Backward,
+                &mut scratch,
+                true,
+            )?;
+        }
+        FieldPicturePrediction::DualPrime { same, opposite } => {
+            sample_field_picture_direction(
+                layout,
+                frame,
+                destination,
+                address_index,
+                same,
+                MotionDirection::Forward,
+                &mut scratch,
+                false,
+            )?;
+            sample_field_picture_direction(
+                layout,
+                frame,
+                destination,
+                address_index,
+                opposite,
+                MotionDirection::Forward,
                 &mut scratch,
                 true,
             )?;

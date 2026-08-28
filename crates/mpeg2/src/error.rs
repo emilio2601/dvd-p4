@@ -174,7 +174,7 @@ pub enum SyntaxField {
     MacroblockAddress,
     /// `macroblock_type`.
     MacroblockType,
-    /// Frame-picture `motion_type`.
+    /// Frame- or field-picture `motion_type`.
     MotionType,
     /// Reference-field selector preceding a field-format motion vector.
     FieldSelect,
@@ -186,6 +186,8 @@ pub enum SyntaxField {
     MotionCode,
     /// One fixed-width `motion_residual`.
     MotionResidual,
+    /// One dual-prime differential motion-vector component.
+    DmVector,
     /// `dct_dc_size_luminance`.
     DctDcSizeLuminance,
     /// `dct_dc_size_chrominance`.
@@ -266,6 +268,13 @@ pub enum MalformedKind {
         expected: u32,
         /// Observed raw value.
         actual: u32,
+    },
+    /// A syntactically represented value is forbidden in the current mode.
+    ForbiddenValue {
+        /// Field containing the forbidden value.
+        field: SyntaxField,
+        /// Observed raw value.
+        value: u32,
     },
     /// The unit had a different start-code kind than the parser requires.
     UnexpectedStartCode {

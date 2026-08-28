@@ -342,39 +342,58 @@ where
     ) -> Result<(), StreamingDecodeError<Store::Error>> {
         let reference_position =
             StreamPosition::from_relative_bits(picture.position.byte_offset, 10);
+        if picture.coding_type == crate::PictureCodingType::B && self.anchors.dual_prime_blocks_b()
+        {
+            return Err(StreamingDecodeError::Stream(
+                MalformedError {
+                    position: reference_position,
+                    context: SyntaxContext::PictureSubset,
+                    kind: MalformedKind::ForbiddenValue {
+                        field: crate::SyntaxField::PictureCodingType,
+                        value: 3,
+                    },
+                }
+                .into(),
+            ));
+        }
         let layout = FrameLayout::for_sequence(sequence, self.limits)?;
-        let (frame, first_field) = if let Some(assembler) = self.pending_frame.take() {
-            debug_assert_ne!(coding.picture_structure, PictureStructure::Frame);
-            debug_assert_eq!(assembler.layout, layout);
-            (assembler.frame, Some(assembler.first_field))
-        } else {
-            if coding.picture_structure == PictureStructure::Frame {
-                match picture.coding_type {
-                    crate::PictureCodingType::I => {}
-                    crate::PictureCodingType::P => {
-                        self.anchors
-                            .p_reference()
-                            .map_err(|error| reference_error(error, reference_position))?;
+        let (frame, first_field, used_dual_prime) =
+            if let Some(assembler) = self.pending_frame.take() {
+                debug_assert_ne!(coding.picture_structure, PictureStructure::Frame);
+                debug_assert_eq!(assembler.layout, layout);
+                (
+                    assembler.frame,
+                    Some(assembler.first_field),
+                    assembler.used_dual_prime,
+                )
+            } else {
+                if coding.picture_structure == PictureStructure::Frame {
+                    match picture.coding_type {
+                        crate::PictureCodingType::I => {}
+                        crate::PictureCodingType::P => {
+                            self.anchors
+                                .p_reference()
+                                .map_err(|error| reference_error(error, reference_position))?;
+                        }
+                        crate::PictureCodingType::B => {
+                            self.anchors
+                                .b_references()
+                                .map_err(|error| reference_error(error, reference_position))?;
+                        }
                     }
-                    crate::PictureCodingType::B => {
-                        self.anchors
-                            .b_references()
-                            .map_err(|error| reference_error(error, reference_position))?;
+                } else if picture.coding_type == crate::PictureCodingType::B {
+                    self.anchors
+                        .b_references()
+                        .map_err(|error| reference_error(error, reference_position))?;
+                }
+                let frame = self.frame_store.allocate(layout).map_err(|error| {
+                    StreamingDecodeError::Allocation {
+                        position: coding.position,
+                        error,
                     }
-                }
-            } else if picture.coding_type == crate::PictureCodingType::B {
-                self.anchors
-                    .b_references()
-                    .map_err(|error| reference_error(error, reference_position))?;
-            }
-            let frame = self.frame_store.allocate(layout).map_err(|error| {
-                StreamingDecodeError::Allocation {
-                    position: coding.position,
-                    error,
-                }
-            })?;
-            (frame, None)
-        };
+                })?;
+                (frame, None, false)
+            };
         self.active_picture = Some(ActivePicture {
             sequence,
             picture,
@@ -393,6 +412,7 @@ where
             slice_count: 0,
             presentation: frame_presentation(sequence, coding),
             first_field,
+            used_dual_prime,
         });
         Ok(())
     }
@@ -484,7 +504,7 @@ where
                         .anchors
                         .p_reference()
                         .expect("P frame picture began with a reference");
-                    decode_prepared_progressive_p_slice(
+                    let decoded = decode_prepared_progressive_p_slice(
                         unit,
                         slice,
                         start,
@@ -498,8 +518,9 @@ where
                         },
                         active.frame.as_mut(),
                         reference.as_ref(),
-                    )?
-                    .last_macroblock_address
+                    )?;
+                    active.used_dual_prime |= decoded.dual_prime_macroblock_count != 0;
+                    decoded.last_macroblock_address
                 } else {
                     let previous = self.anchors.optional_p_reference().map(AsRef::as_ref);
                     let current_first = active
@@ -508,7 +529,7 @@ where
                     let intra_first_pair = active.first_field.is_some_and(|first| {
                         first.header.coding_type == crate::PictureCodingType::I
                     });
-                    decode_prepared_p_field_slice(
+                    let decoded = decode_prepared_p_field_slice(
                         unit,
                         slice,
                         start,
@@ -526,8 +547,9 @@ where
                             current_first,
                             intra_first_pair,
                         },
-                    )?
-                    .last_macroblock_address
+                    )?;
+                    active.used_dual_prime |= decoded.dual_prime_macroblock_count != 0;
+                    decoded.last_macroblock_address
                 }
             }
             crate::PictureCodingType::B => {
@@ -543,7 +565,7 @@ where
                     backward: references.future.as_ref(),
                 };
                 if active.coding.picture_structure == PictureStructure::Frame {
-                    decode_prepared_progressive_b_slice(
+                    let decoded = decode_prepared_progressive_b_slice(
                         unit,
                         slice,
                         start,
@@ -557,10 +579,11 @@ where
                         },
                         active.frame.as_mut(),
                         references,
-                    )?
-                    .last_macroblock_address
+                    )?;
+                    active.used_dual_prime |= decoded.dual_prime_macroblock_count != 0;
+                    decoded.last_macroblock_address
                 } else {
-                    decode_prepared_b_field_slice(
+                    let decoded = decode_prepared_b_field_slice(
                         unit,
                         slice,
                         start,
@@ -574,8 +597,9 @@ where
                         },
                         active.frame.as_mut(),
                         references,
-                    )?
-                    .last_macroblock_address
+                    )?;
+                    active.used_dual_prime |= decoded.dual_prime_macroblock_count != 0;
+                    decoded.last_macroblock_address
                 }
             }
         };
@@ -626,6 +650,7 @@ where
                 layout: active.layout,
                 frame: active.frame,
                 first_field: current,
+                used_dual_prime: active.used_dual_prime,
             });
             return Ok(());
         }
@@ -670,6 +695,7 @@ where
                 frame,
                 presentation,
             },
+            active.used_dual_prime,
             emit,
         );
         Ok(())
@@ -712,6 +738,7 @@ struct ActivePicture<Frame> {
     slice_count: u16,
     presentation: PresentationInfo,
     first_field: Option<CodedPictureInfo>,
+    used_dual_prime: bool,
 }
 
 /// Private half-complete coded frame. The writable lease is retained rather
@@ -721,6 +748,7 @@ struct FrameAssembler<Frame> {
     layout: FrameLayout,
     frame: Frame,
     first_field: CodedPictureInfo,
+    used_dual_prime: bool,
 }
 
 fn coverage_error<AllocationError>(

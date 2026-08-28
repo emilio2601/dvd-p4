@@ -765,13 +765,6 @@ fn validate_field_picture_flags(coding: &PictureCodingExtension) -> Result<(), D
             ));
         }
     }
-    if coding.flags.concealment_motion_vectors() {
-        return Err(unsupported_picture_value(
-            position_from(coding.position, 26),
-            SyntaxField::ConcealmentMotionVectors,
-            1,
-        ));
-    }
     Ok(())
 }
 

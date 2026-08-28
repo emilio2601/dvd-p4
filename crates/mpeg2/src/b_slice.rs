@@ -409,6 +409,7 @@ pub(crate) fn decode_prepared_progressive_b_slice(
                 macroblock_count: count,
                 quantizer_scale_code,
                 next_bit_offset: reader.position(),
+                dual_prime_macroblock_count: 0,
             });
         }
 

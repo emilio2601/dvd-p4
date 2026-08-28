@@ -179,7 +179,7 @@ pub(crate) const CODED_BLOCK_PATTERNS: &[VlcEntry<u8>] = &[
     VlcEntry::new(0b000000010, 9, 39),
 ];
 
-/// Summary of one reconstructed frame-picture P slice.
+/// Summary of one reconstructed predicted slice.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct DecodedPredictedSlice {
     /// First explicitly coded macroblock address.
@@ -192,9 +192,11 @@ pub(crate) struct DecodedPredictedSlice {
     pub quantizer_scale_code: u8,
     /// Payload-relative bit position after the final macroblock.
     pub next_bit_offset: usize,
+    /// Dual-prime macroblocks reconstructed by this slice.
+    pub dual_prime_macroblock_count: u16,
 }
 
-/// Failure while decoding or reconstructing one frame-picture P slice.
+/// Failure while decoding or reconstructing one predicted slice.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PredictedSliceDecodeError {
     /// Invalid or incomplete syntax.
@@ -570,6 +572,7 @@ pub(crate) fn decode_prepared_progressive_p_slice(
                 macroblock_count: count,
                 quantizer_scale_code,
                 next_bit_offset: reader.position(),
+                dual_prime_macroblock_count: 0,
             });
         }
 

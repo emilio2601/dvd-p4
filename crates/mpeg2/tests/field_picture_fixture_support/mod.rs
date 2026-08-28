@@ -86,6 +86,14 @@ pub struct PredictedPairFixture {
     pub second_slice_payload: u64,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ConcealmentFixture {
+    pub bytes: Vec<u8>,
+    pub positions: PairPositions,
+    pub second_slice_payload: u64,
+    pub second_marker_bit: usize,
+}
+
 #[derive(Default)]
 struct LiteralBits {
     bytes: Vec<u8>,
@@ -98,6 +106,7 @@ const P_FIELD_MOTION_TYPE_BIT: usize = 10;
 enum FieldMotion {
     Field(LiteralFieldParity),
     SixteenByEight([LiteralFieldParity; 2]),
+    DualPrime(LiteralFieldParity),
 }
 
 impl LiteralBits {
@@ -161,6 +170,146 @@ pub fn neutral_i_i_stream(first: LiteralFieldParity) -> PairFixture {
             second_picture: second_picture_payload,
             second_coding: second_coding_payload,
         },
+    }
+}
+
+/// Builds an I/I pair whose intra macroblocks carry implicit field-based
+/// concealment vectors. The vectors are syntax-only during intact decoding.
+pub fn concealment_i_i_stream(
+    first: LiteralFieldParity,
+    second_marker: bool,
+) -> ConcealmentFixture {
+    let mut bytes = sequence_prefix();
+    let flags = FieldFlags {
+        concealment_motion_vectors: true,
+        ..FieldFlags::default()
+    };
+    let first_picture_payload =
+        append_unit(&mut bytes, 0x00, &picture_header(0, LiteralCodingType::I));
+    let first_coding_payload = append_unit(
+        &mut bytes,
+        0xb5,
+        &field_coding_extension(LiteralCodingType::I, first, flags),
+    );
+    append_unit(&mut bytes, 0x01, &concealment_i_slice(first, true));
+    let second_picture_payload =
+        append_unit(&mut bytes, 0x00, &picture_header(0, LiteralCodingType::I));
+    let second_coding_payload = append_unit(
+        &mut bytes,
+        0xb5,
+        &field_coding_extension(LiteralCodingType::I, first.opposite(), flags),
+    );
+    let second_slice_payload = append_unit(
+        &mut bytes,
+        0x01,
+        &concealment_i_slice(first.opposite(), second_marker),
+    );
+    append_unit(&mut bytes, 0xb7, &[]);
+    ConcealmentFixture {
+        bytes,
+        positions: PairPositions {
+            first_picture: first_picture_payload,
+            first_coding: first_coding_payload,
+            second_picture: second_picture_payload,
+            second_coding: second_coding_payload,
+        },
+        second_slice_payload,
+        second_marker_bit: 11,
+    }
+}
+
+/// Builds an anchored P/P pair whose intra macroblocks carry concealment
+/// vectors, proving that syntax-only vectors do not select prediction pixels.
+pub fn concealment_p_p_stream(first: LiteralFieldParity) -> ConcealmentFixture {
+    let mut bytes = sequence_prefix();
+    append_solid_i_i_pair(&mut bytes, 0, first, 128, 160);
+    let flags = FieldFlags {
+        concealment_motion_vectors: true,
+        ..FieldFlags::default()
+    };
+    let first_picture_payload =
+        append_unit(&mut bytes, 0x00, &picture_header(1, LiteralCodingType::P));
+    let first_coding_payload = append_unit(
+        &mut bytes,
+        0xb5,
+        &field_coding_extension(LiteralCodingType::P, first, flags),
+    );
+    append_unit(
+        &mut bytes,
+        0x01,
+        &concealment_predicted_intra_slice(first, true),
+    );
+    let second_picture_payload =
+        append_unit(&mut bytes, 0x00, &picture_header(1, LiteralCodingType::P));
+    let second_coding_payload = append_unit(
+        &mut bytes,
+        0xb5,
+        &field_coding_extension(LiteralCodingType::P, first.opposite(), flags),
+    );
+    let second_slice_payload = append_unit(
+        &mut bytes,
+        0x01,
+        &concealment_predicted_intra_slice(first.opposite(), true),
+    );
+    append_unit(&mut bytes, 0xb7, &[]);
+    ConcealmentFixture {
+        bytes,
+        positions: PairPositions {
+            first_picture: first_picture_payload,
+            first_coding: first_coding_payload,
+            second_picture: second_picture_payload,
+            second_coding: second_coding_payload,
+        },
+        second_slice_payload,
+        second_marker_bit: 15,
+    }
+}
+
+/// Builds complete I/I and P/P anchors followed by a B/B pair whose intra
+/// macroblocks carry syntax-only concealment vectors.
+pub fn concealment_b_b_stream(first: LiteralFieldParity) -> ConcealmentFixture {
+    let mut bytes = sequence_prefix();
+    append_solid_i_i_pair(&mut bytes, 0, first, 128, 160);
+    append_p_p_field_pair(&mut bytes, 2, first);
+    let flags = FieldFlags {
+        concealment_motion_vectors: true,
+        ..FieldFlags::default()
+    };
+    let first_picture_payload =
+        append_unit(&mut bytes, 0x00, &picture_header(1, LiteralCodingType::B));
+    let first_coding_payload = append_unit(
+        &mut bytes,
+        0xb5,
+        &field_coding_extension(LiteralCodingType::B, first, flags),
+    );
+    append_unit(
+        &mut bytes,
+        0x01,
+        &concealment_predicted_intra_slice(first, true),
+    );
+    let second_picture_payload =
+        append_unit(&mut bytes, 0x00, &picture_header(1, LiteralCodingType::B));
+    let second_coding_payload = append_unit(
+        &mut bytes,
+        0xb5,
+        &field_coding_extension(LiteralCodingType::B, first.opposite(), flags),
+    );
+    let second_slice_payload = append_unit(
+        &mut bytes,
+        0x01,
+        &concealment_predicted_intra_slice(first.opposite(), true),
+    );
+    append_unit(&mut bytes, 0xb7, &[]);
+    ConcealmentFixture {
+        bytes,
+        positions: PairPositions {
+            first_picture: first_picture_payload,
+            first_coding: first_coding_payload,
+            second_picture: second_picture_payload,
+            second_coding: second_coding_payload,
+        },
+        second_slice_payload,
+        second_marker_bit: 15,
     }
 }
 
@@ -371,7 +520,7 @@ pub fn b_b_backward_stream(first: LiteralFieldParity) -> PredictedPairFixture {
 }
 
 /// Builds an otherwise valid sequence-start I/P pair whose second field uses
-/// the H.262 Table 6-18 dual-prime value `11`, rejected at M3 staging.
+/// the forbidden H.262 Table 6-18 dual-prime value `11`.
 pub fn i_p_dual_prime_stream(first: LiteralFieldParity) -> PredictedPairFixture {
     let mut fixture = i_p_self_reference_stream(first);
     let motion_type_bit =
@@ -379,6 +528,103 @@ pub fn i_p_dual_prime_stream(first: LiteralFieldParity) -> PredictedPairFixture 
             + P_FIELD_MOTION_TYPE_BIT;
     overwrite_bits(&mut fixture.bytes, motion_type_bit, 0b11, 2);
     fixture
+}
+
+/// Builds an anchored P/P pair whose two macroblocks use dual-prime. Literal
+/// zero encoded vectors and parity-dependent dmvector values cancel the
+/// vertical field offset, making the expected averages independently visible.
+pub fn p_p_dual_prime_stream(first: LiteralFieldParity) -> PredictedPairFixture {
+    let mut bytes = sequence_prefix();
+    append_solid_i_i_pair(&mut bytes, 0, first, 128, 160);
+
+    let first_picture_payload =
+        append_unit(&mut bytes, 0x00, &picture_header(1, LiteralCodingType::P));
+    let first_coding_payload = append_unit(
+        &mut bytes,
+        0xb5,
+        &field_coding_extension(LiteralCodingType::P, first, FieldFlags::default()),
+    );
+    append_unit(
+        &mut bytes,
+        0x01,
+        &p_field_slice(FieldMotion::DualPrime(first)),
+    );
+    let second_picture_payload =
+        append_unit(&mut bytes, 0x00, &picture_header(1, LiteralCodingType::P));
+    let second_coding_payload = append_unit(
+        &mut bytes,
+        0xb5,
+        &field_coding_extension(
+            LiteralCodingType::P,
+            first.opposite(),
+            FieldFlags::default(),
+        ),
+    );
+    let second_slice_payload = append_unit(
+        &mut bytes,
+        0x01,
+        &p_field_slice(FieldMotion::DualPrime(first.opposite())),
+    );
+    append_unit(&mut bytes, 0xb7, &[]);
+    PredictedPairFixture {
+        bytes,
+        positions: PairPositions {
+            first_picture: first_picture_payload,
+            first_coding: first_coding_payload,
+            second_picture: second_picture_payload,
+            second_coding: second_coding_payload,
+        },
+        second_slice_payload,
+    }
+}
+
+/// Builds a sequence-start P/P pair whose second field selects dual-prime
+/// without the required older same-parity reference field.
+pub fn p_p_dual_prime_missing_previous_stream(first: LiteralFieldParity) -> PredictedPairFixture {
+    let mut fixture = p_p_missing_previous_reference_stream(first);
+    let motion_type_bit =
+        usize::try_from(fixture.second_slice_payload).expect("fixture offset fits usize") * 8
+            + P_FIELD_MOTION_TYPE_BIT;
+    overwrite_bits(&mut fixture.bytes, motion_type_bit, 0b11, 2);
+    fixture
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DualPrimeBFixture {
+    pub bytes: Vec<u8>,
+    pub b_picture_payload: u64,
+}
+
+/// Builds I/I and dual-prime P/P anchors followed by a B field. Clause 7.6.1
+/// forbids that B frame between the dual-prime prediction and its reference.
+pub fn dual_prime_followed_by_b_stream(first: LiteralFieldParity) -> DualPrimeBFixture {
+    let mut bytes = sequence_prefix();
+    append_solid_i_i_pair(&mut bytes, 0, first, 128, 160);
+    for parity in [first, first.opposite()] {
+        append_unit(&mut bytes, 0x00, &picture_header(2, LiteralCodingType::P));
+        append_unit(
+            &mut bytes,
+            0xb5,
+            &field_coding_extension(LiteralCodingType::P, parity, FieldFlags::default()),
+        );
+        append_unit(
+            &mut bytes,
+            0x01,
+            &p_field_slice(FieldMotion::DualPrime(parity)),
+        );
+    }
+    let b_picture_payload = append_unit(&mut bytes, 0x00, &picture_header(1, LiteralCodingType::B));
+    append_unit(
+        &mut bytes,
+        0xb5,
+        &field_coding_extension(LiteralCodingType::B, first, FieldFlags::default()),
+    );
+    append_unit(&mut bytes, 0x01, &b_backward_field_slice(first));
+    append_unit(&mut bytes, 0xb7, &[]);
+    DualPrimeBFixture {
+        bytes,
+        b_picture_payload,
+    }
 }
 
 /// Builds a sequence-start P/P pair whose second field selects the unavailable
@@ -714,8 +960,15 @@ fn field_coding_extension(
     bits.push(8, 4); // picture_coding_extension identifier
     match coding_type {
         LiteralCodingType::I => {
-            for _ in 0..4 {
-                bits.push(15, 4); // unused f_code
+            if flags.concealment_motion_vectors {
+                bits.push(1, 4); // forward horizontal f_code
+                bits.push(1, 4); // forward vertical f_code
+                bits.push(15, 4); // unused backward horizontal f_code
+                bits.push(15, 4); // unused backward vertical f_code
+            } else {
+                for _ in 0..4 {
+                    bits.push(15, 4); // unused f_code
+                }
             }
         }
         LiteralCodingType::P => {
@@ -798,6 +1051,35 @@ fn solid_p_intra_slice(sample: u8) -> Vec<u8> {
     bits.finish()
 }
 
+fn concealment_i_slice(selector: LiteralFieldParity, marker: bool) -> Vec<u8> {
+    let mut bits = LiteralBits::default();
+    bits.push(8, 5); // quantiser_scale_code
+    bits.push(0, 1); // extra_bit_slice
+    bits.push(1, 1); // macroblock_address_increment = 1, Table B.1
+    bits.push(1, 1); // I macroblock_type = intra, Table B.2
+    push_zero_field_concealment(&mut bits, selector, marker);
+    push_solid_intra_blocks(&mut bits, 128);
+    bits.finish()
+}
+
+fn concealment_predicted_intra_slice(selector: LiteralFieldParity, marker: bool) -> Vec<u8> {
+    let mut bits = LiteralBits::default();
+    bits.push(8, 5); // quantiser_scale_code
+    bits.push(0, 1); // extra_bit_slice
+    bits.push(1, 1); // macroblock_address_increment = 1, Table B.1
+    bits.push(0b00011, 5); // P/B macroblock_type = intra, Tables B.3/B.4
+    push_zero_field_concealment(&mut bits, selector, marker);
+    push_solid_intra_blocks(&mut bits, 128);
+    bits.finish()
+}
+
+fn push_zero_field_concealment(bits: &mut LiteralBits, selector: LiteralFieldParity, marker: bool) {
+    bits.push(u32::from(selector == LiteralFieldParity::Bottom), 1);
+    bits.push(1, 1); // horizontal motion_code = 0, Table B.10
+    bits.push(1, 1); // vertical motion_code = 0, Table B.10
+    bits.push(u32::from(marker), 1);
+}
+
 fn push_solid_intra_blocks(bits: &mut LiteralBits, sample: u8) {
     match sample {
         128 => bits.push(0b100, 3), // dct_dc_size_luminance = 0, Table B.12
@@ -840,6 +1122,16 @@ fn p_field_slice(motion: FieldMotion) -> Vec<u8> {
             bits.push(0b10, 2); // 16x8 field_motion_type, Table 6-18
             for parity in parities {
                 push_zero_selected_field_motion(&mut bits, parity);
+            }
+        }
+        FieldMotion::DualPrime(destination) => {
+            bits.push(0b11, 2); // dual-prime field_motion_type, Table 6-18
+            bits.push(1, 1); // horizontal motion_code = 0, Table B.10
+            bits.push(0, 1); // horizontal dmvector = 0, Table B.11
+            bits.push(1, 1); // vertical motion_code = 0, Table B.10
+            match destination {
+                LiteralFieldParity::Top => bits.push(0b10, 2), // +1 cancels e = -1
+                LiteralFieldParity::Bottom => bits.push(0b11, 2), // -1 cancels e = +1
             }
         }
     }

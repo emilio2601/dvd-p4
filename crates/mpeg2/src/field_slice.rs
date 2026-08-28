@@ -1,12 +1,11 @@
-//! Field-picture P/B macroblock reconstruction for the supported field-based
-//! and 16x8 prediction modes from ITU-T H.262 (02/2000), clauses 6.2.5,
-//! 7.6.1, 7.6.2.1, 7.6.3.5, 7.6.6, and 7.6.7.3.
+//! Field-picture P/B macroblock reconstruction for field-based, 16x8, and
+//! dual-prime prediction from ITU-T H.262 (02/2000), clauses 6.2.5, 7.6.1,
+//! 7.6.2.1, 7.6.3.5, 7.6.3.6, 7.6.6, 7.6.7.3, and 7.6.7.4.
 
 use crate::{
     BitReader, DecodeError, FieldParity, FrameLayout, MalformedError, MalformedKind,
     PictureBlockCodingOptions, PictureCodingExtension, PictureStructure, QuantizerScaleType,
     SliceHeader, SpatialBlock, StartCodeUnit, StreamPosition, SyntaxContext, SyntaxField,
-    UnsupportedError, UnsupportedKind,
     b_slice::{
         B_MODES, BMacroblockKind, BidirectionalReferences, FramePredictionMode, required_f_code,
         uses_direction,
@@ -20,7 +19,8 @@ use crate::{
     macroblock::{address_range_error, read_address_increment, read_vlc, skip_to_macroblock},
     motion::{
         FieldPictureMotionSyntax, FieldPictureMotionVectors, MotionDirection, MotionVector,
-        PmvState, SelectedFieldMotion, consume_field_picture_motion,
+        PmvState, SelectedFieldMotion, consume_field_concealment_motion_vector,
+        consume_field_dual_prime_motion, consume_field_picture_motion,
     },
     p_slice::{
         CODED_BLOCK_PATTERNS, DecodedPredictedSlice, PREDICTED_MODES, PredictedSliceDecodeError,
@@ -55,6 +55,7 @@ pub(crate) struct PFieldReferences<'a> {
 enum FieldMotionType {
     Field,
     SixteenByEight,
+    DualPrime,
 }
 
 pub(crate) fn parse_field_predicted_slice_start(
@@ -120,6 +121,7 @@ pub(crate) fn decode_prepared_p_field_slice(
     let mut dc_predictors = [reset; 3];
     let mut pmv = PmvState::default();
     let mut count = 0_u16;
+    let mut dual_prime_count = 0_u16;
     let zero_residuals = [SpatialBlock { samples: [0; 64] }; 6];
 
     loop {
@@ -136,6 +138,8 @@ pub(crate) fn decode_prepared_p_field_slice(
                 expected_macroblock_mode(mode_position, SyntaxField::MacroblockType).into(),
             );
         }
+        let motion_type_position =
+            StreamPosition::from_relative_bits(base_offset, reader.position());
         let motion_type = if mode.forward {
             Some(read_field_motion_type(&mut reader, base_offset)?)
         } else {
@@ -149,9 +153,20 @@ pub(crate) fn decode_prepared_p_field_slice(
         let mut draft_dc = dc_predictors;
         if mode.intra {
             if context.coding.flags.concealment_motion_vectors() {
-                return Err(DecodeError::from(unsupported_concealment(context.coding)).into());
+                let f_code = required_forward_f_code(
+                    context.coding,
+                    StreamPosition::from_relative_bits(base_offset, reader.position()),
+                )?;
+                let next = consume_field_concealment_motion_vector(
+                    unit,
+                    reader.position(),
+                    f_code,
+                    &mut draft_pmv,
+                )?;
+                reader = reader_at(unit, next)?;
+            } else {
+                draft_pmv.reset();
             }
-            draft_pmv.reset();
             let next = decode_and_reconstruct_intra_macroblock_with_dct_type(
                 IntraMacroblockContext {
                     layout: context.layout,
@@ -176,16 +191,61 @@ pub(crate) fn decode_prepared_p_field_slice(
                     context.coding,
                     StreamPosition::from_relative_bits(base_offset, reader.position()),
                 )?;
-                let (motion, next) = consume_field_picture_motion(
-                    unit,
-                    reader.position(),
-                    MotionDirection::Forward,
-                    f_code,
-                    motion_type == Some(FieldMotionType::SixteenByEight),
-                    &mut draft_pmv,
-                )?;
-                reader = reader_at(unit, next)?;
-                FieldPicturePrediction::Forward(resolve_p_motion(motion, destination, references)?)
+                match motion_type.expect("forward macroblock parsed a motion type") {
+                    FieldMotionType::Field | FieldMotionType::SixteenByEight => {
+                        let (motion, next) = consume_field_picture_motion(
+                            unit,
+                            reader.position(),
+                            MotionDirection::Forward,
+                            f_code,
+                            motion_type == Some(FieldMotionType::SixteenByEight),
+                            &mut draft_pmv,
+                        )?;
+                        reader = reader_at(unit, next)?;
+                        FieldPicturePrediction::Forward(resolve_p_motion(
+                            motion,
+                            destination,
+                            references,
+                        )?)
+                    }
+                    FieldMotionType::DualPrime => {
+                        if references.intra_first_pair {
+                            return Err(forbidden_motion_type(motion_type_position, 3).into());
+                        }
+                        let Some(previous) = references.previous else {
+                            return Err(PredictedSliceDecodeError::ForwardReferenceUnavailable {
+                                position: motion_type_position,
+                            });
+                        };
+                        let (motion, next) = consume_field_dual_prime_motion(
+                            unit,
+                            reader.position(),
+                            f_code,
+                            destination,
+                            &mut draft_pmv,
+                        )?;
+                        reader = reader_at(unit, next)?;
+                        let opposite_reference =
+                            if references.current_first == Some(opposite(destination)) {
+                                FieldPictureReference::CurrentFirstField
+                            } else {
+                                FieldPictureReference::External(previous)
+                            };
+                        dual_prime_count = dual_prime_count.saturating_add(1);
+                        FieldPicturePrediction::DualPrime {
+                            same: FieldPictureDirection::Field(FieldPictureMotion {
+                                reference: FieldPictureReference::External(previous),
+                                source: destination,
+                                vector: motion.same,
+                            }),
+                            opposite: FieldPictureDirection::Field(FieldPictureMotion {
+                                reference: opposite_reference,
+                                source: opposite(destination),
+                                vector: motion.opposite,
+                            }),
+                        }
+                    }
+                }
             } else {
                 draft_pmv.reset();
                 let Some(previous) = references.previous else {
@@ -222,6 +282,7 @@ pub(crate) fn decode_prepared_p_field_slice(
                 macroblock_count: count,
                 quantizer_scale_code,
                 next_bit_offset: reader.position(),
+                dual_prime_macroblock_count: dual_prime_count,
             });
         }
 
@@ -318,9 +379,14 @@ pub(crate) fn decode_prepared_b_field_slice(
                 position: mode_position,
             });
         }
+        let motion_type_position =
+            StreamPosition::from_relative_bits(base_offset, reader.position());
         let motion_type = matches!(mode.kind, BMacroblockKind::Inter { .. })
             .then(|| read_field_motion_type(&mut reader, base_offset))
             .transpose()?;
+        if motion_type == Some(FieldMotionType::DualPrime) {
+            return Err(forbidden_motion_type(motion_type_position, 3).into());
+        }
         let mut draft_scale = quantizer_scale_code;
         if mode.quantizer {
             draft_scale = read_quantizer_scale(&mut reader, base_offset)?;
@@ -330,9 +396,17 @@ pub(crate) fn decode_prepared_b_field_slice(
         let next_prediction = match mode.kind {
             BMacroblockKind::Intra => {
                 if context.coding.flags.concealment_motion_vectors() {
-                    return Err(DecodeError::from(unsupported_concealment(context.coding)).into());
+                    let f_code = required_f_code(context.coding, MotionDirection::Forward)?;
+                    let next = consume_field_concealment_motion_vector(
+                        unit,
+                        reader.position(),
+                        f_code,
+                        &mut draft_pmv,
+                    )?;
+                    reader = reader_at(unit, next)?;
+                } else {
+                    draft_pmv.reset();
                 }
-                draft_pmv.reset();
                 let next = decode_and_reconstruct_intra_macroblock_with_dct_type(
                     IntraMacroblockContext {
                         layout: context.layout,
@@ -417,6 +491,7 @@ pub(crate) fn decode_prepared_b_field_slice(
                 macroblock_count: count,
                 quantizer_scale_code,
                 next_bit_offset: reader.position(),
+                dual_prime_macroblock_count: 0,
             });
         }
         let increment_position = StreamPosition::from_relative_bits(base_offset, reader.position());
@@ -463,15 +538,7 @@ fn read_field_motion_type(
     match value {
         1 => Ok(FieldMotionType::Field),
         2 => Ok(FieldMotionType::SixteenByEight),
-        3 => Err(UnsupportedError {
-            position,
-            context: SyntaxContext::Macroblock,
-            kind: UnsupportedKind::PictureValue {
-                field: SyntaxField::MotionType,
-                value: 3,
-            },
-        }
-        .into()),
+        3 => Ok(FieldMotionType::DualPrime),
         _ => Err(MalformedError {
             position,
             context: SyntaxContext::Macroblock,
@@ -482,6 +549,18 @@ fn read_field_motion_type(
         }
         .into()),
     }
+}
+
+fn forbidden_motion_type(position: StreamPosition, value: u32) -> DecodeError {
+    MalformedError {
+        position,
+        context: SyntaxContext::Macroblock,
+        kind: MalformedKind::ForbiddenValue {
+            field: SyntaxField::MotionType,
+            value,
+        },
+    }
+    .into()
 }
 
 fn resolve_p_motion(
@@ -675,17 +754,6 @@ fn expected_increment(position: StreamPosition, increment: u16) -> DecodeError {
         },
     }
     .into()
-}
-
-fn unsupported_concealment(coding: PictureCodingExtension) -> UnsupportedError {
-    UnsupportedError {
-        position: StreamPosition::from_relative_bits(coding.position.byte_offset, 26),
-        context: SyntaxContext::PictureSubset,
-        kind: UnsupportedKind::PictureValue {
-            field: SyntaxField::ConcealmentMotionVectors,
-            value: 1,
-        },
-    }
 }
 
 fn map_prediction_error(

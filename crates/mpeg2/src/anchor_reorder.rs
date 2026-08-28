@@ -58,6 +58,11 @@ struct Anchor<Frame> {
     frame: DecodedFrame<Frame>,
     pending_output: bool,
     reference_usable: bool,
+    #[allow(
+        dead_code,
+        reason = "standalone state-machine integration tests include this module without decoder gating"
+    )]
+    used_dual_prime: bool,
 }
 
 /// Two-anchor reference state and H.262 presentation-order publication.
@@ -190,6 +195,18 @@ where
         })
     }
 
+    /// Whether a B frame would violate the most recently decoded anchor's
+    /// dual-prime no-intervening-B constraint.
+    #[allow(
+        dead_code,
+        reason = "standalone state-machine integration tests include this module without decoder gating"
+    )]
+    pub(crate) fn dual_prime_blocks_b(&self) -> bool {
+        self.future
+            .as_ref()
+            .is_some_and(|anchor| anchor.used_dual_prime)
+    }
+
     /// Checks every rejectable reference and cadence condition before storage
     /// is frozen and ownership state is changed.
     pub(crate) fn preflight_complete_frame<CandidateFrame>(
@@ -227,6 +244,7 @@ where
     pub(crate) fn complete_frame(
         &mut self,
         frame: DecodedFrame<Frame>,
+        used_dual_prime: bool,
         emit: &mut impl FnMut(VideoEvent<Frame>),
     ) {
         match frame
@@ -234,7 +252,9 @@ where
             .kind()
             .expect("decoder assembles validated syntax")
         {
-            CodedFrameKind::I | CodedFrameKind::P => self.complete_anchor(frame, emit),
+            CodedFrameKind::I | CodedFrameKind::P => {
+                self.complete_anchor(frame, used_dual_prime, emit);
+            }
             CodedFrameKind::B => {
                 let next_output_field = checked_cadence(self.next_output_field, &frame)
                     .expect("frame cadence was checked before freezing storage");
@@ -253,7 +273,7 @@ where
         emit: &mut impl FnMut(VideoEvent<Frame>),
     ) -> Result<(), CompleteFrameError> {
         self.preflight_complete_frame(&frame)?;
-        self.complete_frame(frame, emit);
+        self.complete_frame(frame, false, emit);
         Ok(())
     }
 
@@ -287,6 +307,7 @@ where
     fn complete_anchor(
         &mut self,
         frame: DecodedFrame<Frame>,
+        used_dual_prime: bool,
         emit: &mut impl FnMut(VideoEvent<Frame>),
     ) {
         let kind = frame
@@ -330,6 +351,7 @@ where
             frame,
             pending_output: !self.low_delay,
             reference_usable: true,
+            used_dual_prime,
         };
         if self.low_delay {
             emit(VideoEvent::Frame(next.frame.clone()));

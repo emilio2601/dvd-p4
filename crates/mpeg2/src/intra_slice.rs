@@ -12,7 +12,10 @@ use crate::{
         decode_and_reconstruct_intra_macroblock_with_dct_type,
     },
     macroblock::{parse_intra_slice_start_with_dimensions, parse_next_intra_macroblock},
-    motion::{FrameMotionFCode, PmvState, consume_concealment_motion_vector},
+    motion::{
+        FrameMotionFCode, PmvState, consume_concealment_motion_vector,
+        consume_field_concealment_motion_vector,
+    },
     reconstruction::validate_frame_len,
     slice_data::slice_ends_after,
 };
@@ -247,7 +250,11 @@ pub(crate) fn decode_prepared_intra_slice(
     loop {
         let mut bit_offset = header.block_bit_offset;
         if let Some(f_code) = concealment_f_code {
-            bit_offset = consume_concealment_motion_vector(unit, bit_offset, f_code, &mut pmv)?;
+            bit_offset = if picture_structure == crate::PictureStructure::Frame {
+                consume_concealment_motion_vector(unit, bit_offset, f_code, &mut pmv)?
+            } else {
+                consume_field_concealment_motion_vector(unit, bit_offset, f_code, &mut pmv)?
+            };
         }
         bit_offset = decode_and_reconstruct_intra_macroblock_with_dct_type(
             IntraMacroblockContext {

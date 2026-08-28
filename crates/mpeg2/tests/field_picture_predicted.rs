@@ -5,13 +5,14 @@ use std::{cell::Cell, rc::Rc};
 
 use dvd_p4_mpeg2::{
     CodedFrameKind, CodedFrameSyntax, DecodeError, DecodeLimits, FrameLayout, FrameStore,
-    Mpeg2Decoder, PictureCodingType, PredictedSliceDecodeError, StreamPosition,
-    StreamingDecodeError, SyntaxContext, SyntaxField, UnsupportedError, UnsupportedKind,
-    VideoEvent,
+    MalformedError, MalformedKind, Mpeg2Decoder, PictureCodingType, PredictedSliceDecodeError,
+    StreamPosition, StreamingDecodeError, SyntaxContext, SyntaxField, VideoEvent,
 };
 
 use field_picture_fixture_support::{
-    LiteralFieldParity, b_b_backward_stream, i_p_dual_prime_stream, i_p_self_reference_stream,
+    LiteralFieldParity, b_b_backward_stream, concealment_b_b_stream, concealment_p_p_stream,
+    dual_prime_followed_by_b_stream, i_p_dual_prime_stream, i_p_self_reference_stream,
+    p_p_dual_prime_missing_previous_stream, p_p_dual_prime_stream,
     p_p_missing_previous_reference_stream, p_p_sixteen_by_eight_stream,
 };
 
@@ -142,7 +143,47 @@ fn b_b_backward_fields_use_complete_future_anchor() {
 }
 
 #[test]
-fn dual_prime_is_rejected_at_exact_motion_type_bits_without_freeze() {
+fn predicted_field_intra_concealment_vectors_do_not_form_predictions() {
+    for parity in [LiteralFieldParity::Top, LiteralFieldParity::Bottom] {
+        for (kind, fixture, allocation_count) in [
+            (CodedFrameKind::P, concealment_p_p_stream(parity), 2),
+            (CodedFrameKind::B, concealment_b_b_stream(parity), 3),
+        ] {
+            for split in 0..=fixture.bytes.len() {
+                let (frames, counts) = decode_success(&fixture.bytes, split);
+                assert_eq!(
+                    counts.allocations.get(),
+                    allocation_count,
+                    "{kind:?}, {parity:?}, split {split}"
+                );
+                assert_eq!(
+                    counts.freezes.get(),
+                    allocation_count,
+                    "{kind:?}, {parity:?}, split {split}"
+                );
+                assert_eq!(
+                    frames.len(),
+                    allocation_count,
+                    "{kind:?}, {parity:?}, split {split}"
+                );
+                let concealed = frames
+                    .iter()
+                    .find(|frame| frame.syntax.kind() == Ok(kind))
+                    .expect("target concealment pair is emitted");
+                assert_eq!(concealed.frame.as_ref(), &[128; 768]);
+                let CodedFrameSyntax::Fields { first, second } = concealed.syntax else {
+                    panic!("field concealment output retains both headers")
+                };
+                for field in [first, second] {
+                    assert!(field.coding.flags.concealment_motion_vectors());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn i_p_second_field_forbids_dual_prime_at_exact_motion_type_bits() {
     for parity in [LiteralFieldParity::Top, LiteralFieldParity::Bottom] {
         let fixture = i_p_dual_prime_stream(parity);
         for split in 0..=fixture.bytes.len() {
@@ -162,7 +203,7 @@ fn dual_prime_is_rejected_at_exact_motion_type_bits_without_freeze() {
             if error.is_none() {
                 error = decoder.finish(&mut observe).err();
             }
-            let error = error.expect("dual-prime M4 syntax remains unsupported");
+            let error = error.expect("I/P second-field dual-prime is forbidden");
 
             assert_eq!(counts.allocations.get(), 1, "{parity:?}, split {split}");
             assert_eq!(counts.freezes.get(), 0, "{parity:?}, split {split}");
@@ -171,10 +212,10 @@ fn dual_prime_is_rejected_at_exact_motion_type_bits_without_freeze() {
                 matches!(
                     error,
                     StreamingDecodeError::PredictedSlice(PredictedSliceDecodeError::Syntax(
-                        DecodeError::Unsupported(UnsupportedError {
+                        DecodeError::Malformed(MalformedError {
                             position,
                             context: SyntaxContext::Macroblock,
-                            kind: UnsupportedKind::PictureValue {
+                            kind: MalformedKind::ForbiddenValue {
                                 field: SyntaxField::MotionType,
                                 value: 3,
                             },
@@ -186,6 +227,165 @@ fn dual_prime_is_rejected_at_exact_motion_type_bits_without_freeze() {
                 ),
                 "{parity:?}, split {split}: {error:?}"
             );
+        }
+    }
+}
+
+#[test]
+fn p_p_dual_prime_averages_same_and_opposite_fields_for_every_split() {
+    for parity in [LiteralFieldParity::Top, LiteralFieldParity::Bottom] {
+        let fixture = p_p_dual_prime_stream(parity);
+        for split in 0..=fixture.bytes.len() {
+            let (frames, counts) = decode_success(&fixture.bytes, split);
+            assert_eq!(counts.allocations.get(), 2, "{parity:?}, split {split}");
+            assert_eq!(counts.freezes.get(), 2, "{parity:?}, split {split}");
+            assert_eq!(frames.len(), 2, "{parity:?}, split {split}");
+            let predicted = frames
+                .iter()
+                .find(|frame| frame.syntax.kind() == Ok(CodedFrameKind::P))
+                .expect("dual-prime P/P frame is emitted");
+            assert_dual_prime_fields(predicted, parity);
+        }
+    }
+}
+
+#[test]
+fn checked_in_dual_prime_stream_matches_the_literal_builder() {
+    let text = include_str!("../../../testdata/generated/streams/field-p-p-dual-prime-16x32.hex");
+    let digits: String = text
+        .chars()
+        .filter(|character| !character.is_whitespace())
+        .collect();
+    let (pairs, remainder) = digits.as_bytes().as_chunks::<2>();
+    assert!(
+        remainder.is_empty(),
+        "fixture contains complete byte tokens"
+    );
+    let bytes = pairs
+        .iter()
+        .map(|pair| {
+            let text = core::str::from_utf8(pair).expect("fixture hex is ASCII");
+            u8::from_str_radix(text, 16).expect("fixture contains lowercase hexadecimal bytes")
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(bytes, p_p_dual_prime_stream(LiteralFieldParity::Top).bytes);
+}
+
+#[test]
+fn truncated_second_dual_prime_field_never_freezes_the_candidate_pair() {
+    for parity in [LiteralFieldParity::Top, LiteralFieldParity::Bottom] {
+        let fixture = p_p_dual_prime_stream(parity);
+        let slice_payload =
+            usize::try_from(fixture.second_slice_payload).expect("fixture offset fits usize");
+        let boundary = fixture.bytes[slice_payload..]
+            .windows(4)
+            .position(|window| window == [0, 0, 1, 0xb7])
+            .map(|relative| slice_payload + relative)
+            .expect("dual-prime fixture has sequence-end boundary");
+        for cut in slice_payload..boundary {
+            let counts = StoreCounts::default();
+            let mut decoder =
+                Mpeg2Decoder::new(DecodeLimits::default(), CountingStore(counts.clone()));
+            let mut frames = Vec::new();
+            decoder
+                .push(&fixture.bytes[..cut], |event| {
+                    if let VideoEvent::Frame(frame) = event {
+                        frames.push(frame);
+                    }
+                })
+                .unwrap_or_else(|error| panic!("prefix cut {cut}: {error:?}"));
+            let error = decoder
+                .finish(|event| {
+                    if let VideoEvent::Frame(frame) = event {
+                        frames.push(frame);
+                    }
+                })
+                .expect_err("truncated second dual-prime field must fail");
+
+            assert_eq!(counts.allocations.get(), 2, "{parity:?}, cut {cut}");
+            assert_eq!(counts.freezes.get(), 1, "{parity:?}, cut {cut}");
+            assert!(frames.is_empty(), "{parity:?}, cut {cut}: {error:?}");
+        }
+    }
+}
+
+#[test]
+fn dual_prime_without_older_same_parity_reference_fails_before_vectors() {
+    for parity in [LiteralFieldParity::Top, LiteralFieldParity::Bottom] {
+        let fixture = p_p_dual_prime_missing_previous_stream(parity);
+        for split in 0..=fixture.bytes.len() {
+            let counts = StoreCounts::default();
+            let mut decoder =
+                Mpeg2Decoder::new(DecodeLimits::default(), CountingStore(counts.clone()));
+            let mut frame_count = 0;
+            let mut observe = |event: VideoEvent<SharedFrame>| {
+                frame_count += usize::from(matches!(event, VideoEvent::Frame(_)));
+            };
+            let mut error = decoder.push(&fixture.bytes[..split], &mut observe).err();
+            if error.is_none() {
+                error = decoder.push(&fixture.bytes[split..], &mut observe).err();
+            }
+            if error.is_none() {
+                error = decoder.finish(&mut observe).err();
+            }
+            assert!(
+                matches!(
+                    error,
+                    Some(StreamingDecodeError::PredictedSlice(
+                        PredictedSliceDecodeError::ForwardReferenceUnavailable { position }
+                    )) if position == StreamPosition::from_relative_bits(
+                        fixture.second_slice_payload,
+                        10,
+                    )
+                ),
+                "{parity:?}, split {split}: {error:?}"
+            );
+            assert_eq!(counts.allocations.get(), 1, "{parity:?}, split {split}");
+            assert_eq!(counts.freezes.get(), 0, "{parity:?}, split {split}");
+            assert_eq!(frame_count, 0, "{parity:?}, split {split}");
+        }
+    }
+}
+
+#[test]
+fn b_after_dual_prime_anchor_is_rejected_before_allocation() {
+    for parity in [LiteralFieldParity::Top, LiteralFieldParity::Bottom] {
+        let fixture = dual_prime_followed_by_b_stream(parity);
+        for split in 0..=fixture.bytes.len() {
+            let counts = StoreCounts::default();
+            let mut decoder =
+                Mpeg2Decoder::new(DecodeLimits::default(), CountingStore(counts.clone()));
+            let mut frame_count = 0;
+            let mut observe = |event: VideoEvent<SharedFrame>| {
+                frame_count += usize::from(matches!(event, VideoEvent::Frame(_)));
+            };
+            let mut error = decoder.push(&fixture.bytes[..split], &mut observe).err();
+            if error.is_none() {
+                error = decoder.push(&fixture.bytes[split..], &mut observe).err();
+            }
+            if error.is_none() {
+                error = decoder.finish(&mut observe).err();
+            }
+            assert!(
+                matches!(
+                    error,
+                    Some(StreamingDecodeError::Stream(DecodeError::Malformed(MalformedError {
+                        position,
+                        context: SyntaxContext::PictureSubset,
+                        kind: MalformedKind::ForbiddenValue {
+                            field: SyntaxField::PictureCodingType,
+                            value: 3,
+                        },
+                    }))) if position == StreamPosition::from_relative_bits(
+                        fixture.b_picture_payload,
+                        10,
+                    )
+                ),
+                "{parity:?}, split {split}: {error:?}"
+            );
+            assert_eq!(counts.allocations.get(), 2, "{parity:?}, split {split}");
+            assert_eq!(counts.freezes.get(), 2, "{parity:?}, split {split}");
+            assert_eq!(frame_count, 1, "{parity:?}, split {split}");
         }
     }
 }
@@ -277,6 +477,28 @@ fn assert_matching_parity_luma(
     for plane in [frame.layout.cb_offset, frame.layout.cr_offset] {
         for field_row in 0..8 {
             for (parity_row, expected) in [(first_row, 128), (1 - first_row, 160)] {
+                let start = plane + (field_row * 2 + parity_row) * frame.layout.chroma_stride;
+                assert_eq!(&samples[start..start + 8], &[expected; 8]);
+            }
+        }
+    }
+}
+
+fn assert_dual_prime_fields(
+    frame: &dvd_p4_mpeg2::DecodedFrame<SharedFrame>,
+    first: LiteralFieldParity,
+) {
+    let samples = frame.frame.as_ref();
+    let first_row = usize::from(first == LiteralFieldParity::Bottom);
+    for field_row in 0..16 {
+        for (parity_row, expected) in [(first_row, 144), (1 - first_row, 152)] {
+            let start = (field_row * 2 + parity_row) * frame.layout.y_stride;
+            assert_eq!(&samples[start..start + 16], &[expected; 16]);
+        }
+    }
+    for plane in [frame.layout.cb_offset, frame.layout.cr_offset] {
+        for field_row in 0..8 {
+            for (parity_row, expected) in [(first_row, 144), (1 - first_row, 152)] {
                 let start = plane + (field_row * 2 + parity_row) * frame.layout.chroma_stride;
                 assert_eq!(&samples[start..start + 8], &[expected; 8]);
             }
