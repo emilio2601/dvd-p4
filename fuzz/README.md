@@ -39,7 +39,8 @@ exercises the complete supported decoder, including progressive
 regressions, interlaced-sequence frame pictures, frame and field prediction,
 field DCT, paired field pictures, first-field self-reference, 16x8 and
 dual-prime field prediction, frame-picture dual-prime, typed picture-display and
-copyright metadata, frame- and field-picture concealment-vector syntax
+copyright metadata, opaque camera/ITU-T extension skipping, frame- and
+field-picture concealment-vector syntax
 in I/P/B pictures, P/B prediction, two-anchor transitions, presentation reordering, and
 missing-reference errors. Its
 no-copy instrumented frame store also compares allocation, freeze, and

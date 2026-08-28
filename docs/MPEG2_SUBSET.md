@@ -26,7 +26,9 @@ must not produce approximate pixels.
 
 GOP headers and harmless user data may be present. Sequence-display,
 picture-display, copyright, and quant-matrix extensions are consumed and
-preserved or reported even when they do not affect pixels.
+preserved or reported even when they do not affect pixels. Camera-parameters
+and ITU-T picture extensions are identified, bounded, and skipped as opaque
+metadata.
 
 The decoder retains at most two complete I/P anchors plus one writable
 candidate. A P picture requires the latest anchor before allocation. B pictures
@@ -39,7 +41,7 @@ anchors.
 ## Outside the current subset
 
 - MPEG-1 sequences and scalable extensions.
-- Camera-parameters and ITU-T extensions, plus future reserved extension IDs.
+- Future reserved extension identifiers.
 - Damaged-stream concealment and resynchronization policy.
 - 4:2:2, 4:4:4, scalable profiles, or dimensions above configured limits.
 

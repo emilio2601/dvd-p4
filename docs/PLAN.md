@@ -87,8 +87,8 @@ memory use and reported throughput. Real-time speed is measured, not yet require
    picture-display/copyright metadata are also complete. Damaged-stream
    recovery remains an explicit unsupported boundary. See
    `docs/MPEG2_FIELD_PICTURES.md`.
-5. Later: camera/ITU-T extension tolerance, damaged-stream recovery, MPEG-1
-   compatibility, and broader PAL/NTSC coverage.
+5. Later: future reserved-extension tolerance, damaged-stream recovery,
+   MPEG-1 compatibility, and broader PAL/NTSC coverage.
 
 Program Stream, audio, DVD filesystem/navigation, and display work begins only
 after the elementary decoder has trustworthy regression and conformance results.
