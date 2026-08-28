@@ -1,13 +1,17 @@
+use core::convert::Infallible;
+
 use dvd_p4_mpeg2::{
-    CopyrightExtension, DecodeError, DecodeLimits, FrameCentreOffset, HeaderTraceEvent,
-    IncompleteError, MalformedError, MalformedKind, Mpeg2HeaderParser, PictureCodingExtension,
-    PictureStructure, StartCode, StartCodeUnit, StreamPosition, SyntaxContext, SyntaxField,
-    UnsupportedError, UnsupportedKind, parse_copyright_extension, parse_picture_coding_extension,
-    parse_picture_display_extension,
+    CopyrightExtension, DecodeError, DecodeLimits, FrameCentreOffset, FrameLayout, FrameStore,
+    HeaderTraceEvent, IncompleteError, MalformedError, MalformedKind, Mpeg2Decoder,
+    Mpeg2HeaderParser, PictureCodingExtension, PictureStructure, StartCode, StartCodeUnit,
+    StreamPosition, SyntaxContext, SyntaxField, UnsupportedError, UnsupportedKind, VideoEvent,
+    parse_copyright_extension, parse_picture_coding_extension, parse_picture_display_extension,
 };
 
 const FIXTURE_HEX: &str =
     include_str!("../../../testdata/generated/streams/header-trace-progressive-intra.hex");
+const DECODER_FIXTURE_HEX: &str =
+    include_str!("../../../testdata/generated/streams/intra-16x16-gray.hex");
 const PAYLOAD_OFFSET: u64 = 100;
 
 #[derive(Debug, Default)]
@@ -136,8 +140,15 @@ fn sequence_display_payload() -> Vec<u8> {
 }
 
 fn fixture_bytes() -> Vec<u8> {
-    FIXTURE_HEX
-        .split_ascii_whitespace()
+    parse_hex(FIXTURE_HEX)
+}
+
+fn decoder_fixture_bytes() -> Vec<u8> {
+    parse_hex(DECODER_FIXTURE_HEX)
+}
+
+fn parse_hex(hex: &str) -> Vec<u8> {
+    hex.split_ascii_whitespace()
         .map(|byte| u8::from_str_radix(byte, 16).expect("fixture hexadecimal is valid"))
         .collect()
 }
@@ -186,6 +197,48 @@ fn metadata_stream(
     }
     stream.extend_from_slice(&bytes[slice..]);
     stream
+}
+
+fn opaque_metadata_stream() -> Vec<u8> {
+    let bytes = fixture_bytes();
+    let slice = start_code_offsets(&bytes)[5];
+    let mut stream = Vec::new();
+    stream.extend_from_slice(&bytes[..slice]);
+    append_unit(&mut stream, &[0xb0]); // camera_parameters_extension identifier
+    append_unit(&mut stream, &[0xc0, 0x5a, 0xa5]); // opaque ITU-T data
+    stream.extend_from_slice(&bytes[slice..]);
+    stream
+}
+
+fn opaque_decoder_stream() -> Vec<u8> {
+    let bytes = decoder_fixture_bytes();
+    let slice = start_code_offsets(&bytes)
+        .into_iter()
+        .find(|offset| (0x01..=0xaf).contains(&bytes[offset + 3]))
+        .expect("decoder fixture contains a slice");
+    let mut stream = Vec::new();
+    stream.extend_from_slice(&bytes[..slice]);
+    append_unit(&mut stream, &[0xb0]);
+    append_unit(&mut stream, &[0xc0, 0x5a, 0xa5]);
+    stream.extend_from_slice(&bytes[slice..]);
+    stream
+}
+
+#[derive(Clone, Copy)]
+struct VecStore;
+
+impl FrameStore for VecStore {
+    type WritableFrame = Vec<u8>;
+    type SharedFrame = Vec<u8>;
+    type Error = Infallible;
+
+    fn allocate(&mut self, layout: FrameLayout) -> Result<Self::WritableFrame, Self::Error> {
+        Ok(vec![0; layout.allocation_len()])
+    }
+
+    fn freeze(&mut self, frame: Self::WritableFrame) -> Self::SharedFrame {
+        frame
+    }
 }
 
 fn collect_trace(chunks: &[&[u8]]) -> Result<Vec<HeaderTraceEvent>, DecodeError> {
@@ -435,6 +488,81 @@ fn accepts_and_traces_both_picture_metadata_extensions_at_every_split() {
 
     collect_trace(&[&metadata_stream(true, true, true)])
         .expect("picture-level extensions may occur in either order");
+}
+
+#[test]
+fn identifies_and_skips_camera_and_itu_t_extensions_at_every_split() {
+    let stream = opaque_metadata_stream();
+    let expected = collect_trace(&[&stream]).expect("recognized opaque extensions are accepted");
+    let observed: Vec<_> = expected
+        .iter()
+        .filter_map(|event| match event {
+            HeaderTraceEvent::OpaquePictureExtension {
+                identifier,
+                payload_len,
+                ..
+            } => Some((*identifier, *payload_len)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(observed, [(11, 1), (12, 3)]);
+
+    for split in 0..=stream.len() {
+        assert_eq!(
+            collect_trace(&[&stream[..split], &stream[split..]])
+                .expect("opaque extension skip is chunk invariant"),
+            expected,
+            "split {split}"
+        );
+    }
+
+    let decoder_stream = opaque_decoder_stream();
+    let mut decoder = Mpeg2Decoder::new(DecodeLimits::default(), VecStore);
+    let mut pictures = 0;
+    decoder
+        .push(&decoder_stream, |event| {
+            pictures += usize::from(matches!(event, VideoEvent::Frame(_)));
+        })
+        .expect("opaque metadata does not affect reconstruction");
+    decoder
+        .finish(|event| {
+            pictures += usize::from(matches!(event, VideoEvent::Frame(_)));
+        })
+        .expect("opaque metadata stream finishes");
+    assert_eq!(pictures, 1);
+}
+
+#[test]
+fn rejects_duplicate_opaque_picture_extensions() {
+    let stream = opaque_metadata_stream();
+    for identifier in [11_u8, 12_u8] {
+        let offsets = start_code_offsets(&stream);
+        let prefix = offsets
+            .iter()
+            .copied()
+            .find(|offset| stream[offset + 3] == 0xb5 && stream[offset + 4] >> 4 == identifier)
+            .expect("opaque extension is present");
+        let following = offsets
+            .iter()
+            .copied()
+            .find(|offset| *offset > prefix)
+            .expect("another unit follows the opaque extension");
+        let mut duplicate = Vec::new();
+        duplicate.extend_from_slice(&stream[..following]);
+        duplicate.extend_from_slice(&stream[prefix..following]);
+        duplicate.extend_from_slice(&stream[following..]);
+        assert_eq!(
+            collect_trace(&[&duplicate]),
+            Err(DecodeError::Malformed(MalformedError {
+                position: StreamPosition::byte((following + 4) as u64),
+                context: SyntaxContext::Stream,
+                kind: MalformedKind::ForbiddenValue {
+                    field: SyntaxField::ExtensionIdentifier,
+                    value: u32::from(identifier),
+                },
+            }))
+        );
+    }
 }
 
 #[test]

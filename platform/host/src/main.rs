@@ -279,7 +279,8 @@ fn format_trace_event(event: &HeaderTraceEvent) -> String {
             format_picture_coding_extension(coding)
         }
         event @ (HeaderTraceEvent::PictureDisplayExtension(_)
-        | HeaderTraceEvent::CopyrightExtension(_)) => format_picture_metadata_event(event),
+        | HeaderTraceEvent::CopyrightExtension(_)
+        | HeaderTraceEvent::OpaquePictureExtension { .. }) => format_picture_metadata_event(event),
         event @ HeaderTraceEvent::QuantMatrixExtension { .. } => format_quant_matrix_event(event),
         HeaderTraceEvent::Slice(slice) => format!(
             "slice prefix={} payload={} row={} quantizer_scale_code={} intra_slice={} picture_id={} extra_information_bytes={} macroblock_bit_offset={}",
@@ -305,6 +306,14 @@ fn format_trace_event(event: &HeaderTraceEvent) -> String {
             "sequence_end prefix={} payload={}",
             start_code.prefix_offset, start_code.payload_offset
         ),
+    }
+}
+
+const fn opaque_picture_extension_name(identifier: u8) -> &'static str {
+    match identifier {
+        11 => "camera_parameters",
+        12 => "itu_t",
+        _ => "unknown",
     }
 }
 
@@ -342,6 +351,17 @@ fn format_picture_metadata_event(event: &HeaderTraceEvent) -> String {
             extension.copyright_identifier,
             extension.original,
             extension.copyright_number
+        ),
+        HeaderTraceEvent::OpaquePictureExtension {
+            start_code,
+            identifier,
+            payload_len,
+        } => format!(
+            "opaque_picture_extension prefix={} payload={} identifier={:#x} name={} payload_len={payload_len}",
+            start_code.prefix_offset,
+            start_code.payload_offset,
+            identifier,
+            opaque_picture_extension_name(*identifier)
         ),
         _ => unreachable!("caller passes only picture metadata events"),
     }

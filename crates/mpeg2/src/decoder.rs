@@ -309,6 +309,7 @@ where
             | HeaderTraceEvent::Picture(_)
             | HeaderTraceEvent::PictureDisplayExtension(_)
             | HeaderTraceEvent::CopyrightExtension(_)
+            | HeaderTraceEvent::OpaquePictureExtension { .. }
             | HeaderTraceEvent::UserData { .. } => {}
         }
         Ok(())

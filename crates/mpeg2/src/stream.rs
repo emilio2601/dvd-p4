@@ -57,6 +57,15 @@ pub enum HeaderTraceEvent {
     PictureDisplayExtension(PictureDisplayExtension),
     /// Parsed copyright metadata applying to following coded pictures.
     CopyrightExtension(CopyrightExtension),
+    /// Recognized picture extension intentionally left uninterpreted.
+    OpaquePictureExtension {
+        /// Extension start code.
+        start_code: StartCode,
+        /// Four-bit extension identifier.
+        identifier: u8,
+        /// Number of bounded payload bytes, including the identifier nibble.
+        payload_len: usize,
+    },
     /// Parsed slice fields through the first macroblock bit.
     Slice(SliceHeader),
     /// Uninterpreted user data retained only for its position and bounded length.
@@ -188,6 +197,8 @@ impl ExtensionPresence {
     const SEQUENCE_DISPLAY: u8 = 1 << 0;
     const COPYRIGHT: u8 = 1 << 1;
     const PICTURE_DISPLAY: u8 = 1 << 2;
+    const CAMERA_PARAMETERS: u8 = 1 << 3;
+    const ITU_T: u8 = 1 << 4;
 
     const fn contains(self, flag: u8) -> bool {
         self.0 & flag != 0
@@ -357,6 +368,12 @@ impl HeaderState {
         {
             return Ok(event);
         }
+        if self.picture_coding
+            && !self.saw_slice
+            && let Some(event) = self.process_opaque_picture_extension(unit, identifier)?
+        {
+            return Ok(event);
+        }
         Err(UnsupportedError {
             position: StreamPosition::byte(unit.start_code.payload_offset),
             context: SyntaxContext::Stream,
@@ -415,6 +432,27 @@ impl HeaderState {
         };
         self.extension_presence = self.extension_presence.with(flag);
         Ok(Some(event))
+    }
+
+    fn process_opaque_picture_extension(
+        &mut self,
+        unit: StartCodeUnit<'_>,
+        identifier: u8,
+    ) -> Result<Option<HeaderTraceEvent>, DecodeError> {
+        let flag = match identifier {
+            11 => ExtensionPresence::CAMERA_PARAMETERS,
+            12 => ExtensionPresence::ITU_T,
+            _ => return Ok(None),
+        };
+        if self.extension_presence.contains(flag) {
+            return Err(duplicate_extension(unit, identifier));
+        }
+        self.extension_presence = self.extension_presence.with(flag);
+        Ok(Some(HeaderTraceEvent::OpaquePictureExtension {
+            start_code: unit.start_code,
+            identifier,
+            payload_len: unit.payload.len(),
+        }))
     }
 
     fn process_group(&mut self, unit: StartCodeUnit<'_>) -> Result<HeaderTraceEvent, DecodeError> {
