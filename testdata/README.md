@@ -22,16 +22,18 @@ the same ordered events and visible-plane hashes.
 
 ## Manifest schema
 
-Tracked manifests use the single supported schema version 3. Picture identities
-use `g<group-index>:<coding-type>:<temporal-reference>`, for example
-`g0:I:0` or `g0:B:1`. `none` represents an empty order. The principal order and
-evidence fields are:
+Tracked manifests use the single supported schema version 3. Complete-frame
+identities use `g<group-index>:<coding-type>:<temporal-reference>`, for example
+`g0:I:0` or `g0:B:1`. A coded field appends `:T` or `:B`, for example
+`g0:I:7:T,g0:P:7:B`; this pair produces the complete I-frame identity
+`g0:I:7`. `none` represents an empty order. The principal order and evidence
+fields are:
 
-- `coded_picture_order` records picture identities in elementary-stream coded
-  order. `output_picture_order` records the same successfully decoded pictures
-  in normative presentation order. Successful records must describe the same
-  multiset of pictures; malformed records may have parsed coded pictures but no
-  emitted pictures.
+- `coded_picture_order` records frame-picture or parity-qualified field-picture
+  identities in elementary-stream coded order. `output_picture_order` records
+  complete-frame identities in normative presentation order. Successful records
+  must describe the same multiset after adjacent legal field pairs are assembled;
+  malformed records may have parsed coded pictures but no emitted frames.
 - `expected_video_events` records `format`, `picture:<identity>`, and `end`
   events in callback order. Parser-only records use `not-applicable` because
   their `expected_trace` describes header-parser events instead.

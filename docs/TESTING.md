@@ -13,8 +13,9 @@
 
 ## Picture hash definition
 
-Pictures are identified separately in coded order and normative presentation
-order. Expected-picture lists, decoder-output digests, oracle-output digests,
+Frame pictures and individual coded fields are identified separately in coded
+order; complete frames are identified in normative presentation order.
+Expected-frame lists, decoder-output digests, oracle-output digests,
 and pixel metrics use presentation order. Hash only visible samples, row by row:
 all Y rows, then Cb rows, then Cr rows. Exclude stride padding. Record visible
 size, chroma format, bit depth, and SHA-256. Optional per-plane CRC-32 values
