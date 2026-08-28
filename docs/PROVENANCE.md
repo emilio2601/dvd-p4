@@ -33,8 +33,10 @@ records a different provenance decision before source inspection.
 ## Required records
 
 Every format module should cite specification document, edition, and clauses in
-its design notes. Generated test manifests record generator/oracle name, version,
-exact command, input digest, output layout, and comparison mode.
+its design notes. Test manifests tag manual and tool-generated sources so each
+source kind requires only its applicable provenance fields. Independent frame
+hashes, decoder regression digests, parser traces, typed errors, and black-box
+oracle comparisons remain distinct, composable evidence facets.
 
 Do not check restricted standards, commercial disc material, or ISO electronic
 inserts into the repository. Do not copy substantial specification prose or
