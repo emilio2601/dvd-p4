@@ -8,8 +8,9 @@ use std::sync::{
 };
 
 use dvd_p4_mpeg2::{
-    CodedFrameSyntax, DecodeLimits, FrameLayout, FrameStore, Mpeg2Decoder, PresentationInfo,
-    StreamPosition, VideoEvent, VideoFormat, hash_visible_frame,
+    CodedFrameSyntax, DecodeLimits, DecodeStatus, FinishProgress, FrameAllocation, FrameLayout,
+    FrameStore, Mpeg2Decoder, PresentationInfo, StreamEndReason, StreamPosition, VideoEvent,
+    VideoFormat, hash_visible_frame,
 };
 use libfuzzer_sys::fuzz_target;
 
@@ -99,17 +100,20 @@ impl FrameStore for InstrumentedFrameStore {
     type SharedFrame = SharedFrame;
     type Error = AllocationError;
 
-    fn allocate(&mut self, layout: FrameLayout) -> Result<Self::WritableFrame, Self::Error> {
+    fn try_allocate(
+        &mut self,
+        layout: FrameLayout,
+    ) -> Result<FrameAllocation<Self::WritableFrame>, Self::Error> {
         let allocation = self.stats.allocations.fetch_add(1, Ordering::SeqCst) + 1;
         if self.fail_at == Some(allocation) {
             return Err(AllocationError);
         }
         self.stats.acquire();
-        Ok(WritableFrame {
+        Ok(FrameAllocation::Ready(WritableFrame {
             pixels: Some(vec![0; layout.allocation_len()]),
             stats: self.stats.clone(),
             live: true,
-        })
+        }))
     }
 
     fn freeze(&mut self, frame: Self::WritableFrame) -> Self::SharedFrame {
@@ -137,7 +141,10 @@ enum EventObservation {
         presentation: PresentationInfo,
         visible_sha256: [u8; 32],
     },
-    EndOfSequence(StreamPosition),
+    StreamEnded {
+        position: StreamPosition,
+        reason: StreamEndReason,
+    },
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -193,21 +200,41 @@ fn observe(bytes: &[u8], plan: ChunkPlan, fail_at: Option<usize>) -> Observation
         },
     );
     let mut events = Vec::new();
-    for chunk in chunks(bytes, plan) {
-        if let Err(error) = decoder.push(chunk, |event| events.push(observe_event(event))) {
-            drop(decoder);
-            let observation = Observation {
-                events,
-                result: Err(format!("{error:?}")),
-                store: stats.observation(),
-            };
-            assert_store_invariants(&observation);
-            return observation;
+    let result = 'decode: {
+        for chunk in chunks(bytes, plan) {
+            let mut remaining = chunk;
+            loop {
+                let progress = match decoder.step(remaining) {
+                    Ok(progress) => progress,
+                    Err(error) => break 'decode Err(format!("{error:?}")),
+                };
+                let consumed = progress.consumed;
+                remaining = &remaining[consumed..];
+                match progress.status {
+                    DecodeStatus::Event(event) => events.push(observe_event(event)),
+                    DecodeStatus::NeedFrame(layout) => {
+                        panic!("non-blocking test store unexpectedly withheld {layout:?}")
+                    }
+                    DecodeStatus::NeedInput if remaining.is_empty() => break,
+                    DecodeStatus::NeedInput => {
+                        assert_ne!(consumed, 0, "decoder made no progress with pending input")
+                    }
+                }
+            }
         }
-    }
-    let result = decoder
-        .finish(|event| events.push(observe_event(event)))
-        .map_err(|error| format!("{error:?}"));
+
+        loop {
+            match decoder.finish_step() {
+                Ok(FinishProgress::Event(event)) => events.push(observe_event(event)),
+                Ok(FinishProgress::NeedFrame(layout)) => {
+                    panic!("non-blocking test store unexpectedly withheld {layout:?}")
+                }
+                Ok(FinishProgress::Finished) => break 'decode Ok(()),
+                Err(error) => break 'decode Err(format!("{error:?}")),
+            }
+        }
+    };
+    drop(decoder);
     let observation = Observation {
         events,
         result,
@@ -229,7 +256,9 @@ fn observe_event(event: VideoEvent<SharedFrame>) -> EventObservation {
                 .expect("decoder frame matches its checked layout")
                 .sha256,
         },
-        VideoEvent::EndOfSequence(position) => EventObservation::EndOfSequence(position),
+        VideoEvent::StreamEnded { position, reason } => {
+            EventObservation::StreamEnded { position, reason }
+        }
     }
 }
 

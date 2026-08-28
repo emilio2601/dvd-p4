@@ -19,8 +19,8 @@ doc = false
 bench = false
 
 [[bin]]
-name = "progressive_decoder"
-path = "fuzz_targets/progressive_decoder.rs"
+name = "supported_decoder"
+path = "fuzz_targets/supported_decoder.rs"
 test = false
 doc = false
 bench = false

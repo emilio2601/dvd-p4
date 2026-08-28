@@ -21,21 +21,21 @@ sh prepare-corpus.sh
 cargo fuzz run stream_parser \
   corpus/stream_parser corpus/generated/stream_parser -- \
   -max_len=131072 -max_total_time=600
-cargo fuzz run progressive_decoder \
-  corpus/progressive_decoder corpus/generated/progressive_decoder \
+cargo fuzz run supported_decoder \
+  corpus/supported_decoder corpus/generated/supported_decoder \
   corpus/intra_decoder -- \
   -max_len=131072 -max_total_time=600
 ```
 
 `prepare-corpus.sh` rebuilds only `corpus/generated/` from tracked fixtures via
 a complete staging directory. It leaves the writable learned corpora under
-`corpus/stream_parser/` and `corpus/progressive_decoder/` untouched. The legacy
+`corpus/stream_parser/` and `corpus/supported_decoder/` untouched. The legacy
 `corpus/intra_decoder/` directory remains an additional read-only input to the
 renamed decoder target, so existing discoveries continue to contribute coverage.
 
 Both targets compare whole-input, one-byte, and full-input-derived variable
-chunk partitions. The historically named `progressive_decoder` target now
-exercises the complete supported decoder, including progressive
+chunk partitions. The `supported_decoder` target exercises the complete
+supported decoder, including progressive
 regressions, interlaced-sequence frame pictures, frame and field prediction,
 field DCT, paired field pictures, first-field self-reference, 16x8 and
 dual-prime field prediction, frame-picture dual-prime, typed picture-display and

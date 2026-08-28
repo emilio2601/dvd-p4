@@ -7,10 +7,10 @@ generated=corpus/generated
 staging=$(mktemp -d corpus/.generated.XXXXXX)
 trap 'rm -rf "$staging"' EXIT HUP INT TERM
 
-mkdir -p corpus/stream_parser corpus/progressive_decoder corpus/intra_decoder
-mkdir -p "$staging/stream_parser" "$staging/progressive_decoder"
+mkdir -p corpus/stream_parser corpus/supported_decoder corpus/intra_decoder
+mkdir -p "$staging/stream_parser" "$staging/supported_decoder"
 
-for target in stream_parser progressive_decoder; do
+for target in stream_parser supported_decoder; do
     for fixture in ../testdata/generated/streams/*.m2v; do
         [ -e "$fixture" ] || continue
         name=${fixture##*/}
