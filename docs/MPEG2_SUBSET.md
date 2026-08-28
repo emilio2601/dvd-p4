@@ -1,7 +1,7 @@
 # MPEG-2 supported subset
 
-This file began as the contract for the first pixel-producing decoder and now
-records the current accepted subset. A valid feature outside the accepted column
+This is the sole authoritative contract for the current accepted decoder subset;
+roadmap history and feature-specific notes do not broaden it. A valid feature outside the accepted column
 must return `DecodeError::Unsupported` carrying a typed `UnsupportedError`; it
 must not produce approximate pixels.
 

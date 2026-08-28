@@ -62,7 +62,7 @@ Implemented portable crates:
 
 - `media-io`: sequential, random-access, and block-device contracts.
 - `mpeg2`: MPEG-2 video elementary-stream syntax and reconstruction for the
-  documented progressive I/P/B subset.
+  sole current contract in `docs/MPEG2_SUBSET.md`.
 
 Planned boundaries, to be added only when their milestones require them:
 
@@ -83,10 +83,16 @@ crate, but their names and exact APIs are not current contracts.
 
 Codec metadata, VLC tables, predictors, and macroblock scratch are logically hot.
 Full YUV frames are logically large. The decoder requests unique writable
-frames through a `FrameStore`, then freezes each completed picture into an
-immutable cloneable handle. The host wraps the original pixel allocation in a
-shared owner; ESP32-P4 can implement the same contract with generation-checked,
-reference-counted PSRAM pool leases.
+frames through `FrameStore::try_allocate`, then freezes each completed frame
+into an immutable cloneable handle. The host wraps the original pixel allocation
+in a shared owner; ESP32-P4 can implement the same contract with
+generation-checked, reference-counted PSRAM pool leases.
+
+Decoding is pull-based. Each `step` consumes an explicit input prefix and yields
+at most one event, `NeedInput`, or `NeedFrame`. Temporary pool exhaustion retains
+the validated pending picture; retries consume no additional input until a lease
+is available. The platform therefore owns waiting, queueing, and cancellation
+policy without making allocation pressure a terminal stream error.
 
 Visible-frame SHA-256 support is an optional codec feature used by host tests and
 fuzzing. The ESP package disables it, leaving hashing and its dependencies out of
@@ -97,8 +103,8 @@ up to two I/P anchors for B prediction and one writable candidate. B pictures
 are never retained as references. Pixel storage is recycled only after decoder
 and presentation ownership are both released. Three slots cover decoder-owned
 work; queued or consumer-retained distinct pictures require additional slots.
-The portable API does not require a particular reference-counting mechanism or
-thread policy.
+The portable API does not require a particular reference-counting mechanism,
+queue, or thread policy.
 
 ## Error model
 

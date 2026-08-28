@@ -1,7 +1,7 @@
 # Host MPEG-2 validation
 
-The host application can decode the supported progressive or interlaced I/P/B
-frame-picture subset to packed visible planar YUV420, compare it sample by
+The host application decodes the exact elementary-video contract defined only
+by `docs/MPEG2_SUBSET.md` to packed visible planar YUV420, compares it sample by
 sample with a raw reference, and benchmark the portable decoder with hashing
 disabled and enabled.
 
@@ -18,8 +18,8 @@ cargo run --release -p dvd-p4-host -- \
 Frames are written in normative presentation order. Each frame contains its
 visible Y rows, then visible Cb rows, then visible Cr rows. Rows are tightly
 packed. Macroblock-rounded columns, bottom padding, and allocator stride padding
-are omitted. Success requires a complete supported elementary stream, including
-its terminating sequence syntax.
+are omitted. Success requires a complete supported elementary stream; either an
+explicit sequence-end code or clean EOF after a complete frame ends it.
 
 Raw files deliberately carry no dimensions or frame rate. Record those values
 in the validation manifest and obtain them from `inspect-m2v` when needed.
@@ -49,8 +49,8 @@ reported distribution here.
 
 Record the oracle name and version, executable digest, exact command, input
 digest, output layout, coded picture order, presentation order, dimensions,
-picture count, and comparison mode in a local or checked-in redistributable
-manifest. Oracle raw samples, hashes, and metrics are interpreted in
+frame count, and applicable evidence facets in a local or checked-in
+redistributable manifest. Oracle raw samples, hashes, and metrics are interpreted in
 presentation order. Never commit restricted input or decoded derivatives.
 
 ## Benchmark
@@ -70,7 +70,6 @@ profile, command, input digest, and whether thermal or power controls were used.
 ## Chunk-boundary validation
 
 The public host pipeline accepts an explicit chunk size for tests and embedding.
-Checked-in tests run complete output and comparison through multiple chunk sizes,
-including one byte. Substantial validation runs should also repeat with selected
-fixed and seeded-random chunk partitions; byte partitioning must never change
-frames or metrics.
+Checked-in successful fixtures run whole, bytewise, around start-code boundaries,
+and with a deterministic input-derived random partition. Partitioning must never
+change events, frames, hashes, dimensions, or metrics.

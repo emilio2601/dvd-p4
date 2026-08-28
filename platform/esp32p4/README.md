@@ -15,7 +15,7 @@ Pinned baseline:
 
 Initial platform work:
 
-1. Build and flash the current `DVD-P4 READY` program.
+1. Build and flash the current `DVD-P4 BRINGUP READY` program.
 2. Record the actual board and ESP32-P4 silicon revision.
 3. Add `mem`, then `inspect-m2v`, `decode-test`, and `benchmark` commands.
 4. Keep SDMMC, PSRAM allocation, logging, timers, and serial handling here.
