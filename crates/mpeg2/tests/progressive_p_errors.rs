@@ -84,8 +84,8 @@ fn decode_until_error(bytes: &[u8]) -> DecodeObservation {
     let mut decoder = Mpeg2Decoder::new(DecodeLimits::default(), TestStore(stats.clone()));
     let mut pictures = Vec::new();
     let mut record = |event| {
-        if let VideoEvent::Picture(picture) = event {
-            pictures.push(picture.picture.temporal_reference);
+        if let VideoEvent::Frame(picture) = event {
+            pictures.push(picture.syntax.first_picture().header.temporal_reference);
         }
     };
     let error = match decoder.push(bytes, &mut record) {

@@ -2,7 +2,7 @@ use std::io::{self, Read};
 
 use dvd_p4_mpeg2::FrameLayout;
 
-use crate::{DecodeReport, HostDecodeError, HostDecodedPicture, decode_m2v};
+use crate::{DecodeReport, HostDecodeError, HostDecodedFrame, decode_m2v};
 
 /// Aggregate error measurements for one visible sample plane.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -121,7 +121,7 @@ pub fn compare_m2v(
 
 fn compare_picture(
     reference: &mut impl Read,
-    picture: &HostDecodedPicture,
+    picture: &HostDecodedFrame,
     report: &mut ComparisonReport,
 ) -> io::Result<()> {
     let mut expected_row = vec![0_u8; usize::from(picture.layout.visible_width)];

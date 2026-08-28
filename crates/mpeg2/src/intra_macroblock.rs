@@ -2,10 +2,12 @@
 
 use crate::{
     DecodeError, FrameLayout, IntraDcComponent, IntraMacroblockReconstructionError,
-    IntraQuantizerMatrix, InverseQuantizationError, PictureBlockCodingOptions, QuantizerScaleType,
-    SpatialBlock, StartCodeUnit, decode_intra_block_with_options, inverse_dct,
+    IntraQuantizerMatrix, InverseQuantizationError, PictureBlockCodingOptions, PictureStructure,
+    QuantizerScaleType, SpatialBlock, StartCodeUnit, decode_intra_block_with_options, inverse_dct,
     inverse_quantize_intra_block_with_precision_and_quantization,
-    reconstruction::{LumaDctType, reconstruct_intra_macroblock_with_dct_type},
+    reconstruction::{
+        LumaDctType, reconstruct_intra_field_macroblock, reconstruct_intra_macroblock_with_dct_type,
+    },
 };
 
 const BLOCK_COMPONENTS: [IntraDcComponent; 6] = [
@@ -49,6 +51,7 @@ pub(crate) struct IntraMacroblockContext<'a> {
     pub quantizer_scale_code: u8,
     pub scale_type: QuantizerScaleType,
     pub options: PictureBlockCodingOptions,
+    pub picture_structure: PictureStructure,
 }
 
 /// Decodes all six blocks before reconstructing one intra macroblock.
@@ -87,6 +90,26 @@ pub(crate) fn decode_and_reconstruct_intra_macroblock_with_dct_type(
         )?;
         *spatial = inverse_dct(&coefficients);
     }
-    reconstruct_intra_macroblock_with_dct_type(context.layout, frame, address, &blocks, dct_type)?;
+    match context.picture_structure {
+        PictureStructure::Frame => reconstruct_intra_macroblock_with_dct_type(
+            context.layout,
+            frame,
+            address,
+            &blocks,
+            dct_type,
+        )?,
+        PictureStructure::TopField | PictureStructure::BottomField => {
+            reconstruct_intra_field_macroblock(
+                context.layout,
+                frame,
+                address,
+                &blocks,
+                context
+                    .picture_structure
+                    .field_parity()
+                    .expect("field picture has a parity"),
+            )?;
+        }
+    }
     Ok(next_bit_offset)
 }

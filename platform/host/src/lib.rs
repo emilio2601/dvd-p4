@@ -9,7 +9,7 @@ mod decode;
 pub use benchmark::{BenchmarkReport, BenchmarkRun, benchmark_m2v};
 pub use compare::{ComparisonReport, PlaneMetrics, compare_m2v};
 pub use decode::{
-    DEFAULT_CHUNK_BYTES, DecodeReport, HostDecodeError, HostDecodedPicture, HostVideoEvent,
+    DEFAULT_CHUNK_BYTES, DecodeReport, HostDecodeError, HostDecodedFrame, HostVideoEvent,
     decode_m2v, decode_m2v_bytes, drive_m2v_bytes_events, drive_m2v_events, write_visible_frame,
 };
 

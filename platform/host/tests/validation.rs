@@ -73,7 +73,7 @@ fn general_driver_preserves_all_ordered_video_events() {
     let report = drive_m2v_bytes_events(&bytes, 3, |event| {
         kinds.push(match event {
             VideoEvent::FormatChanged(_) => "format",
-            VideoEvent::Picture(_) => "picture",
+            VideoEvent::Frame(_) => "picture",
             VideoEvent::EndOfSequence(_) => "end",
         });
         Ok(())

@@ -1,24 +1,29 @@
-//! Streaming reconstruction of Main Profile 4:2:0 frame I/P/B pictures from
+//! Streaming reconstruction of Main Profile 4:2:0 I/P/B frame pictures and
+//! field-picture pairs from
 //! ITU-T H.262 (02/2000), clauses 6.1.1.4, 6.1.2, 6.1.2.2, 6.2.3.7,
 //! 6.2.3.2, 6.2.4 through 6.2.6, 6.3.11, 6.3.16 through 6.3.18,
 //! 7.1 through 7.4, and Table 8-5.
 
 use crate::{
-    DecodeError, DecodeLimits, FrameLayout, FrameStore, HeaderTraceEvent, IntraQuantizerMatrix,
-    IntraSliceDecodeError, MalformedError, MalformedKind, PictureBlockCodingOptions,
-    PictureCodingExtension, PictureHeader, PresentationInfo, QuantizerScaleType,
-    SequenceParameters, StartCode, StartCodeUnit, StartCodeUnitAssembler, StreamPosition,
-    SyntaxContext, VideoFormat,
+    CodedFrameSyntax, CodedPictureInfo, CodedPictureRange, DecodeError, DecodeLimits, FrameLayout,
+    FrameStore, HeaderTraceEvent, IntraQuantizerMatrix, IntraSliceDecodeError, MalformedError,
+    MalformedKind, PictureBlockCodingOptions, PictureCodingExtension, PictureHeader,
+    PictureStructure, PresentationInfo, QuantizerScaleType, SequenceParameters, StartCode,
+    StartCodeUnit, StartCodeUnitAssembler, StreamPosition, SyntaxContext, VideoFormat,
     anchor_reorder::{
-        AnchorReorder, CadenceError, CompletePictureError, ReferenceCompatibility, ReferenceError,
+        AnchorReorder, CadenceError, CompleteFrameError, ReferenceCompatibility, ReferenceError,
     },
     b_slice::{
         BidirectionalReferences, BidirectionalSliceContext, decode_prepared_progressive_b_slice,
     },
+    field_slice::{
+        FieldPredictedSliceContext, PFieldReferences, decode_prepared_b_field_slice,
+        decode_prepared_p_field_slice, parse_field_predicted_slice_start,
+    },
     intra_slice::decode_prepared_intra_slice,
     macroblock::parse_intra_slice_start_for_picture,
     motion::FrameMotionFCode,
-    output::frame_presentation,
+    output::{field_pair_presentation, frame_presentation},
     p_slice::{
         PredictedSliceContext, decode_prepared_progressive_p_slice, parse_predicted_slice_start,
     },
@@ -68,19 +73,15 @@ impl<AllocationError> From<crate::PredictedSliceDecodeError>
     }
 }
 
-/// One complete decoded picture with an owned immutable frame handle.
+/// One complete decoded frame with an owned immutable storage handle.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DecodedPicture<Frame> {
-    /// Header that introduced the reconstructed picture.
-    pub picture: PictureHeader,
-    /// Validated coding controls used for reconstruction.
-    pub coding: PictureCodingExtension,
+pub struct DecodedFrame<Frame> {
+    /// One frame picture or both field pictures in coded order.
+    pub syntax: CodedFrameSyntax,
     /// Visible and macroblock-rounded frame layout.
     pub layout: FrameLayout,
     /// Complete immutable Y, Cb, and Cr storage handle.
     pub frame: Frame,
-    /// Number of slices contributing to this picture.
-    pub slice_count: u16,
     /// Normative output cadence and exact duration.
     pub presentation: PresentationInfo,
 }
@@ -90,13 +91,13 @@ pub struct DecodedPicture<Frame> {
 pub enum VideoEvent<Frame> {
     /// A validated sequence changed the decoded frame format.
     FormatChanged(VideoFormat),
-    /// A complete decoded picture in normative presentation order.
-    Picture(DecodedPicture<Frame>),
+    /// A complete decoded frame in normative presentation order.
+    Frame(DecodedFrame<Frame>),
     /// The elementary sequence ended at this byte position.
     EndOfSequence(StreamPosition),
 }
 
-/// Bounded incremental decoder for the supported frame-picture I/P/B subset.
+/// Bounded incremental decoder for the supported complete-frame I/P/B subset.
 ///
 /// Input is assembled into bounded start-code units. Full frames are obtained
 /// through the caller's [`FrameStore`] and remain uniquely writable until a
@@ -132,10 +133,11 @@ where
         self.assembler.position()
     }
 
-    /// Pushes arbitrary elementary-stream bytes and emits completed pictures.
+    /// Pushes arbitrary elementary-stream bytes and emits completed frames.
     ///
-    /// A picture is emitted only after all macroblocks have been reconstructed
-    /// exactly once and the following non-slice start code has been observed.
+    /// A frame is emitted only after all contributing picture macroblocks have
+    /// been reconstructed exactly once and the following non-slice start code
+    /// has been observed.
     /// Events emitted before a later error remain valid.
     ///
     /// # Errors
@@ -211,6 +213,7 @@ where
     format: Option<VideoFormat>,
     pending_format: Option<PendingFormat>,
     active_picture: Option<ActivePicture<Store::WritableFrame>>,
+    pending_frame: Option<FrameAssembler<Store::WritableFrame>>,
     anchors: AnchorReorder<Store::SharedFrame>,
 }
 
@@ -226,6 +229,7 @@ where
             format: None,
             pending_format: None,
             active_picture: None,
+            pending_frame: None,
             anchors: AnchorReorder::new(),
         }
     }
@@ -338,26 +342,39 @@ where
     ) -> Result<(), StreamingDecodeError<Store::Error>> {
         let reference_position =
             StreamPosition::from_relative_bits(picture.position.byte_offset, 10);
-        match picture.coding_type {
-            crate::PictureCodingType::I => {}
-            crate::PictureCodingType::P => {
-                self.anchors
-                    .p_reference()
-                    .map_err(|error| reference_error(error, reference_position))?;
-            }
-            crate::PictureCodingType::B => {
+        let layout = FrameLayout::for_sequence(sequence, self.limits)?;
+        let (frame, first_field) = if let Some(assembler) = self.pending_frame.take() {
+            debug_assert_ne!(coding.picture_structure, PictureStructure::Frame);
+            debug_assert_eq!(assembler.layout, layout);
+            (assembler.frame, Some(assembler.first_field))
+        } else {
+            if coding.picture_structure == PictureStructure::Frame {
+                match picture.coding_type {
+                    crate::PictureCodingType::I => {}
+                    crate::PictureCodingType::P => {
+                        self.anchors
+                            .p_reference()
+                            .map_err(|error| reference_error(error, reference_position))?;
+                    }
+                    crate::PictureCodingType::B => {
+                        self.anchors
+                            .b_references()
+                            .map_err(|error| reference_error(error, reference_position))?;
+                    }
+                }
+            } else if picture.coding_type == crate::PictureCodingType::B {
                 self.anchors
                     .b_references()
                     .map_err(|error| reference_error(error, reference_position))?;
             }
-        }
-        let layout = FrameLayout::for_sequence(sequence, self.limits)?;
-        let frame = self.frame_store.allocate(layout).map_err(|error| {
-            StreamingDecodeError::Allocation {
-                position: coding.position,
-                error,
-            }
-        })?;
+            let frame = self.frame_store.allocate(layout).map_err(|error| {
+                StreamingDecodeError::Allocation {
+                    position: coding.position,
+                    error,
+                }
+            })?;
+            (frame, None)
+        };
         self.active_picture = Some(ActivePicture {
             sequence,
             picture,
@@ -375,6 +392,7 @@ where
             next_uncovered_address: 0,
             slice_count: 0,
             presentation: frame_presentation(sequence, coding),
+            first_field,
         });
         Ok(())
     }
@@ -395,13 +413,19 @@ where
                     unit,
                     slice,
                     active.sequence,
-                    !active.coding.flags.frame_pred_frame_dct(),
+                    active.coding.picture_structure,
+                    active.coding.picture_structure == PictureStructure::Frame
+                        && !active.coding.flags.frame_pred_frame_dct(),
                 )?;
                 PreparedSlice::Intra(start)
             }
-            crate::PictureCodingType::P | crate::PictureCodingType::B => {
-                PreparedSlice::Predicted(parse_predicted_slice_start(unit, slice, active.layout)?)
-            }
+            crate::PictureCodingType::P | crate::PictureCodingType::B => PreparedSlice::Predicted(
+                if active.coding.picture_structure == PictureStructure::Frame {
+                    parse_predicted_slice_start(unit, slice, active.layout)?
+                } else {
+                    parse_field_predicted_slice_start(unit, slice, active.layout)?
+                },
+            ),
         };
         let (first_position, first_address) = prepared.position_and_address();
         if first_address < active.next_uncovered_address {
@@ -443,36 +467,68 @@ where
                     &active.intra_quantizer_matrix,
                     active.quantizer_scale_type,
                     active.block_coding_options,
-                    !active.coding.flags.frame_pred_frame_dct(),
+                    active.coding.picture_structure == PictureStructure::Frame
+                        && !active.coding.flags.frame_pred_frame_dct(),
+                    active.coding.picture_structure,
                     concealment_f_code,
                     active.frame.as_mut(),
                 )?
                 .last_macroblock_address
             }
             crate::PictureCodingType::P => {
-                let reference = self
-                    .anchors
-                    .p_reference()
-                    .expect("P picture began with a reference");
                 let PreparedSlice::Predicted(start) = prepared else {
                     unreachable!("P picture has prepared P slice state")
                 };
-                decode_prepared_progressive_p_slice(
-                    unit,
-                    slice,
-                    start,
-                    PredictedSliceContext {
-                        layout: active.layout,
-                        intra_matrix: &active.intra_quantizer_matrix,
-                        non_intra_matrix: &active.non_intra_quantizer_matrix,
-                        scale_type: active.quantizer_scale_type,
-                        options: active.block_coding_options,
-                        coding: active.coding,
-                    },
-                    active.frame.as_mut(),
-                    reference.as_ref(),
-                )?
-                .last_macroblock_address
+                if active.coding.picture_structure == PictureStructure::Frame {
+                    let reference = self
+                        .anchors
+                        .p_reference()
+                        .expect("P frame picture began with a reference");
+                    decode_prepared_progressive_p_slice(
+                        unit,
+                        slice,
+                        start,
+                        PredictedSliceContext {
+                            layout: active.layout,
+                            intra_matrix: &active.intra_quantizer_matrix,
+                            non_intra_matrix: &active.non_intra_quantizer_matrix,
+                            scale_type: active.quantizer_scale_type,
+                            options: active.block_coding_options,
+                            coding: active.coding,
+                        },
+                        active.frame.as_mut(),
+                        reference.as_ref(),
+                    )?
+                    .last_macroblock_address
+                } else {
+                    let previous = self.anchors.optional_p_reference().map(AsRef::as_ref);
+                    let current_first = active
+                        .first_field
+                        .and_then(|first| first.coding.picture_structure.field_parity());
+                    let intra_first_pair = active.first_field.is_some_and(|first| {
+                        first.header.coding_type == crate::PictureCodingType::I
+                    });
+                    decode_prepared_p_field_slice(
+                        unit,
+                        slice,
+                        start,
+                        FieldPredictedSliceContext {
+                            layout: active.layout,
+                            intra_matrix: &active.intra_quantizer_matrix,
+                            non_intra_matrix: &active.non_intra_quantizer_matrix,
+                            scale_type: active.quantizer_scale_type,
+                            options: active.block_coding_options,
+                            coding: active.coding,
+                        },
+                        active.frame.as_mut(),
+                        PFieldReferences {
+                            previous,
+                            current_first,
+                            intra_first_pair,
+                        },
+                    )?
+                    .last_macroblock_address
+                }
             }
             crate::PictureCodingType::B => {
                 let references = self
@@ -482,25 +538,45 @@ where
                 let PreparedSlice::Predicted(start) = prepared else {
                     unreachable!("B picture has prepared predicted slice state")
                 };
-                decode_prepared_progressive_b_slice(
-                    unit,
-                    slice,
-                    start,
-                    BidirectionalSliceContext {
-                        layout: active.layout,
-                        intra_matrix: &active.intra_quantizer_matrix,
-                        non_intra_matrix: &active.non_intra_quantizer_matrix,
-                        scale_type: active.quantizer_scale_type,
-                        options: active.block_coding_options,
-                        coding: active.coding,
-                    },
-                    active.frame.as_mut(),
-                    BidirectionalReferences {
-                        forward: references.past.map(AsRef::as_ref),
-                        backward: references.future.as_ref(),
-                    },
-                )?
-                .last_macroblock_address
+                let references = BidirectionalReferences {
+                    forward: references.past.map(AsRef::as_ref),
+                    backward: references.future.as_ref(),
+                };
+                if active.coding.picture_structure == PictureStructure::Frame {
+                    decode_prepared_progressive_b_slice(
+                        unit,
+                        slice,
+                        start,
+                        BidirectionalSliceContext {
+                            layout: active.layout,
+                            intra_matrix: &active.intra_quantizer_matrix,
+                            non_intra_matrix: &active.non_intra_quantizer_matrix,
+                            scale_type: active.quantizer_scale_type,
+                            options: active.block_coding_options,
+                            coding: active.coding,
+                        },
+                        active.frame.as_mut(),
+                        references,
+                    )?
+                    .last_macroblock_address
+                } else {
+                    decode_prepared_b_field_slice(
+                        unit,
+                        slice,
+                        start,
+                        FieldPredictedSliceContext {
+                            layout: active.layout,
+                            intra_matrix: &active.intra_quantizer_matrix,
+                            non_intra_matrix: &active.non_intra_quantizer_matrix,
+                            scale_type: active.quantizer_scale_type,
+                            options: active.block_coding_options,
+                            coding: active.coding,
+                        },
+                        active.frame.as_mut(),
+                        references,
+                    )?
+                    .last_macroblock_address
+                }
             }
         };
         active.next_uncovered_address = last_address.saturating_add(1);
@@ -517,7 +593,13 @@ where
             .active_picture
             .take()
             .expect("a decoded slice belongs to an active picture");
-        let macroblock_count = (active.layout.coded_width / 16) * (active.layout.coded_height / 16);
+        let macroblock_count = (active.layout.coded_width / 16)
+            * match active.coding.picture_structure {
+                PictureStructure::Frame => active.layout.coded_height / 16,
+                PictureStructure::TopField | PictureStructure::BottomField => {
+                    active.layout.coded_height / 32
+                }
+            };
         if active.next_uncovered_address != macroblock_count {
             return Err(coverage_error(
                 boundary,
@@ -528,19 +610,68 @@ where
             ));
         }
 
-        let frame = self.frame_store.freeze(active.frame);
-        let picture = DecodedPicture {
-            picture: active.picture,
+        let current = CodedPictureInfo {
+            header: active.picture,
             coding: active.coding,
-            layout: active.layout,
-            frame,
             slice_count: active.slice_count,
-            presentation: active.presentation,
+            source_range: CodedPictureRange {
+                start: active.picture.position.byte_offset.saturating_sub(4),
+                end: boundary.byte_offset,
+            },
         };
-        let position = StreamPosition::from_relative_bits(picture.picture.position.byte_offset, 10);
+        if active.coding.picture_structure != PictureStructure::Frame
+            && active.first_field.is_none()
+        {
+            self.pending_frame = Some(FrameAssembler {
+                layout: active.layout,
+                frame: active.frame,
+                first_field: current,
+            });
+            return Ok(());
+        }
+
+        let (syntax, presentation) = if let Some(first) = active.first_field {
+            (
+                CodedFrameSyntax::fields(first, current)
+                    .expect("header state validated field-pair structure and coding types"),
+                field_pair_presentation(active.sequence, first.coding.picture_structure),
+            )
+        } else {
+            (
+                CodedFrameSyntax::frame(current)
+                    .expect("frame-picture completion retains frame structure"),
+                active.presentation,
+            )
+        };
+        let candidate = DecodedFrame {
+            syntax,
+            layout: active.layout,
+            frame: active.frame,
+            presentation,
+        };
+        let position = StreamPosition::from_relative_bits(
+            candidate.syntax.first_picture().header.position.byte_offset,
+            10,
+        );
         self.anchors
-            .complete_picture(picture, emit)
-            .map_err(|error| complete_picture_error(error, position))?;
+            .preflight_complete_frame(&candidate)
+            .map_err(|error| complete_frame_error(error, position))?;
+        let DecodedFrame {
+            syntax,
+            layout,
+            frame,
+            presentation,
+        } = candidate;
+        let frame = self.frame_store.freeze(frame);
+        self.anchors.complete_frame(
+            DecodedFrame {
+                syntax,
+                layout,
+                frame,
+                presentation,
+            },
+            emit,
+        );
         Ok(())
     }
 }
@@ -580,6 +711,16 @@ struct ActivePicture<Frame> {
     next_uncovered_address: u16,
     slice_count: u16,
     presentation: PresentationInfo,
+    first_field: Option<CodedPictureInfo>,
+}
+
+/// Private half-complete coded frame. The writable lease is retained rather
+/// than frozen or copied between its two coded fields.
+#[derive(Debug)]
+struct FrameAssembler<Frame> {
+    layout: FrameLayout,
+    frame: Frame,
+    first_field: CodedPictureInfo,
 }
 
 fn coverage_error<AllocationError>(
@@ -603,13 +744,13 @@ fn reference_error<AllocationError>(
     StreamingDecodeError::ReferenceUnavailable { position }
 }
 
-fn complete_picture_error<AllocationError>(
-    error: CompletePictureError,
+fn complete_frame_error<AllocationError>(
+    error: CompleteFrameError,
     reference_position: StreamPosition,
 ) -> StreamingDecodeError<AllocationError> {
     match error {
-        CompletePictureError::Reference(error) => reference_error(error, reference_position),
-        CompletePictureError::Cadence(error) => cadence_error(error),
+        CompleteFrameError::Reference(error) => reference_error(error, reference_position),
+        CompleteFrameError::Cadence(error) => cadence_error(error),
     }
 }
 

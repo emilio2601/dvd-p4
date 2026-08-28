@@ -237,11 +237,11 @@ fn decode_partition(bytes: &[u8], chunk_ends: &[usize]) -> DecodeObservation {
 fn observe_event(event: VideoEvent<Vec<u8>>) -> EventObservation {
     match event {
         VideoEvent::FormatChanged(format) => EventObservation::FormatChanged(format),
-        VideoEvent::Picture(picture) => EventObservation::Picture {
-            picture: picture.picture,
-            coding: picture.coding,
+        VideoEvent::Frame(picture) => EventObservation::Picture {
+            picture: picture.syntax.first_picture().header,
+            coding: picture.syntax.first_picture().coding,
             layout: picture.layout,
-            slice_count: picture.slice_count,
+            slice_count: picture.syntax.first_picture().slice_count,
             presentation: picture.presentation,
             visible_sha256: hash_visible_frame(picture.layout, picture.frame.as_ref())
                 .expect("decoder frame matches checked layout")

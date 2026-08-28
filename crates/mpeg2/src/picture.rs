@@ -666,8 +666,8 @@ fn read_composite_display(
     })
 }
 
-/// Validates picture fields accepted by the frame-picture I/P/B subset in the
-/// context of its validated sequence.
+/// Validates picture fields accepted by the Main Profile 4:2:0 frame- and
+/// field-picture subset in the context of its validated sequence.
 ///
 /// # Errors
 ///
@@ -678,8 +678,15 @@ pub fn validate_picture_subset(
     coding: &PictureCodingExtension,
     sequence: SequenceParameters,
 ) -> Result<(), DecodeError> {
-    validate_frame_picture_subset(picture, coding, sequence.progressive_sequence)?;
-    validate_repeat_first_field_profile(picture, coding, sequence)
+    match coding.picture_structure {
+        PictureStructure::Frame => {
+            validate_frame_picture_subset(picture, coding, sequence.progressive_sequence)?;
+            validate_repeat_first_field_profile(picture, coding, sequence)
+        }
+        PictureStructure::TopField | PictureStructure::BottomField => {
+            validate_field_picture_subset(picture, coding, sequence.progressive_sequence)
+        }
+    }
 }
 
 fn validate_frame_picture_subset(
@@ -687,18 +694,83 @@ fn validate_frame_picture_subset(
     coding: &PictureCodingExtension,
     progressive_sequence: bool,
 ) -> Result<(), DecodeError> {
-    if coding.picture_structure != PictureStructure::Frame {
-        return Err(unsupported_picture_value(
-            position_from(coding.position, 22),
-            SyntaxField::PictureStructure,
-            picture_structure_value(coding.picture_structure),
-        ));
-    }
+    debug_assert_eq!(coding.picture_structure, PictureStructure::Frame);
     validate_frame_picture_flags(coding, progressive_sequence)?;
     match picture.coding_type {
         PictureCodingType::I => validate_intra_f_codes(coding)?,
         PictureCodingType::P => validate_predicted_f_codes(coding)?,
         PictureCodingType::B => validate_bidirectional_f_codes(coding)?,
+    }
+    Ok(())
+}
+
+fn validate_field_picture_subset(
+    picture: &PictureHeader,
+    coding: &PictureCodingExtension,
+    progressive_sequence: bool,
+) -> Result<(), DecodeError> {
+    debug_assert_ne!(coding.picture_structure, PictureStructure::Frame);
+    if progressive_sequence {
+        return Err(expected_value_error(
+            position_from(coding.position, 22),
+            SyntaxContext::PictureSubset,
+            SyntaxField::PictureStructure,
+            picture_structure_value(PictureStructure::Frame),
+            picture_structure_value(coding.picture_structure),
+        ));
+    }
+    validate_field_picture_flags(coding)?;
+    match picture.coding_type {
+        PictureCodingType::I => validate_intra_f_codes(coding),
+        PictureCodingType::P => validate_predicted_f_codes(coding),
+        PictureCodingType::B => validate_bidirectional_f_codes(coding),
+    }
+}
+
+fn validate_field_picture_flags(coding: &PictureCodingExtension) -> Result<(), DecodeError> {
+    for (relative_bits, field, actual) in [
+        (
+            24,
+            SyntaxField::TopFieldFirst,
+            coding.flags.top_field_first(),
+        ),
+        (
+            25,
+            SyntaxField::FramePredFrameDct,
+            coding.flags.frame_pred_frame_dct(),
+        ),
+        (
+            30,
+            SyntaxField::RepeatFirstField,
+            coding.flags.repeat_first_field(),
+        ),
+        (
+            31,
+            SyntaxField::Chroma420Type,
+            coding.flags.chroma_420_type(),
+        ),
+        (
+            32,
+            SyntaxField::ProgressiveFrame,
+            coding.flags.progressive_frame(),
+        ),
+    ] {
+        if actual {
+            return Err(expected_value_error(
+                position_from(coding.position, relative_bits),
+                SyntaxContext::PictureSubset,
+                field,
+                0,
+                1,
+            ));
+        }
+    }
+    if coding.flags.concealment_motion_vectors() {
+        return Err(unsupported_picture_value(
+            position_from(coding.position, 26),
+            SyntaxField::ConcealmentMotionVectors,
+            1,
+        ));
     }
     Ok(())
 }

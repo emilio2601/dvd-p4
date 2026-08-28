@@ -1,7 +1,7 @@
 //! Scalar 4:2:0 intra and predicted reconstruction from ITU-T H.262
 //! (02/2000), clauses 6.1.3, 6.3.17, 7.6, and 7.6.8, including the
-//! frame-picture field prediction and field-DCT addressing described by
-//! Figures 6-10, 6-13, and 6-14.
+//! frame-picture field prediction, field-picture prediction through 16x8, and
+//! field-DCT addressing described by Figures 6-10, 6-13, and 6-14.
 
 use crate::{
     FieldParity, FrameLayout, SpatialBlock,
@@ -46,6 +46,39 @@ pub(crate) enum FieldBasedFramePrediction<'a> {
     Bidirectional {
         forward: FieldPrediction<'a>,
         backward: FieldPrediction<'a>,
+    },
+}
+
+/// Reference storage selected by one field-picture motion vector.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum FieldPictureReference<'a> {
+    External(&'a [u8]),
+    CurrentFirstField,
+}
+
+/// One reference selection and vector for a field-picture region.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FieldPictureMotion<'a> {
+    pub reference: FieldPictureReference<'a>,
+    pub source: FieldParity,
+    pub vector: MotionVector,
+}
+
+/// One-vector or upper/lower 16x8 prediction for one temporal direction.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum FieldPictureDirection<'a> {
+    Field(FieldPictureMotion<'a>),
+    SixteenByEight([FieldPictureMotion<'a>; 2]),
+}
+
+/// One or two temporal predictions for a field-picture macroblock.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum FieldPicturePrediction<'a> {
+    Forward(FieldPictureDirection<'a>),
+    Backward(FieldPictureDirection<'a>),
+    Bidirectional {
+        forward: FieldPictureDirection<'a>,
+        backward: FieldPictureDirection<'a>,
     },
 }
 
@@ -243,6 +276,59 @@ pub(crate) fn reconstruct_intra_macroblock_with_dct_type(
         &blocks[5],
     );
 
+    Ok(())
+}
+
+/// Places one field-picture intra macroblock into its parity lines of a full
+/// frame allocation. Addresses are in field-picture coordinates.
+pub(crate) fn reconstruct_intra_field_macroblock(
+    layout: FrameLayout,
+    frame: &mut [u8],
+    address: u16,
+    blocks: &[SpatialBlock; BLOCKS_PER_MACROBLOCK],
+    parity: FieldParity,
+) -> Result<(), IntraMacroblockReconstructionError> {
+    let macroblock_width = usize::from(layout.coded_width) / 16;
+    let macroblock_height = usize::from(layout.coded_height) / 32;
+    let macroblock_count = macroblock_width * macroblock_height;
+    let address_index = usize::from(address);
+    if address_index >= macroblock_count {
+        return Err(IntraMacroblockReconstructionError::AddressOutOfRange {
+            address,
+            macroblock_count,
+        });
+    }
+    validate_frame_len(layout, frame.len())?;
+
+    let field_offset = match parity {
+        FieldParity::Top => 0,
+        FieldParity::Bottom => 1,
+    };
+    let macroblock_row = address_index / macroblock_width;
+    let macroblock_column = address_index % macroblock_width;
+    let luma_origin =
+        (macroblock_row * 32 + field_offset) * layout.y_stride + macroblock_column * 16;
+    for (block_index, block) in blocks[..LUMA_BLOCKS].iter().enumerate() {
+        let origin = luma_origin
+            + (block_index / 2) * 16 * layout.y_stride
+            + (block_index % 2) * BLOCK_WIDTH;
+        write_block(frame, origin, 2 * layout.y_stride, block);
+    }
+
+    let chroma_origin = (macroblock_row * 16 + field_offset) * layout.chroma_stride
+        + macroblock_column * BLOCK_WIDTH;
+    write_block(
+        frame,
+        layout.cb_offset + chroma_origin,
+        2 * layout.chroma_stride,
+        &blocks[4],
+    );
+    write_block(
+        frame,
+        layout.cr_offset + chroma_origin,
+        2 * layout.chroma_stride,
+        &blocks[5],
+    );
     Ok(())
 }
 
@@ -530,6 +616,307 @@ pub(crate) fn reconstruct_field_predicted_frame_macroblock(
     }
     add_residual_blocks(layout, frame, address_index, residuals, dct_type);
     Ok(())
+}
+
+/// Reconstructs one field-picture macroblock. Predictions are first sampled
+/// into a fixed 384-byte macroblock scratch, so a second field may safely read
+/// the current frame's already reconstructed first field without aliasing the
+/// mutable destination.
+pub(crate) fn reconstruct_field_picture_macroblock(
+    layout: FrameLayout,
+    frame: &mut [u8],
+    destination: FieldParity,
+    prediction: FieldPicturePrediction<'_>,
+    address: u16,
+    residuals: &[SpatialBlock; BLOCKS_PER_MACROBLOCK],
+) -> Result<(), FramePredictionReconstructionError> {
+    validate_frame_len(layout, frame.len()).map_err(|error| {
+        FramePredictionReconstructionError {
+            direction: None,
+            error: match error {
+                FrameStorageError::FrameTooShort { required, actual } => {
+                    InterMacroblockReconstructionError::FrameTooShort { required, actual }
+                }
+            },
+        }
+    })?;
+    let macroblock_width = usize::from(layout.coded_width) / 16;
+    let macroblock_height = usize::from(layout.coded_height) / 32;
+    let address_index = usize::from(address);
+    if address_index >= macroblock_width * macroblock_height {
+        return Err(FramePredictionReconstructionError {
+            direction: None,
+            error: InterMacroblockReconstructionError::AddressOutOfRange {
+                address,
+                macroblock_count: macroblock_width * macroblock_height,
+            },
+        });
+    }
+
+    let mut scratch = [0_u8; 384];
+    match prediction {
+        FieldPicturePrediction::Forward(direction) => sample_field_picture_direction(
+            layout,
+            frame,
+            destination,
+            address_index,
+            direction,
+            MotionDirection::Forward,
+            &mut scratch,
+            false,
+        )?,
+        FieldPicturePrediction::Backward(direction) => sample_field_picture_direction(
+            layout,
+            frame,
+            destination,
+            address_index,
+            direction,
+            MotionDirection::Backward,
+            &mut scratch,
+            false,
+        )?,
+        FieldPicturePrediction::Bidirectional { forward, backward } => {
+            sample_field_picture_direction(
+                layout,
+                frame,
+                destination,
+                address_index,
+                forward,
+                MotionDirection::Forward,
+                &mut scratch,
+                false,
+            )?;
+            sample_field_picture_direction(
+                layout,
+                frame,
+                destination,
+                address_index,
+                backward,
+                MotionDirection::Backward,
+                &mut scratch,
+                true,
+            )?;
+        }
+    }
+    write_field_picture_scratch(layout, frame, destination, address_index, &scratch);
+    add_field_picture_residuals(layout, frame, destination, address_index, residuals);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sample_field_picture_direction(
+    layout: FrameLayout,
+    current: &[u8],
+    destination: FieldParity,
+    address: usize,
+    direction: FieldPictureDirection<'_>,
+    motion_direction: MotionDirection,
+    scratch: &mut [u8; 384],
+    average: bool,
+) -> Result<(), FramePredictionReconstructionError> {
+    match direction {
+        FieldPictureDirection::Field(motion) => sample_field_picture_region(
+            layout,
+            current,
+            destination,
+            address,
+            motion,
+            0,
+            16,
+            motion_direction,
+            scratch,
+            average,
+        ),
+        FieldPictureDirection::SixteenByEight(motions) => {
+            for (region, motion) in motions.into_iter().enumerate() {
+                sample_field_picture_region(
+                    layout,
+                    current,
+                    destination,
+                    address,
+                    motion,
+                    region * 8,
+                    8,
+                    motion_direction,
+                    scratch,
+                    average,
+                )?;
+            }
+            Ok(())
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sample_field_picture_region(
+    layout: FrameLayout,
+    current: &[u8],
+    destination: FieldParity,
+    address: usize,
+    motion: FieldPictureMotion<'_>,
+    region_y: usize,
+    region_height: usize,
+    direction: MotionDirection,
+    scratch: &mut [u8; 384],
+    average: bool,
+) -> Result<(), FramePredictionReconstructionError> {
+    let reference = match motion.reference {
+        FieldPictureReference::External(reference) => reference,
+        FieldPictureReference::CurrentFirstField => current,
+    };
+    if reference.len() < layout.allocation_len() {
+        return Err(FramePredictionReconstructionError {
+            direction: Some(direction),
+            error: InterMacroblockReconstructionError::FrameTooShort {
+                required: layout.allocation_len(),
+                actual: reference.len(),
+            },
+        });
+    }
+    let width = usize::from(layout.coded_width) / 16;
+    let row = address / width;
+    let column = address % width;
+    let luma = checked_strided_prediction(
+        0,
+        column * 16,
+        row * 16 + region_y,
+        16,
+        region_height,
+        usize::from(layout.coded_width),
+        usize::from(layout.coded_height) / 2,
+        2 * layout.y_stride,
+        field_plane_offset(0, layout.y_stride, destination),
+        field_plane_offset(0, layout.y_stride, motion.source),
+        motion.vector,
+    )
+    .map_err(|error| FramePredictionReconstructionError {
+        direction: Some(direction),
+        error,
+    })?;
+    let chroma_vector = MotionVector {
+        horizontal: motion.vector.horizontal / 2,
+        vertical: motion.vector.vertical / 2,
+    };
+    let chroma_y = row * 8 + region_y / 2;
+    let chroma_height = region_height / 2;
+    let cb = checked_strided_prediction(
+        1,
+        column * 8,
+        chroma_y,
+        8,
+        chroma_height,
+        usize::from(layout.coded_width) / 2,
+        usize::from(layout.coded_height) / 4,
+        2 * layout.chroma_stride,
+        field_plane_offset(layout.cb_offset, layout.chroma_stride, destination),
+        field_plane_offset(layout.cb_offset, layout.chroma_stride, motion.source),
+        chroma_vector,
+    )
+    .map_err(|error| FramePredictionReconstructionError {
+        direction: Some(direction),
+        error,
+    })?;
+    let cr = checked_strided_prediction(
+        2,
+        column * 8,
+        chroma_y,
+        8,
+        chroma_height,
+        usize::from(layout.coded_width) / 2,
+        usize::from(layout.coded_height) / 4,
+        2 * layout.chroma_stride,
+        field_plane_offset(layout.cr_offset, layout.chroma_stride, destination),
+        field_plane_offset(layout.cr_offset, layout.chroma_stride, motion.source),
+        chroma_vector,
+    )
+    .map_err(|error| FramePredictionReconstructionError {
+        direction: Some(direction),
+        error,
+    })?;
+    sample_block_to_scratch(reference, luma, scratch, region_y * 16, 16, average);
+    sample_block_to_scratch(reference, cb, scratch, 256 + (region_y / 2) * 8, 8, average);
+    sample_block_to_scratch(reference, cr, scratch, 320 + (region_y / 2) * 8, 8, average);
+    Ok(())
+}
+
+fn sample_block_to_scratch(
+    reference: &[u8],
+    block: PredictionBlock,
+    scratch: &mut [u8; 384],
+    origin: usize,
+    stride: usize,
+    average: bool,
+) {
+    for row in 0..block.height {
+        for column in 0..block.width {
+            let sample =
+                u8::try_from(prediction_sample(reference, block, row, column)).unwrap_or(u8::MAX);
+            let destination = &mut scratch[origin + row * stride + column];
+            *destination = if average {
+                u8::try_from((u16::from(*destination) + u16::from(sample) + 1) >> 1)
+                    .unwrap_or(u8::MAX)
+            } else {
+                sample
+            };
+        }
+    }
+}
+
+fn write_field_picture_scratch(
+    layout: FrameLayout,
+    frame: &mut [u8],
+    parity: FieldParity,
+    address: usize,
+    scratch: &[u8; 384],
+) {
+    let width = usize::from(layout.coded_width) / 16;
+    let row = address / width;
+    let column = address % width;
+    let parity_offset = usize::from(parity == FieldParity::Bottom);
+    let luma_origin = (row * 32 + parity_offset) * layout.y_stride + column * 16;
+    for y in 0..16 {
+        let target = luma_origin + y * 2 * layout.y_stride;
+        frame[target..target + 16].copy_from_slice(&scratch[y * 16..y * 16 + 16]);
+    }
+    let chroma_origin = (row * 16 + parity_offset) * layout.chroma_stride + column * 8;
+    for y in 0..8 {
+        let target = chroma_origin + y * 2 * layout.chroma_stride;
+        frame[layout.cb_offset + target..layout.cb_offset + target + 8]
+            .copy_from_slice(&scratch[256 + y * 8..256 + y * 8 + 8]);
+        frame[layout.cr_offset + target..layout.cr_offset + target + 8]
+            .copy_from_slice(&scratch[320 + y * 8..320 + y * 8 + 8]);
+    }
+}
+
+fn add_field_picture_residuals(
+    layout: FrameLayout,
+    frame: &mut [u8],
+    parity: FieldParity,
+    address: usize,
+    residuals: &[SpatialBlock; BLOCKS_PER_MACROBLOCK],
+) {
+    let width = usize::from(layout.coded_width) / 16;
+    let row = address / width;
+    let column = address % width;
+    let parity_offset = usize::from(parity == FieldParity::Bottom);
+    let luma_origin = (row * 32 + parity_offset) * layout.y_stride + column * 16;
+    for (index, block) in residuals[..4].iter().enumerate() {
+        let origin = luma_origin + (index / 2) * 16 * layout.y_stride + (index % 2) * BLOCK_WIDTH;
+        add_residual_block(frame, origin, 2 * layout.y_stride, block);
+    }
+    let chroma_origin = (row * 16 + parity_offset) * layout.chroma_stride + column * BLOCK_WIDTH;
+    add_residual_block(
+        frame,
+        layout.cb_offset + chroma_origin,
+        2 * layout.chroma_stride,
+        &residuals[4],
+    );
+    add_residual_block(
+        frame,
+        layout.cr_offset + chroma_origin,
+        2 * layout.chroma_stride,
+        &residuals[5],
+    );
 }
 
 #[derive(Clone, Copy)]

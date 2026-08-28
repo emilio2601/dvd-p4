@@ -30,15 +30,15 @@ use crate::{
 
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct PredictedMode {
-    quantizer: bool,
-    forward: bool,
-    pattern: bool,
-    intra: bool,
+pub(crate) struct PredictedMode {
+    pub(crate) quantizer: bool,
+    pub(crate) forward: bool,
+    pub(crate) pattern: bool,
+    pub(crate) intra: bool,
 }
 
 #[allow(clippy::unreadable_literal)]
-const PREDICTED_MODES: &[VlcEntry<PredictedMode>] = &[
+pub(crate) const PREDICTED_MODES: &[VlcEntry<PredictedMode>] = &[
     VlcEntry::new(
         0b1,
         1,
@@ -113,7 +113,7 @@ const PREDICTED_MODES: &[VlcEntry<PredictedMode>] = &[
 
 // H.262 (02/2000), Annex B Table B.9, independently ordered by code length.
 #[allow(clippy::unreadable_literal)]
-const CODED_BLOCK_PATTERNS: &[VlcEntry<u8>] = &[
+pub(crate) const CODED_BLOCK_PATTERNS: &[VlcEntry<u8>] = &[
     VlcEntry::new(0b111, 3, 60),
     VlcEntry::new(0b1101, 4, 4),
     VlcEntry::new(0b1100, 4, 8),
@@ -493,6 +493,7 @@ pub(crate) fn decode_prepared_progressive_p_slice(
                     quantizer_scale_code: draft_quantizer_scale_code,
                     scale_type,
                     options,
+                    picture_structure: crate::PictureStructure::Frame,
                 },
                 unit,
                 reader.position(),
@@ -647,7 +648,7 @@ fn reconstruct_p_macroblock(
     }
 }
 
-fn required_forward_f_code(
+pub(crate) fn required_forward_f_code(
     coding: PictureCodingExtension,
     position: StreamPosition,
 ) -> Result<FrameMotionFCode, DecodeError> {
@@ -670,7 +671,10 @@ fn required_forward_f_code(
     })
 }
 
-fn reader_at(unit: StartCodeUnit<'_>, bit_offset: usize) -> Result<BitReader<'_>, DecodeError> {
+pub(crate) fn reader_at(
+    unit: StartCodeUnit<'_>,
+    bit_offset: usize,
+) -> Result<BitReader<'_>, DecodeError> {
     let mut reader = BitReader::new(unit.payload);
     skip_to_macroblock(&mut reader, bit_offset, unit.start_code.payload_offset)?;
     Ok(reader)

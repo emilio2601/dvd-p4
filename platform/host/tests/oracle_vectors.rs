@@ -29,6 +29,7 @@ struct ParsedPictureIdentity {
     group: u32,
     coding_type: char,
     temporal_reference: u16,
+    field: Option<char>,
 }
 
 #[test]
@@ -135,7 +136,22 @@ fn parse_coded_pictures(bytes: &[u8]) -> Vec<ParsedPictureIdentity> {
                 group,
                 coding_type: coding_type_tag(picture.coding_type),
                 temporal_reference: picture.temporal_reference,
+                field: None,
             });
+        }
+        HeaderTraceEvent::PictureCodingExtension {
+            picture, coding, ..
+        } => {
+            let parsed = pictures
+                .iter_mut()
+                .rev()
+                .find(|parsed| parsed.position == picture.position)
+                .expect("coding extension follows its parsed picture header");
+            parsed.field = match coding.picture_structure {
+                dvd_p4_mpeg2::PictureStructure::TopField => Some('T'),
+                dvd_p4_mpeg2::PictureStructure::BottomField => Some('B'),
+                dvd_p4_mpeg2::PictureStructure::Frame => None,
+            };
         }
         _ => {}
     };
@@ -163,7 +179,8 @@ fn assert_coded_picture_order(
         assert!(
             expected.group() == observed.group
                 && expected.coding_type() == observed.coding_type
-                && expected.temporal_reference() == observed.temporal_reference,
+                && expected.temporal_reference() == observed.temporal_reference
+                && expected.field() == observed.field,
             "{} coded picture {index} differs: expected {expected:?}, observed {observed:?}",
             manifest.display()
         );
@@ -176,21 +193,24 @@ fn observe_video_event(
 ) -> ObservedVideoEvent {
     match event {
         VideoEvent::FormatChanged(_) => ObservedVideoEvent::FormatChanged,
-        VideoEvent::Picture(picture) => {
+        VideoEvent::Frame(picture) => {
             let coded = coded_pictures
                 .iter()
-                .find(|coded| coded.position == picture.picture.position)
+                .find(|coded| coded.position == picture.syntax.first_picture().header.position)
                 .unwrap_or_else(|| {
                     panic!(
                         "decoded picture at {:?} lacks a parsed coded identity",
-                        picture.picture.position
+                        picture.syntax.first_picture().header.position
                     )
                 });
             assert_eq!(
                 coded.coding_type,
-                coding_type_tag(picture.picture.coding_type)
+                coding_type_tag(picture.syntax.first_picture().header.coding_type)
             );
-            assert_eq!(coded.temporal_reference, picture.picture.temporal_reference);
+            assert_eq!(
+                coded.temporal_reference,
+                picture.syntax.first_picture().header.temporal_reference
+            );
             ObservedVideoEvent::Picture {
                 group: coded.group,
                 coding_type: coded.coding_type,

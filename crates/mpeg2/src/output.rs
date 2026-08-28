@@ -1,9 +1,9 @@
-//! Decoded-picture format and presentation metadata from ITU-T H.262
+//! Decoded-frame format and presentation metadata from ITU-T H.262
 //! (02/2000), second edition, clauses 6.3.3, 6.3.6, 6.3.10, and 7.12.
 
 use crate::{
-    AspectRatio, ChromaFormat, FrameLayout, PictureCodingExtension, SequenceDisplay,
-    SequenceParameters,
+    AspectRatio, ChromaFormat, FrameLayout, PictureCodingExtension, PictureStructure,
+    SequenceDisplay, SequenceParameters,
 };
 
 /// Exact sequence frame rate in frames per second.
@@ -33,7 +33,7 @@ pub enum FieldParity {
     Bottom,
 }
 
-/// Normative output cadence for one reconstructed picture.
+/// Normative output cadence for one reconstructed frame.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PresentationCadence {
     /// A progressive reconstructed frame is output this many times.
@@ -52,10 +52,10 @@ pub enum PresentationCadence {
     },
 }
 
-/// Presentation metadata derived from validated sequence and picture flags.
+/// Presentation metadata derived from validated sequence and coded-frame flags.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PresentationInfo {
-    /// Normative decoded-picture output pattern.
+    /// Normative decoded-frame output pattern.
     pub cadence: PresentationCadence,
     /// Exact duration of the complete output pattern.
     pub duration: PictureDuration,
@@ -131,6 +131,26 @@ pub(crate) fn frame_presentation(
     PresentationInfo {
         cadence: PresentationCadence::ProgressiveFrames { count },
         duration: reduced_duration(rate.denominator * u32::from(count), rate.numerator),
+    }
+}
+
+pub(crate) fn field_pair_presentation(
+    sequence: SequenceParameters,
+    first_structure: PictureStructure,
+) -> PresentationInfo {
+    let first = match first_structure {
+        PictureStructure::TopField => FieldParity::Top,
+        PictureStructure::BottomField => FieldParity::Bottom,
+        PictureStructure::Frame => unreachable!("a field pair starts with field syntax"),
+    };
+    let rate = exact_frame_rate(sequence);
+    PresentationInfo {
+        cadence: PresentationCadence::InterlacedFields {
+            first,
+            count: 2,
+            progressive_frame: false,
+        },
+        duration: reduced_duration(rate.denominator, rate.numerator),
     }
 }
 

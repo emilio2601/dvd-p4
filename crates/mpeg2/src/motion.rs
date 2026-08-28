@@ -64,6 +64,19 @@ pub(crate) enum FramePictureMotion {
     Field([SelectedFieldMotion; 2]),
 }
 
+/// Reconstructed vectors for one direction in a field picture.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FieldPictureMotionVectors {
+    Field(SelectedFieldMotion),
+    SixteenByEight([SelectedFieldMotion; 2]),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct FieldPictureMotionSyntax {
+    pub(crate) vectors: FieldPictureMotionVectors,
+    pub(crate) selector_positions: [StreamPosition; 2],
+}
+
 /// Temporal prediction direction used to select one independent PMV bank.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum MotionDirection {
@@ -242,6 +255,86 @@ pub(crate) fn consume_frame_picture_motion(
 
     *pmv = draft;
     Ok((FramePictureMotion::Field(selected), reader.position()))
+}
+
+/// Parses field-based or 16x8 vectors for one field-picture direction.
+pub(crate) fn consume_field_picture_motion(
+    unit: StartCodeUnit<'_>,
+    bit_offset: usize,
+    direction: MotionDirection,
+    f_code: FrameMotionFCode,
+    sixteen_by_eight: bool,
+    pmv: &mut PmvState,
+) -> Result<(FieldPictureMotionSyntax, usize), DecodeError> {
+    if sixteen_by_eight {
+        let base_offset = unit.start_code.payload_offset;
+        let mut reader = BitReader::new(unit.payload);
+        skip_to_offset(&mut reader, bit_offset, base_offset)?;
+        let mut draft = *pmv;
+        let mut positions = [StreamPosition::byte(base_offset); 2];
+        let mut selected = [SelectedFieldMotion {
+            field: FieldParity::Top,
+            vector: MotionVector::default(),
+        }; 2];
+        for (slot, field_motion) in selected.iter_mut().enumerate() {
+            positions[slot] = StreamPosition::from_relative_bits(base_offset, reader.position());
+            let bottom = read_bool(&mut reader, base_offset, SyntaxContext::MotionVector)?;
+            let (vector, stored) = decode_field_motion_vector(
+                &mut reader,
+                base_offset,
+                f_code,
+                draft.vector(direction, slot),
+            )?;
+            draft.vectors[direction.index()][slot] = stored;
+            *field_motion = SelectedFieldMotion {
+                field: if bottom {
+                    FieldParity::Bottom
+                } else {
+                    FieldParity::Top
+                },
+                vector,
+            };
+        }
+        *pmv = draft;
+        return Ok((
+            FieldPictureMotionSyntax {
+                vectors: FieldPictureMotionVectors::SixteenByEight(selected),
+                selector_positions: positions,
+            },
+            reader.position(),
+        ));
+    }
+
+    let base_offset = unit.start_code.payload_offset;
+    let mut reader = BitReader::new(unit.payload);
+    skip_to_offset(&mut reader, bit_offset, base_offset)?;
+    let mut draft = *pmv;
+    let bottom = read_bool(&mut reader, base_offset, SyntaxContext::MotionVector)?;
+    let (vector, stored) = decode_field_motion_vector(
+        &mut reader,
+        base_offset,
+        f_code,
+        draft.vector(direction, PRIMARY_VECTOR),
+    )?;
+    draft.vectors[direction.index()] = [stored; 2];
+    *pmv = draft;
+    Ok((
+        FieldPictureMotionSyntax {
+            vectors: FieldPictureMotionVectors::Field(SelectedFieldMotion {
+                field: if bottom {
+                    FieldParity::Bottom
+                } else {
+                    FieldParity::Top
+                },
+                vector,
+            }),
+            selector_positions: [
+                StreamPosition::from_relative_bits(base_offset, bit_offset),
+                StreamPosition::from_relative_bits(base_offset, bit_offset),
+            ],
+        },
+        reader.position(),
+    ))
 }
 
 fn decode_frame_motion_vector(

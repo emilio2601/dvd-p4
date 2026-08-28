@@ -2,7 +2,7 @@ use core::convert::Infallible;
 use std::sync::Arc;
 
 use dvd_p4_mpeg2::{
-    ColourPrimaries, DecodeError, DecodeLimits, DecodedPicture, ExactFrameRate, FrameLayout,
+    ColourPrimaries, DecodeError, DecodeLimits, DecodedFrame, ExactFrameRate, FrameLayout,
     FrameStore, IntraDcPrecision, IntraSliceDecodeError, MalformedError, MalformedKind,
     MatrixCoefficients, Mpeg2Decoder, PictureDuration, PresentationCadence, SequenceVideoFormat,
     StreamPosition, StreamingDecodeError, SyntaxContext, SyntaxField, TransferCharacteristics,
@@ -90,19 +90,19 @@ struct OwnedPicture {
 }
 
 impl OwnedPicture {
-    fn from_decoded(picture: DecodedPicture<Vec<u8>>) -> Self {
+    fn from_decoded(picture: DecodedFrame<Vec<u8>>) -> Self {
         Self {
-            temporal_reference: picture.picture.temporal_reference,
-            non_linear_quantizer_scale: picture.coding.flags.q_scale_type(),
+            temporal_reference: picture.syntax.first_picture().header.temporal_reference,
+            non_linear_quantizer_scale: picture.syntax.first_picture().coding.flags.q_scale_type(),
             layout: picture.layout,
             frame: picture.frame,
-            slice_count: picture.slice_count,
+            slice_count: picture.syntax.first_picture().slice_count,
         }
     }
 }
 
 fn record_picture(event: VideoEvent<Vec<u8>>, pictures: &mut Vec<OwnedPicture>) {
-    if let VideoEvent::Picture(picture) = event {
+    if let VideoEvent::Frame(picture) = event {
         pictures.push(OwnedPicture::from_decoded(picture));
     }
 }
@@ -125,19 +125,33 @@ fn streams_all_progressive_intra_coding_variants() {
         let picture = events
             .iter()
             .find_map(|event| match event {
-                VideoEvent::Picture(picture) => Some(picture),
+                VideoEvent::Frame(picture) => Some(picture),
                 _ => None,
             })
             .expect("complete variant fixture emits a picture");
 
-        assert_eq!(picture.coding.intra_dc_precision, precision);
-        assert_eq!(picture.coding.flags.intra_vlc_format(), alternate_vlc);
-        assert_eq!(picture.coding.flags.alternate_scan(), alternate_scan);
+        assert_eq!(
+            picture.syntax.first_picture().coding.intra_dc_precision,
+            precision
+        );
+        assert_eq!(
+            picture
+                .syntax
+                .first_picture()
+                .coding
+                .flags
+                .intra_vlc_format(),
+            alternate_vlc
+        );
+        assert_eq!(
+            picture.syntax.first_picture().coding.flags.alternate_scan(),
+            alternate_scan
+        );
         assert_eq!(
             (picture.layout.visible_width, picture.layout.visible_height),
             (32, 32)
         );
-        assert_eq!(picture.slice_count, 2);
+        assert_eq!(picture.syntax.first_picture().slice_count, 2);
 
         if precision == IntraDcPrecision::EightBit {
             assert!(picture.frame.iter().any(|sample| *sample != 128));
@@ -465,13 +479,23 @@ fn streams_and_discards_syntax_only_intra_concealment_vectors() {
     let picture = events
         .iter()
         .find_map(|event| match event {
-            VideoEvent::Picture(picture) => Some(picture),
+            VideoEvent::Frame(picture) => Some(picture),
             VideoEvent::FormatChanged(_) | VideoEvent::EndOfSequence(_) => None,
         })
         .expect("complete concealment syntax still emits the intact I-picture");
 
-    assert!(picture.coding.flags.concealment_motion_vectors());
-    assert_eq!(picture.coding.f_code, [[1, 1], [15, 15]]);
+    assert!(
+        picture
+            .syntax
+            .first_picture()
+            .coding
+            .flags
+            .concealment_motion_vectors()
+    );
+    assert_eq!(
+        picture.syntax.first_picture().coding.f_code,
+        [[1, 1], [15, 15]]
+    );
     assert!(picture.frame.iter().all(|sample| *sample == 128));
 
     let (expected, result) = decode_chunks(&[&bytes]);
@@ -491,13 +515,13 @@ fn retains_the_i_reference_for_a_zero_motion_p_picture() {
         let pictures: Vec<_> = events
             .iter()
             .filter_map(|event| match event {
-                VideoEvent::Picture(picture) => Some(picture),
+                VideoEvent::Frame(picture) => Some(picture),
                 VideoEvent::FormatChanged(_) | VideoEvent::EndOfSequence(_) => None,
             })
             .collect();
         assert_eq!(pictures.len(), 2);
         assert_eq!(
-            pictures[1].picture.coding_type,
+            pictures[1].syntax.first_picture().header.coding_type,
             dvd_p4_mpeg2::PictureCodingType::P
         );
         if with_pattern {
@@ -615,7 +639,7 @@ fn emits_owned_format_picture_and_end_events_in_order() {
     );
     assert!(format.progressive_sequence);
 
-    let VideoEvent::Picture(picture) = &events[1] else {
+    let VideoEvent::Frame(picture) = &events[1] else {
         panic!("second decoder event must own the completed picture");
     };
     assert_eq!(picture.frame.len(), picture.layout.allocation_len());
@@ -635,7 +659,7 @@ fn clean_eof_completes_the_picture_and_emits_an_implicit_end() {
     let events = decode_events(&bytes);
     assert_eq!(events.len(), 3);
     assert!(matches!(events[0], VideoEvent::FormatChanged(_)));
-    assert!(matches!(events[1], VideoEvent::Picture(_)));
+    assert!(matches!(events[1], VideoEvent::Frame(_)));
     assert_eq!(
         events[2],
         VideoEvent::EndOfSequence(StreamPosition::byte(bytes.len() as u64))
@@ -682,7 +706,7 @@ fn publishes_sequence_display_metadata_in_one_complete_format_event() {
         ),
         (720, 480)
     );
-    assert!(matches!(events[1], VideoEvent::Picture(_)));
+    assert!(matches!(events[1], VideoEvent::Frame(_)));
     assert!(matches!(events[2], VideoEvent::EndOfSequence(_)));
 
     for split in 0..=bytes.len() {
@@ -706,7 +730,7 @@ fn repeated_identical_sequence_does_not_report_a_format_change() {
     let events = decode_events(&repeated);
     assert_eq!(events.len(), 3);
     assert!(matches!(events[0], VideoEvent::FormatChanged(_)));
-    assert!(matches!(events[1], VideoEvent::Picture(_)));
+    assert!(matches!(events[1], VideoEvent::Frame(_)));
     assert!(matches!(events[2], VideoEvent::EndOfSequence(_)));
 }
 
@@ -717,14 +741,14 @@ fn completed_frame_handles_remain_owned_and_share_without_pixel_copies() {
     let mut frames = Vec::new();
     decoder
         .push(&bytes, |event| {
-            if let VideoEvent::Picture(picture) = event {
+            if let VideoEvent::Frame(picture) = event {
                 frames.push(picture.frame);
             }
         })
         .expect("fixture bytes are valid");
     decoder
         .finish(|event| {
-            if let VideoEvent::Picture(picture) = event {
+            if let VideoEvent::Frame(picture) = event {
                 frames.push(picture.frame);
             }
         })
@@ -743,7 +767,7 @@ fn main_level_progressive_sequence_rejects_repeat_first_field() {
     let picture = events
         .iter()
         .find_map(|event| match event {
-            VideoEvent::Picture(picture) => Some(picture),
+            VideoEvent::Frame(picture) => Some(picture),
             VideoEvent::FormatChanged(_) | VideoEvent::EndOfSequence(_) => None,
         })
         .expect("fixture emits one picture");
@@ -765,7 +789,7 @@ fn main_level_progressive_sequence_rejects_repeat_first_field() {
         let mut pictures = 0;
         let error = decoder
             .push(&bytes, |event| {
-                if matches!(event, VideoEvent::Picture(_)) {
+                if matches!(event, VideoEvent::Frame(_)) {
                     pictures += 1;
                 }
             })
@@ -1095,7 +1119,7 @@ fn propagates_caller_allocation_failure_without_emission() {
     let mut decoder = Mpeg2Decoder::new(DecodeLimits::default(), RejectingFrameStore);
     let mut emitted = false;
     let result = decoder.push(&bytes, |event| {
-        if matches!(event, VideoEvent::Picture(_)) {
+        if matches!(event, VideoEvent::Frame(_)) {
             emitted = true;
         }
     });

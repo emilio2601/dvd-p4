@@ -134,6 +134,8 @@ pub enum SyntaxField {
     DropFrameFlag,
     /// `picture_coding_type`.
     PictureCodingType,
+    /// `temporal_reference`.
+    TemporalReference,
     /// MPEG-1 compatibility forward-vector fields.
     ForwardVectorCode,
     /// MPEG-1 compatibility backward-vector fields.
@@ -209,6 +211,8 @@ pub enum StreamExpectation {
     PictureCodingExtension,
     /// At least one slice must complete the current picture.
     Slice,
+    /// The opposite-parity field must complete the current coded frame.
+    SecondField,
     /// No units may follow a sequence-end code.
     EndOfStream,
 }
@@ -224,6 +228,15 @@ pub struct IncompleteError {
     pub needed_bits: usize,
     /// Bits still available at `position`.
     pub remaining_bits: usize,
+}
+
+/// Input ended after the first field of a field-picture coded frame.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct IncompleteCodedFrameError {
+    /// Absolute EOF position where the opposite-parity field was required.
+    pub position: StreamPosition,
+    /// Unit required to complete the coded frame.
+    pub expected: StreamExpectation,
 }
 
 /// Reason valid syntax rules were violated.
@@ -440,6 +453,8 @@ pub struct UnsupportedError {
 pub enum DecodeError {
     /// More bytes are required to complete the syntax.
     Incomplete(IncompleteError),
+    /// A syntactically complete first field was not followed by its pair.
+    IncompleteCodedFrame(IncompleteCodedFrameError),
     /// Complete bytes violate MPEG-2 syntax.
     Malformed(MalformedError),
     /// An explicit decoder bound was exceeded.
@@ -454,6 +469,7 @@ impl DecodeError {
     pub const fn position(self) -> StreamPosition {
         match self {
             Self::Incomplete(error) => error.position,
+            Self::IncompleteCodedFrame(error) => error.position,
             Self::Malformed(error) => error.position,
             Self::Limit(error) => error.position,
             Self::Unsupported(error) => error.position,
@@ -464,6 +480,12 @@ impl DecodeError {
 impl From<IncompleteError> for DecodeError {
     fn from(error: IncompleteError) -> Self {
         Self::Incomplete(error)
+    }
+}
+
+impl From<IncompleteCodedFrameError> for DecodeError {
+    fn from(error: IncompleteCodedFrameError) -> Self {
+        Self::IncompleteCodedFrame(error)
     }
 }
 

@@ -218,6 +218,7 @@ pub(crate) fn decode_intra_slice_with_picture_options(
         quantizer_scale_type,
         options,
         false,
+        crate::PictureStructure::Frame,
         concealment_f_code,
         frame,
     )
@@ -232,6 +233,7 @@ pub(crate) fn decode_prepared_intra_slice(
     quantizer_scale_type: QuantizerScaleType,
     options: PictureBlockCodingOptions,
     dct_type_present: bool,
+    picture_structure: crate::PictureStructure,
     concealment_f_code: Option<FrameMotionFCode>,
     frame: &mut [u8],
 ) -> Result<DecodedIntraSlice, IntraSliceDecodeError> {
@@ -254,6 +256,7 @@ pub(crate) fn decode_prepared_intra_slice(
                 quantizer_scale_code: header.quantizer_scale_code,
                 scale_type: quantizer_scale_type,
                 options,
+                picture_structure,
             },
             unit,
             bit_offset,

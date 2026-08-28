@@ -1,15 +1,16 @@
 //! Ordered, incremental MPEG-2 header tracing.
 
 use crate::{
-    DecodeError, DecodeLimits, GroupHeader, IncompleteError, IntraQuantizerMatrix, MalformedError,
-    MalformedKind, NonIntraQuantizerMatrix, PictureCodingExtension, PictureCodingType,
-    PictureHeader, SequenceDisplayExtension, SequenceExtension, SequenceHeader, SequenceParameters,
-    SliceHeader, StartCode, StartCodeUnit, StartCodeUnitAssembler, StreamExpectation,
-    StreamPosition, SyntaxContext, SyntaxField, UnsupportedError, UnsupportedKind,
-    parse_group_header, parse_picture_coding_extension, parse_picture_header,
-    parse_quant_matrix_extension, parse_sequence_display_extension, parse_sequence_extension,
-    parse_sequence_header, parse_slice_header, picture::validate_picture_subset,
-    validate_group_header, validate_quant_matrix_extension_subset, validate_sequence_subset,
+    DecodeError, DecodeLimits, GroupHeader, IncompleteCodedFrameError, IncompleteError,
+    IntraQuantizerMatrix, MalformedError, MalformedKind, NonIntraQuantizerMatrix,
+    PictureCodingExtension, PictureCodingType, PictureHeader, PictureStructure,
+    SequenceDisplayExtension, SequenceExtension, SequenceHeader, SequenceParameters, SliceHeader,
+    StartCode, StartCodeUnit, StartCodeUnitAssembler, StreamExpectation, StreamPosition,
+    SyntaxContext, SyntaxField, UnsupportedError, UnsupportedKind, parse_group_header,
+    parse_picture_coding_extension, parse_picture_header, parse_quant_matrix_extension,
+    parse_sequence_display_extension, parse_sequence_extension, parse_sequence_header,
+    parse_slice_header, picture::validate_picture_subset, validate_group_header,
+    validate_quant_matrix_extension_subset, validate_sequence_subset,
 };
 
 /// One validated event in elementary-stream order.
@@ -155,6 +156,8 @@ pub(crate) struct HeaderState {
     sequence_display_window: SequenceDisplayWindow,
     picture_coding: bool,
     saw_slice: bool,
+    current_picture: Option<CurrentPicture>,
+    pending_first_field: Option<CurrentPicture>,
     next_picture: NextPicture,
     ended: bool,
 }
@@ -172,6 +175,12 @@ enum SequenceDisplayWindow {
     Open,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct CurrentPicture {
+    picture: PictureHeader,
+    coding: PictureCodingExtension,
+}
+
 impl HeaderState {
     pub(crate) const fn new(limits: DecodeLimits) -> Self {
         Self {
@@ -182,6 +191,8 @@ impl HeaderState {
             sequence_display_window: SequenceDisplayWindow::Closed,
             picture_coding: false,
             saw_slice: false,
+            current_picture: None,
+            pending_first_field: None,
             next_picture: NextPicture::Any,
             ended: false,
         }
@@ -202,6 +213,9 @@ impl HeaderState {
                 unit,
                 StreamExpectation::PictureCodingExtension,
             ));
+        }
+        if self.picture_coding && self.saw_slice && !(0x01..=0xaf).contains(&unit.start_code.code) {
+            self.finish_picture_before(unit)?;
         }
 
         match unit.start_code.code {
@@ -232,6 +246,8 @@ impl HeaderState {
         self.sequence_display_window = SequenceDisplayWindow::Closed;
         self.picture_coding = false;
         self.saw_slice = false;
+        self.current_picture = None;
+        self.pending_first_field = None;
         self.next_picture = NextPicture::Anchor;
         Ok(HeaderTraceEvent::SequenceHeader(header))
     }
@@ -257,8 +273,10 @@ impl HeaderState {
                 .sequence
                 .expect("picture header requires validated sequence state");
             validate_picture_subset(&picture, &coding, parameters)?;
+            self.validate_second_field_coding(&coding)?;
             self.pending_picture = None;
             self.picture_coding = true;
+            self.current_picture = Some(CurrentPicture { picture, coding });
             return Ok(HeaderTraceEvent::PictureCodingExtension {
                 picture,
                 coding,
@@ -323,6 +341,7 @@ impl HeaderState {
         self.require_picture_complete(unit)?;
         self.sequence_display_window = SequenceDisplayWindow::Closed;
         let picture = parse_picture_header(unit)?;
+        self.validate_second_field_header(&picture)?;
         let coding_value = match picture.coding_type {
             PictureCodingType::I => 1,
             PictureCodingType::P => 2,
@@ -421,6 +440,108 @@ impl HeaderState {
         }
     }
 
+    fn finish_picture_before(&mut self, unit: StartCodeUnit<'_>) -> Result<(), DecodeError> {
+        let current = self
+            .current_picture
+            .take()
+            .expect("picture coding state retains its parsed picture");
+        self.picture_coding = false;
+        self.saw_slice = false;
+        match current.coding.picture_structure {
+            PictureStructure::Frame => {
+                if self.pending_first_field.is_some() {
+                    return Err(unexpected_unit(unit, StreamExpectation::SecondField));
+                }
+            }
+            PictureStructure::TopField | PictureStructure::BottomField => {
+                if self.pending_first_field.take().is_none() {
+                    if unit.start_code.code != 0x00 {
+                        return Err(unexpected_unit(unit, StreamExpectation::SecondField));
+                    }
+                    self.pending_first_field = Some(current);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_second_field_header(&self, second: &PictureHeader) -> Result<(), DecodeError> {
+        let Some(first) = self.pending_first_field else {
+            return Ok(());
+        };
+        let allowed = matches!(
+            (first.picture.coding_type, second.coding_type),
+            (
+                PictureCodingType::I,
+                PictureCodingType::I | PictureCodingType::P
+            ) | (PictureCodingType::P, PictureCodingType::P)
+                | (PictureCodingType::B, PictureCodingType::B)
+        );
+        if !allowed {
+            let (minimum, maximum) = if first.picture.coding_type == PictureCodingType::I {
+                (1, 2)
+            } else {
+                let expected = coding_type_value(first.picture.coding_type);
+                (expected, expected)
+            };
+            return Err(MalformedError {
+                position: StreamPosition::from_relative_bits(second.position.byte_offset, 10),
+                context: SyntaxContext::Stream,
+                kind: MalformedKind::ValueOutOfRange {
+                    field: SyntaxField::PictureCodingType,
+                    minimum,
+                    maximum,
+                    actual: coding_type_value(second.coding_type),
+                },
+            }
+            .into());
+        }
+        let low_delay = self
+            .sequence
+            .expect("a pending field belongs to an active sequence")
+            .low_delay;
+        if !low_delay && first.picture.temporal_reference != second.temporal_reference {
+            return Err(MalformedError {
+                position: second.position,
+                context: SyntaxContext::Stream,
+                kind: MalformedKind::ExpectedValue {
+                    field: SyntaxField::TemporalReference,
+                    expected: u32::from(first.picture.temporal_reference),
+                    actual: u32::from(second.temporal_reference),
+                },
+            }
+            .into());
+        }
+        Ok(())
+    }
+
+    fn validate_second_field_coding(
+        &self,
+        second: &PictureCodingExtension,
+    ) -> Result<(), DecodeError> {
+        let Some(first) = self.pending_first_field else {
+            return Ok(());
+        };
+        let expected = match first.coding.picture_structure {
+            PictureStructure::TopField => PictureStructure::BottomField,
+            PictureStructure::BottomField => PictureStructure::TopField,
+            PictureStructure::Frame => unreachable!("pending first picture is a field"),
+        };
+        if second.picture_structure != expected {
+            return Err(MalformedError {
+                position: StreamPosition::from_relative_bits(second.position.byte_offset, 22),
+                context: SyntaxContext::Stream,
+                kind: MalformedKind::ExpectedValue {
+                    field: SyntaxField::PictureStructure,
+                    expected: picture_structure_value(expected),
+                    actual: picture_structure_value(second.picture_structure),
+                },
+            }
+            .into());
+        }
+        Ok(())
+    }
+
     fn missing_sequence_extension(&self) -> DecodeError {
         let header = self
             .pending_sequence
@@ -449,6 +570,18 @@ impl HeaderState {
         if self.picture_coding && !self.saw_slice {
             return Err(incomplete_stream(position, StreamExpectation::Slice));
         }
+        let awaiting_second_field = match (self.pending_first_field, self.current_picture) {
+            (None, Some(current)) => current.coding.picture_structure != PictureStructure::Frame,
+            (Some(_), Some(_)) | (None, None) => false,
+            (Some(_), None) => true,
+        };
+        if awaiting_second_field {
+            return Err(IncompleteCodedFrameError {
+                position: StreamPosition::byte(position),
+                expected: StreamExpectation::SecondField,
+            }
+            .into());
+        }
         if !(self.ended || self.picture_coding && self.saw_slice) {
             return Err(incomplete_stream(position, StreamExpectation::EndOfStream));
         }
@@ -457,6 +590,22 @@ impl HeaderState {
 
     pub(crate) const fn ended(&self) -> bool {
         self.ended
+    }
+}
+
+const fn coding_type_value(coding_type: PictureCodingType) -> u32 {
+    match coding_type {
+        PictureCodingType::I => 1,
+        PictureCodingType::P => 2,
+        PictureCodingType::B => 3,
+    }
+}
+
+const fn picture_structure_value(structure: PictureStructure) -> u32 {
+    match structure {
+        PictureStructure::TopField => 1,
+        PictureStructure::BottomField => 2,
+        PictureStructure::Frame => 3,
     }
 }
 

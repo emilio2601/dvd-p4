@@ -8,8 +8,8 @@ use std::sync::{
 };
 
 use dvd_p4_mpeg2::{
-    DecodeLimits, FrameLayout, FrameStore, Mpeg2Decoder, PictureCodingExtension, PictureHeader,
-    PresentationInfo, StreamPosition, VideoEvent, VideoFormat, hash_visible_frame,
+    CodedFrameSyntax, DecodeLimits, FrameLayout, FrameStore, Mpeg2Decoder, PresentationInfo,
+    StreamPosition, VideoEvent, VideoFormat, hash_visible_frame,
 };
 use libfuzzer_sys::fuzz_target;
 
@@ -130,11 +130,10 @@ impl FrameStore for InstrumentedFrameStore {
 #[derive(Debug, Eq, PartialEq)]
 enum EventObservation {
     FormatChanged(VideoFormat),
-    Picture {
-        picture: PictureHeader,
-        coding: PictureCodingExtension,
+    Frame {
+        syntax: CodedFrameSyntax,
         layout: FrameLayout,
-        slice_count: u16,
+        slice_count: u32,
         presentation: PresentationInfo,
         visible_sha256: [u8; 32],
     },
@@ -197,36 +196,54 @@ fn observe(bytes: &[u8], plan: ChunkPlan, fail_at: Option<usize>) -> Observation
     for chunk in chunks(bytes, plan) {
         if let Err(error) = decoder.push(chunk, |event| events.push(observe_event(event))) {
             drop(decoder);
-            return Observation {
+            let observation = Observation {
                 events,
                 result: Err(format!("{error:?}")),
                 store: stats.observation(),
             };
+            assert_store_invariants(&observation);
+            return observation;
         }
     }
     let result = decoder
         .finish(|event| events.push(observe_event(event)))
         .map_err(|error| format!("{error:?}"));
-    Observation {
+    let observation = Observation {
         events,
         result,
         store: stats.observation(),
-    }
+    };
+    assert_store_invariants(&observation);
+    observation
 }
 
 fn observe_event(event: VideoEvent<SharedFrame>) -> EventObservation {
     match event {
         VideoEvent::FormatChanged(format) => EventObservation::FormatChanged(format),
-        VideoEvent::Picture(picture) => EventObservation::Picture {
-            picture: picture.picture,
-            coding: picture.coding,
+        VideoEvent::Frame(picture) => EventObservation::Frame {
+            syntax: picture.syntax,
             layout: picture.layout,
-            slice_count: picture.slice_count,
+            slice_count: picture.syntax.slice_count(),
             presentation: picture.presentation,
             visible_sha256: hash_visible_frame(picture.layout, picture.frame.as_ref())
                 .expect("decoder frame matches its checked layout")
                 .sha256,
         },
         VideoEvent::EndOfSequence(position) => EventObservation::EndOfSequence(position),
+    }
+}
+
+fn assert_store_invariants(observation: &Observation) {
+    assert!(observation.store.freezes <= observation.store.allocations);
+    assert!(observation.store.peak_live <= 3);
+    assert_eq!(observation.store.live_after_decode, 0);
+    if observation.result.is_ok() {
+        let completed_frames = observation
+            .events
+            .iter()
+            .filter(|event| matches!(event, EventObservation::Frame { .. }))
+            .count();
+        assert_eq!(observation.store.allocations, completed_frames);
+        assert_eq!(observation.store.freezes, completed_frames);
     }
 }

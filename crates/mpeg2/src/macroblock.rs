@@ -130,12 +130,17 @@ pub(crate) fn parse_intra_slice_start_for_picture(
     unit: StartCodeUnit<'_>,
     slice: SliceHeader,
     sequence: SequenceParameters,
+    picture_structure: crate::PictureStructure,
     dct_type_present: bool,
 ) -> Result<IntraSliceStart, DecodeError> {
-    let macroblock_height = if sequence.progressive_sequence {
-        sequence.height.div_ceil(16)
-    } else {
-        sequence.height.div_ceil(32) * 2
+    let macroblock_height = match picture_structure {
+        crate::PictureStructure::TopField | crate::PictureStructure::BottomField => {
+            sequence.height.div_ceil(32)
+        }
+        crate::PictureStructure::Frame if sequence.progressive_sequence => {
+            sequence.height.div_ceil(16)
+        }
+        crate::PictureStructure::Frame => sequence.height.div_ceil(32) * 2,
     };
     parse_intra_slice_start_with_dimensions_and_dct(
         unit,

@@ -6,8 +6,7 @@ use std::rc::Rc;
 use dvd_p4_mpeg2::{
     DecodeError, DecodeLimits, FrameLayout, FrameStore, IncompleteError, MalformedError,
     MalformedKind, Mpeg2Decoder, PictureStructure, PredictedSliceDecodeError, StreamPosition,
-    StreamingDecodeError, SyntaxContext, SyntaxField, UnsupportedError, UnsupportedKind,
-    VideoEvent,
+    StreamingDecodeError, SyntaxContext, SyntaxField, VideoEvent,
 };
 
 use interlaced_fixture_support::{
@@ -61,15 +60,33 @@ fn decode(bytes: &[u8], chunk_size: usize) -> Observation {
                     .is_none()
             );
         }
-        VideoEvent::Picture(picture) => {
-            assert_eq!(picture.coding.picture_structure, PictureStructure::Frame);
+        VideoEvent::Frame(picture) => {
+            assert_eq!(
+                picture.syntax.first_picture().coding.picture_structure,
+                PictureStructure::Frame
+            );
             assert!(picture_observation.is_none());
             let layout = picture.layout;
             let frame = picture.frame;
             picture_observation = Some((
-                picture.coding.flags.frame_pred_frame_dct(),
-                picture.coding.flags.progressive_frame(),
-                picture.coding.flags.top_field_first(),
+                picture
+                    .syntax
+                    .first_picture()
+                    .coding
+                    .flags
+                    .frame_pred_frame_dct(),
+                picture
+                    .syntax
+                    .first_picture()
+                    .coding
+                    .flags
+                    .progressive_frame(),
+                picture
+                    .syntax
+                    .first_picture()
+                    .coding
+                    .flags
+                    .top_field_first(),
                 visible_samples(layout, &frame),
             ));
         }
@@ -112,7 +129,7 @@ fn assert_stream_chunk_invariant(bytes: &[u8]) -> Observation {
         let mut decoder = Mpeg2Decoder::new(DecodeLimits::default(), VecStore);
         let mut pictures = 0;
         let mut observe = |event: VideoEvent<Vec<u8>>| {
-            if let VideoEvent::Picture(_) = event {
+            if let VideoEvent::Frame(_) = event {
                 pictures += 1;
             }
         };
@@ -132,7 +149,7 @@ fn decode_stream_error(chunks: &[&[u8]]) -> DecodeError {
     let mut decoder = Mpeg2Decoder::new(DecodeLimits::default(), VecStore);
     let mut pictures = 0;
     let mut observe = |event: VideoEvent<Vec<u8>>| {
-        if matches!(event, VideoEvent::Picture(_)) {
+        if matches!(event, VideoEvent::Frame(_)) {
             pictures += 1;
         }
     };
@@ -234,9 +251,9 @@ fn decode_picture_samples(bytes: &[u8], split: Option<usize>) -> Vec<(u16, Vec<u
     let mut decoder = Mpeg2Decoder::new(DecodeLimits::default(), VecStore);
     let mut pictures = Vec::new();
     let mut observe = |event: VideoEvent<Vec<u8>>| {
-        if let VideoEvent::Picture(picture) = event {
+        if let VideoEvent::Frame(picture) = event {
             pictures.push((
-                picture.picture.temporal_reference,
+                picture.syntax.first_picture().header.temporal_reference,
                 visible_samples(picture.layout, &picture.frame),
             ));
         }
@@ -305,19 +322,23 @@ fn interlaced_picture_controls_fail_at_the_exact_signalled_bits() {
         RejectedPictureControl::RepeatFirstField,
     ] {
         let (bytes, (byte_offset, bit_offset)) = rejected_picture_control_stream(control);
-        let position = StreamPosition {
+        let mut position = StreamPosition {
             byte_offset,
             bit_offset,
         };
         let expected = match control {
-            RejectedPictureControl::TopFieldPicture => DecodeError::Unsupported(UnsupportedError {
-                position,
-                context: SyntaxContext::PictureSubset,
-                kind: UnsupportedKind::PictureValue {
-                    field: SyntaxField::PictureStructure,
-                    value: 1,
-                },
-            }),
+            RejectedPictureControl::TopFieldPicture => {
+                position = StreamPosition::from_relative_bits(position.byte_offset, 8);
+                DecodeError::Malformed(MalformedError {
+                    position,
+                    context: SyntaxContext::PictureSubset,
+                    kind: MalformedKind::ExpectedValue {
+                        field: SyntaxField::TopFieldFirst,
+                        expected: 0,
+                        actual: 1,
+                    },
+                })
+            }
             RejectedPictureControl::Chroma420Mismatch => DecodeError::Malformed(MalformedError {
                 position,
                 context: SyntaxContext::PictureSubset,
@@ -361,7 +382,7 @@ fn output_field_parity_conflict_fails_in_presentation_order() {
         let mut decoder = Mpeg2Decoder::new(DecodeLimits::default(), VecStore);
         let mut pictures = 0;
         let mut observe = |event: VideoEvent<Vec<u8>>| {
-            if matches!(event, VideoEvent::Picture(_)) {
+            if matches!(event, VideoEvent::Frame(_)) {
                 pictures += 1;
             }
         };
@@ -635,7 +656,7 @@ fn truncated_second_field_vector_is_positional_and_never_published() {
     let mut pictures = 0;
     let error = decoder
         .push(&bytes, |event| {
-            if matches!(event, VideoEvent::Picture(_)) {
+            if matches!(event, VideoEvent::Frame(_)) {
                 pictures += 1;
             }
         })
@@ -668,8 +689,8 @@ fn truncated_b_backward_field_vector_does_not_publish_or_rotate() {
     let mut pictures = Vec::new();
     let error = decoder
         .push(&bytes, |event| {
-            if let VideoEvent::Picture(picture) = event {
-                pictures.push(picture.picture.temporal_reference);
+            if let VideoEvent::Frame(picture) = event {
+                pictures.push(picture.syntax.first_picture().header.temporal_reference);
             }
         })
         .expect_err("backward second field vector is truncated");
@@ -736,7 +757,7 @@ fn p_field_prediction_allocation_failure_keeps_the_anchor_private() {
     let mut pictures = 0;
     let error = decoder
         .push(&bytes, |event| {
-            if matches!(event, VideoEvent::Picture(_)) {
+            if matches!(event, VideoEvent::Frame(_)) {
                 pictures += 1;
             }
         })

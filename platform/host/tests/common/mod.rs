@@ -86,6 +86,7 @@ pub struct PictureIdentity {
     group: u32,
     coding_type: char,
     temporal_reference: u16,
+    field: Option<char>,
 }
 
 impl PictureIdentity {
@@ -99,6 +100,10 @@ impl PictureIdentity {
 
     pub fn temporal_reference(&self) -> u16 {
         self.temporal_reference
+    }
+
+    pub fn field(&self) -> Option<char> {
+        self.field
     }
 }
 
@@ -449,10 +454,17 @@ impl Manifest {
         if comparison_mode != ComparisonMode::ParserOnly {
             if expected_error.kind == ExpectedDecodeErrorKind::None {
                 assert_eq!(sample_evidence_order, "presentation");
+                assert!(
+                    output_picture_order
+                        .iter()
+                        .all(|identity| identity.field.is_none()),
+                    "{} output_picture_order must identify complete frames, not fields",
+                    path.display()
+                );
                 assert_eq!(
-                    picture_identity_multiset(&coded_picture_order),
+                    picture_identity_multiset(&coded_frame_order(path, &coded_picture_order)),
                     picture_identity_multiset(&output_picture_order),
-                    "{} successful coded and output orders describe different pictures",
+                    "{} successful coded pictures and output frames differ",
                     path.display()
                 );
             } else {
@@ -703,6 +715,12 @@ fn parse_picture_identity(path: &Path, field: &str, value: &str) -> PictureIdent
         .and_then(|value| value.parse::<u16>().ok())
         .filter(|value| *value <= 1023)
         .unwrap_or_else(|| panic!("{} has invalid {field} identity {value}", path.display()));
+    let field_parity = match parts.next() {
+        None => None,
+        Some("T") => Some('T'),
+        Some("B") => Some('B'),
+        _ => panic!("{} has invalid {field} identity {value}", path.display()),
+    };
     assert!(
         parts.next().is_none(),
         "{} has invalid {field} identity {value}",
@@ -712,6 +730,7 @@ fn parse_picture_identity(path: &Path, field: &str, value: &str) -> PictureIdent
         group,
         coding_type,
         temporal_reference,
+        field: field_parity,
     }
 }
 
@@ -822,6 +841,57 @@ fn picture_identity_multiset(order: &[PictureIdentity]) -> BTreeMap<PictureIdent
         *counts.entry(identity.clone()).or_default() += 1;
     }
     counts
+}
+
+fn coded_frame_order(path: &Path, coded: &[PictureIdentity]) -> Vec<PictureIdentity> {
+    let mut frames = Vec::new();
+    let mut index = 0;
+    while index < coded.len() {
+        let first = &coded[index];
+        let Some(first_field) = first.field else {
+            frames.push(first.clone());
+            index += 1;
+            continue;
+        };
+        let second = coded.get(index + 1).unwrap_or_else(|| {
+            panic!(
+                "{} ends coded_picture_order after one field",
+                path.display()
+            )
+        });
+        let second_field = second.field.unwrap_or_else(|| {
+            panic!(
+                "{} pairs a coded field with a frame picture",
+                path.display()
+            )
+        });
+        assert_ne!(
+            first_field,
+            second_field,
+            "{} field pair repeats parity",
+            path.display()
+        );
+        assert_eq!(
+            first.group,
+            second.group,
+            "{} field pair crosses GOP identities",
+            path.display()
+        );
+        let coding_type = match (first.coding_type, second.coding_type) {
+            ('I', 'I' | 'P') => 'I',
+            ('P', 'P') => 'P',
+            ('B', 'B') => 'B',
+            _ => panic!("{} has illegal coded field type pair", path.display()),
+        };
+        frames.push(PictureIdentity {
+            group: first.group,
+            coding_type,
+            temporal_reference: first.temporal_reference,
+            field: None,
+        });
+        index += 2;
+    }
+    frames
 }
 
 fn parse_visible_dimensions(path: &Path, value: &str) -> VisibleDimensions {

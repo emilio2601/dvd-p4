@@ -5,13 +5,13 @@ use std::{
 };
 
 use dvd_p4_mpeg2::{
-    DecodeLimits, DecodedPicture, FrameLayout, Mpeg2Decoder, StreamingDecodeError, VideoEvent,
+    DecodeLimits, DecodedFrame, FrameLayout, Mpeg2Decoder, StreamingDecodeError, VideoEvent,
 };
 
 use crate::{HostFrame, HostFrameStore};
 
 /// One owned decoded picture produced by the host frame store.
-pub type HostDecodedPicture = DecodedPicture<HostFrame>;
+pub type HostDecodedFrame = DecodedFrame<HostFrame>;
 /// One ordered decoder event produced with host-owned frame handles.
 pub type HostVideoEvent = VideoEvent<HostFrame>;
 
@@ -70,10 +70,10 @@ impl Error for HostDecodeError {
 pub fn decode_m2v(
     input: &mut impl Read,
     chunk_bytes: usize,
-    mut emit: impl FnMut(HostDecodedPicture) -> io::Result<()>,
+    mut emit: impl FnMut(HostDecodedFrame) -> io::Result<()>,
 ) -> Result<DecodeReport, HostDecodeError> {
     drive_m2v_events(input, chunk_bytes, |event| match event {
-        VideoEvent::Picture(picture) => emit(picture),
+        VideoEvent::Frame(picture) => emit(picture),
         VideoEvent::FormatChanged(_) | VideoEvent::EndOfSequence(_) => Ok(()),
     })
 }
@@ -118,10 +118,10 @@ pub fn drive_m2v_events(
 pub fn decode_m2v_bytes(
     bytes: &[u8],
     chunk_bytes: usize,
-    mut emit: impl FnMut(HostDecodedPicture) -> io::Result<()>,
+    mut emit: impl FnMut(HostDecodedFrame) -> io::Result<()>,
 ) -> Result<DecodeReport, HostDecodeError> {
     drive_m2v_bytes_events(bytes, chunk_bytes, |event| match event {
-        VideoEvent::Picture(picture) => emit(picture),
+        VideoEvent::Frame(picture) => emit(picture),
         VideoEvent::FormatChanged(_) | VideoEvent::EndOfSequence(_) => Ok(()),
     })
 }
@@ -248,7 +248,7 @@ fn record_emission(
         return;
     }
     let picture_layout = match &event {
-        VideoEvent::Picture(picture) => Some(picture.layout),
+        VideoEvent::Frame(picture) => Some(picture.layout),
         VideoEvent::FormatChanged(_) | VideoEvent::EndOfSequence(_) => None,
     };
     match emit(event) {

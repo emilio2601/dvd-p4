@@ -59,7 +59,7 @@ fn decode_owned(chunks: &[&[u8]]) -> (FrameLayout, Vec<u8>, VisibleFrameHash) {
     for chunk in chunks {
         decoder
             .push(chunk, |event| {
-                if let VideoEvent::Picture(picture) = event {
+                if let VideoEvent::Frame(picture) = event {
                     let hash = hash_visible_frame(picture.layout, picture.frame.as_ref())
                         .expect("decoder-provided frame matches its layout");
                     output = Some((picture.layout, picture.frame, hash));
@@ -69,7 +69,7 @@ fn decode_owned(chunks: &[&[u8]]) -> (FrameLayout, Vec<u8>, VisibleFrameHash) {
     }
     decoder
         .finish(|event| {
-            if let VideoEvent::Picture(picture) = event {
+            if let VideoEvent::Frame(picture) = event {
                 let hash = hash_visible_frame(picture.layout, picture.frame.as_ref())
                     .expect("decoder-provided frame matches its layout");
                 output = Some((picture.layout, picture.frame, hash));

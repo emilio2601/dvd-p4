@@ -194,11 +194,11 @@ fn decode_order(bytes: &[u8], split: Option<usize>) -> Vec<(u16, PictureCodingTy
     let mut decoder = Mpeg2Decoder::new(DecodeLimits::default(), VecStore);
     let mut pictures = Vec::new();
     let mut observe = |event: VideoEvent<Vec<u8>>| {
-        if let VideoEvent::Picture(picture) = event {
+        if let VideoEvent::Frame(picture) = event {
             assert!(picture.frame.iter().all(|sample| *sample == 128));
             pictures.push((
-                picture.picture.temporal_reference,
-                picture.picture.coding_type,
+                picture.syntax.first_picture().header.temporal_reference,
+                picture.syntax.first_picture().header.coding_type,
             ));
         }
     };
@@ -291,9 +291,9 @@ fn b_frames_are_not_retained_and_anchor_emission_is_no_copy() {
     let mut observations = Vec::new();
     decoder
         .push(&bytes, |event| {
-            if let VideoEvent::Picture(picture) = event {
+            if let VideoEvent::Frame(picture) = event {
                 observations.push((
-                    picture.picture.coding_type,
+                    picture.syntax.first_picture().header.coding_type,
                     Arc::strong_count(&picture.frame.0),
                 ));
             }
@@ -301,9 +301,9 @@ fn b_frames_are_not_retained_and_anchor_emission_is_no_copy() {
         .expect("stream decodes");
     decoder
         .finish(|event| {
-            if let VideoEvent::Picture(picture) = event {
+            if let VideoEvent::Frame(picture) = event {
                 observations.push((
-                    picture.picture.coding_type,
+                    picture.syntax.first_picture().header.coding_type,
                     Arc::strong_count(&picture.frame.0),
                 ));
             }
@@ -330,8 +330,8 @@ fn failed_b_candidate_is_not_frozen_and_does_not_flush_the_future_anchor() {
     let mut decoder = Mpeg2Decoder::new(DecodeLimits::default(), CountingStore(counts.clone()));
     let mut emitted = Vec::new();
     let result = decoder.push(&bytes, |event| {
-        if let VideoEvent::Picture(picture) = event {
-            emitted.push(picture.picture.temporal_reference);
+        if let VideoEvent::Frame(picture) = event {
+            emitted.push(picture.syntax.first_picture().header.temporal_reference);
         }
     });
 
@@ -380,8 +380,8 @@ fn low_delay_rejects_b_before_allocating_it() {
     let mut decoder = Mpeg2Decoder::new(DecodeLimits::default(), CountingStore(counts.clone()));
     let mut pictures = Vec::new();
     let result = decoder.push(&bytes, |event| {
-        if let VideoEvent::Picture(picture) = event {
-            pictures.push(picture.picture.coding_type);
+        if let VideoEvent::Frame(picture) = event {
+            pictures.push(picture.syntax.first_picture().header.coding_type);
         }
     });
 

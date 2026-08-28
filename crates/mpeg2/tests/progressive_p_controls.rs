@@ -9,7 +9,7 @@
 use core::convert::Infallible;
 
 use dvd_p4_mpeg2::{
-    DecodeLimits, DecodedPicture, FrameLayout, FrameStore, Mpeg2Decoder, PictureCodingType,
+    DecodeLimits, DecodedFrame, FrameLayout, FrameStore, Mpeg2Decoder, PictureCodingType,
     VideoEvent,
 };
 
@@ -38,9 +38,9 @@ struct OwnedPicture {
 }
 
 impl OwnedPicture {
-    fn from_decoded(picture: DecodedPicture<Vec<u8>>) -> Self {
+    fn from_decoded(picture: DecodedFrame<Vec<u8>>) -> Self {
         Self {
-            coding_type: picture.picture.coding_type,
+            coding_type: picture.syntax.first_picture().header.coding_type,
             layout: picture.layout,
             frame: picture.frame,
         }
@@ -255,7 +255,7 @@ fn decode(bytes: &[u8]) -> Vec<OwnedPicture> {
     let mut decoder = Mpeg2Decoder::new(DecodeLimits::default(), VecStore);
     let mut pictures = Vec::new();
     let mut collect = |event| {
-        if let VideoEvent::Picture(picture) = event {
+        if let VideoEvent::Frame(picture) = event {
             pictures.push(OwnedPicture::from_decoded(picture));
         }
     };

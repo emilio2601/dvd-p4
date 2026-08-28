@@ -41,7 +41,7 @@ pub(crate) enum FramePredictionMode {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum BMacroblockKind {
+pub(crate) enum BMacroblockKind {
     Intra,
     Inter {
         prediction: FramePredictionMode,
@@ -50,9 +50,9 @@ enum BMacroblockKind {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct BMacroblockMode {
-    quantizer: bool,
-    kind: BMacroblockKind,
+pub(crate) struct BMacroblockMode {
+    pub(crate) quantizer: bool,
+    pub(crate) kind: BMacroblockKind,
 }
 
 const fn inter(quantizer: bool, prediction: FramePredictionMode, pattern: bool) -> BMacroblockMode {
@@ -74,7 +74,7 @@ const fn intra(quantizer: bool) -> BMacroblockMode {
 
 // H.262 (02/2000), Annex B Table B.4, independently ordered by code length.
 #[allow(clippy::unreadable_literal)]
-const B_MODES: &[VlcEntry<BMacroblockMode>] = &[
+pub(crate) const B_MODES: &[VlcEntry<BMacroblockMode>] = &[
     VlcEntry::new(
         0b10,
         2,
@@ -317,6 +317,7 @@ pub(crate) fn decode_prepared_progressive_b_slice(
                         quantizer_scale_code: draft_quantizer_scale_code,
                         scale_type,
                         options,
+                        picture_structure: crate::PictureStructure::Frame,
                     },
                     unit,
                     reader.position(),
@@ -476,7 +477,10 @@ struct DirectionMotions {
     backward: Option<FramePictureMotion>,
 }
 
-const fn uses_direction(prediction: FramePredictionMode, direction: MotionDirection) -> bool {
+pub(crate) const fn uses_direction(
+    prediction: FramePredictionMode,
+    direction: MotionDirection,
+) -> bool {
     matches!(
         (prediction, direction),
         (FramePredictionMode::Forward, MotionDirection::Forward)
@@ -676,7 +680,7 @@ fn decode_residuals<'a>(
     Ok(residuals)
 }
 
-fn required_f_code(
+pub(crate) fn required_f_code(
     coding: PictureCodingExtension,
     direction: MotionDirection,
 ) -> Result<FrameMotionFCode, DecodeError> {

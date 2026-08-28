@@ -7,9 +7,11 @@ mod anchor_reorder;
 mod b_slice;
 mod bitreader;
 mod block;
+mod coded_frame;
 mod dc;
 mod decoder;
 mod error;
+mod field_slice;
 #[cfg(feature = "visible-hash")]
 mod frame_hash;
 mod idct;
@@ -35,14 +37,17 @@ pub use block::{
     IntraBlock, NonIntraBlock, decode_intra_block, decode_intra_block_with_options,
     decode_non_intra_block,
 };
+pub use coded_frame::{
+    CodedFrameKind, CodedFrameSyntax, CodedFrameSyntaxError, CodedPictureInfo, CodedPictureRange,
+};
 pub use dc::{
     IntraDcCoefficient, IntraDcComponent, decode_intra_dc_block,
     decode_intra_dc_block_with_precision, intra_dc_predictor_reset_value,
 };
-pub use decoder::{DecodedPicture, Mpeg2Decoder, StreamingDecodeError, VideoEvent};
+pub use decoder::{DecodedFrame, Mpeg2Decoder, StreamingDecodeError, VideoEvent};
 pub use error::{
-    DecodeError, IncompleteError, LimitError, LimitKind, MalformedError, MalformedKind,
-    StreamExpectation, StreamPosition, SyntaxContext, SyntaxField, UnsupportedError,
+    DecodeError, IncompleteCodedFrameError, IncompleteError, LimitError, LimitKind, MalformedError,
+    MalformedKind, StreamExpectation, StreamPosition, SyntaxContext, SyntaxField, UnsupportedError,
     UnsupportedKind,
 };
 #[cfg(feature = "visible-hash")]
@@ -135,6 +140,18 @@ pub enum PictureStructure {
     BottomField,
     /// Complete frame picture.
     Frame,
+}
+
+impl PictureStructure {
+    /// Returns the selected field parity, or `None` for a frame picture.
+    #[must_use]
+    pub const fn field_parity(self) -> Option<FieldParity> {
+        match self {
+            Self::TopField => Some(FieldParity::Top),
+            Self::BottomField => Some(FieldParity::Bottom),
+            Self::Frame => None,
+        }
+    }
 }
 
 /// Layout of one planar 8-bit YUV420 frame allocation.
