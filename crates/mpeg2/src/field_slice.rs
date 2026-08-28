@@ -22,9 +22,10 @@ use crate::{
         PmvState, SelectedFieldMotion, consume_field_concealment_motion_vector,
         consume_field_dual_prime_motion, consume_field_picture_motion,
     },
-    p_slice::{
-        CODED_BLOCK_PATTERNS, DecodedPredictedSlice, PREDICTED_MODES, PredictedSliceDecodeError,
-        PredictedSliceStart, reader_at, required_forward_f_code,
+    p_slice::{CODED_BLOCK_PATTERNS, PREDICTED_MODES},
+    predicted_slice::{
+        DecodedPredictedSlice, PredictedSliceDecodeError, PredictedSliceStart, reader_at,
+        required_forward_f_code,
     },
     reconstruction::{
         FieldPictureDirection, FieldPictureMotion, FieldPicturePrediction, FieldPictureReference,

@@ -64,6 +64,3 @@ impl Default for PictureBlockCodingOptions {
         Self::DEFAULT
     }
 }
-
-/// Compatibility name for picture-wide block coding controls.
-pub type IntraCodingOptions = PictureBlockCodingOptions;

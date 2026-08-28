@@ -80,7 +80,21 @@ impl StartCodeUnitAssembler {
         bytes: &[u8],
         mut emit: impl FnMut(StartCodeUnit<'_>, StartCode),
     ) -> Result<(), DecodeError> {
-        for &byte in bytes {
+        let mut remaining = bytes;
+        while !remaining.is_empty() {
+            let consumed = self.push_one_with_boundary(remaining, &mut emit)?;
+            remaining = &remaining[consumed..];
+        }
+        Ok(())
+    }
+
+    /// Consumes through at most one completed unit boundary.
+    pub(crate) fn push_one_with_boundary(
+        &mut self,
+        bytes: &[u8],
+        mut emit: impl FnMut(StartCodeUnit<'_>, StartCode),
+    ) -> Result<usize, DecodeError> {
+        for (index, &byte) in bytes.iter().enumerate() {
             let offset = self.absolute_offset;
             self.absolute_offset = self.absolute_offset.saturating_add(1);
 
@@ -103,7 +117,7 @@ impl StartCodeUnitAssembler {
 
                 self.current_start_code = Some(next_start_code);
                 self.zero_count = 0;
-                continue;
+                return Ok(index + 1);
             }
 
             if byte == 0 {
@@ -129,7 +143,7 @@ impl StartCodeUnitAssembler {
             self.push_payload_byte(byte, offset)?;
         }
 
-        Ok(())
+        Ok(bytes.len())
     }
 
     /// Finishes the stream and emits its final complete unit.

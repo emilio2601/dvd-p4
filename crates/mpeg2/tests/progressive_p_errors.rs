@@ -1,3 +1,5 @@
+mod support;
+
 use core::convert::Infallible;
 use std::{cell::Cell, rc::Rc};
 
@@ -7,6 +9,7 @@ use dvd_p4_mpeg2::{
     PredictedSliceDecodeError, StreamPosition, StreamingDecodeError, SyntaxContext, SyntaxField,
     VideoEvent,
 };
+use support::PullDecoderTestExt;
 
 const GRAY_16_HEX: &str = include_str!("../../../testdata/generated/streams/intra-16x16-gray.hex");
 const MULTISLICE_32_HEX: &str =
@@ -62,9 +65,17 @@ impl FrameStore for TestStore {
     type SharedFrame = SharedFrame;
     type Error = Infallible;
 
-    fn allocate(&mut self, layout: FrameLayout) -> Result<Self::WritableFrame, Self::Error> {
+    fn try_allocate(
+        &mut self,
+        layout: FrameLayout,
+    ) -> Result<dvd_p4_mpeg2::FrameAllocation<Self::WritableFrame>, Self::Error> {
         self.0.allocations.set(self.0.allocations.get() + 1);
-        Ok(vec![0xee; layout.allocation_len()])
+        Ok(dvd_p4_mpeg2::FrameAllocation::Ready(vec![
+            0xee;
+            layout
+                .allocation_len(
+                )
+        ]))
     }
 
     fn freeze(&mut self, frame: Self::WritableFrame) -> Self::SharedFrame {

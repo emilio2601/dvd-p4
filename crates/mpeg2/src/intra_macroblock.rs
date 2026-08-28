@@ -2,9 +2,9 @@
 
 use crate::{
     DecodeError, FrameLayout, IntraDcComponent, IntraMacroblockReconstructionError,
-    IntraQuantizerMatrix, InverseQuantizationError, PictureBlockCodingOptions, PictureStructure,
-    QuantizerScaleType, SpatialBlock, StartCodeUnit, decode_intra_block_with_options, inverse_dct,
-    inverse_quantize_intra_block_with_precision_and_quantization,
+    IntraQuantizationSettings, IntraQuantizerMatrix, InverseQuantizationError,
+    PictureBlockCodingOptions, PictureStructure, QuantizerScaleType, SpatialBlock, StartCodeUnit,
+    decode_intra_block_with_options, inverse_dct, inverse_quantize_intra_block,
     reconstruction::{
         LumaDctType, reconstruct_intra_field_macroblock, reconstruct_intra_macroblock_with_dct_type,
     },
@@ -81,12 +81,14 @@ pub(crate) fn decode_and_reconstruct_intra_macroblock_with_dct_type(
             context.options,
         )?;
         next_bit_offset = block.next_bit_offset;
-        let coefficients = inverse_quantize_intra_block_with_precision_and_quantization(
+        let coefficients = inverse_quantize_intra_block(
             &block,
             context.quantizer_scale_code,
-            context.matrix,
-            context.scale_type,
-            context.options.dc_precision,
+            IntraQuantizationSettings {
+                matrix: context.matrix,
+                scale_type: context.scale_type,
+                dc_precision: context.options.dc_precision,
+            },
         )?;
         *spatial = inverse_dct(&coefficients);
     }

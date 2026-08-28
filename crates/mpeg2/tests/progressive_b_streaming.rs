@@ -1,3 +1,5 @@
+mod support;
+
 use std::{
     convert::Infallible,
     sync::{Arc, Mutex},
@@ -7,6 +9,7 @@ use dvd_p4_mpeg2::{
     DecodeLimits, FrameLayout, FrameStore, Mpeg2Decoder, PictureCodingType, StreamingDecodeError,
     VideoEvent,
 };
+use support::PullDecoderTestExt;
 
 const GRAY_16_HEX: &str = include_str!("../../../testdata/generated/streams/intra-16x16-gray.hex");
 
@@ -181,8 +184,16 @@ impl FrameStore for VecStore {
     type SharedFrame = Vec<u8>;
     type Error = Infallible;
 
-    fn allocate(&mut self, layout: FrameLayout) -> Result<Self::WritableFrame, Self::Error> {
-        Ok(vec![0; layout.allocation_len()])
+    fn try_allocate(
+        &mut self,
+        layout: FrameLayout,
+    ) -> Result<dvd_p4_mpeg2::FrameAllocation<Self::WritableFrame>, Self::Error> {
+        Ok(dvd_p4_mpeg2::FrameAllocation::Ready(vec![
+            0;
+            layout
+                .allocation_len(
+                )
+        ]))
     }
 
     fn freeze(&mut self, frame: Self::WritableFrame) -> Self::SharedFrame {
@@ -272,9 +283,17 @@ impl FrameStore for CountingStore {
     type SharedFrame = SharedFrame;
     type Error = Infallible;
 
-    fn allocate(&mut self, layout: FrameLayout) -> Result<Self::WritableFrame, Self::Error> {
+    fn try_allocate(
+        &mut self,
+        layout: FrameLayout,
+    ) -> Result<dvd_p4_mpeg2::FrameAllocation<Self::WritableFrame>, Self::Error> {
         self.0.lock().expect("counts lock").allocations += 1;
-        Ok(vec![0; layout.allocation_len()])
+        Ok(dvd_p4_mpeg2::FrameAllocation::Ready(vec![
+            0;
+            layout
+                .allocation_len(
+                )
+        ]))
     }
 
     fn freeze(&mut self, frame: Self::WritableFrame) -> Self::SharedFrame {

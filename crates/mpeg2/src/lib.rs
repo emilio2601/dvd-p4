@@ -24,6 +24,7 @@ mod motion;
 mod output;
 mod p_slice;
 mod picture;
+mod predicted_slice;
 mod reconstruction;
 mod sequence;
 mod slice_data;
@@ -44,7 +45,10 @@ pub use dc::{
     IntraDcCoefficient, IntraDcComponent, decode_intra_dc_block,
     decode_intra_dc_block_with_precision, intra_dc_predictor_reset_value,
 };
-pub use decoder::{DecodedFrame, Mpeg2Decoder, StreamingDecodeError, VideoEvent};
+pub use decoder::{
+    DecodeProgress, DecodeStatus, DecodedFrame, FinishProgress, Mpeg2Decoder, StreamEndReason,
+    StreamingDecodeError, VideoEvent,
+};
 pub use error::{
     DecodeError, IncompleteCodedFrameError, IncompleteError, LimitError, LimitKind, MalformedError,
     MalformedKind, StreamExpectation, StreamPosition, SyntaxContext, SyntaxField, UnsupportedError,
@@ -53,25 +57,20 @@ pub use error::{
 #[cfg(feature = "visible-hash")]
 pub use frame_hash::{VisibleFrameHash, VisibleFrameHashError, hash_visible_frame};
 pub use idct::{SpatialBlock, inverse_dct, inverse_dct_non_intra};
-pub use intra_options::{
-    CoefficientScan, IntraCodingOptions, IntraVlcFormat, PictureBlockCodingOptions,
-};
+pub use intra_options::{CoefficientScan, IntraVlcFormat, PictureBlockCodingOptions};
 pub use intra_slice::{
-    DecodedIntraSlice, IntraSliceDecodeError, decode_intra_slice, decode_intra_slice_with_matrix,
-    decode_intra_slice_with_options, decode_intra_slice_with_quantization,
+    DecodedIntraSlice, IntraSliceContext, IntraSliceDecodeError, decode_intra_slice,
 };
 pub use inverse_quantization::{
-    InverseQuantizationError, InverseQuantizedIntraBlock, InverseQuantizedNonIntraBlock,
-    QuantizerScaleType, inverse_quantize_intra_block, inverse_quantize_intra_block_with_matrix,
-    inverse_quantize_intra_block_with_precision_and_quantization,
-    inverse_quantize_intra_block_with_quantization, inverse_quantize_non_intra_block,
+    IntraQuantizationSettings, InverseQuantizationError, InverseQuantizedIntraBlock,
+    InverseQuantizedNonIntraBlock, QuantizerScaleType, inverse_quantize_intra_block,
+    inverse_quantize_non_intra_block,
 };
 pub use macroblock::{IntraMacroblockHeader, IntraSliceStart, parse_intra_slice_start};
 pub use output::{
     ExactFrameRate, FieldParity, PictureDuration, PresentationCadence, PresentationInfo,
     VideoFormat,
 };
-pub use p_slice::PredictedSliceDecodeError;
 pub use picture::{
     CompositeDisplay, CopyrightExtension, FrameCentreOffset, FrameCentreOffsets, GroupHeader,
     IntraDcPrecision, PictureCodingExtension, PictureCodingFlags, PictureDisplayExtension,
@@ -81,6 +80,7 @@ pub use picture::{
     parse_slice_header, validate_group_header, validate_picture_subset,
     validate_quant_matrix_extension_subset,
 };
+pub use predicted_slice::PredictedSliceDecodeError;
 pub use reconstruction::{
     FrameStorageError, InterMacroblockReconstructionError, IntraMacroblockReconstructionError,
     reconstruct_intra_macroblock,
@@ -256,13 +256,18 @@ pub trait FrameStore {
     /// Platform-specific allocation failure.
     type Error;
 
-    /// Allocates storage for exactly one checked frame layout.
+    /// Tries to allocate storage for exactly one checked frame layout.
     ///
     /// # Errors
     ///
-    /// Returns a platform-specific error when the requested storage cannot be
-    /// allocated under the caller's memory policy.
-    fn allocate(&mut self, layout: FrameLayout) -> Result<Self::WritableFrame, Self::Error>;
+    /// Returns a platform-specific error when allocation fails permanently.
+    /// Temporary pool exhaustion is reported as
+    /// [`FrameAllocation::TemporarilyUnavailable`] so the decoder can retain the
+    /// validated pending picture and retry without consuming more input.
+    fn try_allocate(
+        &mut self,
+        layout: FrameLayout,
+    ) -> Result<FrameAllocation<Self::WritableFrame>, Self::Error>;
 
     /// Freezes a completely reconstructed frame into immutable shared storage.
     ///
@@ -270,6 +275,15 @@ pub trait FrameStore {
     /// the writable owner in a shared allocation; embedded stores may transition
     /// a bounded pool slot from writable to reference-counted read-only state.
     fn freeze(&mut self, frame: Self::WritableFrame) -> Self::SharedFrame;
+}
+
+/// Result of one non-blocking frame-store allocation attempt.
+#[derive(Debug)]
+pub enum FrameAllocation<WritableFrame> {
+    /// A unique writable frame is ready for reconstruction.
+    Ready(WritableFrame),
+    /// The checked layout may be retried after the caller releases storage.
+    TemporarilyUnavailable,
 }
 
 const fn round_up_to_macroblock(value: u16) -> u16 {

@@ -1,10 +1,9 @@
 use dvd_p4_mpeg2::{
     AspectRatio, CoefficientScan, DecodeError, DecodeLimits, FrameLayout, FrameRate,
-    FrameStorageError, IntraCodingOptions, IntraDcPrecision, IntraQuantizerMatrix,
-    IntraSliceDecodeError, IntraVlcFormat, MalformedError, MalformedKind, QuantizerScaleType,
-    SequenceParameters, StartCode, StartCodeUnit, StreamPosition, SyntaxContext, SyntaxField,
-    decode_intra_slice, decode_intra_slice_with_matrix, decode_intra_slice_with_options,
-    parse_slice_header,
+    FrameStorageError, IntraDcPrecision, IntraQuantizerMatrix, IntraSliceContext,
+    IntraSliceDecodeError, IntraVlcFormat, MalformedError, MalformedKind,
+    PictureBlockCodingOptions, QuantizerScaleType, SequenceParameters, StartCode, StartCodeUnit,
+    StreamPosition, SyntaxContext, SyntaxField, decode_intra_slice, parse_slice_header,
 };
 
 #[derive(Debug, Default)]
@@ -152,7 +151,7 @@ fn decodes_two_macroblocks_with_predictor_and_quantizer_continuation() {
     let layout = layout(32, 16);
     let mut frame = vec![0; layout.allocation_len()];
 
-    let decoded = decode_intra_slice(unit, slice, layout, &mut frame)
+    let decoded = decode_intra_slice(unit, slice, IntraSliceContext::new(layout), &mut frame)
         .expect("two complete adjacent macroblocks must decode");
 
     assert_eq!(decoded.first_macroblock_address, 0);
@@ -194,8 +193,17 @@ fn applies_a_custom_matrix_through_slice_reconstruction() {
     let matrix = IntraQuantizerMatrix::from_raster_order(weights)
         .expect("independent matrix obeys the intra constraints");
     let mut frame = vec![0; layout.allocation_len()];
-    decode_intra_slice_with_matrix(unit, slice, layout, &matrix, &mut frame)
-        .expect("custom weights must reach all reconstructed blocks");
+    decode_intra_slice(
+        unit,
+        slice,
+        IntraSliceContext {
+            layout,
+            intra_quantizer_matrix: &matrix,
+            ..IntraSliceContext::new(layout)
+        },
+        &mut frame,
+    )
+    .expect("custom weights must reach all reconstructed blocks");
 
     assert_eq!(
         &frame[16..32],
@@ -235,16 +243,18 @@ fn applies_all_picture_signalled_intra_options_through_slice_reconstruction() {
     let slice = parse_slice_header(unit, 16).expect("independent slice header is valid");
     let layout = layout(16, 16);
     let mut frame = vec![0; layout.allocation_len()];
-    decode_intra_slice_with_options(
+    decode_intra_slice(
         unit,
         slice,
-        layout,
-        &IntraQuantizerMatrix::DEFAULT,
-        QuantizerScaleType::Linear,
-        IntraCodingOptions {
-            dc_precision: IntraDcPrecision::ElevenBit,
-            vlc_format: IntraVlcFormat::Alternate,
-            scan: CoefficientScan::Alternate,
+        IntraSliceContext {
+            layout,
+            intra_quantizer_matrix: &IntraQuantizerMatrix::DEFAULT,
+            quantizer_scale_type: QuantizerScaleType::Linear,
+            options: PictureBlockCodingOptions {
+                dc_precision: IntraDcPrecision::ElevenBit,
+                vlc_format: IntraVlcFormat::Alternate,
+                scan: CoefficientScan::Alternate,
+            },
         },
         &mut frame,
     )
@@ -278,7 +288,7 @@ fn permits_a_partial_row_slice_and_extra_zero_bytes() {
     let layout = layout(32, 16);
     let mut frame = vec![0xee; layout.allocation_len()];
 
-    let decoded = decode_intra_slice(unit, slice, layout, &mut frame)
+    let decoded = decode_intra_slice(unit, slice, IntraSliceContext::new(layout), &mut frame)
         .expect("a slice may begin at the second macroblock in its row");
 
     assert_eq!(
@@ -315,8 +325,13 @@ fn resets_dc_predictors_for_each_slice() {
     let first_payload = first_bits.into_padded_bytes();
     let first_unit = unit(0x01, &first_payload);
     let first_slice = parse_slice_header(first_unit, 16).expect("first slice header is valid");
-    decode_intra_slice(first_unit, first_slice, layout, &mut frame)
-        .expect("first slice must decode");
+    decode_intra_slice(
+        first_unit,
+        first_slice,
+        IntraSliceContext::new(layout),
+        &mut frame,
+    )
+    .expect("first slice must decode");
 
     let mut second_bits = FixtureBits::default();
     push_slice_header(&mut second_bits, 8);
@@ -325,8 +340,13 @@ fn resets_dc_predictors_for_each_slice() {
     let second_payload = second_bits.into_padded_bytes();
     let second_unit = unit(0x01, &second_payload);
     let second_slice = parse_slice_header(second_unit, 16).expect("second slice header is valid");
-    decode_intra_slice(second_unit, second_slice, layout, &mut frame)
-        .expect("second slice must decode with reset predictors");
+    decode_intra_slice(
+        second_unit,
+        second_slice,
+        IntraSliceContext::new(layout),
+        &mut frame,
+    )
+    .expect("second slice must decode with reset predictors");
 
     assert_eq!(&frame[..16], &[100; 16]);
     assert_eq!(&frame[16..32], &[128; 16]);
@@ -349,7 +369,7 @@ fn rejects_a_skipped_intra_macroblock_before_writing_its_region() {
     let layout = layout(32, 16);
     let mut frame = vec![0x2a; layout.allocation_len()];
 
-    let error = decode_intra_slice(unit, slice, layout, &mut frame)
+    let error = decode_intra_slice(unit, slice, IntraSliceContext::new(layout), &mut frame)
         .expect_err("non-scalable I-pictures cannot skip macroblocks");
 
     assert!(matches!(
@@ -384,7 +404,7 @@ fn leaves_a_truncated_later_macroblock_unwritten() {
     let layout = layout(32, 16);
     let mut frame = vec![0x2a; layout.allocation_len()];
 
-    let error = decode_intra_slice(unit, slice, layout, &mut frame)
+    let error = decode_intra_slice(unit, slice, IntraSliceContext::new(layout), &mut frame)
         .expect_err("the second macroblock is truncated");
 
     assert!(matches!(
@@ -410,7 +430,7 @@ fn rejects_nonzero_start_code_padding_after_the_completed_macroblock() {
     let mut frame = vec![0x2a; layout.allocation_len()];
 
     assert!(matches!(
-        decode_intra_slice(unit, slice, layout, &mut frame),
+        decode_intra_slice(unit, slice, IntraSliceContext::new(layout), &mut frame),
         Err(IntraSliceDecodeError::Syntax(DecodeError::Malformed(
             MalformedError {
                 context: SyntaxContext::Macroblock,
@@ -436,7 +456,7 @@ fn rejects_a_short_frame_before_mutating_it() {
     let original = frame.clone();
 
     assert_eq!(
-        decode_intra_slice(unit, slice, layout, &mut frame),
+        decode_intra_slice(unit, slice, IntraSliceContext::new(layout), &mut frame),
         Err(IntraSliceDecodeError::FrameStorage(
             FrameStorageError::FrameTooShort {
                 required: 384,

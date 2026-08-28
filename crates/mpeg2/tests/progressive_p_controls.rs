@@ -6,12 +6,15 @@
 //! B.10, and B.12 through B.14. It does not call production encoders or
 //! production VLC tables.
 
+mod support;
+
 use core::convert::Infallible;
 
 use dvd_p4_mpeg2::{
     DecodeLimits, DecodedFrame, FrameLayout, FrameStore, Mpeg2Decoder, PictureCodingType,
     VideoEvent,
 };
+use support::PullDecoderTestExt;
 
 #[derive(Clone, Copy, Debug, Default)]
 struct VecStore;
@@ -21,8 +24,16 @@ impl FrameStore for VecStore {
     type SharedFrame = Vec<u8>;
     type Error = Infallible;
 
-    fn allocate(&mut self, layout: FrameLayout) -> Result<Self::WritableFrame, Self::Error> {
-        Ok(vec![0xee; layout.allocation_len()])
+    fn try_allocate(
+        &mut self,
+        layout: FrameLayout,
+    ) -> Result<dvd_p4_mpeg2::FrameAllocation<Self::WritableFrame>, Self::Error> {
+        Ok(dvd_p4_mpeg2::FrameAllocation::Ready(vec![
+            0xee;
+            layout
+                .allocation_len(
+                )
+        ]))
     }
 
     fn freeze(&mut self, frame: Self::WritableFrame) -> Self::SharedFrame {

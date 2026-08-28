@@ -84,6 +84,32 @@ pub struct DecodedIntraSlice {
     pub next_bit_offset: usize,
 }
 
+/// Complete frame-picture context for scalar intra-slice decoding.
+#[derive(Clone, Copy, Debug)]
+pub struct IntraSliceContext<'a> {
+    /// Validated coded and visible frame dimensions.
+    pub layout: FrameLayout,
+    /// Active sequence or picture intra quantizer matrix.
+    pub intra_quantizer_matrix: &'a IntraQuantizerMatrix,
+    /// Picture-signalled quantizer scale mapping.
+    pub quantizer_scale_type: QuantizerScaleType,
+    /// Picture-level coefficient coding controls.
+    pub options: PictureBlockCodingOptions,
+}
+
+impl IntraSliceContext<'_> {
+    /// Constructs the common default-picture context for `layout`.
+    #[must_use]
+    pub const fn new(layout: FrameLayout) -> Self {
+        Self {
+            layout,
+            intra_quantizer_matrix: &IntraQuantizerMatrix::DEFAULT,
+            quantizer_scale_type: QuantizerScaleType::Linear,
+            options: PictureBlockCodingOptions::DEFAULT,
+        }
+    }
+}
+
 /// Decodes and reconstructs one supported progressive intra slice.
 ///
 /// The function follows the slice's macroblocks in address order, carrying the
@@ -105,124 +131,24 @@ pub struct DecodedIntraSlice {
 pub fn decode_intra_slice(
     unit: StartCodeUnit<'_>,
     slice: SliceHeader,
-    layout: FrameLayout,
+    context: IntraSliceContext<'_>,
     frame: &mut [u8],
 ) -> Result<DecodedIntraSlice, IntraSliceDecodeError> {
-    decode_intra_slice_with_matrix(unit, slice, layout, &IntraQuantizerMatrix::DEFAULT, frame)
-}
-
-/// Decodes and reconstructs one supported progressive intra slice using the
-/// validated sequence intra matrix.
-///
-/// This is the matrix-aware scalar reference path used by the streaming
-/// decoder. It has the same bounded storage and all-or-nothing macroblock write
-/// boundary as [`decode_intra_slice`].
-///
-/// # Errors
-///
-/// Returns [`IntraSliceDecodeError`] for malformed or incomplete slice syntax,
-/// an invalid quantizer scale, or caller storage that cannot hold the frame.
-pub fn decode_intra_slice_with_matrix(
-    unit: StartCodeUnit<'_>,
-    slice: SliceHeader,
-    layout: FrameLayout,
-    intra_quantizer_matrix: &IntraQuantizerMatrix,
-    frame: &mut [u8],
-) -> Result<DecodedIntraSlice, IntraSliceDecodeError> {
-    decode_intra_slice_with_quantization(
-        unit,
-        slice,
-        layout,
-        intra_quantizer_matrix,
-        QuantizerScaleType::Linear,
-        frame,
-    )
-}
-
-/// Decodes and reconstructs one supported progressive intra slice using all
-/// validated inverse-quantization controls.
-///
-/// # Errors
-///
-/// Returns [`IntraSliceDecodeError`] for malformed or incomplete slice syntax,
-/// an invalid quantizer scale, or caller storage that cannot hold the frame.
-pub fn decode_intra_slice_with_quantization(
-    unit: StartCodeUnit<'_>,
-    slice: SliceHeader,
-    layout: FrameLayout,
-    intra_quantizer_matrix: &IntraQuantizerMatrix,
-    quantizer_scale_type: QuantizerScaleType,
-    frame: &mut [u8],
-) -> Result<DecodedIntraSlice, IntraSliceDecodeError> {
-    decode_intra_slice_with_options(
-        unit,
-        slice,
-        layout,
-        intra_quantizer_matrix,
-        quantizer_scale_type,
-        PictureBlockCodingOptions::DEFAULT,
-        frame,
-    )
-}
-
-/// Decodes and reconstructs one progressive intra slice using all validated
-/// picture-level coefficient coding and inverse-quantization controls.
-///
-/// This scalar function is the portable correctness boundary for alternate
-/// coefficient VLCs, inverse scans, and intra DC precisions. The compatibility
-/// entry points above delegate here with [`PictureBlockCodingOptions::DEFAULT`].
-///
-/// # Errors
-///
-/// Returns [`IntraSliceDecodeError`] for malformed or incomplete slice syntax,
-/// an invalid quantizer scale, or caller storage that cannot hold the frame.
-pub fn decode_intra_slice_with_options(
-    unit: StartCodeUnit<'_>,
-    slice: SliceHeader,
-    layout: FrameLayout,
-    intra_quantizer_matrix: &IntraQuantizerMatrix,
-    quantizer_scale_type: QuantizerScaleType,
-    options: PictureBlockCodingOptions,
-    frame: &mut [u8],
-) -> Result<DecodedIntraSlice, IntraSliceDecodeError> {
-    decode_intra_slice_with_picture_options(
-        unit,
-        slice,
-        layout,
-        intra_quantizer_matrix,
-        quantizer_scale_type,
-        options,
-        None,
-        frame,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn decode_intra_slice_with_picture_options(
-    unit: StartCodeUnit<'_>,
-    slice: SliceHeader,
-    layout: FrameLayout,
-    intra_quantizer_matrix: &IntraQuantizerMatrix,
-    quantizer_scale_type: QuantizerScaleType,
-    options: PictureBlockCodingOptions,
-    concealment_f_code: Option<FrameMotionFCode>,
-    frame: &mut [u8],
-) -> Result<DecodedIntraSlice, IntraSliceDecodeError> {
-    validate_frame_len(layout, frame.len())?;
-    let macroblock_width = layout.coded_width / 16;
-    let macroblock_height = layout.coded_height / 16;
+    validate_frame_len(context.layout, frame.len())?;
+    let macroblock_width = context.layout.coded_width / 16;
+    let macroblock_height = context.layout.coded_height / 16;
     let start =
         parse_intra_slice_start_with_dimensions(unit, slice, macroblock_width, macroblock_height)?;
     decode_prepared_intra_slice(
         unit,
         start,
-        layout,
-        intra_quantizer_matrix,
-        quantizer_scale_type,
-        options,
+        context.layout,
+        context.intra_quantizer_matrix,
+        context.quantizer_scale_type,
+        context.options,
         false,
         crate::PictureStructure::Frame,
-        concealment_f_code,
+        None,
         frame,
     )
 }

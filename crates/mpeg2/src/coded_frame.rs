@@ -68,22 +68,19 @@ impl CodedFrameKind {
     }
 }
 
-/// One complete coded frame represented by one frame picture or two fields in
-/// coded order.
+/// Validated complete coded-frame syntax.
+///
+/// Construction is sealed so callers cannot forge an invalid frame/field
+/// relationship; inspect members through the accessor methods.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum CodedFrameSyntax {
-    /// One frame picture supplies the complete frame.
-    Frame {
-        /// The frame picture's syntax and decode accounting.
-        picture: CodedPictureInfo,
-    },
-    /// Two field pictures supply the complete frame.
-    Fields {
-        /// First field in coded order; it may have either parity.
-        first: CodedPictureInfo,
-        /// Opposite-parity second field in coded order.
-        second: CodedPictureInfo,
-    },
+pub struct CodedFrameSyntax {
+    representation: CodedFrameRepresentation,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CodedFrameRepresentation {
+    Frame(CodedPictureInfo),
+    Fields(CodedPictureInfo, CodedPictureInfo),
 }
 
 /// Invalid complete-frame syntax presented to [`CodedFrameSyntax`].
@@ -123,7 +120,9 @@ impl CodedFrameSyntax {
     /// Returns [`CodedFrameSyntaxError::FrameStructureExpected`] when `picture`
     /// contains field-picture syntax.
     pub fn frame(picture: CodedPictureInfo) -> Result<Self, CodedFrameSyntaxError> {
-        let syntax = Self::Frame { picture };
+        let syntax = Self {
+            representation: CodedFrameRepresentation::Frame(picture),
+        };
         syntax.validate()?;
         Ok(syntax)
     }
@@ -138,7 +137,9 @@ impl CodedFrameSyntax {
         first: CodedPictureInfo,
         second: CodedPictureInfo,
     ) -> Result<Self, CodedFrameSyntaxError> {
-        let syntax = Self::Fields { first, second };
+        let syntax = Self {
+            representation: CodedFrameRepresentation::Fields(first, second),
+        };
         syntax.validate()?;
         Ok(syntax)
     }
@@ -155,15 +156,15 @@ impl CodedFrameSyntax {
     ///
     /// Returns the first invalid complete-frame relationship.
     pub fn validate(&self) -> Result<(), CodedFrameSyntaxError> {
-        match self {
-            Self::Frame { picture } => {
+        match self.representation {
+            CodedFrameRepresentation::Frame(picture) => {
                 if picture.coding.picture_structure != PictureStructure::Frame {
                     return Err(CodedFrameSyntaxError::FrameStructureExpected {
                         actual: picture.coding.picture_structure,
                     });
                 }
             }
-            Self::Fields { first, second } => {
+            CodedFrameRepresentation::Fields(first, second) => {
                 let Some(first_parity) = first.field_parity() else {
                     return Err(CodedFrameSyntaxError::FieldStructureExpected {
                         index: 0,
@@ -199,13 +200,13 @@ impl CodedFrameSyntax {
     /// Returns the same relationship errors as [`Self::validate`].
     pub fn kind(&self) -> Result<CodedFrameKind, CodedFrameSyntaxError> {
         self.validate()?;
-        match self {
-            Self::Frame { picture } => Ok(match picture.header.coding_type {
+        match self.representation {
+            CodedFrameRepresentation::Frame(picture) => Ok(match picture.header.coding_type {
                 PictureCodingType::I => CodedFrameKind::I,
                 PictureCodingType::P => CodedFrameKind::P,
                 PictureCodingType::B => CodedFrameKind::B,
             }),
-            Self::Fields { first, second } => {
+            CodedFrameRepresentation::Fields(first, second) => {
                 field_pair_kind(first.header.coding_type, second.header.coding_type).ok_or(
                     CodedFrameSyntaxError::InvalidFieldCodingTypes {
                         first: first.header.coding_type,
@@ -222,9 +223,9 @@ impl CodedFrameSyntax {
     /// because low-delay sequence rules may permit them to differ.
     #[must_use]
     pub const fn temporal_references(&self) -> (u16, Option<u16>) {
-        match self {
-            Self::Frame { picture } => (picture.header.temporal_reference, None),
-            Self::Fields { first, second } => (
+        match self.representation {
+            CodedFrameRepresentation::Frame(picture) => (picture.header.temporal_reference, None),
+            CodedFrameRepresentation::Fields(first, second) => (
                 first.header.temporal_reference,
                 Some(second.header.temporal_reference),
             ),
@@ -234,18 +235,18 @@ impl CodedFrameSyntax {
     /// Returns the first coded picture contributing to the frame.
     #[must_use]
     pub const fn first_picture(&self) -> &CodedPictureInfo {
-        match self {
-            Self::Frame { picture } => picture,
-            Self::Fields { first, .. } => first,
+        match &self.representation {
+            CodedFrameRepresentation::Frame(picture) => picture,
+            CodedFrameRepresentation::Fields(first, _) => first,
         }
     }
 
     /// Returns the second coded picture for a field pair.
     #[must_use]
     pub const fn second_picture(&self) -> Option<&CodedPictureInfo> {
-        match self {
-            Self::Frame { .. } => None,
-            Self::Fields { second, .. } => Some(second),
+        match &self.representation {
+            CodedFrameRepresentation::Frame(_) => None,
+            CodedFrameRepresentation::Fields(_, second) => Some(second),
         }
     }
 
@@ -255,7 +256,7 @@ impl CodedFrameSyntax {
     /// requested parity.
     #[must_use]
     pub fn field(&self, parity: FieldParity) -> Option<&CodedPictureInfo> {
-        let Self::Fields { first, second } = self else {
+        let CodedFrameRepresentation::Fields(first, second) = &self.representation else {
             return None;
         };
         if first.field_parity() == Some(parity) {
@@ -270,9 +271,11 @@ impl CodedFrameSyntax {
     /// Returns the sum of the contributing coded-picture slice counts.
     #[must_use]
     pub const fn slice_count(&self) -> u32 {
-        match self {
-            Self::Frame { picture } => picture.slice_count as u32,
-            Self::Fields { first, second } => first.slice_count as u32 + second.slice_count as u32,
+        match self.representation {
+            CodedFrameRepresentation::Frame(picture) => picture.slice_count as u32,
+            CodedFrameRepresentation::Fields(first, second) => {
+                first.slice_count as u32 + second.slice_count as u32
+            }
         }
     }
 }

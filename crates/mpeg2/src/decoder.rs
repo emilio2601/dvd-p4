@@ -5,14 +5,13 @@
 //! 7.1 through 7.4, and Table 8-5.
 
 use crate::{
-    CodedFrameSyntax, CodedPictureInfo, CodedPictureRange, DecodeError, DecodeLimits, FrameLayout,
-    FrameStore, HeaderTraceEvent, IntraQuantizerMatrix, IntraSliceDecodeError, MalformedError,
-    MalformedKind, PictureBlockCodingOptions, PictureCodingExtension, PictureHeader,
-    PictureStructure, PresentationInfo, QuantizerScaleType, SequenceParameters, StartCode,
-    StartCodeUnit, StartCodeUnitAssembler, StreamPosition, SyntaxContext, VideoFormat,
-    anchor_reorder::{
-        AnchorReorder, CadenceError, CompleteFrameError, ReferenceCompatibility, ReferenceError,
-    },
+    CodedFrameSyntax, CodedPictureInfo, CodedPictureRange, DecodeError, DecodeLimits,
+    FrameAllocation, FrameLayout, FrameStore, HeaderTraceEvent, IntraQuantizerMatrix,
+    IntraSliceDecodeError, MalformedError, MalformedKind, PictureBlockCodingOptions,
+    PictureCodingExtension, PictureHeader, PictureStructure, PresentationInfo, QuantizerScaleType,
+    SequenceParameters, StartCode, StartCodeUnit, StartCodeUnitAssembler, StreamPosition,
+    SyntaxContext, VideoFormat,
+    anchor_reorder::{AnchorReorder, CadenceError, CompleteFrameError, ReferenceError},
     b_slice::{
         BidirectionalReferences, BidirectionalSliceContext, decode_prepared_progressive_b_slice,
     },
@@ -24,9 +23,8 @@ use crate::{
     macroblock::parse_intra_slice_start_for_picture,
     motion::FrameMotionFCode,
     output::{field_pair_presentation, frame_presentation},
-    p_slice::{
-        PredictedSliceContext, decode_prepared_progressive_p_slice, parse_predicted_slice_start,
-    },
+    p_slice::{PredictedSliceContext, decode_prepared_progressive_p_slice},
+    predicted_slice::{PredictedSliceStart, parse_predicted_slice_start},
     stream::HeaderState,
 };
 
@@ -93,8 +91,53 @@ pub enum VideoEvent<Frame> {
     FormatChanged(VideoFormat),
     /// A complete decoded frame in normative presentation order.
     Frame(DecodedFrame<Frame>),
-    /// The elementary sequence ended at this byte position.
-    EndOfSequence(StreamPosition),
+    /// The elementary stream ended explicitly or at clean EOF.
+    StreamEnded {
+        /// Position of the sequence-end prefix or clean EOF.
+        position: StreamPosition,
+        /// Syntax condition that ended the stream.
+        reason: StreamEndReason,
+    },
+}
+
+/// Why a complete elementary stream ended.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StreamEndReason {
+    /// An MPEG-2 sequence-end start code was consumed.
+    SequenceEndCode,
+    /// Clean EOF followed a complete final picture.
+    CleanEof,
+}
+
+/// Result of one pull-based decoder step.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DecodeProgress<Frame> {
+    /// Prefix of the supplied input consumed by this step.
+    pub consumed: usize,
+    /// Reason the step yielded to the caller.
+    pub status: DecodeStatus<Frame>,
+}
+
+/// Yield status from one decoder step.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DecodeStatus<Frame> {
+    /// All supplied bytes were accepted without producing an output event.
+    NeedInput,
+    /// Exactly one ordered decoder event is ready.
+    Event(VideoEvent<Frame>),
+    /// A validated picture is waiting for writable storage of this layout.
+    NeedFrame(FrameLayout),
+}
+
+/// Yield status while finalizing clean EOF.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum FinishProgress<Frame> {
+    /// Exactly one ordered decoder event is ready.
+    Event(VideoEvent<Frame>),
+    /// EOF processing is waiting for writable storage of this layout.
+    NeedFrame(FrameLayout),
+    /// The final stream-ended event and every preceding event were delivered.
+    Finished,
 }
 
 /// Bounded incremental decoder for the supported complete-frame I/P/B subset.
@@ -110,8 +153,11 @@ pub struct Mpeg2Decoder<Store>
 where
     Store: FrameStore,
 {
-    assembler: StartCodeUnitAssembler,
+    assembler: Option<StartCodeUnitAssembler>,
     state: DecoderState<Store>,
+    events: EventSpill<Store::SharedFrame>,
+    finished_position: u64,
+    eof_processed: bool,
 }
 
 impl<Store> Mpeg2Decoder<Store>
@@ -122,84 +168,186 @@ where
     #[must_use]
     pub const fn new(limits: DecodeLimits, frame_store: Store) -> Self {
         Self {
-            assembler: StartCodeUnitAssembler::new(limits.max_unit_bytes),
+            assembler: Some(StartCodeUnitAssembler::new(limits.max_unit_bytes)),
             state: DecoderState::new(limits, frame_store),
+            events: EventSpill::new(),
+            finished_position: 0,
+            eof_processed: false,
         }
     }
 
     /// Absolute offset immediately following all accepted input.
     #[must_use]
-    pub const fn position(&self) -> u64 {
-        self.assembler.position()
+    pub fn position(&self) -> u64 {
+        self.assembler
+            .as_ref()
+            .map_or(self.finished_position, StartCodeUnitAssembler::position)
     }
 
-    /// Pushes arbitrary elementary-stream bytes and emits completed frames.
+    /// Advances decoding until one event, temporary frame exhaustion, or input
+    /// exhaustion is observed.
     ///
-    /// A frame is emitted only after all contributing picture macroblocks have
-    /// been reconstructed exactly once and the following non-slice start code
-    /// has been observed.
-    /// Events emitted before a later error remain valid.
+    /// At most one event is returned. `consumed` identifies the exact input
+    /// prefix accepted by this call; callers must resubmit the remaining suffix.
+    /// A [`DecodeStatus::NeedFrame`] result consumes no additional input on
+    /// subsequent retries until the store supplies the retained layout.
     ///
     /// # Errors
     ///
-    /// Returns typed stream, allocation, slice, reconstruction, or coverage
-    /// errors. The current picture is never emitted after one of these failures.
-    pub fn push(
+    /// Returns a permanent stream, allocation, slice, reconstruction, or
+    /// coverage error. The decoder must not be reused after an error.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called after EOF finalization has begun through
+    /// [`Self::finish_step`].
+    pub fn step(
         &mut self,
         bytes: &[u8],
-        mut emit: impl FnMut(VideoEvent<Store::SharedFrame>),
-    ) -> Result<(), StreamingDecodeError<Store::Error>> {
-        let state = &mut self.state;
-        let mut decode_error = None;
-        let assembly_result = self.assembler.push_with_boundary(bytes, |unit, boundary| {
-            if decode_error.is_none()
-                && let Err(error) = state.process_unit(unit, Some(boundary), &mut emit)
-            {
-                decode_error = Some(error);
-            }
-        });
-        if let Some(error) = decode_error {
-            return Err(error);
+    ) -> Result<DecodeProgress<Store::SharedFrame>, StreamingDecodeError<Store::Error>> {
+        if let Some(event) = self.events.pop() {
+            return Ok(DecodeProgress {
+                consumed: 0,
+                status: DecodeStatus::Event(event),
+            });
         }
-        assembly_result.map_err(StreamingDecodeError::Stream)
+        if let Some(layout) = self.state.retry_pending_allocation()? {
+            return Ok(DecodeProgress {
+                consumed: 0,
+                status: DecodeStatus::NeedFrame(layout),
+            });
+        }
+
+        let mut consumed = 0;
+        while consumed < bytes.len() {
+            let assembler = self
+                .assembler
+                .as_mut()
+                .expect("step cannot follow EOF finalization");
+            let state = &mut self.state;
+            let events = &mut self.events;
+            let mut decode_error = None;
+            let step_consumed = assembler
+                .push_one_with_boundary(&bytes[consumed..], |unit, boundary| {
+                    if decode_error.is_none()
+                        && let Err(error) = state
+                            .process_unit(unit, Some(boundary), &mut |event| events.push(event))
+                    {
+                        decode_error = Some(error);
+                    }
+                })
+                .map_err(StreamingDecodeError::Stream)?;
+            consumed += step_consumed;
+            if let Some(error) = decode_error {
+                return Err(error);
+            }
+            if self.events.slots[0].is_some() || self.state.pending_layout().is_some() {
+                break;
+            }
+        }
+        let status = if let Some(event) = self.events.pop() {
+            DecodeStatus::Event(event)
+        } else if let Some(layout) = self.state.pending_layout() {
+            DecodeStatus::NeedFrame(layout)
+        } else {
+            DecodeStatus::NeedInput
+        };
+        Ok(DecodeProgress { consumed, status })
     }
 
-    /// Finishes an elementary stream and processes its final unit.
+    /// Advances clean-EOF processing by at most one event.
     ///
     /// # Errors
     ///
-    /// EOF after a complete coded picture acts as an implicit sequence end.
-    /// Returns a typed error for truncated syntax, incomplete picture coverage,
-    /// allocation failure, or slice failure.
-    pub fn finish(
-        self,
-        mut emit: impl FnMut(VideoEvent<Store::SharedFrame>),
-    ) -> Result<(), StreamingDecodeError<Store::Error>> {
-        let position = self.assembler.position();
-        let mut state = self.state;
+    /// Returns a permanent stream, allocation, slice, reconstruction, or
+    /// coverage error. The decoder must not be reused after an error.
+    pub fn finish_step(
+        &mut self,
+    ) -> Result<FinishProgress<Store::SharedFrame>, StreamingDecodeError<Store::Error>> {
+        if let Some(event) = self.events.pop() {
+            return Ok(FinishProgress::Event(event));
+        }
+        if let Some(layout) = self.state.retry_pending_allocation()? {
+            return Ok(FinishProgress::NeedFrame(layout));
+        }
+        if self.eof_processed {
+            return Ok(FinishProgress::Finished);
+        }
+
+        let Some(assembler) = self.assembler.take() else {
+            self.eof_processed = true;
+            return Ok(FinishProgress::Finished);
+        };
+        let position = assembler.position();
+        self.finished_position = position;
+        let state = &mut self.state;
+        let events = &mut self.events;
         let mut decode_error = None;
-        let assembly_result = self.assembler.finish(|unit| {
-            if decode_error.is_none()
-                && let Err(error) = state.process_unit(unit, None, &mut emit)
-            {
-                decode_error = Some(error);
-            }
-        });
+        assembler
+            .finish(|unit| {
+                if decode_error.is_none()
+                    && let Err(error) =
+                        state.process_unit(unit, None, &mut |event| events.push(event))
+                {
+                    decode_error = Some(error);
+                }
+            })
+            .map_err(StreamingDecodeError::Stream)?;
         if let Some(error) = decode_error {
             return Err(error);
         }
-        assembly_result.map_err(StreamingDecodeError::Stream)?;
-        state.header.finish(position)?;
-        if !state.header.ended() {
-            if state.active_picture.is_some() {
-                state.complete_picture(StreamPosition::byte(position), &mut emit)?;
+        self.state.header.finish(position)?;
+        if !self.state.header.ended() {
+            if self.state.picture_is_active() {
+                self.state
+                    .complete_picture(StreamPosition::byte(position), &mut |event| {
+                        self.events.push(event);
+                    })?;
             }
-            state
+            self.state
                 .anchors
-                .end(StreamPosition::byte(position), &mut emit)
+                .end(
+                    StreamPosition::byte(position),
+                    StreamEndReason::CleanEof,
+                    &mut |event| self.events.push(event),
+                )
                 .map_err(cadence_error)?;
         }
-        Ok(())
+        self.eof_processed = true;
+        Ok(self
+            .events
+            .pop()
+            .map_or(FinishProgress::Finished, FinishProgress::Event))
+    }
+}
+
+/// Fixed spill for the few transitions that normatively emit adjacent events
+/// at one start-code boundary (delayed anchor, format, and stream end).
+struct EventSpill<Frame> {
+    slots: [Option<VideoEvent<Frame>>; 4],
+}
+
+impl<Frame> EventSpill<Frame> {
+    const fn new() -> Self {
+        Self {
+            slots: [None, None, None, None],
+        }
+    }
+
+    fn push(&mut self, event: VideoEvent<Frame>) {
+        let slot = self
+            .slots
+            .iter_mut()
+            .find(|slot| slot.is_none())
+            .expect("one syntax boundary emits at most four decoder events");
+        *slot = Some(event);
+    }
+
+    fn pop(&mut self) -> Option<VideoEvent<Frame>> {
+        let event = self.slots[0].take()?;
+        self.slots.rotate_left(1);
+        self.slots[3] = None;
+        Some(event)
     }
 }
 
@@ -210,10 +358,8 @@ where
     limits: DecodeLimits,
     frame_store: Store,
     header: HeaderState,
-    format: Option<VideoFormat>,
     pending_format: Option<PendingFormat>,
-    active_picture: Option<ActivePicture<Store::WritableFrame>>,
-    pending_frame: Option<FrameAssembler<Store::WritableFrame>>,
+    assembly: FrameAssembly<Store::WritableFrame>,
     anchors: AnchorReorder<Store::SharedFrame>,
 }
 
@@ -226,10 +372,8 @@ where
             limits,
             frame_store,
             header: HeaderState::new(limits),
-            format: None,
             pending_format: None,
-            active_picture: None,
-            pending_frame: None,
+            assembly: FrameAssembly::Idle,
             anchors: AnchorReorder::new(),
         }
     }
@@ -277,16 +421,10 @@ where
                 ..
             } => {
                 if let Some(matrix) = intra_quantizer_matrix {
-                    self.active_picture
-                        .as_mut()
-                        .expect("matrix extension follows picture coding")
-                        .intra_quantizer_matrix = matrix;
+                    self.decoding_picture_mut().intra_quantizer_matrix = matrix;
                 }
                 if let Some(matrix) = non_intra_quantizer_matrix {
-                    self.active_picture
-                        .as_mut()
-                        .expect("matrix extension follows picture coding")
-                        .non_intra_quantizer_matrix = matrix;
+                    self.decoding_picture_mut().non_intra_quantizer_matrix = matrix;
                 }
             }
             HeaderTraceEvent::Slice(slice) => {
@@ -302,7 +440,11 @@ where
             }
             HeaderTraceEvent::SequenceEnd(start_code) => self
                 .anchors
-                .end(StreamPosition::byte(start_code.prefix_offset), emit)
+                .end(
+                    StreamPosition::byte(start_code.prefix_offset),
+                    StreamEndReason::SequenceEndCode,
+                    emit,
+                )
                 .map_err(cadence_error)?,
             HeaderTraceEvent::Group(group) => self.anchors.group(group),
             HeaderTraceEvent::SequenceHeader(_)
@@ -322,18 +464,9 @@ where
         let Some(pending) = self.pending_format.take() else {
             return Ok(());
         };
-        let compatibility = if self
-            .format
-            .is_none_or(|previous| previous.layout == pending.format.layout)
-        {
-            ReferenceCompatibility::Compatible
-        } else {
-            ReferenceCompatibility::Incompatible
-        };
         self.anchors
-            .sequence(pending.format, pending.low_delay, compatibility, emit)
+            .sequence(pending.format, pending.low_delay, emit)
             .map_err(cadence_error)?;
-        self.format = Some(pending.format);
         Ok(())
     }
 
@@ -360,16 +493,26 @@ where
             ));
         }
         let layout = FrameLayout::for_sequence(sequence, self.limits)?;
-        let (frame, first_field, used_dual_prime) =
-            if let Some(assembler) = self.pending_frame.take() {
+        let previous = core::mem::replace(&mut self.assembly, FrameAssembly::Idle);
+        match previous {
+            FrameAssembly::AwaitingSecondField(assembler) => {
                 debug_assert_ne!(coding.picture_structure, PictureStructure::Frame);
                 debug_assert_eq!(assembler.layout, layout);
-                (
-                    assembler.frame,
-                    Some(assembler.first_field),
-                    assembler.used_dual_prime,
-                )
-            } else {
+                self.assembly = FrameAssembly::Decoding(
+                    PendingPicture {
+                        sequence,
+                        picture,
+                        coding,
+                        layout,
+                    }
+                    .begin(
+                        assembler.frame,
+                        PictureAssemblyRole::SecondField(assembler.first_field),
+                        assembler.used_dual_prime,
+                    ),
+                );
+            }
+            FrameAssembly::Idle => {
                 if coding.picture_structure == PictureStructure::Frame {
                     match picture.coding_type {
                         crate::PictureCodingType::I => {}
@@ -389,35 +532,69 @@ where
                         .b_references()
                         .map_err(|error| reference_error(error, reference_position))?;
                 }
-                let frame = self.frame_store.allocate(layout).map_err(|error| {
-                    StreamingDecodeError::Allocation {
-                        position: coding.position,
-                        error,
-                    }
-                })?;
-                (frame, None, false)
-            };
-        self.active_picture = Some(ActivePicture {
-            sequence,
-            picture,
-            coding,
-            layout,
-            intra_quantizer_matrix: sequence.intra_quantizer_matrix,
-            non_intra_quantizer_matrix: sequence.non_intra_quantizer_matrix,
-            quantizer_scale_type: if coding.flags.q_scale_type() {
-                QuantizerScaleType::NonLinear
-            } else {
-                QuantizerScaleType::Linear
-            },
-            block_coding_options: PictureBlockCodingOptions::for_picture(coding),
-            frame,
-            next_uncovered_address: 0,
-            slice_count: 0,
-            presentation: frame_presentation(sequence, coding),
-            first_field,
-            used_dual_prime,
-        });
+                self.assembly = FrameAssembly::PendingAllocation(PendingPicture {
+                    sequence,
+                    picture,
+                    coding,
+                    layout,
+                });
+                let _ = self.retry_pending_allocation()?;
+            }
+            FrameAssembly::PendingAllocation(_) | FrameAssembly::Decoding(_) => {
+                unreachable!("header state completes one picture before beginning another")
+            }
+        }
         Ok(())
+    }
+
+    fn retry_pending_allocation(
+        &mut self,
+    ) -> Result<Option<FrameLayout>, StreamingDecodeError<Store::Error>> {
+        let previous = core::mem::replace(&mut self.assembly, FrameAssembly::Idle);
+        let FrameAssembly::PendingAllocation(pending) = previous else {
+            self.assembly = previous;
+            return Ok(None);
+        };
+        match self.frame_store.try_allocate(pending.layout) {
+            Ok(FrameAllocation::Ready(frame)) => {
+                let role = if pending.coding.picture_structure == PictureStructure::Frame {
+                    PictureAssemblyRole::Frame
+                } else {
+                    PictureAssemblyRole::FirstField
+                };
+                self.assembly = FrameAssembly::Decoding(pending.begin(frame, role, false));
+                Ok(None)
+            }
+            Ok(FrameAllocation::TemporarilyUnavailable) => {
+                let layout = pending.layout;
+                self.assembly = FrameAssembly::PendingAllocation(pending);
+                Ok(Some(layout))
+            }
+            Err(error) => Err(StreamingDecodeError::Allocation {
+                position: pending.coding.position,
+                error,
+            }),
+        }
+    }
+
+    const fn pending_layout(&self) -> Option<FrameLayout> {
+        match &self.assembly {
+            FrameAssembly::PendingAllocation(pending) => Some(pending.layout),
+            FrameAssembly::Idle
+            | FrameAssembly::Decoding(_)
+            | FrameAssembly::AwaitingSecondField(_) => None,
+        }
+    }
+
+    const fn picture_is_active(&self) -> bool {
+        matches!(&self.assembly, FrameAssembly::Decoding(_))
+    }
+
+    fn decoding_picture_mut(&mut self) -> &mut ActivePicture<Store::WritableFrame> {
+        let FrameAssembly::Decoding(active) = &mut self.assembly else {
+            panic!("picture syntax requires an active writable frame")
+        };
+        active
     }
 
     #[allow(clippy::too_many_lines)]
@@ -426,10 +603,10 @@ where
         unit: StartCodeUnit<'_>,
         slice: crate::SliceHeader,
     ) -> Result<(), StreamingDecodeError<Store::Error>> {
-        let active = self
-            .active_picture
-            .as_mut()
-            .expect("header state emits slices only after picture coding");
+        let (assembly, anchors) = (&mut self.assembly, &self.anchors);
+        let FrameAssembly::Decoding(active) = assembly else {
+            unreachable!("header state emits slices only after picture coding")
+        };
         let prepared = match active.picture.coding_type {
             crate::PictureCodingType::I => {
                 let start = parse_intra_slice_start_for_picture(
@@ -503,8 +680,7 @@ where
                     unreachable!("P picture has prepared P slice state")
                 };
                 if active.coding.picture_structure == PictureStructure::Frame {
-                    let reference = self
-                        .anchors
+                    let reference = anchors
                         .p_reference()
                         .expect("P frame picture began with a reference");
                     let decoded = decode_prepared_progressive_p_slice(
@@ -525,11 +701,12 @@ where
                     active.used_dual_prime |= decoded.dual_prime_macroblock_count != 0;
                     decoded.last_macroblock_address
                 } else {
-                    let previous = self.anchors.optional_p_reference().map(AsRef::as_ref);
+                    let previous = anchors.optional_p_reference().map(AsRef::as_ref);
                     let current_first = active
-                        .first_field
+                        .role
+                        .first_field()
                         .and_then(|first| first.coding.picture_structure.field_parity());
-                    let intra_first_pair = active.first_field.is_some_and(|first| {
+                    let intra_first_pair = active.role.first_field().is_some_and(|first| {
                         first.header.coding_type == crate::PictureCodingType::I
                     });
                     let decoded = decode_prepared_p_field_slice(
@@ -556,8 +733,7 @@ where
                 }
             }
             crate::PictureCodingType::B => {
-                let references = self
-                    .anchors
+                let references = anchors
                     .b_references()
                     .expect("B picture began with a future anchor");
                 let PreparedSlice::Predicted(start) = prepared else {
@@ -616,10 +792,10 @@ where
         boundary: StreamPosition,
         emit: &mut impl FnMut(VideoEvent<Store::SharedFrame>),
     ) -> Result<(), StreamingDecodeError<Store::Error>> {
-        let active = self
-            .active_picture
-            .take()
-            .expect("a decoded slice belongs to an active picture");
+        let previous = core::mem::replace(&mut self.assembly, FrameAssembly::Idle);
+        let FrameAssembly::Decoding(active) = previous else {
+            unreachable!("a decoded slice belongs to an active picture")
+        };
         let macroblock_count = (active.layout.coded_width / 16)
             * match active.coding.picture_structure {
                 PictureStructure::Frame => active.layout.coded_height / 16,
@@ -646,10 +822,8 @@ where
                 end: boundary.byte_offset,
             },
         };
-        if active.coding.picture_structure != PictureStructure::Frame
-            && active.first_field.is_none()
-        {
-            self.pending_frame = Some(FrameAssembler {
+        if matches!(active.role, PictureAssemblyRole::FirstField) {
+            self.assembly = FrameAssembly::AwaitingSecondField(FrameAssembler {
                 layout: active.layout,
                 frame: active.frame,
                 first_field: current,
@@ -658,18 +832,20 @@ where
             return Ok(());
         }
 
-        let (syntax, presentation) = if let Some(first) = active.first_field {
-            (
+        let (syntax, presentation) = match active.role {
+            PictureAssemblyRole::SecondField(first) => (
                 CodedFrameSyntax::fields(first, current)
                     .expect("header state validated field-pair structure and coding types"),
                 field_pair_presentation(active.sequence, first.coding.picture_structure),
-            )
-        } else {
-            (
+            ),
+            PictureAssemblyRole::Frame => (
                 CodedFrameSyntax::frame(current)
                     .expect("frame-picture completion retains frame structure"),
                 active.presentation,
-            )
+            ),
+            PictureAssemblyRole::FirstField => {
+                unreachable!("first-field completion returns before frame publication")
+            }
         };
         let candidate = DecodedFrame {
             syntax,
@@ -711,10 +887,75 @@ struct PendingFormat {
     low_delay: bool,
 }
 
+#[derive(Debug)]
+// These states deliberately own their in-progress buffers: codec crates are
+// `no_std`, and frame allocation policy belongs exclusively to `FrameStore`.
+#[allow(clippy::large_enum_variant)]
+enum FrameAssembly<Frame> {
+    Idle,
+    PendingAllocation(PendingPicture),
+    Decoding(ActivePicture<Frame>),
+    AwaitingSecondField(FrameAssembler<Frame>),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PendingPicture {
+    sequence: SequenceParameters,
+    picture: PictureHeader,
+    coding: PictureCodingExtension,
+    layout: FrameLayout,
+}
+
+impl PendingPicture {
+    fn begin<Frame>(
+        self,
+        frame: Frame,
+        role: PictureAssemblyRole,
+        used_dual_prime: bool,
+    ) -> ActivePicture<Frame> {
+        ActivePicture {
+            sequence: self.sequence,
+            picture: self.picture,
+            coding: self.coding,
+            layout: self.layout,
+            intra_quantizer_matrix: self.sequence.intra_quantizer_matrix,
+            non_intra_quantizer_matrix: self.sequence.non_intra_quantizer_matrix,
+            quantizer_scale_type: if self.coding.flags.q_scale_type() {
+                QuantizerScaleType::NonLinear
+            } else {
+                QuantizerScaleType::Linear
+            },
+            block_coding_options: PictureBlockCodingOptions::for_picture(self.coding),
+            frame,
+            next_uncovered_address: 0,
+            slice_count: 0,
+            presentation: frame_presentation(self.sequence, self.coding),
+            role,
+            used_dual_prime,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum PictureAssemblyRole {
+    Frame,
+    FirstField,
+    SecondField(CodedPictureInfo),
+}
+
+impl PictureAssemblyRole {
+    const fn first_field(self) -> Option<CodedPictureInfo> {
+        match self {
+            Self::SecondField(first) => Some(first),
+            Self::Frame | Self::FirstField => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 enum PreparedSlice {
     Intra(crate::IntraSliceStart),
-    Predicted(crate::p_slice::PredictedSliceStart),
+    Predicted(PredictedSliceStart),
 }
 
 impl PreparedSlice {
@@ -740,7 +981,7 @@ struct ActivePicture<Frame> {
     next_uncovered_address: u16,
     slice_count: u16,
     presentation: PresentationInfo,
-    first_field: Option<CodedPictureInfo>,
+    role: PictureAssemblyRole,
     used_dual_prime: bool,
 }
 

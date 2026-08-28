@@ -1,13 +1,16 @@
+mod support;
+
 use core::convert::Infallible;
 use std::sync::Arc;
 
 use dvd_p4_mpeg2::{
-    ColourPrimaries, DecodeError, DecodeLimits, DecodedFrame, ExactFrameRate, FrameLayout,
-    FrameStore, IntraDcPrecision, IntraSliceDecodeError, MalformedError, MalformedKind,
-    MatrixCoefficients, Mpeg2Decoder, PictureDuration, PresentationCadence, SequenceVideoFormat,
-    StreamPosition, StreamingDecodeError, SyntaxContext, SyntaxField, TransferCharacteristics,
-    VideoEvent,
+    ColourPrimaries, DecodeError, DecodeLimits, DecodeStatus, DecodedFrame, ExactFrameRate,
+    FinishProgress, FrameAllocation, FrameLayout, FrameStore, IntraDcPrecision,
+    IntraSliceDecodeError, MalformedError, MalformedKind, MatrixCoefficients, Mpeg2Decoder,
+    PictureDuration, PresentationCadence, SequenceVideoFormat, StreamEndReason, StreamPosition,
+    StreamingDecodeError, SyntaxContext, SyntaxField, TransferCharacteristics, VideoEvent,
 };
+use support::PullDecoderTestExt;
 
 const GRAY_16_HEX: &str = include_str!("../../../testdata/generated/streams/intra-16x16-gray.hex");
 const CUSTOM_MATRIX_16_HEX: &str =
@@ -45,8 +48,16 @@ impl FrameStore for VecFrameStore {
     type SharedFrame = Vec<u8>;
     type Error = Infallible;
 
-    fn allocate(&mut self, layout: FrameLayout) -> Result<Self::WritableFrame, Self::Error> {
-        Ok(vec![0xee; layout.allocation_len()])
+    fn try_allocate(
+        &mut self,
+        layout: FrameLayout,
+    ) -> Result<dvd_p4_mpeg2::FrameAllocation<Self::WritableFrame>, Self::Error> {
+        Ok(dvd_p4_mpeg2::FrameAllocation::Ready(vec![
+            0xee;
+            layout
+                .allocation_len(
+                )
+        ]))
     }
 
     fn freeze(&mut self, frame: Self::WritableFrame) -> Self::SharedFrame {
@@ -71,8 +82,16 @@ impl FrameStore for ArcStore {
     type SharedFrame = ArcFrame;
     type Error = Infallible;
 
-    fn allocate(&mut self, layout: FrameLayout) -> Result<Self::WritableFrame, Self::Error> {
-        Ok(vec![0; layout.allocation_len()])
+    fn try_allocate(
+        &mut self,
+        layout: FrameLayout,
+    ) -> Result<dvd_p4_mpeg2::FrameAllocation<Self::WritableFrame>, Self::Error> {
+        Ok(dvd_p4_mpeg2::FrameAllocation::Ready(vec![
+            0;
+            layout
+                .allocation_len(
+                )
+        ]))
     }
 
     fn freeze(&mut self, frame: Self::WritableFrame) -> Self::SharedFrame {
@@ -480,7 +499,7 @@ fn streams_and_discards_syntax_only_intra_concealment_vectors() {
         .iter()
         .find_map(|event| match event {
             VideoEvent::Frame(picture) => Some(picture),
-            VideoEvent::FormatChanged(_) | VideoEvent::EndOfSequence(_) => None,
+            VideoEvent::FormatChanged(_) | VideoEvent::StreamEnded { .. } => None,
         })
         .expect("complete concealment syntax still emits the intact I-picture");
 
@@ -516,7 +535,7 @@ fn retains_the_i_reference_for_a_zero_motion_p_picture() {
             .iter()
             .filter_map(|event| match event {
                 VideoEvent::Frame(picture) => Some(picture),
-                VideoEvent::FormatChanged(_) | VideoEvent::EndOfSequence(_) => None,
+                VideoEvent::FormatChanged(_) | VideoEvent::StreamEnded { .. } => None,
             })
             .collect();
         assert_eq!(pictures.len(), 2);
@@ -644,7 +663,7 @@ fn emits_owned_format_picture_and_end_events_in_order() {
     };
     assert_eq!(picture.frame.len(), picture.layout.allocation_len());
     assert!(picture.frame.iter().all(|sample| *sample == 128));
-    assert!(matches!(events[2], VideoEvent::EndOfSequence(_)));
+    assert!(matches!(events[2], VideoEvent::StreamEnded { .. }));
 }
 
 #[test]
@@ -662,7 +681,10 @@ fn clean_eof_completes_the_picture_and_emits_an_implicit_end() {
     assert!(matches!(events[1], VideoEvent::Frame(_)));
     assert_eq!(
         events[2],
-        VideoEvent::EndOfSequence(StreamPosition::byte(bytes.len() as u64))
+        VideoEvent::StreamEnded {
+            position: StreamPosition::byte(bytes.len() as u64),
+            reason: StreamEndReason::CleanEof,
+        }
     );
 
     for split in 0..=bytes.len() {
@@ -707,7 +729,7 @@ fn publishes_sequence_display_metadata_in_one_complete_format_event() {
         (720, 480)
     );
     assert!(matches!(events[1], VideoEvent::Frame(_)));
-    assert!(matches!(events[2], VideoEvent::EndOfSequence(_)));
+    assert!(matches!(events[2], VideoEvent::StreamEnded { .. }));
 
     for split in 0..=bytes.len() {
         let actual = decode_event_chunks(&[&bytes[..split], &bytes[split..]]);
@@ -731,7 +753,7 @@ fn repeated_identical_sequence_does_not_report_a_format_change() {
     assert_eq!(events.len(), 3);
     assert!(matches!(events[0], VideoEvent::FormatChanged(_)));
     assert!(matches!(events[1], VideoEvent::Frame(_)));
-    assert!(matches!(events[2], VideoEvent::EndOfSequence(_)));
+    assert!(matches!(events[2], VideoEvent::StreamEnded { .. }));
 }
 
 #[test]
@@ -768,7 +790,7 @@ fn main_level_progressive_sequence_rejects_repeat_first_field() {
         .iter()
         .find_map(|event| match event {
             VideoEvent::Frame(picture) => Some(picture),
-            VideoEvent::FormatChanged(_) | VideoEvent::EndOfSequence(_) => None,
+            VideoEvent::FormatChanged(_) | VideoEvent::StreamEnded { .. } => None,
         })
         .expect("fixture emits one picture");
     assert_eq!(
@@ -1104,13 +1126,107 @@ impl FrameStore for RejectingFrameStore {
     type SharedFrame = Vec<u8>;
     type Error = &'static str;
 
-    fn allocate(&mut self, _layout: FrameLayout) -> Result<Self::WritableFrame, Self::Error> {
+    fn try_allocate(
+        &mut self,
+        _layout: FrameLayout,
+    ) -> Result<dvd_p4_mpeg2::FrameAllocation<Self::WritableFrame>, Self::Error> {
         Err("fixture allocation failure")
     }
 
     fn freeze(&mut self, frame: Self::WritableFrame) -> Self::SharedFrame {
         frame
     }
+}
+
+struct TemporarilyExhaustedStore {
+    unavailable_attempts: u8,
+}
+
+impl FrameStore for TemporarilyExhaustedStore {
+    type WritableFrame = Vec<u8>;
+    type SharedFrame = Vec<u8>;
+    type Error = Infallible;
+
+    fn try_allocate(
+        &mut self,
+        layout: FrameLayout,
+    ) -> Result<FrameAllocation<Self::WritableFrame>, Self::Error> {
+        if self.unavailable_attempts != 0 {
+            self.unavailable_attempts -= 1;
+            Ok(FrameAllocation::TemporarilyUnavailable)
+        } else {
+            Ok(FrameAllocation::Ready(vec![0xee; layout.allocation_len()]))
+        }
+    }
+
+    fn freeze(&mut self, frame: Self::WritableFrame) -> Self::SharedFrame {
+        frame
+    }
+}
+
+#[test]
+fn pull_decoder_retries_temporary_frame_exhaustion_without_consuming_input() {
+    let bytes = fixture_bytes(GRAY_16_HEX);
+    let mut decoder = Mpeg2Decoder::new(
+        DecodeLimits::default(),
+        TemporarilyExhaustedStore {
+            unavailable_attempts: 2,
+        },
+    );
+    let mut offset = 0;
+    let mut events = Vec::new();
+    let blocked_offset = loop {
+        let progress = decoder
+            .step(&bytes[offset..])
+            .expect("fixture syntax and allocation policy are valid");
+        offset += progress.consumed;
+        match progress.status {
+            DecodeStatus::Event(event) => events.push(event),
+            DecodeStatus::NeedFrame(layout) => {
+                assert_eq!((layout.visible_width, layout.visible_height), (16, 16));
+                break offset;
+            }
+            DecodeStatus::NeedInput => panic!("fixture contains a pending allocation boundary"),
+        }
+    };
+
+    let blocked = decoder
+        .step(&bytes[offset..])
+        .expect("temporary exhaustion is resumable");
+    assert_eq!(blocked.consumed, 0);
+    assert!(matches!(blocked.status, DecodeStatus::NeedFrame(_)));
+    assert_eq!(offset, blocked_offset);
+
+    while offset < bytes.len() {
+        let progress = decoder
+            .step(&bytes[offset..])
+            .expect("retry succeeds without resubmitting consumed bytes");
+        offset += progress.consumed;
+        match progress.status {
+            DecodeStatus::Event(event) => events.push(event),
+            DecodeStatus::NeedInput => assert_eq!(offset, bytes.len()),
+            DecodeStatus::NeedFrame(_) => panic!("store becomes ready on the third attempt"),
+        }
+    }
+    loop {
+        match decoder.finish_step().expect("fixture finishes cleanly") {
+            FinishProgress::Event(event) => events.push(event),
+            FinishProgress::Finished => break,
+            FinishProgress::NeedFrame(_) => panic!("allocated frame remains available"),
+        }
+    }
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, VideoEvent::Frame(_)))
+    );
+    assert!(matches!(
+        events.last(),
+        Some(VideoEvent::StreamEnded {
+            reason: StreamEndReason::SequenceEndCode,
+            ..
+        })
+    ));
 }
 
 #[test]

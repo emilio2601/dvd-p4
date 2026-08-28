@@ -1,15 +1,18 @@
+mod support;
+
 use std::{convert::Infallible, sync::Arc};
 
 pub use dvd_p4_mpeg2::{
     CodedFrameKind, CodedFrameSyntax, CodedPictureInfo, DecodeLimits, DecodedFrame, FieldParity,
     FrameLayout, FrameStore, GroupHeader, Mpeg2Decoder, PictureCodingType, PresentationCadence,
-    StreamPosition, TimeCode, VideoEvent, VideoFormat,
+    StreamEndReason, StreamPosition, TimeCode, VideoEvent, VideoFormat,
 };
 
 #[path = "../src/anchor_reorder.rs"]
 mod anchor_reorder;
 
-use anchor_reorder::{AnchorReorder, CompleteFrameError, ReferenceCompatibility, ReferenceError};
+use anchor_reorder::{AnchorReorder, CompleteFrameError, ReferenceError};
+use support::PullDecoderTestExt;
 
 const GRAY_16_HEX: &str = include_str!("../../../testdata/generated/streams/intra-16x16-gray.hex");
 
@@ -30,8 +33,16 @@ impl FrameStore for VecStore {
     type SharedFrame = Vec<u8>;
     type Error = Infallible;
 
-    fn allocate(&mut self, layout: FrameLayout) -> Result<Self::WritableFrame, Self::Error> {
-        Ok(vec![0; layout.allocation_len()])
+    fn try_allocate(
+        &mut self,
+        layout: FrameLayout,
+    ) -> Result<dvd_p4_mpeg2::FrameAllocation<Self::WritableFrame>, Self::Error> {
+        Ok(dvd_p4_mpeg2::FrameAllocation::Ready(vec![
+            0;
+            layout
+                .allocation_len(
+                )
+        ]))
     }
 
     fn freeze(&mut self, frame: Self::WritableFrame) -> Self::SharedFrame {
@@ -97,7 +108,7 @@ fn emitted_picture_order(events: &[VideoEvent<SharedFrame>]) -> Vec<u16> {
             VideoEvent::Frame(picture) => {
                 Some(picture.syntax.first_picture().header.temporal_reference)
             }
-            VideoEvent::FormatChanged(_) | VideoEvent::EndOfSequence(_) => None,
+            VideoEvent::FormatChanged(_) | VideoEvent::StreamEnded { .. } => None,
         })
         .collect()
 }
@@ -135,11 +146,18 @@ fn coded_i_p_b_b_is_emitted_as_i_b_b_p() {
             .expect("picture has the required anchors");
     }
     reorder
-        .end(StreamPosition::byte(100), &mut |event| events.push(event))
+        .end(
+            StreamPosition::byte(100),
+            StreamEndReason::SequenceEndCode,
+            &mut |event| events.push(event),
+        )
         .expect("output cadence remains valid");
 
     assert_eq!(emitted_picture_order(&events), [0, 1, 2, 3]);
-    assert!(matches!(events.last(), Some(VideoEvent::EndOfSequence(_))));
+    assert!(matches!(
+        events.last(),
+        Some(VideoEvent::StreamEnded { .. })
+    ));
 }
 
 #[test]
@@ -179,11 +197,15 @@ fn sequence_end_flushes_only_the_final_delayed_anchor() {
         .expect("I anchor completes");
 
     reorder
-        .end(StreamPosition::byte(44), &mut |event| events.push(event))
+        .end(
+            StreamPosition::byte(44),
+            StreamEndReason::SequenceEndCode,
+            &mut |event| events.push(event),
+        )
         .expect("output cadence remains valid");
 
     assert_eq!(emitted_picture_order(&events), [0]);
-    assert!(matches!(events[1], VideoEvent::EndOfSequence(_)));
+    assert!(matches!(events[1], VideoEvent::StreamEnded { .. }));
     assert!(matches!(
         reorder.p_reference(),
         Err(ReferenceError::PreviousAnchorUnavailable)
@@ -265,12 +287,7 @@ fn changed_format_flushes_the_old_delayed_anchor_first() {
     };
     let mut events = Vec::new();
     reorder
-        .sequence(
-            format,
-            false,
-            ReferenceCompatibility::Compatible,
-            &mut |event| events.push(event),
-        )
+        .sequence(format, false, &mut |event| events.push(event))
         .expect("initial format has no pending cadence");
     reorder
         .checked_complete_frame(picture(&template, 0, PictureCodingType::I), &mut |event| {
@@ -280,12 +297,7 @@ fn changed_format_flushes_the_old_delayed_anchor_first() {
     let mut changed = format;
     changed.frame_rate.numerator = 30;
     reorder
-        .sequence(
-            changed,
-            false,
-            ReferenceCompatibility::Compatible,
-            &mut |event| events.push(event),
-        )
+        .sequence(changed, false, &mut |event| events.push(event))
         .expect("old-format cadence remains valid");
     assert!(
         matches!(events[1], VideoEvent::Frame(ref value) if value.syntax.first_picture().header.temporal_reference == 0)
@@ -328,7 +340,11 @@ fn output_fields_must_alternate_across_delayed_anchor_boundaries() {
         .expect("second anchor delays after publishing the first");
 
     let error = reorder
-        .end(StreamPosition::byte(100), &mut |event| events.push(event))
+        .end(
+            StreamPosition::byte(100),
+            StreamEndReason::SequenceEndCode,
+            &mut |event| events.push(event),
+        )
         .expect_err("bottom-first picture would repeat bottom across the boundary");
 
     assert_eq!(error.expected, FieldParity::Top);
@@ -337,7 +353,7 @@ fn output_fields_must_alternate_across_delayed_anchor_boundaries() {
     assert!(
         !events
             .iter()
-            .any(|event| matches!(event, VideoEvent::EndOfSequence(_)))
+            .any(|event| matches!(event, VideoEvent::StreamEnded { .. }))
     );
 }
 
@@ -367,7 +383,11 @@ fn three_field_picture_inverts_the_required_next_first_field() {
         )
         .expect("three output fields make bottom the next valid first field");
     reorder
-        .end(StreamPosition::byte(100), &mut |event| events.push(event))
+        .end(
+            StreamPosition::byte(100),
+            StreamEndReason::SequenceEndCode,
+            &mut |event| events.push(event),
+        )
         .expect("the delayed picture preserves field alternation");
 
     assert_eq!(emitted_picture_order(&events), [0, 1]);

@@ -1,4 +1,5 @@
 mod interlaced_fixture_support;
+mod support;
 
 use core::{cell::Cell, convert::Infallible};
 use std::rc::Rc;
@@ -20,6 +21,7 @@ use interlaced_fixture_support::{
     rejected_picture_control_stream, truncated_b_backward_second_field_vector_stream,
     truncated_second_field_vector_stream,
 };
+use support::PullDecoderTestExt;
 
 #[derive(Clone, Copy)]
 struct VecStore;
@@ -29,8 +31,16 @@ impl FrameStore for VecStore {
     type SharedFrame = Vec<u8>;
     type Error = Infallible;
 
-    fn allocate(&mut self, layout: FrameLayout) -> Result<Self::WritableFrame, Self::Error> {
-        Ok(vec![0; layout.allocation_len()])
+    fn try_allocate(
+        &mut self,
+        layout: FrameLayout,
+    ) -> Result<dvd_p4_mpeg2::FrameAllocation<Self::WritableFrame>, Self::Error> {
+        Ok(dvd_p4_mpeg2::FrameAllocation::Ready(vec![
+            0;
+            layout
+                .allocation_len(
+                )
+        ]))
     }
 
     fn freeze(&mut self, frame: Self::WritableFrame) -> Self::SharedFrame {
@@ -91,7 +101,7 @@ fn decode(bytes: &[u8], chunk_size: usize) -> Observation {
                 visible_samples(layout, &frame),
             ));
         }
-        VideoEvent::EndOfSequence(_) => end_count += 1,
+        VideoEvent::StreamEnded { .. } => end_count += 1,
     };
 
     for chunk in bytes.chunks(chunk_size) {
@@ -691,9 +701,17 @@ impl FrameStore for CountingStore {
     type SharedFrame = Vec<u8>;
     type Error = Infallible;
 
-    fn allocate(&mut self, layout: FrameLayout) -> Result<Self::WritableFrame, Self::Error> {
+    fn try_allocate(
+        &mut self,
+        layout: FrameLayout,
+    ) -> Result<dvd_p4_mpeg2::FrameAllocation<Self::WritableFrame>, Self::Error> {
         self.0.allocations.set(self.0.allocations.get() + 1);
-        Ok(vec![0; layout.allocation_len()])
+        Ok(dvd_p4_mpeg2::FrameAllocation::Ready(vec![
+            0;
+            layout
+                .allocation_len(
+                )
+        ]))
     }
 
     fn freeze(&mut self, frame: Self::WritableFrame) -> Self::SharedFrame {
@@ -782,13 +800,21 @@ impl FrameStore for FailingStore {
     type SharedFrame = Vec<u8>;
     type Error = AllocationError;
 
-    fn allocate(&mut self, layout: FrameLayout) -> Result<Self::WritableFrame, Self::Error> {
+    fn try_allocate(
+        &mut self,
+        layout: FrameLayout,
+    ) -> Result<dvd_p4_mpeg2::FrameAllocation<Self::WritableFrame>, Self::Error> {
         let attempt = self.counts.allocations.get() + 1;
         self.counts.allocations.set(attempt);
         if attempt == self.fail_at {
             return Err(AllocationError);
         }
-        Ok(vec![0; layout.allocation_len()])
+        Ok(dvd_p4_mpeg2::FrameAllocation::Ready(vec![
+            0;
+            layout
+                .allocation_len(
+                )
+        ]))
     }
 
     fn freeze(&mut self, frame: Self::WritableFrame) -> Self::SharedFrame {

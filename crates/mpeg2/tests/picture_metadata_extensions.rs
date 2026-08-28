@@ -1,3 +1,5 @@
+mod support;
+
 use core::convert::Infallible;
 
 use dvd_p4_mpeg2::{
@@ -7,6 +9,7 @@ use dvd_p4_mpeg2::{
     StreamPosition, SyntaxContext, SyntaxField, UnsupportedError, UnsupportedKind, VideoEvent,
     parse_copyright_extension, parse_picture_coding_extension, parse_picture_display_extension,
 };
+use support::PullDecoderTestExt;
 
 const FIXTURE_HEX: &str =
     include_str!("../../../testdata/generated/streams/header-trace-progressive-intra.hex");
@@ -232,8 +235,16 @@ impl FrameStore for VecStore {
     type SharedFrame = Vec<u8>;
     type Error = Infallible;
 
-    fn allocate(&mut self, layout: FrameLayout) -> Result<Self::WritableFrame, Self::Error> {
-        Ok(vec![0; layout.allocation_len()])
+    fn try_allocate(
+        &mut self,
+        layout: FrameLayout,
+    ) -> Result<dvd_p4_mpeg2::FrameAllocation<Self::WritableFrame>, Self::Error> {
+        Ok(dvd_p4_mpeg2::FrameAllocation::Ready(vec![
+            0;
+            layout
+                .allocation_len(
+                )
+        ]))
     }
 
     fn freeze(&mut self, frame: Self::WritableFrame) -> Self::SharedFrame {

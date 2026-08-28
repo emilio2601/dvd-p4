@@ -19,7 +19,7 @@ use crate::{
         FrameMotionFCode, FrameMotionType, FramePictureMotion, MotionDirection, MotionVector,
         PmvState, consume_concealment_motion_vector, consume_frame_picture_motion,
     },
-    p_slice::{
+    predicted_slice::{
         DecodedPredictedSlice, PredictedSliceDecodeError, PredictedSliceStart,
         read_frame_motion_type, read_luma_dct_type,
     },
@@ -766,8 +766,8 @@ mod tests {
         PictureCodingFlags, PictureStructure, QuantizerScaleType, SequenceParameters, StartCode,
         StartCodeUnit, StreamPosition, SyntaxContext, SyntaxField,
         macroblock::read_vlc,
-        p_slice::{PredictedSliceDecodeError, parse_predicted_slice_start},
         parse_slice_header,
+        predicted_slice::{PredictedSliceDecodeError, parse_predicted_slice_start},
     };
 
     #[derive(Default)]

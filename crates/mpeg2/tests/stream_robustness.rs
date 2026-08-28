@@ -1,3 +1,5 @@
+mod support;
+
 use core::convert::Infallible;
 use std::{collections::BTreeSet, fs, path::Path};
 
@@ -6,6 +8,7 @@ use dvd_p4_mpeg2::{
     PictureCodingExtension, PictureHeader, PredictedSliceDecodeError, PresentationInfo,
     StreamPosition, StreamingDecodeError, VideoEvent, VideoFormat, hash_visible_frame,
 };
+use support::PullDecoderTestExt;
 
 #[derive(Clone, Copy, Debug, Default)]
 struct VecFrameStore;
@@ -15,8 +18,16 @@ impl FrameStore for VecFrameStore {
     type SharedFrame = Vec<u8>;
     type Error = Infallible;
 
-    fn allocate(&mut self, layout: FrameLayout) -> Result<Self::WritableFrame, Self::Error> {
-        Ok(vec![0; layout.allocation_len()])
+    fn try_allocate(
+        &mut self,
+        layout: FrameLayout,
+    ) -> Result<dvd_p4_mpeg2::FrameAllocation<Self::WritableFrame>, Self::Error> {
+        Ok(dvd_p4_mpeg2::FrameAllocation::Ready(vec![
+            0;
+            layout
+                .allocation_len(
+                )
+        ]))
     }
 
     fn freeze(&mut self, frame: Self::WritableFrame) -> Self::SharedFrame {
@@ -35,7 +46,7 @@ enum EventObservation {
         presentation: PresentationInfo,
         visible_sha256: [u8; 32],
     },
-    EndOfSequence(StreamPosition),
+    StreamEnded(StreamPosition),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -121,7 +132,7 @@ fn truncations_fail_unless_eof_follows_a_complete_picture() {
                     );
                     assert!(matches!(
                         observation.events.last(),
-                        Some(EventObservation::EndOfSequence(position))
+                        Some(EventObservation::StreamEnded(position))
                             if *position == StreamPosition::byte(cut as u64)
                     ));
                 }
@@ -247,7 +258,7 @@ fn observe_event(event: VideoEvent<Vec<u8>>) -> EventObservation {
                 .expect("decoder frame matches checked layout")
                 .sha256,
         },
-        VideoEvent::EndOfSequence(position) => EventObservation::EndOfSequence(position),
+        VideoEvent::StreamEnded { position, .. } => EventObservation::StreamEnded(position),
     }
 }
 

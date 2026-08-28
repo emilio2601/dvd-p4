@@ -54,7 +54,7 @@ also the delayed I/P output. A B picture uses past for forward prediction and
 future for backward prediction, then emits immediately without becoming a
 reference. Completing the next I/P emits the old future, rotates it to past,
 and installs the new future. Sequence end emits the final future before
-`EndOfSequence`.
+`StreamEnded { position, reason }`.
 
 Consequently coded `I0 P3 B1 B2` emits `I0 B1 B2 P3`, directly implementing
 clause 6.1.1.11 without a temporal-reference sorting queue. A past anchor is

@@ -1,8 +1,8 @@
 use dvd_p4_mpeg2::{
-    CoefficientScan, DecodeError, IncompleteError, IntraCodingOptions, IntraDcComponent,
-    IntraVlcFormat, MalformedError, MalformedKind, StartCode, StartCodeUnit, StreamPosition,
-    SyntaxContext, SyntaxField, decode_intra_block, decode_intra_block_with_options,
-    decode_non_intra_block,
+    CoefficientScan, DecodeError, IncompleteError, IntraDcComponent, IntraVlcFormat,
+    MalformedError, MalformedKind, PictureBlockCodingOptions, StartCode, StartCodeUnit,
+    StreamPosition, SyntaxContext, SyntaxField, decode_intra_block,
+    decode_intra_block_with_options, decode_non_intra_block,
 };
 
 #[derive(Debug, Default)]
@@ -345,9 +345,9 @@ fn matches_every_independently_transcribed_normal_ac_code_and_sign() {
 #[test]
 fn matches_every_independently_transcribed_alternate_ac_code_and_sign() {
     assert_eq!(ALTERNATE_AC_FIXTURES.len(), 111);
-    let options = IntraCodingOptions {
+    let options = PictureBlockCodingOptions {
         vlc_format: IntraVlcFormat::Alternate,
-        ..IntraCodingOptions::DEFAULT
+        ..PictureBlockCodingOptions::DEFAULT
     };
     for &(code, code_len, run, level) in ALTERNATE_AC_FIXTURES {
         for sign in [0_u32, 1] {
@@ -388,9 +388,9 @@ fn matches_every_independently_transcribed_alternate_ac_code_and_sign() {
 #[test]
 fn applies_every_entry_of_both_inverse_scan_patterns() {
     for scan in [CoefficientScan::ZigZag, CoefficientScan::Alternate] {
-        let options = IntraCodingOptions {
+        let options = PictureBlockCodingOptions {
             scan,
-            ..IntraCodingOptions::DEFAULT
+            ..PictureBlockCodingOptions::DEFAULT
         };
         for scan_index in 1_u8..64 {
             let mut bits = FixtureBits::default();
@@ -433,9 +433,9 @@ fn applies_every_entry_of_both_inverse_scan_patterns() {
 
 #[test]
 fn alternate_vlc_truncations_are_positional_and_transactional() {
-    let options = IntraCodingOptions {
+    let options = PictureBlockCodingOptions {
         vlc_format: IntraVlcFormat::Alternate,
-        ..IntraCodingOptions::DEFAULT
+        ..PictureBlockCodingOptions::DEFAULT
     };
     let fixtures = [
         // Three leading bits + DC + Table B.15 (0, 1), missing its sign.
@@ -480,9 +480,9 @@ fn rejects_invalid_alternate_ac_vlc_and_rolls_back_the_dc_predictor() {
             0,
             IntraDcComponent::Luma,
             &mut predictors,
-            IntraCodingOptions {
+            PictureBlockCodingOptions {
                 vlc_format: IntraVlcFormat::Alternate,
-                ..IntraCodingOptions::DEFAULT
+                ..PictureBlockCodingOptions::DEFAULT
             },
         ),
         Err(DecodeError::Malformed(MalformedError {

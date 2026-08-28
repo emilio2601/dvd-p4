@@ -1,4 +1,4 @@
-# MPEG-2 decoded-picture output
+# MPEG-2 decoded-frame output
 
 ## Normative basis
 
@@ -25,13 +25,19 @@ The elementary decoder emits ordered `VideoEvent` values:
 
 - `FormatChanged` establishes checked layout, aspect ratio, chroma format,
   exact extended frame rate, and any sequence-display metadata;
-- `Picture` is emitted in normative presentation order and owns one immutable
+- `Frame` is emitted in normative presentation order and owns one immutable
   frame handle plus parsed headers, reconstruction diagnostics, and exact
   presentation duration;
-- `EndOfSequence` records the elementary-stream boundary. It is emitted for an
-  explicit `sequence_end_code` or for clean EOF following a completely decoded
-  picture; in the latter case its position is the byte immediately after the
-  input.
+- `StreamEnded { position, reason }` records the elementary-stream boundary.
+  `reason` is `SequenceEndCode` for an explicit `sequence_end_code` and
+  `CleanEof` for EOF following a completely decoded frame; clean EOF's position
+  is the byte immediately after the input.
+
+`Mpeg2Decoder::step` returns at most one event together with the exact consumed
+input prefix. `NeedInput` requests more bytes. `NeedFrame` reports temporary
+frame-pool pressure while retaining the validated pending picture; retrying it
+consumes no additional input until storage becomes available. `finish_step`
+drains final events one at a time before returning `Finished`.
 
 H.262 clause 6.2.2 includes `sequence_end_code` in normative video-sequence
 syntax. As an interoperability policy, the decoder also accepts a container or
@@ -41,7 +47,7 @@ or picture coverage remains an exact error and the partial candidate remains
 private.
 
 Repeated presentation never duplicates reconstruction or pixel storage. One
-picture event carries either a progressive-frame count or an interlaced field
+frame event carries either a progressive-frame count or an interlaced field
 pattern, plus a reduced rational duration in seconds. Interlaced cadence is
 checked in presentation order, including across delayed anchors and immediate
 B-picture output. Deinterlacing, bobbing, and weaving remain consumer policy.

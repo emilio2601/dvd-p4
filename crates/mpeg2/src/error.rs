@@ -430,8 +430,6 @@ pub enum UnsupportedKind {
         /// Main Profile/Main Level maximum.
         maximum: u64,
     },
-    /// Interlaced sequences are not yet decoded.
-    InterlacedSequence,
     /// Chroma format differs from 4:2:0.
     ChromaFormat {
         /// Raw `chroma_format` value.

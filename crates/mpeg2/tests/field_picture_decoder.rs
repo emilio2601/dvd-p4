@@ -1,11 +1,12 @@
 mod field_picture_fixture_support;
+mod support;
 
 use core::convert::Infallible;
 use std::{cell::Cell, rc::Rc};
 
 use dvd_p4_mpeg2::{
-    CodedFrameKind, CodedFrameSyntax, DecodeError, DecodeLimits, FieldParity, FrameLayout,
-    FrameStore, MalformedError, MalformedKind, Mpeg2Decoder, PictureCodingType, PictureStructure,
+    CodedFrameKind, DecodeError, DecodeLimits, FieldParity, FrameLayout, FrameStore,
+    MalformedError, MalformedKind, Mpeg2Decoder, PictureCodingType, PictureStructure,
     PresentationCadence, StreamPosition, StreamingDecodeError, SyntaxContext, VideoEvent,
 };
 
@@ -13,6 +14,7 @@ use field_picture_fixture_support::{
     LiteralFieldParity, concealment_i_i_stream, missing_first_field_tail_stream,
     neutral_first_i_field, neutral_i_i_16x64_stream, neutral_i_i_stream,
 };
+use support::PullDecoderTestExt;
 
 #[derive(Clone, Debug)]
 struct SharedFrame(Rc<Vec<u8>>);
@@ -37,9 +39,17 @@ impl FrameStore for CountingStore {
     type SharedFrame = SharedFrame;
     type Error = Infallible;
 
-    fn allocate(&mut self, layout: FrameLayout) -> Result<Self::WritableFrame, Self::Error> {
+    fn try_allocate(
+        &mut self,
+        layout: FrameLayout,
+    ) -> Result<dvd_p4_mpeg2::FrameAllocation<Self::WritableFrame>, Self::Error> {
         self.0.allocations.set(self.0.allocations.get() + 1);
-        Ok(vec![0xee; layout.allocation_len()])
+        Ok(dvd_p4_mpeg2::FrameAllocation::Ready(vec![
+            0xee;
+            layout
+                .allocation_len(
+                )
+        ]))
     }
 
     fn freeze(&mut self, frame: Self::WritableFrame) -> Self::SharedFrame {
@@ -56,7 +66,10 @@ impl FrameStore for RejectingStore {
     type SharedFrame = SharedFrame;
     type Error = ();
 
-    fn allocate(&mut self, _layout: FrameLayout) -> Result<Self::WritableFrame, Self::Error> {
+    fn try_allocate(
+        &mut self,
+        _layout: FrameLayout,
+    ) -> Result<dvd_p4_mpeg2::FrameAllocation<Self::WritableFrame>, Self::Error> {
         self.0.set(self.0.get() + 1);
         Err(())
     }
@@ -84,7 +97,7 @@ fn reconstructs_i_i_into_one_neutral_frame_with_one_allocation_and_freeze() {
         decoder
             .push(&fixture.bytes, |event| match event {
                 VideoEvent::Frame(frame) => frames.push(frame),
-                VideoEvent::EndOfSequence(_) => ends += 1,
+                VideoEvent::StreamEnded { .. } => ends += 1,
                 VideoEvent::FormatChanged(_) => {}
             })
             .expect("literal I/I bytes decode");
@@ -97,7 +110,7 @@ fn reconstructs_i_i_into_one_neutral_frame_with_one_allocation_and_freeze() {
         decoder
             .finish(|event| match event {
                 VideoEvent::Frame(frame) => frames.push(frame),
-                VideoEvent::EndOfSequence(_) => ends += 1,
+                VideoEvent::StreamEnded { .. } => ends += 1,
                 VideoEvent::FormatChanged(_) => {}
             })
             .expect("literal I/I stream finishes");
@@ -122,9 +135,11 @@ fn reconstructs_i_i_into_one_neutral_frame_with_one_allocation_and_freeze() {
                 progressive_frame: false,
             }
         );
-        let CodedFrameSyntax::Fields { first, second } = frame.syntax else {
-            panic!("field-picture pair must retain both coded-picture records")
-        };
+        let first = frame.syntax.first_picture();
+        let second = frame
+            .syntax
+            .second_picture()
+            .expect("field-picture pair retains both records");
         assert_eq!(first.header.coding_type, PictureCodingType::I);
         assert_eq!(second.header.coding_type, PictureCodingType::I);
         assert_eq!(first.header.temporal_reference, 0);
@@ -186,9 +201,11 @@ fn field_i_i_concealment_vectors_are_syntax_only_at_every_split() {
             assert_eq!(counts.freezes.get(), 1, "{parity:?}, split {split}");
             assert_eq!(frames.len(), 1, "{parity:?}, split {split}");
             assert_eq!(frames[0].frame.as_ref(), &[128; 768]);
-            let CodedFrameSyntax::Fields { first, second } = frames[0].syntax else {
-                panic!("concealment I/I output retains both field headers")
-            };
+            let first = frames[0].syntax.first_picture();
+            let second = frames[0]
+                .syntax
+                .second_picture()
+                .expect("concealment pair retains both headers");
             for field in [first, second] {
                 assert!(field.coding.flags.concealment_motion_vectors());
                 assert_eq!(field.coding.f_code, [[1, 1], [15, 15]]);
@@ -370,7 +387,7 @@ fn clean_eof_completes_the_second_field_and_flushes_one_frame() {
     decoder
         .finish(|event| match event {
             VideoEvent::Frame(_) => frames += 1,
-            VideoEvent::EndOfSequence(_) => ends += 1,
+            VideoEvent::StreamEnded { .. } => ends += 1,
             VideoEvent::FormatChanged(_) => {}
         })
         .expect("clean EOF completes a full field pair");

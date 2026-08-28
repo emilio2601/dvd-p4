@@ -1,12 +1,13 @@
 mod field_picture_fixture_support;
+mod support;
 
 use core::convert::Infallible;
 use std::{cell::Cell, rc::Rc};
 
 use dvd_p4_mpeg2::{
-    CodedFrameKind, CodedFrameSyntax, DecodeError, DecodeLimits, FrameLayout, FrameStore,
-    MalformedError, MalformedKind, Mpeg2Decoder, PictureCodingType, PredictedSliceDecodeError,
-    StreamPosition, StreamingDecodeError, SyntaxContext, SyntaxField, VideoEvent,
+    CodedFrameKind, DecodeError, DecodeLimits, FrameLayout, FrameStore, MalformedError,
+    MalformedKind, Mpeg2Decoder, PictureCodingType, PredictedSliceDecodeError, StreamPosition,
+    StreamingDecodeError, SyntaxContext, SyntaxField, VideoEvent,
 };
 
 use field_picture_fixture_support::{
@@ -15,6 +16,7 @@ use field_picture_fixture_support::{
     p_p_dual_prime_missing_previous_stream, p_p_dual_prime_stream,
     p_p_missing_previous_reference_stream, p_p_sixteen_by_eight_stream,
 };
+use support::PullDecoderTestExt;
 
 #[derive(Clone, Debug)]
 struct SharedFrame(Rc<Vec<u8>>);
@@ -39,9 +41,17 @@ impl FrameStore for CountingStore {
     type SharedFrame = SharedFrame;
     type Error = Infallible;
 
-    fn allocate(&mut self, layout: FrameLayout) -> Result<Self::WritableFrame, Self::Error> {
+    fn try_allocate(
+        &mut self,
+        layout: FrameLayout,
+    ) -> Result<dvd_p4_mpeg2::FrameAllocation<Self::WritableFrame>, Self::Error> {
         self.0.allocations.set(self.0.allocations.get() + 1);
-        Ok(vec![0xee; layout.allocation_len()])
+        Ok(dvd_p4_mpeg2::FrameAllocation::Ready(vec![
+            0xee;
+            layout
+                .allocation_len(
+                )
+        ]))
     }
 
     fn freeze(&mut self, frame: Self::WritableFrame) -> Self::SharedFrame {
@@ -93,9 +103,11 @@ fn sequence_start_i_p_self_reference_decodes_for_both_parities_and_every_split()
             let frame = &frames[0];
             assert_eq!(frame.syntax.kind(), Ok(CodedFrameKind::I));
             assert_eq!(frame.frame.as_ref(), &[128; 768]);
-            let CodedFrameSyntax::Fields { first, second } = frame.syntax else {
-                panic!("I/P must remain a two-field syntax record")
-            };
+            let first = frame.syntax.first_picture();
+            let second = frame
+                .syntax
+                .second_picture()
+                .expect("I/P must retain both fields");
             assert_eq!(first.header.coding_type, PictureCodingType::I);
             assert_eq!(second.header.coding_type, PictureCodingType::P);
             assert_ne!(
@@ -171,9 +183,11 @@ fn predicted_field_intra_concealment_vectors_do_not_form_predictions() {
                     .find(|frame| frame.syntax.kind() == Ok(kind))
                     .expect("target concealment pair is emitted");
                 assert_eq!(concealed.frame.as_ref(), &[128; 768]);
-                let CodedFrameSyntax::Fields { first, second } = concealed.syntax else {
-                    panic!("field concealment output retains both headers")
-                };
+                let first = concealed.syntax.first_picture();
+                let second = concealed
+                    .syntax
+                    .second_picture()
+                    .expect("field pair retains both headers");
                 for field in [first, second] {
                     assert!(field.coding.flags.concealment_motion_vectors());
                 }

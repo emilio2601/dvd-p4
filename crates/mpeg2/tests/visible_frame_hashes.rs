@@ -1,9 +1,12 @@
+mod support;
+
 use core::convert::Infallible;
 
 use dvd_p4_mpeg2::{
     ChromaFormat, DecodeLimits, FrameLayout, FrameStore, Mpeg2Decoder, VideoEvent,
     VisibleFrameHash, VisibleFrameHashError, hash_visible_frame,
 };
+use support::PullDecoderTestExt;
 
 const GRAY_16_HEX: &str = include_str!("../../../testdata/generated/streams/intra-16x16-gray.hex");
 const PICTURE_QUANTIZATION_16_HEX: &str =
@@ -22,8 +25,16 @@ impl FrameStore for VecFrameStore {
     type SharedFrame = Vec<u8>;
     type Error = Infallible;
 
-    fn allocate(&mut self, layout: FrameLayout) -> Result<Self::WritableFrame, Self::Error> {
-        Ok(vec![0xee; layout.allocation_len()])
+    fn try_allocate(
+        &mut self,
+        layout: FrameLayout,
+    ) -> Result<dvd_p4_mpeg2::FrameAllocation<Self::WritableFrame>, Self::Error> {
+        Ok(dvd_p4_mpeg2::FrameAllocation::Ready(vec![
+            0xee;
+            layout
+                .allocation_len(
+                )
+        ]))
     }
 
     fn freeze(&mut self, frame: Self::WritableFrame) -> Self::SharedFrame {

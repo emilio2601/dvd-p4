@@ -4,16 +4,9 @@
 //! and 7.12.
 
 use crate::{
-    CodedFrameKind, DecodedFrame, FieldParity, GroupHeader, PresentationCadence, StreamPosition,
-    VideoEvent, VideoFormat,
+    CodedFrameKind, DecodedFrame, FieldParity, GroupHeader, PresentationCadence, StreamEndReason,
+    StreamPosition, VideoEvent, VideoFormat,
 };
-
-/// Whether a repeated sequence permits prediction from the retained anchor.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum ReferenceCompatibility {
-    Compatible,
-    Incompatible,
-}
 
 /// Reference policy for the leading B pictures associated with a GOP header.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -104,7 +97,6 @@ where
         &mut self,
         format: VideoFormat,
         low_delay: bool,
-        compatibility: ReferenceCompatibility,
         emit: &mut impl FnMut(VideoEvent<Frame>),
     ) -> Result<(), CadenceError> {
         if self.active_format != Some(format)
@@ -122,7 +114,9 @@ where
         self.pending_gop = None;
 
         if let Some(future) = self.future.as_mut()
-            && compatibility == ReferenceCompatibility::Incompatible
+            && self
+                .active_format
+                .is_some_and(|active| active.layout != format.layout)
         {
             future.reference_usable = false;
         }
@@ -281,6 +275,7 @@ where
     pub(crate) fn end(
         &mut self,
         position: StreamPosition,
+        reason: StreamEndReason,
         emit: &mut impl FnMut(VideoEvent<Frame>),
     ) -> Result<(), CadenceError> {
         let pending_cadence = self
@@ -300,7 +295,7 @@ where
         self.pending_gop = None;
         self.leading_b_policy = None;
         self.next_output_field = None;
-        emit(VideoEvent::EndOfSequence(position));
+        emit(VideoEvent::StreamEnded { position, reason });
         Ok(())
     }
 
@@ -390,13 +385,10 @@ fn checked_cadence<Frame>(
 
 fn cadence_position<Frame>(frame: &DecodedFrame<Frame>) -> StreamPosition {
     let first = frame.syntax.first_picture();
-    match frame.syntax {
-        crate::CodedFrameSyntax::Frame { .. } => {
-            StreamPosition::from_relative_bits(first.coding.position.byte_offset, 24)
-        }
-        crate::CodedFrameSyntax::Fields { .. } => {
-            StreamPosition::from_relative_bits(first.coding.position.byte_offset, 22)
-        }
+    if frame.syntax.second_picture().is_some() {
+        StreamPosition::from_relative_bits(first.coding.position.byte_offset, 22)
+    } else {
+        StreamPosition::from_relative_bits(first.coding.position.byte_offset, 24)
     }
 }
 

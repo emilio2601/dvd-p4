@@ -3,30 +3,31 @@
 //! 7.6.6, and Annex B Tables B.1, B.3, B.9, B.10, and B.14.
 
 use crate::{
-    BitReader, DecodeError, FrameLayout, FrameStorageError, InterMacroblockReconstructionError,
-    IntraMacroblockReconstructionError, IntraQuantizerMatrix, InverseQuantizationError,
-    MalformedError, MalformedKind, NonIntraQuantizerMatrix, PictureBlockCodingOptions,
-    PictureCodingExtension, QuantizerScaleType, SliceHeader, SpatialBlock, StartCodeUnit,
-    StreamPosition, SyntaxContext, SyntaxField, VlcEntry,
+    DecodeError, FrameLayout, IntraQuantizerMatrix, MalformedError, MalformedKind,
+    NonIntraQuantizerMatrix, PictureBlockCodingOptions, PictureCodingExtension, QuantizerScaleType,
+    SliceHeader, SpatialBlock, StartCodeUnit, StreamPosition, SyntaxContext, SyntaxField, VlcEntry,
     dc::intra_dc_predictor_reset_value,
     decode_non_intra_block,
     intra_macroblock::{
-        IntraMacroblockContext, IntraMacroblockDecodeError,
-        decode_and_reconstruct_intra_macroblock_with_dct_type,
+        IntraMacroblockContext, decode_and_reconstruct_intra_macroblock_with_dct_type,
     },
     inverse_dct_non_intra, inverse_quantize_non_intra_block,
-    macroblock::{address_range_error, read_address_increment, read_vlc, skip_to_macroblock},
+    macroblock::{address_range_error, read_address_increment, read_vlc},
     motion::{
-        FrameDualPrimeMotion, FrameMotionFCode, FrameMotionType, FramePictureMotion,
-        MotionDirection, MotionVector, PmvState, consume_concealment_motion_vector,
-        consume_frame_dual_prime_motion, consume_frame_picture_motion,
+        FrameDualPrimeMotion, FrameMotionType, FramePictureMotion, MotionDirection, MotionVector,
+        PmvState, consume_concealment_motion_vector, consume_frame_dual_prime_motion,
+        consume_frame_picture_motion,
+    },
+    predicted_slice::{
+        DecodedPredictedSlice, PredictedSliceDecodeError, PredictedSliceStart,
+        read_frame_motion_type, read_luma_dct_type, reader_at, required_forward_f_code,
     },
     reconstruction::{
         FieldBasedFramePrediction, FieldMotion, FieldPrediction, FramePrediction, LumaDctType,
         reconstruct_field_predicted_frame_macroblock,
         reconstruct_frame_predicted_macroblock_with_dct_type, validate_frame_len,
     },
-    sequence::{read_bool, read_u8},
+    sequence::read_u8,
 };
 
 #[allow(clippy::struct_excessive_bools)]
@@ -180,128 +181,6 @@ pub(crate) const CODED_BLOCK_PATTERNS: &[VlcEntry<u8>] = &[
     VlcEntry::new(0b000000010, 9, 39),
 ];
 
-/// Summary of one reconstructed predicted slice.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct DecodedPredictedSlice {
-    /// First explicitly coded macroblock address.
-    pub first_macroblock_address: u16,
-    /// Last reconstructed coded macroblock address.
-    pub last_macroblock_address: u16,
-    /// Coded and skipped macroblocks reconstructed by the slice.
-    pub macroblock_count: u16,
-    /// Effective quantizer scale after the final coded macroblock.
-    pub quantizer_scale_code: u8,
-    /// Payload-relative bit position after the final macroblock.
-    pub next_bit_offset: usize,
-    /// Dual-prime macroblocks reconstructed by this slice.
-    pub dual_prime_macroblock_count: u16,
-}
-
-/// Failure while decoding or reconstructing one predicted slice.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum PredictedSliceDecodeError {
-    /// Invalid or incomplete syntax.
-    Syntax(DecodeError),
-    /// A B macroblock demanded forward prediction without a past anchor.
-    ForwardReferenceUnavailable {
-        /// Position of the macroblock mode that selected forward prediction.
-        position: StreamPosition,
-    },
-    /// Invalid quantizer scale during inverse quantization.
-    InverseQuantization(InverseQuantizationError),
-    /// Current-frame storage cannot hold the validated frame layout.
-    FrameStorage(FrameStorageError),
-    /// Intra macroblock reconstruction failed.
-    IntraReconstruction(IntraMacroblockReconstructionError),
-    /// Inter reconstruction failed at the macroblock's motion source.
-    InterReconstruction {
-        /// Syntax position selecting the prediction.
-        position: StreamPosition,
-        /// Checked reconstruction failure.
-        error: InterMacroblockReconstructionError,
-    },
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct PredictedSliceStart {
-    pub position: StreamPosition,
-    pub address: u16,
-    pub next_bit_offset: usize,
-}
-
-pub(crate) fn parse_predicted_slice_start(
-    unit: StartCodeUnit<'_>,
-    slice: SliceHeader,
-    layout: FrameLayout,
-) -> Result<PredictedSliceStart, DecodeError> {
-    let width = layout.coded_width / 16;
-    let height = layout.coded_height / 16;
-    if slice.macroblock_row >= height {
-        return Err(address_range_error(
-            slice.position,
-            0,
-            u32::from(height - 1),
-            u32::from(slice.macroblock_row),
-            SyntaxField::MacroblockAddress,
-        ));
-    }
-    let base_offset = unit.start_code.payload_offset;
-    let mut reader = BitReader::new(unit.payload);
-    skip_to_macroblock(&mut reader, slice.macroblock_bit_offset, base_offset)?;
-    let position = StreamPosition::from_relative_bits(base_offset, reader.position());
-    let increment = read_address_increment(&mut reader, base_offset, width)?;
-    let row_start = u32::from(slice.macroblock_row) * u32::from(width);
-    let row_end = row_start + u32::from(width) - 1;
-    let address = row_start + u32::from(increment) - 1;
-    if address > row_end {
-        return Err(address_range_error(
-            position,
-            row_start,
-            row_end,
-            address,
-            SyntaxField::MacroblockAddress,
-        ));
-    }
-    Ok(PredictedSliceStart {
-        position,
-        address: u16::try_from(address).expect("validated macroblock address fits u16"),
-        next_bit_offset: reader.position(),
-    })
-}
-
-impl From<DecodeError> for PredictedSliceDecodeError {
-    fn from(value: DecodeError) -> Self {
-        Self::Syntax(value)
-    }
-}
-impl From<InverseQuantizationError> for PredictedSliceDecodeError {
-    fn from(value: InverseQuantizationError) -> Self {
-        Self::InverseQuantization(value)
-    }
-}
-impl From<IntraMacroblockReconstructionError> for PredictedSliceDecodeError {
-    fn from(value: IntraMacroblockReconstructionError) -> Self {
-        Self::IntraReconstruction(value)
-    }
-}
-impl From<FrameStorageError> for PredictedSliceDecodeError {
-    fn from(error: FrameStorageError) -> Self {
-        Self::FrameStorage(error)
-    }
-}
-
-impl From<IntraMacroblockDecodeError> for PredictedSliceDecodeError {
-    fn from(error: IntraMacroblockDecodeError) -> Self {
-        match error {
-            IntraMacroblockDecodeError::Syntax(error) => Self::Syntax(error),
-            IntraMacroblockDecodeError::InverseQuantization(error) => {
-                Self::InverseQuantization(error)
-            }
-            IntraMacroblockDecodeError::Reconstruction(error) => Self::IntraReconstruction(error),
-        }
-    }
-}
-
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 #[cfg(test)]
 pub(crate) fn decode_progressive_p_slice(
@@ -317,7 +196,7 @@ pub(crate) fn decode_progressive_p_slice(
     reference: &[u8],
 ) -> Result<DecodedPredictedSlice, PredictedSliceDecodeError> {
     validate_frame_len(layout, frame.len())?;
-    let start = parse_predicted_slice_start(unit, slice, layout)?;
+    let start = crate::predicted_slice::parse_predicted_slice_start(unit, slice, layout)?;
     decode_prepared_progressive_p_slice(
         unit,
         slice,
@@ -345,44 +224,10 @@ pub(crate) struct PredictedSliceContext<'a> {
     pub coding: PictureCodingExtension,
 }
 
-pub(crate) fn read_frame_motion_type(
-    reader: &mut BitReader<'_>,
-    base_offset: u64,
-) -> Result<FrameMotionType, DecodeError> {
-    let position = StreamPosition::from_relative_bits(base_offset, reader.position());
-    let value = read_u8(reader, 2, base_offset, SyntaxContext::Macroblock)?;
-    match value {
-        1 => Ok(FrameMotionType::Field),
-        2 => Ok(FrameMotionType::Frame),
-        3 => Ok(FrameMotionType::DualPrime),
-        _ => Err(MalformedError {
-            position,
-            context: SyntaxContext::Macroblock,
-            kind: MalformedKind::ReservedValue {
-                field: SyntaxField::MotionType,
-                value: u32::from(value),
-            },
-        }
-        .into()),
-    }
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PFramePictureMotion {
     Ordinary(FramePictureMotion),
     DualPrime(FrameDualPrimeMotion),
-}
-
-pub(crate) fn read_luma_dct_type(
-    reader: &mut BitReader<'_>,
-    base_offset: u64,
-    present: bool,
-) -> Result<LumaDctType, DecodeError> {
-    if present && read_bool(reader, base_offset, SyntaxContext::Macroblock)? {
-        Ok(LumaDctType::Field)
-    } else {
-        Ok(LumaDctType::Frame)
-    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -702,38 +547,6 @@ fn reconstruct_p_macroblock(
             dct_type,
         ),
     }
-}
-
-pub(crate) fn required_forward_f_code(
-    coding: PictureCodingExtension,
-    position: StreamPosition,
-) -> Result<FrameMotionFCode, DecodeError> {
-    FrameMotionFCode::new(coding.f_code[0][0], coding.f_code[0][1]).ok_or_else(|| {
-        MalformedError {
-            position,
-            context: SyntaxContext::MotionVector,
-            kind: MalformedKind::ValueOutOfRange {
-                field: SyntaxField::FCode,
-                minimum: 1,
-                maximum: 9,
-                actual: u32::from(if coding.f_code[0][0] == 15 {
-                    coding.f_code[0][0]
-                } else {
-                    coding.f_code[0][1]
-                }),
-            },
-        }
-        .into()
-    })
-}
-
-pub(crate) fn reader_at(
-    unit: StartCodeUnit<'_>,
-    bit_offset: usize,
-) -> Result<BitReader<'_>, DecodeError> {
-    let mut reader = BitReader::new(unit.payload);
-    skip_to_macroblock(&mut reader, bit_offset, unit.start_code.payload_offset)?;
-    Ok(reader)
 }
 
 #[cfg(test)]

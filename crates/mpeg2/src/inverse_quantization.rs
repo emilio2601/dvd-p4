@@ -43,79 +43,25 @@ pub struct InverseQuantizationError {
     pub quantizer_scale_code: u8,
 }
 
-/// Inverse-quantizes one supported-subset intra block.
-///
-/// This compatibility entry point uses the default intra matrix. See
-/// [`inverse_quantize_intra_block_with_matrix`] for sequence-signalled weights.
-///
-/// The input is borrowed and remains unchanged on both success and failure.
-///
-/// # Errors
-///
-/// Returns [`InverseQuantizationError`] when `quantizer_scale_code` is zero or
-/// greater than 31.
-pub fn inverse_quantize_intra_block(
-    block: &IntraBlock,
-    quantizer_scale_code: u8,
-) -> Result<InverseQuantizedIntraBlock, InverseQuantizationError> {
-    inverse_quantize_intra_block_with_matrix(
-        block,
-        quantizer_scale_code,
-        &IntraQuantizerMatrix::DEFAULT,
-    )
+/// Complete picture-level controls for intra-block inverse quantization.
+#[derive(Clone, Copy, Debug)]
+pub struct IntraQuantizationSettings<'a> {
+    /// Validated sequence or picture intra quantizer matrix.
+    pub matrix: &'a IntraQuantizerMatrix,
+    /// Mapping from the coded quantizer scale to its arithmetic value.
+    pub scale_type: QuantizerScaleType,
+    /// Picture-signalled intra DC precision.
+    pub dc_precision: IntraDcPrecision,
 }
 
-/// Inverse-quantizes one supported-subset intra block with validated weights.
-///
-/// This compatibility entry point fixes `intra_dc_precision` and `q_scale_type`
-/// to zero. Consequently DC is multiplied by eight independently of the matrix,
-/// while every AC coefficient uses a linear quantizer scale equal to twice
-/// `quantizer_scale_code`. Rust signed integer division has the truncation-
-/// toward-zero behavior required by H.262 clause 4.1.
-///
-/// The scalar loop is the portable correctness reference for future optimized
-/// kernels. The input block and matrix remain unchanged on success or failure.
-///
-/// # Errors
-///
-/// Returns [`InverseQuantizationError`] when `quantizer_scale_code` is zero or
-/// greater than 31.
-pub fn inverse_quantize_intra_block_with_matrix(
-    block: &IntraBlock,
-    quantizer_scale_code: u8,
-    matrix: &IntraQuantizerMatrix,
-) -> Result<InverseQuantizedIntraBlock, InverseQuantizationError> {
-    inverse_quantize_intra_block_with_quantization(
-        block,
-        quantizer_scale_code,
-        matrix,
-        QuantizerScaleType::Linear,
-    )
-}
-
-/// Inverse-quantizes an intra block with validated matrix and scale controls.
-///
-/// This compatibility entry point uses eight-bit intra DC precision. See
-/// [`inverse_quantize_intra_block_with_precision_and_quantization`] for
-/// picture-signalled precision.
-///
-/// # Errors
-///
-/// Returns [`InverseQuantizationError`] when `quantizer_scale_code` is zero or
-/// greater than 31.
-pub fn inverse_quantize_intra_block_with_quantization(
-    block: &IntraBlock,
-    quantizer_scale_code: u8,
-    matrix: &IntraQuantizerMatrix,
-    scale_type: QuantizerScaleType,
-) -> Result<InverseQuantizedIntraBlock, InverseQuantizationError> {
-    inverse_quantize_intra_block_with_precision_and_quantization(
-        block,
-        quantizer_scale_code,
-        matrix,
-        scale_type,
-        IntraDcPrecision::EightBit,
-    )
+impl Default for IntraQuantizationSettings<'_> {
+    fn default() -> Self {
+        Self {
+            matrix: &IntraQuantizerMatrix::DEFAULT,
+            scale_type: QuantizerScaleType::Linear,
+            dc_precision: IntraDcPrecision::EightBit,
+        }
+    }
 }
 
 /// Inverse-quantizes an intra block with all supported quantization controls.
@@ -129,12 +75,10 @@ pub fn inverse_quantize_intra_block_with_quantization(
 ///
 /// Returns [`InverseQuantizationError`] when `quantizer_scale_code` is zero or
 /// greater than 31.
-pub fn inverse_quantize_intra_block_with_precision_and_quantization(
+pub fn inverse_quantize_intra_block(
     block: &IntraBlock,
     quantizer_scale_code: u8,
-    matrix: &IntraQuantizerMatrix,
-    scale_type: QuantizerScaleType,
-    precision: IntraDcPrecision,
+    settings: IntraQuantizationSettings<'_>,
 ) -> Result<InverseQuantizedIntraBlock, InverseQuantizationError> {
     if !(1..=31).contains(&quantizer_scale_code) {
         return Err(InverseQuantizationError {
@@ -142,14 +86,14 @@ pub fn inverse_quantize_intra_block_with_precision_and_quantization(
         });
     }
 
-    let quantizer_scale = match scale_type {
+    let quantizer_scale = match settings.scale_type {
         QuantizerScaleType::Linear => i32::from(quantizer_scale_code) * 2,
         QuantizerScaleType::NonLinear => {
             NON_LINEAR_QUANTIZER_SCALE[usize::from(quantizer_scale_code)]
         }
     };
-    let weights = matrix.raster_order();
-    let intra_dc_multiplier = 8_i32 >> precision.syntax_value();
+    let weights = settings.matrix.raster_order();
+    let intra_dc_multiplier = 8_i32 >> settings.dc_precision.syntax_value();
     let mut coefficients = [0_i16; 64];
     for (index, output) in coefficients.iter_mut().enumerate() {
         let quantized = i32::from(block.coefficients[index]);
