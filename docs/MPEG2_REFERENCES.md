@@ -15,6 +15,8 @@ official recommendation page.
 - Publisher record: <https://www.itu.int/rec/T-REC-H.262-200002-S/en>
 - Persistent catalogue record: <https://handle.itu.int/11.1002/1000/5143>
 - Approval date: 2000-02-17
+- Reviewed English PDF SHA-256:
+  `3d38fcd0096da6d27b4c63f3483cc65e55bbd61e254c9213fccf8f0d2df23617`
 - Repository status: referenced externally; never checked in
 
 The 2000 edition is used because it consolidates the 1995 text, Corrigenda 1
@@ -39,6 +41,7 @@ Main Profile/Main Level subset unless a design note explicitly adds them.
 | Progressive P frame pictures | 4.1; 6.1.2; 6.2.5–6.2.6; 6.3.10–6.3.11, 6.3.17–6.3.18; 7.2–7.6.8; clause 8; Annex B Tables B.1, B.3, B.9, B.10, and B.14 | P macroblock modes, coded and skipped addresses, non-intra residuals, forward half-sample prediction, reference ownership, and complete-frame emission; see `docs/MPEG2_PROGRESSIVE_P_PICTURES.md` |
 | Progressive B frame pictures and reordering | 4.1; 6.1.1.11; 6.1.2; 6.2.3–6.2.6; 6.3.8–6.3.11, 6.3.17–6.3.18; 7.2–7.6.8, 7.12; Figure 7-11; Annex B Tables B.1, B.4, B.9, B.10, and B.14; Annex E Table E.8 | B modes, independent direction PMVs, skip inheritance, two-source prediction/rounding, two-anchor ownership, GOP policy, and presentation-order output; see `docs/MPEG2_PROGRESSIVE_B_PICTURES.md` |
 | Interlaced frame pictures | 4.1; 6.1.1.1–6.1.1.4; 6.1.3; 6.2.3.1; 6.2.5–6.2.5.2.1; 6.3.3, 6.3.10, 6.3.17; 7.1, 7.2.1, 7.6–7.6.8, 7.12; 8.2.1; Figures 6-10, 6-13, 6-14; Tables 6-13, 6-17, 6-19, 7-7–7-10, 8-5, 8-7; Annex B Tables B.3, B.4, B.9, B.10, B.14 | Interlaced geometry and presentation-order cadence validation, repetition constraints, conditional motion/DCT syntax, field-format PMVs and field selection, strided scalar prediction, field DCT, skips, and frame-level reference ownership; see `docs/MPEG2_INTERLACED_FRAME_PICTURES.md` |
+| Field pictures and complete-frame assembly | 3.20–3.24, 3.54, 3.57, 3.64, 3.67, 3.74, 3.90, 3.95, 3.108–3.111, 3.118; 6.1.1.1, 6.1.1.3–6.1.1.8, 6.1.1.11, 6.1.2–6.1.3; 6.2.2–6.2.5.2; 6.3.3, 6.3.9–6.3.10, 6.3.16–6.3.17.3; 7.1, 7.6.1–7.6.7.4, 7.12; clause 8 and Table 8-5; Tables 6-14, 6-18, 7-10–7-14; Annex B Tables B.2–B.4, B.10–B.11 | Legal field pairs, per-field metadata, one-lease assembly, second-P self-reference, complete-frame anchors/reordering, field geometry, simple and 16x8 prediction, and output cadence are implemented through M3; dual-prime remains staged, see `docs/MPEG2_FIELD_PICTURES.md` |
 | Intra DC block syntax | 6.2.6, 6.3.18, 7.2.1; Tables 7-1–7-2; Annex B Tables B.12–B.13 | Luma/chroma DC-size VLCs, signed differentials, component predictor selection/update, and precision-selected reset values and bounds |
 | Intra AC block syntax and scan | 6.2.6, 6.3.10, 6.3.18, 7.2.2–7.3; Table 7-3; Figures 7-2–7-3; Annex B Tables B.14–B.16 | Default/alternate run-level VLCs, sign bits, end-of-block, MPEG-2 escape fields, coefficient bounds, and normal/alternate inverse scan |
 | Intra inverse quantization | 4.1; 6.3.10–6.3.11; 7.4.1–7.4.5; Tables 6-13 and 7-4–7-6; Figure 7-4 | Default or downloaded intra weights, precision-selected DC multiplier, linear and non-linear quantizer scale mappings, signed truncation toward zero, coefficient saturation, and coefficient-63 mismatch control; see `docs/MPEG2_QUANTIZER_MATRICES.md` and `docs/MPEG2_QUANTIZER_SCALE.md` |

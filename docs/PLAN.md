@@ -79,9 +79,12 @@ memory use and reported throughput. Real-time speed is measured, not yet require
    macroblocks, half-pixel forward prediction, residuals, and reference ownership.
 3. Complete: progressive B pictures, two-anchor ownership, and presentation
    reordering.
-4. Complete for frame pictures: interlaced geometry and cadence, frame/field
-   prediction, and frame/field DCT. Field pictures, 16x8, and dual-prime remain
-   later slices.
+4. Complete through field-picture M3: interlaced geometry and cadence,
+   frame/field prediction and DCT for frame pictures, complete-frame I/I field
+   assembly, simple I/P, P/P, and B/B field prediction with second-field
+   self-reference, and 16x8 prediction. Field-picture dual-prime and
+   concealment motion vectors remain explicit unsupported boundaries. See
+   `docs/MPEG2_FIELD_PICTURES.md`.
 5. Later: sequence changes, damaged-stream recovery, MPEG-1 compatibility, and broader
    PAL/NTSC coverage.
 
