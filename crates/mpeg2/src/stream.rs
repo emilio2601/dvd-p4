@@ -1,13 +1,14 @@
 //! Ordered, incremental MPEG-2 header tracing.
 
 use crate::{
-    DecodeError, DecodeLimits, GroupHeader, IncompleteCodedFrameError, IncompleteError,
-    IntraQuantizerMatrix, MalformedError, MalformedKind, NonIntraQuantizerMatrix,
-    PictureCodingExtension, PictureCodingType, PictureHeader, PictureStructure,
-    SequenceDisplayExtension, SequenceExtension, SequenceHeader, SequenceParameters, SliceHeader,
-    StartCode, StartCodeUnit, StartCodeUnitAssembler, StreamExpectation, StreamPosition,
-    SyntaxContext, SyntaxField, UnsupportedError, UnsupportedKind, parse_group_header,
-    parse_picture_coding_extension, parse_picture_header, parse_quant_matrix_extension,
+    CopyrightExtension, DecodeError, DecodeLimits, GroupHeader, IncompleteCodedFrameError,
+    IncompleteError, IntraQuantizerMatrix, MalformedError, MalformedKind, NonIntraQuantizerMatrix,
+    PictureCodingExtension, PictureCodingType, PictureDisplayExtension, PictureHeader,
+    PictureStructure, SequenceDisplayExtension, SequenceExtension, SequenceHeader,
+    SequenceParameters, SliceHeader, StartCode, StartCodeUnit, StartCodeUnitAssembler,
+    StreamExpectation, StreamPosition, SyntaxContext, SyntaxField, UnsupportedError,
+    UnsupportedKind, parse_copyright_extension, parse_group_header, parse_picture_coding_extension,
+    parse_picture_display_extension, parse_picture_header, parse_quant_matrix_extension,
     parse_sequence_display_extension, parse_sequence_extension, parse_sequence_header,
     parse_slice_header, picture::validate_picture_subset, validate_group_header,
     validate_quant_matrix_extension_subset, validate_sequence_subset,
@@ -52,6 +53,10 @@ pub enum HeaderTraceEvent {
         /// Validated common non-intra matrix when the extension replaces it.
         non_intra_quantizer_matrix: Option<NonIntraQuantizerMatrix>,
     },
+    /// Parsed picture-specific display-position metadata.
+    PictureDisplayExtension(PictureDisplayExtension),
+    /// Parsed copyright metadata applying to following coded pictures.
+    CopyrightExtension(CopyrightExtension),
     /// Parsed slice fields through the first macroblock bit.
     Slice(SliceHeader),
     /// Uninterpreted user data retained only for its position and bounded length.
@@ -154,6 +159,7 @@ pub(crate) struct HeaderState {
     sequence: Option<SequenceParameters>,
     pending_picture: Option<PictureHeader>,
     sequence_display_window: SequenceDisplayWindow,
+    extension_presence: ExtensionPresence,
     picture_coding: bool,
     saw_slice: bool,
     current_picture: Option<CurrentPicture>,
@@ -175,6 +181,27 @@ enum SequenceDisplayWindow {
     Open,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct ExtensionPresence(u8);
+
+impl ExtensionPresence {
+    const SEQUENCE_DISPLAY: u8 = 1 << 0;
+    const COPYRIGHT: u8 = 1 << 1;
+    const PICTURE_DISPLAY: u8 = 1 << 2;
+
+    const fn contains(self, flag: u8) -> bool {
+        self.0 & flag != 0
+    }
+
+    const fn with(self, flag: u8) -> Self {
+        Self(self.0 | flag)
+    }
+
+    const fn without_picture_extensions(self) -> Self {
+        Self(self.0 & Self::SEQUENCE_DISPLAY)
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct CurrentPicture {
     picture: PictureHeader,
@@ -189,6 +216,7 @@ impl HeaderState {
             sequence: None,
             pending_picture: None,
             sequence_display_window: SequenceDisplayWindow::Closed,
+            extension_presence: ExtensionPresence(0),
             picture_coding: false,
             saw_slice: false,
             current_picture: None,
@@ -244,6 +272,7 @@ impl HeaderState {
         self.pending_sequence = Some(header);
         self.sequence = None;
         self.sequence_display_window = SequenceDisplayWindow::Closed;
+        self.extension_presence = ExtensionPresence::default();
         self.picture_coding = false;
         self.saw_slice = false;
         self.current_picture = None;
@@ -286,7 +315,16 @@ impl HeaderState {
 
         let identifier = extension_identifier(unit)?;
         if self.sequence_display_window == SequenceDisplayWindow::Open && identifier == 2 {
+            if self
+                .extension_presence
+                .contains(ExtensionPresence::SEQUENCE_DISPLAY)
+            {
+                return Err(duplicate_extension(unit, identifier));
+            }
             let extension = parse_sequence_display_extension(unit)?;
+            self.extension_presence = self
+                .extension_presence
+                .with(ExtensionPresence::SEQUENCE_DISPLAY);
             return Ok(HeaderTraceEvent::SequenceDisplayExtension(extension));
         }
         if self.picture_coding && !self.saw_slice && identifier == 3 {
@@ -313,12 +351,70 @@ impl HeaderState {
                 non_intra_quantizer_matrix: updates.non_intra,
             });
         }
+        if self.picture_coding
+            && !self.saw_slice
+            && let Some(event) = self.process_picture_metadata_extension(unit, identifier)?
+        {
+            return Ok(event);
+        }
         Err(UnsupportedError {
             position: StreamPosition::byte(unit.start_code.payload_offset),
             context: SyntaxContext::Stream,
             kind: UnsupportedKind::Extension { identifier },
         }
         .into())
+    }
+
+    fn process_picture_metadata_extension(
+        &mut self,
+        unit: StartCodeUnit<'_>,
+        identifier: u8,
+    ) -> Result<Option<HeaderTraceEvent>, DecodeError> {
+        let flag = match identifier {
+            4 => ExtensionPresence::COPYRIGHT,
+            7 => ExtensionPresence::PICTURE_DISPLAY,
+            _ => return Ok(None),
+        };
+        if self.extension_presence.contains(flag) {
+            return Err(duplicate_extension(unit, identifier));
+        }
+
+        let event = match identifier {
+            4 => {
+                let extension = parse_copyright_extension(unit)?;
+                HeaderTraceEvent::CopyrightExtension(extension)
+            }
+            7 => {
+                if !self
+                    .extension_presence
+                    .contains(ExtensionPresence::SEQUENCE_DISPLAY)
+                {
+                    return Err(MalformedError {
+                        position: StreamPosition::byte(unit.start_code.payload_offset),
+                        context: SyntaxContext::Stream,
+                        kind: MalformedKind::ForbiddenValue {
+                            field: SyntaxField::ExtensionIdentifier,
+                            value: 7,
+                        },
+                    }
+                    .into());
+                }
+                let coding = self
+                    .current_picture
+                    .expect("picture extension follows validated picture coding")
+                    .coding;
+                let progressive_sequence = self
+                    .sequence
+                    .expect("picture coding requires validated sequence state")
+                    .progressive_sequence;
+                let extension =
+                    parse_picture_display_extension(unit, progressive_sequence, coding)?;
+                HeaderTraceEvent::PictureDisplayExtension(extension)
+            }
+            _ => unreachable!("metadata identifier was classified above"),
+        };
+        self.extension_presence = self.extension_presence.with(flag);
+        Ok(Some(event))
     }
 
     fn process_group(&mut self, unit: StartCodeUnit<'_>) -> Result<HeaderTraceEvent, DecodeError> {
@@ -381,6 +477,7 @@ impl HeaderState {
         self.pending_picture = Some(picture);
         self.picture_coding = false;
         self.saw_slice = false;
+        self.extension_presence = self.extension_presence.without_picture_extensions();
         self.next_picture = NextPicture::Any;
         Ok(HeaderTraceEvent::Picture(picture))
     }
@@ -631,6 +728,18 @@ fn unexpected_unit(unit: StartCodeUnit<'_>, expected: StreamExpectation) -> Deco
         kind: MalformedKind::UnexpectedUnit {
             expected,
             actual: unit.start_code.code,
+        },
+    }
+    .into()
+}
+
+fn duplicate_extension(unit: StartCodeUnit<'_>, identifier: u8) -> DecodeError {
+    MalformedError {
+        position: StreamPosition::byte(unit.start_code.payload_offset),
+        context: SyntaxContext::Stream,
+        kind: MalformedKind::ForbiddenValue {
+            field: SyntaxField::ExtensionIdentifier,
+            value: u32::from(identifier),
         },
     }
     .into()

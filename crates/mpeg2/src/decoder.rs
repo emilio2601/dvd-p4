@@ -307,6 +307,8 @@ where
             HeaderTraceEvent::Group(group) => self.anchors.group(group),
             HeaderTraceEvent::SequenceHeader(_)
             | HeaderTraceEvent::Picture(_)
+            | HeaderTraceEvent::PictureDisplayExtension(_)
+            | HeaderTraceEvent::CopyrightExtension(_)
             | HeaderTraceEvent::UserData { .. } => {}
         }
         Ok(())

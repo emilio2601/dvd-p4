@@ -275,21 +275,11 @@ fn format_trace_event(event: &HeaderTraceEvent) -> String {
             picture.vbv_delay,
             picture.extra_information_bytes
         ),
-        HeaderTraceEvent::PictureCodingExtension { coding, .. } => format!(
-            "picture_coding_extension prefix={} payload={} f_code={},{},{},{} intra_dc_precision={} picture_structure={} frame_pred_frame_dct={} q_scale_type={} chroma_420_type={} progressive_frame={}",
-            coding.position.byte_offset.saturating_sub(4),
-            coding.position.byte_offset,
-            coding.f_code[0][0],
-            coding.f_code[0][1],
-            coding.f_code[1][0],
-            coding.f_code[1][1],
-            coding.intra_dc_precision.syntax_value(),
-            picture_structure_name(coding.picture_structure),
-            coding.flags.frame_pred_frame_dct(),
-            u8::from(coding.flags.q_scale_type()),
-            coding.flags.chroma_420_type(),
-            coding.flags.progressive_frame()
-        ),
+        HeaderTraceEvent::PictureCodingExtension { coding, .. } => {
+            format_picture_coding_extension(coding)
+        }
+        event @ (HeaderTraceEvent::PictureDisplayExtension(_)
+        | HeaderTraceEvent::CopyrightExtension(_)) => format_picture_metadata_event(event),
         event @ HeaderTraceEvent::QuantMatrixExtension { .. } => format_quant_matrix_event(event),
         HeaderTraceEvent::Slice(slice) => format!(
             "slice prefix={} payload={} row={} quantizer_scale_code={} intra_slice={} picture_id={} extra_information_bytes={} macroblock_bit_offset={}",
@@ -315,6 +305,45 @@ fn format_trace_event(event: &HeaderTraceEvent) -> String {
             "sequence_end prefix={} payload={}",
             start_code.prefix_offset, start_code.payload_offset
         ),
+    }
+}
+
+fn format_picture_coding_extension(coding: &dvd_p4_mpeg2::PictureCodingExtension) -> String {
+    format!(
+        "picture_coding_extension prefix={} payload={} f_code={},{},{},{} intra_dc_precision={} picture_structure={} frame_pred_frame_dct={} q_scale_type={} chroma_420_type={} progressive_frame={}",
+        coding.position.byte_offset.saturating_sub(4),
+        coding.position.byte_offset,
+        coding.f_code[0][0],
+        coding.f_code[0][1],
+        coding.f_code[1][0],
+        coding.f_code[1][1],
+        coding.intra_dc_precision.syntax_value(),
+        picture_structure_name(coding.picture_structure),
+        coding.flags.frame_pred_frame_dct(),
+        u8::from(coding.flags.q_scale_type()),
+        coding.flags.chroma_420_type(),
+        coding.flags.progressive_frame()
+    )
+}
+
+fn format_picture_metadata_event(event: &HeaderTraceEvent) -> String {
+    match event {
+        HeaderTraceEvent::PictureDisplayExtension(extension) => format!(
+            "picture_display_extension prefix={} payload={} frame_centre_offsets={:?}",
+            extension.position.byte_offset.saturating_sub(4),
+            extension.position.byte_offset,
+            extension.frame_centre_offsets.as_slice()
+        ),
+        HeaderTraceEvent::CopyrightExtension(extension) => format!(
+            "copyright_extension prefix={} payload={} copyright={} identifier={} original={} number={:#018x}",
+            extension.position.byte_offset.saturating_sub(4),
+            extension.position.byte_offset,
+            extension.copyright_flag,
+            extension.copyright_identifier,
+            extension.original,
+            extension.copyright_number
+        ),
+        _ => unreachable!("caller passes only picture metadata events"),
     }
 }
 

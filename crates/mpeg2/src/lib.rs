@@ -73,11 +73,13 @@ pub use output::{
 };
 pub use p_slice::PredictedSliceDecodeError;
 pub use picture::{
-    CompositeDisplay, GroupHeader, IntraDcPrecision, PictureCodingExtension, PictureCodingFlags,
+    CompositeDisplay, CopyrightExtension, FrameCentreOffset, FrameCentreOffsets, GroupHeader,
+    IntraDcPrecision, PictureCodingExtension, PictureCodingFlags, PictureDisplayExtension,
     PictureHeader, QuantMatrixExtension, QuantizerMatrixUpdates, SliceHeader, TimeCode,
-    parse_group_header, parse_picture_coding_extension, parse_picture_header,
-    parse_quant_matrix_extension, parse_slice_header, validate_group_header,
-    validate_picture_subset, validate_quant_matrix_extension_subset,
+    parse_copyright_extension, parse_group_header, parse_picture_coding_extension,
+    parse_picture_display_extension, parse_picture_header, parse_quant_matrix_extension,
+    parse_slice_header, validate_group_header, validate_picture_subset,
+    validate_quant_matrix_extension_subset,
 };
 pub use reconstruction::{
     FrameStorageError, InterMacroblockReconstructionError, IntraMacroblockReconstructionError,

@@ -1,6 +1,6 @@
 //! Group, picture, picture-coding-extension, and slice syntax from ITU-T
 //! H.262 (02/2000), clauses 6.2.2.6, 6.2.3 through 6.2.4, 6.3.8 through
-//! 6.3.11, and 6.3.16.
+//! 6.3.12, 6.3.15, and 6.3.16.
 
 use crate::{
     BitReader, DecodeError, FrameRate, IntraQuantizerMatrix, MalformedError, MalformedKind,
@@ -16,6 +16,8 @@ use crate::{
 const PICTURE_START_CODE: u8 = 0x00;
 const EXTENSION_START_CODE: u8 = 0xb5;
 const GROUP_START_CODE: u8 = 0xb8;
+const COPYRIGHT_EXTENSION_IDENTIFIER: u8 = 4;
+const PICTURE_DISPLAY_EXTENSION_IDENTIFIER: u8 = 7;
 const PICTURE_CODING_EXTENSION_IDENTIFIER: u8 = 8;
 const QUANT_MATRIX_EXTENSION_IDENTIFIER: u8 = 3;
 
@@ -197,6 +199,62 @@ pub struct PictureCodingExtension {
     pub flags: PictureCodingFlags,
     /// Optional analogue composite-display metadata.
     pub composite_display: Option<CompositeDisplay>,
+}
+
+/// One signed frame-centre displacement in sixteenths of a sample or frame line.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct FrameCentreOffset {
+    /// Horizontal displacement in units of one sixteenth of a sample.
+    pub horizontal: i16,
+    /// Vertical displacement in units of one sixteenth of a frame line.
+    pub vertical: i16,
+}
+
+/// The one, two, or three offsets carried by a picture-display extension.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FrameCentreOffsets {
+    /// One decoded-field display position.
+    One([FrameCentreOffset; 1]),
+    /// Two decoded-field display positions.
+    Two([FrameCentreOffset; 2]),
+    /// Three decoded-field display positions.
+    Three([FrameCentreOffset; 3]),
+}
+
+impl FrameCentreOffsets {
+    /// Returns the offsets in display order.
+    #[must_use]
+    pub const fn as_slice(&self) -> &[FrameCentreOffset] {
+        match self {
+            Self::One(offsets) => offsets,
+            Self::Two(offsets) => offsets,
+            Self::Three(offsets) => offsets,
+        }
+    }
+}
+
+/// Parsed picture-specific display-position metadata.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PictureDisplayExtension {
+    /// Absolute position of the extension identifier.
+    pub position: StreamPosition,
+    /// Frame-centre offsets in decoded-field display order.
+    pub frame_centre_offsets: FrameCentreOffsets,
+}
+
+/// Parsed copyright metadata applying to following coded pictures.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CopyrightExtension {
+    /// Absolute position of the extension identifier.
+    pub position: StreamPosition,
+    /// Whether following source material is identified as copyrighted.
+    pub copyright_flag: bool,
+    /// Registered eight-bit work-identifier namespace.
+    pub copyright_identifier: u8,
+    /// Whether the material is an original rather than a copy.
+    pub original: bool,
+    /// Combined 64-bit copyright number.
+    pub copyright_number: u64,
 }
 
 /// Parsed picture-level quantizer-matrix downloads in transmitted order.
@@ -432,6 +490,168 @@ pub fn parse_picture_coding_extension(
         flags,
         composite_display,
     })
+}
+
+/// Parses picture-specific display-position metadata.
+///
+/// The number of transmitted offsets is derived from the active sequence and
+/// validated picture-coding fields as specified by H.262 clause 6.3.12. The
+/// caller remains responsible for enforcing the clause's requirement that a
+/// sequence-display extension followed the active sequence header.
+///
+/// # Errors
+///
+/// Returns positional incomplete, malformed, or unsupported-extension errors.
+pub fn parse_picture_display_extension(
+    unit: StartCodeUnit<'_>,
+    progressive_sequence: bool,
+    coding: PictureCodingExtension,
+) -> Result<PictureDisplayExtension, DecodeError> {
+    const CONTEXT: SyntaxContext = SyntaxContext::PictureDisplayExtension;
+    require_start_code(unit, EXTENSION_START_CODE, CONTEXT)?;
+    let base_offset = unit.start_code.payload_offset;
+    let mut reader = BitReader::new(unit.payload);
+    let identifier = read_u8(&mut reader, 4, base_offset, CONTEXT)?;
+    if identifier != PICTURE_DISPLAY_EXTENSION_IDENTIFIER {
+        return Err(UnsupportedError {
+            position: StreamPosition::byte(base_offset),
+            context: CONTEXT,
+            kind: UnsupportedKind::Extension { identifier },
+        }
+        .into());
+    }
+
+    let count = frame_centre_offset_count(progressive_sequence, coding);
+    let mut offsets = [FrameCentreOffset::default(); 3];
+    for offset in offsets.iter_mut().take(count) {
+        let horizontal = read_u16(&mut reader, 16, base_offset, CONTEXT)?;
+        read_marker(&mut reader, base_offset, CONTEXT)?;
+        let vertical = read_u16(&mut reader, 16, base_offset, CONTEXT)?;
+        read_marker(&mut reader, base_offset, CONTEXT)?;
+        *offset = FrameCentreOffset {
+            horizontal: i16::from_be_bytes(horizontal.to_be_bytes()),
+            vertical: i16::from_be_bytes(vertical.to_be_bytes()),
+        };
+    }
+    require_zero_tail(&mut reader, base_offset, CONTEXT)?;
+
+    let frame_centre_offsets = match count {
+        1 => FrameCentreOffsets::One([offsets[0]]),
+        2 => FrameCentreOffsets::Two([offsets[0], offsets[1]]),
+        3 => FrameCentreOffsets::Three(offsets),
+        _ => unreachable!("H.262 defines one through three frame-centre offsets"),
+    };
+    Ok(PictureDisplayExtension {
+        position: StreamPosition::byte(base_offset),
+        frame_centre_offsets,
+    })
+}
+
+/// Parses and validates picture-level copyright metadata.
+///
+/// # Errors
+///
+/// Returns positional incomplete, malformed, or unsupported-extension errors.
+pub fn parse_copyright_extension(
+    unit: StartCodeUnit<'_>,
+) -> Result<CopyrightExtension, DecodeError> {
+    const CONTEXT: SyntaxContext = SyntaxContext::CopyrightExtension;
+    require_start_code(unit, EXTENSION_START_CODE, CONTEXT)?;
+    let base_offset = unit.start_code.payload_offset;
+    let mut reader = BitReader::new(unit.payload);
+    let identifier = read_u8(&mut reader, 4, base_offset, CONTEXT)?;
+    if identifier != COPYRIGHT_EXTENSION_IDENTIFIER {
+        return Err(UnsupportedError {
+            position: StreamPosition::byte(base_offset),
+            context: CONTEXT,
+            kind: UnsupportedKind::Extension { identifier },
+        }
+        .into());
+    }
+
+    let copyright_flag = read_bool(&mut reader, base_offset, CONTEXT)?;
+    let copyright_identifier = read_u8(&mut reader, 8, base_offset, CONTEXT)?;
+    let original = read_bool(&mut reader, base_offset, CONTEXT)?;
+    let reserved = read_u8(&mut reader, 7, base_offset, CONTEXT)?;
+    if reserved != 0 {
+        return Err(malformed_reserved(
+            base_offset,
+            14,
+            CONTEXT,
+            SyntaxField::CopyrightReserved,
+            u32::from(reserved),
+        ));
+    }
+    read_marker(&mut reader, base_offset, CONTEXT)?;
+    let number_1 = read_bits(&mut reader, 20, base_offset, CONTEXT)?;
+    read_marker(&mut reader, base_offset, CONTEXT)?;
+    let number_2 = read_bits(&mut reader, 22, base_offset, CONTEXT)?;
+    read_marker(&mut reader, base_offset, CONTEXT)?;
+    let number_3 = read_bits(&mut reader, 22, base_offset, CONTEXT)?;
+    require_zero_tail(&mut reader, base_offset, CONTEXT)?;
+
+    if !copyright_flag && copyright_identifier != 0 {
+        return Err(MalformedError {
+            position: position_from(StreamPosition::byte(base_offset), 5),
+            context: CONTEXT,
+            kind: MalformedKind::ExpectedValue {
+                field: SyntaxField::CopyrightIdentifier,
+                expected: 0,
+                actual: u32::from(copyright_identifier),
+            },
+        }
+        .into());
+    }
+    if (!copyright_flag || copyright_identifier == 0)
+        && let Some((relative_bits, actual)) = [
+            (22_usize, number_1),
+            (43_usize, number_2),
+            (66_usize, number_3),
+        ]
+        .into_iter()
+        .find(|(_, part)| *part != 0)
+    {
+        return Err(MalformedError {
+            position: position_from(StreamPosition::byte(base_offset), relative_bits),
+            context: CONTEXT,
+            kind: MalformedKind::ForbiddenValue {
+                field: SyntaxField::CopyrightNumber,
+                value: actual,
+            },
+        }
+        .into());
+    }
+
+    Ok(CopyrightExtension {
+        position: StreamPosition::byte(base_offset),
+        copyright_flag,
+        copyright_identifier,
+        original,
+        copyright_number: (u64::from(number_1) << 44)
+            | (u64::from(number_2) << 22)
+            | u64::from(number_3),
+    })
+}
+
+const fn frame_centre_offset_count(
+    progressive_sequence: bool,
+    coding: PictureCodingExtension,
+) -> usize {
+    if progressive_sequence {
+        if !coding.flags.repeat_first_field() {
+            1
+        } else if coding.flags.top_field_first() {
+            3
+        } else {
+            2
+        }
+    } else {
+        match coding.picture_structure {
+            PictureStructure::TopField | PictureStructure::BottomField => 1,
+            PictureStructure::Frame if coding.flags.repeat_first_field() => 3,
+            PictureStructure::Frame => 2,
+        }
+    }
 }
 
 /// Parses a picture-level quantizer-matrix extension.

@@ -57,6 +57,10 @@ pub enum SyntaxContext {
     PictureHeader,
     /// Picture-coding extension syntax.
     PictureCodingExtension,
+    /// Picture-display extension syntax.
+    PictureDisplayExtension,
+    /// Copyright extension syntax.
+    CopyrightExtension,
     /// Picture-level quantizer-matrix extension syntax and validation.
     QuantMatrixExtension,
     /// Slice header syntax before the first macroblock.
@@ -164,6 +168,12 @@ pub enum SyntaxField {
     Chroma420Type,
     /// `progressive_frame`.
     ProgressiveFrame,
+    /// Reserved bits in a copyright extension.
+    CopyrightReserved,
+    /// `copyright_identifier`.
+    CopyrightIdentifier,
+    /// Combined 64-bit `copyright_number`.
+    CopyrightNumber,
     /// `quantiser_scale_code`.
     QuantizerScaleCode,
     /// `slice_picture_id`.
