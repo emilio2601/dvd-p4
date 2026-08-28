@@ -28,20 +28,23 @@ direction changes.
 
 ## Initial consumers and accepted syntax
 
-The first consumer is syntax-only concealment motion vectors in intact
-progressive I frame pictures. When `concealment_motion_vectors` is set, every
-intra macroblock carries one forward frame vector followed by a marker bit. The
-decoder parses and reconstructs the vector so predictor state has normative
-continuity, verifies the marker, and then discards the vector. It does not read
-a reference frame, change reconstructed intra samples, or attempt damaged-stream
-recovery.
+The first consumer is syntax-only concealment motion vectors in intact frame
+and field pictures. When `concealment_motion_vectors` is set, every intra
+macroblock carries one forward vector followed by a marker bit. Frame pictures
+implicitly use frame-based motion. Field pictures implicitly use field-based
+motion and carry `motion_vertical_field_select`; no `motion_type` is
+transmitted. The decoder parses and reconstructs the vector so predictor state
+has normative continuity, verifies the marker, and then discards the vector.
+It does not read a reference frame, change reconstructed intra samples, or
+attempt damaged-stream recovery.
 
 Without concealment vectors, an I picture still requires all `f_code` values to
 be 15. With concealment vectors, the forward values must satisfy the Main Level
 axis limits: horizontal 1 through 8 and vertical 1 through 5. Both unused
 backward values remain 15.
-The guaranteed profile is Main Profile/Main Level 4:2:0 frame pictures in
-progressive or interlaced sequences. Existing correctly implemented syntax extensions, including 11-bit
+The guaranteed profile is Main Profile/Main Level 4:2:0 frame and field
+pictures in progressive or interlaced sequences. Existing correctly
+implemented syntax extensions, including 11-bit
 intra DC precision, remain accepted but are not newly claimed as Main Profile.
 
 Progressive P frame pictures reuse the same syntax and predictor machinery while

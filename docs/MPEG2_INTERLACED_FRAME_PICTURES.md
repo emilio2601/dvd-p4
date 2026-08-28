@@ -5,8 +5,10 @@
 The accepted interlaced milestone is Main Profile/Main Level 4:2:0 frame
 pictures in an interlaced sequence. It includes I, P, and B pictures, frame-
 and field-based prediction, frame and field DCT, skipped macroblocks, and
-frame-level presentation reordering. Field pictures, 16x8 prediction, and
-dual-prime remain unsupported and fail at their controlling syntax.
+frame-level presentation reordering. Frame-picture dual-prime remains
+unsupported and fails at its controlling syntax. Field-picture assembly and
+its field-based, 16x8, and dual-prime prediction modes are specified separately
+in `docs/MPEG2_FIELD_PICTURES.md`.
 
 The implementation is derived from **ITU-T Recommendation H.262 (02/2000),
 second edition**, clauses 4.1, 6.1.1.1-6.1.1.4, 6.1.3, 6.2.3.1,

@@ -3,9 +3,10 @@
 ## Status and scope
 
 This note records the accepted design for Main Profile/Main Level 4:2:0 field
-pictures in an interlaced sequence. Field-picture stages M1 through M3 are
-implemented. M4 dual-prime prediction and field-picture concealment motion
-vectors remain explicit unsupported subset boundaries.
+pictures in an interlaced sequence. Field-picture stages M1 through M4 are
+implemented, including intact-stream field concealment-vector syntax.
+Damaged-stream recovery and frame-picture dual-prime remain explicit
+unsupported subset boundaries.
 
 The complete-frame API remains the public boundary. Two coded field pictures
 are reconstructed into one frame, frozen once, and published as one
@@ -134,8 +135,8 @@ H.262 6.3.10 explicitly permits the two fields to set the four `f_code`
 values, intra DC precision, concealment flag, quantizer-scale type, intra VLC
 format, alternate scan, VBV delay, and temporal reference independently,
 subject to the other semantic restrictions. The parser retains the
-concealment flag, but reconstruction currently rejects it at its controlling
-bit because field-picture concealment vector syntax is staged after M3.
+concealment flag. When it is set, reconstruction consumes the corresponding
+syntax independently for each field.
 
 ## `FrameAssembler` ownership
 
@@ -278,9 +279,32 @@ same-parity vector and a small differential vector derive the opposite-parity
 vector using Tables 7-11 and 7-12; the two predictions are averaged. It remains
 forbidden in the P field of an I/P pair.
 
-The current implementation accepts M1 through M3. It reports dual-prime and
-field-picture concealment motion vectors as unsupported at their controlling
-bits without freezing or publishing the private candidate.
+For field pictures the Table 7-12 multiplier is one. Each derived component is
+the encoded component divided by two with nearest-half rounding away from zero,
+then its `dmvector` is added; the vertical component additionally adds `e = -1`
+for a top destination and `e = +1` for a bottom destination. Table B.11 codes
+`dmvector` values zero, plus one, and minus one. The same-parity prediction uses
+the older complete anchor. For a second P field, the opposite-parity prediction
+uses the current private first field; otherwise it uses the older complete
+anchor. Both predictions are formed in fixed scratch and averaged before the
+destination is written, and both forward PMV slots inherit the encoded vector.
+
+The implementation accepts M1 through M4 for field pictures. It records
+dual-prime use on the completed P anchor and rejects a following intervening B
+picture at that B picture's coding type before allocation. I/P and B-field
+dual-prime values are malformed at `field_motion_type`; absence of the older
+same-parity anchor is reported at that same controlling field before vector
+syntax is consumed.
+
+When `concealment_motion_vectors` is set, every intra macroblock carries one
+implicit field-based forward vector followed by a marker bit. No
+`field_motion_type` is transmitted; `motion_vertical_field_select`, horizontal
+and vertical motion-vector syntax, and the marker remain present. The intact
+decoder reconstructs the vector to maintain both forward PMV slots, validates
+the marker transactionally, and then discards the selector and vector. It does
+not select a reference, form a prediction, change intra samples, or attempt
+damaged-stream recovery. H.262 clause 7.6.3.9 leaves the recovery algorithm to
+the decoder.
 
 ## Presentation cadence
 
@@ -389,15 +413,32 @@ Status: complete for the declared field-picture subset.
 - Extend bounds, PMV, truncation, and chunk-invariance coverage.
 
 M1 through M3 provide the preferred practical coverage/risk point for common
-interlaced material. Dual-prime stays isolated until these paths are stable.
+interlaced material. M4 remains isolated in its own scalar syntax, derivation,
+and averaging path.
 
 ### Field-picture M4 — dual-prime
 
-Status: deferred; rejected transactionally at `field_motion_type`.
+Status: complete for field pictures in the declared subset.
 
-- Add differential-vector VLC handling and Tables 7-11/7-12 arithmetic.
-- Enforce P-only, forward-only, no-intervening-B, and I/P restrictions.
-- Validate both parity predictions against scalar independent fixtures.
+- Differential-vector VLC handling and Tables 7-11/7-12 arithmetic are scalar
+  and specification-indexed.
+- P-only, forward-only, no-intervening-B, and I/P restrictions fail before an
+  invalid candidate can be allocated or frozen.
+- Both parity orders, all Table B.11 values, signed half rounding, PMV carry,
+  missing references, second-field truncation, and exact black-box parity are
+  covered by independent fixtures.
+
+### Field-picture concealment-vector syntax
+
+Status: complete for intact I, P, and B field pictures.
+
+- Field selection, forward vector reconstruction, PMV continuity, and the
+  trailing marker are consumed without reference access or prediction.
+- Both field parities and I/I, P/P, and B/B paths are chunk-invariant.
+- Marker failure is positional and discards the private pair without a freeze
+  or frame event.
+- Actual damaged-stream resynchronization and concealment remain future policy
+  work outside the strict decoder.
 
 ## Test and fuzz plan
 
@@ -412,7 +453,7 @@ The field-picture suite covers:
   cases within the decoder's declared support;
 - I/P and P/P sequence starts, current-first-field selection, and actual use of
   an unavailable older reference;
-- field-based, 16x8, and dual-prime vectors at their corresponding stages;
+- field-based, 16x8, dual-prime, and syntax-only concealment vectors;
 - B fields using complete anchors and attempts to select the private candidate;
 - mixed frame-picture and field-pair I/P anchors;
 - I/P, P/P, and B/B presentation ordering around delayed anchors;

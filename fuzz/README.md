@@ -7,7 +7,7 @@ and process-level crash handling stay in this isolated package.
 The syntax under test is derived from **ITU-T Recommendation H.262 (02/2000),
 second edition**, clauses 6.2 through 6.3 and 7.1 through 7.6, as indexed by
 `docs/MPEG2_REFERENCES.md`. This includes the supported progressive and
-interlaced-sequence frame- and field-picture paths through 16x8 prediction.
+interlaced-sequence frame- and field-picture paths through field dual-prime.
 Fuzz discoveries are test evidence,
 not a source for production tables or algorithms, and must be resolved from
 the cited specification under `docs/PROVENANCE.md`.
@@ -36,9 +36,10 @@ Both targets compare whole-input, one-byte, and full-input-derived variable
 chunk partitions. The historically named `progressive_decoder` target now
 exercises the complete supported decoder, including progressive
 regressions, interlaced-sequence frame pictures, frame and field prediction,
-field DCT, paired field pictures, first-field self-reference, 16x8 field
-prediction, I-picture concealment-vector syntax, P/B prediction, two-anchor
-transitions, presentation reordering, and missing-reference errors. Its
+field DCT, paired field pictures, first-field self-reference, 16x8 and
+dual-prime field prediction, frame- and field-picture concealment-vector syntax
+in I/P/B pictures, P/B prediction, two-anchor transitions, presentation reordering, and
+missing-reference errors. Its
 no-copy instrumented frame store also compares allocation, freeze, and
 peak-live-slot observations. It asserts at most three decoder-owned live
 allocations, no leak after decoder drop, and on successful streams exactly one
