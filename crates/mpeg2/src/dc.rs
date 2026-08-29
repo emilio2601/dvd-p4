@@ -275,6 +275,11 @@ fn skip_to_dc(
     mut bit_count: usize,
     base_offset: u64,
 ) -> Result<(), DecodeError> {
+    if bit_count <= reader.remaining() {
+        reader.advance_many_validated(bit_count);
+        return Ok(());
+    }
+
     while bit_count != 0 {
         let chunk = u8::try_from(bit_count.min(32)).unwrap_or(32);
         if reader.skip_bits(chunk).is_err() {

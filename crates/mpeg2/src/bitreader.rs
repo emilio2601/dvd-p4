@@ -85,9 +85,10 @@ impl<'a> BitReader<'a> {
     /// # Errors
     ///
     /// Returns the same errors as [`Self::read_bits`].
+    #[inline]
     pub fn peek_bits(&self, count: u8) -> Result<u32, BitReaderError> {
-        let mut copy = *self;
-        copy.read_bits(count)
+        self.validate_count(count)?;
+        Ok(self.extract_bits(count))
     }
 
     /// Reads between zero and 32 bits as an unsigned integer.
@@ -96,7 +97,16 @@ impl<'a> BitReader<'a> {
     ///
     /// Returns [`BitReaderError::WidthTooLarge`] for requests above 32 bits or
     /// [`BitReaderError::EndOfInput`] when the slice has too few unread bits.
+    #[inline]
     pub fn read_bits(&mut self, count: u8) -> Result<u32, BitReaderError> {
+        self.validate_count(count)?;
+        let value = self.extract_bits(count);
+        self.bit_position += usize::from(count);
+        Ok(value)
+    }
+
+    #[inline]
+    fn validate_count(&self, count: u8) -> Result<(), BitReaderError> {
         if count > 32 {
             return Err(BitReaderError::WidthTooLarge {
                 position: self.bit_position,
@@ -110,15 +120,27 @@ impl<'a> BitReader<'a> {
                 remaining: self.remaining(),
             });
         }
+        Ok(())
+    }
 
-        let mut value = 0_u32;
-        for _ in 0..count {
-            let byte = self.bytes[self.bit_position / 8];
-            let shift = 7 - (self.bit_position % 8);
-            value = (value << 1) | u32::from((byte >> shift) & 1);
-            self.bit_position += 1;
+    #[inline]
+    fn extract_bits(&self, count: u8) -> u32 {
+        if count == 0 {
+            return 0;
         }
-        Ok(value)
+
+        let first_byte = self.bit_position / 8;
+        let first_bit = self.bit_position % 8;
+        let bit_count = usize::from(count);
+        let byte_count = (first_bit + bit_count).div_ceil(8);
+        let mut window = 0_u64;
+        for &byte in &self.bytes[first_byte..first_byte + byte_count] {
+            window = (window << 8) | u64::from(byte);
+        }
+
+        let trailing_bits = byte_count * 8 - first_bit - bit_count;
+        let mask = (1_u64 << count) - 1;
+        u32::try_from((window >> trailing_bits) & mask).expect("a masked 32-bit window fits u32")
     }
 
     /// Reads one bit as a Boolean.
@@ -152,7 +174,22 @@ impl<'a> BitReader<'a> {
     /// Returns a [`BitReaderError`] under the same conditions as
     /// [`Self::read_bits`].
     pub fn skip_bits(&mut self, count: u8) -> Result<(), BitReaderError> {
-        self.read_bits(count).map(|_| ())
+        self.validate_count(count)?;
+        self.bit_position += usize::from(count);
+        Ok(())
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn advance_validated(&mut self, count: u8) {
+        debug_assert!(usize::from(count) <= self.remaining());
+        self.bit_position += usize::from(count);
+    }
+
+    #[inline]
+    pub(crate) fn advance_many_validated(&mut self, count: usize) {
+        debug_assert!(count <= self.remaining());
+        self.bit_position += count;
     }
 
     /// Advances to the next byte boundary.
@@ -171,6 +208,31 @@ impl<'a> BitReader<'a> {
 #[cfg(test)]
 mod tests {
     use super::{BitReader, BitReaderError};
+
+    fn reference_read(bytes: &[u8], position: usize, count: u8) -> Result<u32, BitReaderError> {
+        if count > 32 {
+            return Err(BitReaderError::WidthTooLarge {
+                position,
+                requested: count,
+            });
+        }
+        let remaining = bytes.len() * 8 - position;
+        if usize::from(count) > remaining {
+            return Err(BitReaderError::EndOfInput {
+                position,
+                requested: count,
+                remaining,
+            });
+        }
+
+        let mut value = 0_u32;
+        for bit_position in position..position + usize::from(count) {
+            let byte = bytes[bit_position / 8];
+            let shift = 7 - (bit_position % 8);
+            value = (value << 1) | u32::from((byte >> shift) & 1);
+        }
+        Ok(value)
+    }
 
     #[test]
     fn reads_across_byte_boundaries_msb_first() {
@@ -244,5 +306,46 @@ mod tests {
             Err(BitReaderError::MarkerBitZero { position: 1 })
         );
         assert_eq!(reader.position(), 2);
+    }
+
+    #[test]
+    fn optimized_reads_and_skips_match_bitwise_reference() {
+        for seed in 0_u8..64 {
+            let mut bytes = [0_u8; 12];
+            let mut state = u32::from(seed) + 1;
+            for byte in &mut bytes {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                *byte = state.to_be_bytes()[0];
+            }
+
+            for position in 0..=bytes.len() * 8 {
+                for count in 0_u8..=33 {
+                    let expected = reference_read(&bytes, position, count);
+                    let mut reader = BitReader {
+                        bytes: &bytes,
+                        bit_position: position,
+                    };
+
+                    assert_eq!(reader.peek_bits(count), expected);
+                    assert_eq!(reader.position(), position);
+                    assert_eq!(reader.read_bits(count), expected);
+                    assert_eq!(
+                        reader.position(),
+                        if expected.is_ok() {
+                            position + usize::from(count)
+                        } else {
+                            position
+                        }
+                    );
+
+                    let mut skipped = BitReader {
+                        bytes: &bytes,
+                        bit_position: position,
+                    };
+                    assert_eq!(skipped.skip_bits(count), expected.map(|_| ()));
+                    assert_eq!(skipped.position(), reader.position());
+                }
+            }
+        }
     }
 }
