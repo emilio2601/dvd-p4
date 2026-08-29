@@ -425,9 +425,9 @@ pub(crate) fn reconstruct_inter_macroblock(
         chroma_vector,
     )?;
 
-    predict_halfpel_block_scalar(frame, reference, luma);
-    predict_halfpel_block_scalar(frame, reference, cb);
-    predict_halfpel_block_scalar(frame, reference, cr);
+    predict_halfpel_block(frame, reference, luma);
+    predict_halfpel_block(frame, reference, cb);
+    predict_halfpel_block(frame, reference, cr);
     add_residual_blocks(layout, frame, address_index, residuals, LumaDctType::Frame);
     Ok(())
 }
@@ -500,7 +500,7 @@ pub(crate) fn reconstruct_frame_predicted_macroblock_with_dct_type(
                 vector,
                 MotionDirection::Forward,
             )?;
-            predict_macroblock_scalar(frame, reference, plans);
+            predict_macroblock(frame, reference, plans);
         }
         FramePrediction::Backward { reference, vector } => {
             let plans = checked_macroblock_prediction(
@@ -510,7 +510,7 @@ pub(crate) fn reconstruct_frame_predicted_macroblock_with_dct_type(
                 vector,
                 MotionDirection::Backward,
             )?;
-            predict_macroblock_scalar(frame, reference, plans);
+            predict_macroblock(frame, reference, plans);
         }
         FramePrediction::Bidirectional {
             forward_reference,
@@ -532,7 +532,7 @@ pub(crate) fn reconstruct_frame_predicted_macroblock_with_dct_type(
                 backward_vector,
                 MotionDirection::Backward,
             )?;
-            average_macroblock_scalar(
+            average_macroblock(
                 frame,
                 forward_reference,
                 forward,
@@ -591,7 +591,7 @@ pub(crate) fn reconstruct_field_predicted_frame_macroblock(
                 address_index,
                 MotionDirection::Forward,
             )?;
-            predict_field_macroblock_scalar(frame, prediction.reference, &plans);
+            predict_field_macroblock(frame, prediction.reference, &plans);
         }
         FieldBasedFramePrediction::Backward(prediction) => {
             let plans = checked_field_macroblock_prediction(
@@ -600,7 +600,7 @@ pub(crate) fn reconstruct_field_predicted_frame_macroblock(
                 address_index,
                 MotionDirection::Backward,
             )?;
-            predict_field_macroblock_scalar(frame, prediction.reference, &plans);
+            predict_field_macroblock(frame, prediction.reference, &plans);
         }
         FieldBasedFramePrediction::Bidirectional { forward, backward } => {
             let forward_plans = checked_field_macroblock_prediction(
@@ -615,7 +615,7 @@ pub(crate) fn reconstruct_field_predicted_frame_macroblock(
                 address_index,
                 MotionDirection::Backward,
             )?;
-            average_field_macroblock_scalar(
+            average_field_macroblock(
                 frame,
                 forward.reference,
                 &forward_plans,
@@ -636,7 +636,7 @@ pub(crate) fn reconstruct_field_predicted_frame_macroblock(
                 address_index,
                 MotionDirection::Forward,
             )?;
-            average_field_macroblock_scalar(
+            average_field_macroblock(
                 frame,
                 same.reference,
                 &same_plans,
@@ -1250,12 +1250,62 @@ fn checked_strided_prediction(
     })
 }
 
-fn predict_halfpel_block_scalar(destination: &mut [u8], reference: &[u8], block: PredictionBlock) {
+fn predict_halfpel_block(destination: &mut [u8], reference: &[u8], block: PredictionBlock) {
     for row in 0..block.height {
-        for column in 0..block.width {
-            let sample = prediction_sample(reference, block, row, column);
-            destination[block.destination_origin + row * block.stride + column] =
-                u8::try_from(sample).unwrap_or(u8::MAX);
+        let destination_start = block.destination_origin + row * block.stride;
+        let destination_row = &mut destination[destination_start..destination_start + block.width];
+        let source_start = block.source_origin + row * block.stride;
+        let source_row = &reference[source_start..source_start + block.width];
+        match (block.half_horizontal, block.half_vertical) {
+            (false, false) => destination_row.copy_from_slice(source_row),
+            (true, false) => {
+                let source_next = &reference[source_start + 1..=source_start + block.width];
+                for ((destination, &left), &right) in destination_row
+                    .iter_mut()
+                    .zip(source_row.iter())
+                    .zip(source_next.iter())
+                {
+                    *destination = u8::try_from((u16::from(left) + u16::from(right) + 1) >> 1)
+                        .unwrap_or(u8::MAX);
+                }
+            }
+            (false, true) => {
+                let source_below = &reference
+                    [source_start + block.stride..source_start + block.stride + block.width];
+                for ((destination, &top), &bottom) in destination_row
+                    .iter_mut()
+                    .zip(source_row.iter())
+                    .zip(source_below.iter())
+                {
+                    *destination = u8::try_from((u16::from(top) + u16::from(bottom) + 1) >> 1)
+                        .unwrap_or(u8::MAX);
+                }
+            }
+            (true, true) => {
+                let source_right = &reference[source_start + 1..=source_start + block.width];
+                let source_below = &reference
+                    [source_start + block.stride..source_start + block.stride + block.width];
+                let source_below_right = &reference
+                    [source_start + block.stride + 1..=source_start + block.stride + block.width];
+                for ((((destination, &top_left), &top_right), &bottom_left), &bottom_right) in
+                    destination_row
+                        .iter_mut()
+                        .zip(source_row.iter())
+                        .zip(source_right.iter())
+                        .zip(source_below.iter())
+                        .zip(source_below_right.iter())
+                {
+                    *destination = u8::try_from(
+                        (u16::from(top_left)
+                            + u16::from(top_right)
+                            + u16::from(bottom_left)
+                            + u16::from(bottom_right)
+                            + 2)
+                            >> 2,
+                    )
+                    .unwrap_or(u8::MAX);
+                }
+            }
         }
     }
 }
@@ -1277,26 +1327,37 @@ fn prediction_sample(reference: &[u8], block: PredictionBlock, row: usize, colum
     }
 }
 
-fn predict_macroblock_scalar(
+#[cfg(test)]
+fn predict_halfpel_block_reference(
     destination: &mut [u8],
     reference: &[u8],
-    prediction: MacroblockPrediction,
+    block: PredictionBlock,
 ) {
-    predict_halfpel_block_scalar(destination, reference, prediction.luma);
-    predict_halfpel_block_scalar(destination, reference, prediction.cb);
-    predict_halfpel_block_scalar(destination, reference, prediction.cr);
+    for row in 0..block.height {
+        for column in 0..block.width {
+            let sample = prediction_sample(reference, block, row, column);
+            destination[block.destination_origin + row * block.stride + column] =
+                u8::try_from(sample).unwrap_or(u8::MAX);
+        }
+    }
 }
 
-fn predict_field_macroblock_scalar(
+fn predict_macroblock(destination: &mut [u8], reference: &[u8], prediction: MacroblockPrediction) {
+    predict_halfpel_block(destination, reference, prediction.luma);
+    predict_halfpel_block(destination, reference, prediction.cb);
+    predict_halfpel_block(destination, reference, prediction.cr);
+}
+
+fn predict_field_macroblock(
     destination: &mut [u8],
     reference: &[u8],
     prediction: &FieldMacroblockPrediction,
 ) {
-    predict_macroblock_scalar(destination, reference, prediction.top);
-    predict_macroblock_scalar(destination, reference, prediction.bottom);
+    predict_macroblock(destination, reference, prediction.top);
+    predict_macroblock(destination, reference, prediction.bottom);
 }
 
-fn average_macroblock_scalar(
+fn average_macroblock(
     destination: &mut [u8],
     forward_reference: &[u8],
     forward: MacroblockPrediction,
@@ -1314,36 +1375,130 @@ fn average_macroblock_scalar(
         );
         debug_assert_eq!(forward_block.width, backward_block.width);
         debug_assert_eq!(forward_block.height, backward_block.height);
-        for row in 0..forward_block.height {
-            for column in 0..forward_block.width {
-                let forward_sample =
-                    prediction_sample(forward_reference, forward_block, row, column);
-                let backward_sample =
-                    prediction_sample(backward_reference, backward_block, row, column);
-                let combined = (forward_sample + backward_sample + 1) >> 1;
-                destination
-                    [forward_block.destination_origin + row * forward_block.stride + column] =
-                    u8::try_from(combined).unwrap_or(u8::MAX);
+        average_prediction_block(
+            destination,
+            forward_reference,
+            forward_block,
+            backward_reference,
+            backward_block,
+        );
+    }
+}
+
+fn average_prediction_block(
+    destination: &mut [u8],
+    forward_reference: &[u8],
+    forward: PredictionBlock,
+    backward_reference: &[u8],
+    backward: PredictionBlock,
+) {
+    let mut forward_row = [0_u16; 16];
+    let mut backward_row = [0_u16; 16];
+    for row in 0..forward.height {
+        prediction_row(forward_reference, forward, row, &mut forward_row);
+        prediction_row(backward_reference, backward, row, &mut backward_row);
+        let destination_start = forward.destination_origin + row * forward.stride;
+        let destination_row =
+            &mut destination[destination_start..destination_start + forward.width];
+        for ((destination, &forward_sample), &backward_sample) in destination_row
+            .iter_mut()
+            .zip(forward_row.iter())
+            .zip(backward_row.iter())
+        {
+            *destination =
+                u8::try_from((forward_sample + backward_sample + 1) >> 1).unwrap_or(u8::MAX);
+        }
+    }
+}
+
+#[cfg(test)]
+fn average_prediction_block_reference(
+    destination: &mut [u8],
+    forward_reference: &[u8],
+    forward: PredictionBlock,
+    backward_reference: &[u8],
+    backward: PredictionBlock,
+) {
+    for row in 0..forward.height {
+        for column in 0..forward.width {
+            let forward_sample = prediction_sample(forward_reference, forward, row, column);
+            let backward_sample = prediction_sample(backward_reference, backward, row, column);
+            let combined = (forward_sample + backward_sample + 1) >> 1;
+            destination[forward.destination_origin + row * forward.stride + column] =
+                u8::try_from(combined).unwrap_or(u8::MAX);
+        }
+    }
+}
+
+fn prediction_row(reference: &[u8], block: PredictionBlock, row: usize, output: &mut [u16; 16]) {
+    let source_start = block.source_origin + row * block.stride;
+    let source_row = &reference[source_start..source_start + block.width];
+    match (block.half_horizontal, block.half_vertical) {
+        (false, false) => {
+            for (output, &sample) in output.iter_mut().zip(source_row.iter()) {
+                *output = u16::from(sample);
+            }
+        }
+        (true, false) => {
+            let source_right = &reference[source_start + 1..=source_start + block.width];
+            for ((output, &left), &right) in output
+                .iter_mut()
+                .zip(source_row.iter())
+                .zip(source_right.iter())
+            {
+                *output = (u16::from(left) + u16::from(right) + 1) >> 1;
+            }
+        }
+        (false, true) => {
+            let source_below =
+                &reference[source_start + block.stride..source_start + block.stride + block.width];
+            for ((output, &top), &bottom) in output
+                .iter_mut()
+                .zip(source_row.iter())
+                .zip(source_below.iter())
+            {
+                *output = (u16::from(top) + u16::from(bottom) + 1) >> 1;
+            }
+        }
+        (true, true) => {
+            let source_right = &reference[source_start + 1..=source_start + block.width];
+            let source_below =
+                &reference[source_start + block.stride..source_start + block.stride + block.width];
+            let source_below_right = &reference
+                [source_start + block.stride + 1..=source_start + block.stride + block.width];
+            for ((((output, &top_left), &top_right), &bottom_left), &bottom_right) in output
+                .iter_mut()
+                .zip(source_row.iter())
+                .zip(source_right.iter())
+                .zip(source_below.iter())
+                .zip(source_below_right.iter())
+            {
+                *output = (u16::from(top_left)
+                    + u16::from(top_right)
+                    + u16::from(bottom_left)
+                    + u16::from(bottom_right)
+                    + 2)
+                    >> 2;
             }
         }
     }
 }
 
-fn average_field_macroblock_scalar(
+fn average_field_macroblock(
     destination: &mut [u8],
     forward_reference: &[u8],
     forward: &FieldMacroblockPrediction,
     backward_reference: &[u8],
     backward: &FieldMacroblockPrediction,
 ) {
-    average_macroblock_scalar(
+    average_macroblock(
         destination,
         forward_reference,
         forward.top,
         backward_reference,
         backward.top,
     );
-    average_macroblock_scalar(
+    average_macroblock(
         destination,
         forward_reference,
         forward.bottom,
@@ -1394,6 +1549,29 @@ fn add_residual_blocks(
 
 fn add_residual_block(frame: &mut [u8], origin: usize, stride: usize, block: &SpatialBlock) {
     for (row, samples) in block.samples.as_chunks::<8>().0.iter().enumerate() {
+        let destination_start = origin + row * stride;
+        let destination_row = &mut frame[destination_start..destination_start + 8];
+        for (destination, &residual) in destination_row.iter_mut().zip(samples.iter()) {
+            let reconstructed = i16::from(*destination) + residual;
+            *destination = if reconstructed < 0 {
+                0
+            } else if reconstructed > 255 {
+                255
+            } else {
+                u8::try_from(reconstructed).expect("a clamped sample fits u8")
+            };
+        }
+    }
+}
+
+#[cfg(test)]
+fn add_residual_block_reference(
+    frame: &mut [u8],
+    origin: usize,
+    stride: usize,
+    block: &SpatialBlock,
+) {
+    for (row, samples) in block.samples.as_chunks::<8>().0.iter().enumerate() {
         for (column, &residual) in samples.iter().enumerate() {
             let destination = &mut frame[origin + row * stride + column];
             *destination = u8::try_from((i16::from(*destination) + residual).clamp(0, 255))
@@ -1441,7 +1619,9 @@ mod motion_tests {
 
     use super::{
         FieldBasedFramePrediction, FieldMotion, FieldPrediction, FramePrediction,
-        FramePredictionReconstructionError, InterMacroblockReconstructionError,
+        FramePredictionReconstructionError, InterMacroblockReconstructionError, PredictionBlock,
+        add_residual_block, add_residual_block_reference, average_prediction_block,
+        average_prediction_block_reference, predict_halfpel_block, predict_halfpel_block_reference,
         reconstruct_field_predicted_frame_macroblock, reconstruct_frame_predicted_macroblock,
         reconstruct_inter_macroblock,
     };
@@ -1481,6 +1661,121 @@ mod motion_tests {
             }
         }
         reference
+    }
+
+    fn kernel_reference(seed: u8) -> Vec<u8> {
+        (0_u16..1024)
+            .map(|index| {
+                let mixed =
+                    index.wrapping_mul(73).wrapping_add(u16::from(seed) * 151) ^ (index >> 3);
+                mixed.to_le_bytes()[0]
+            })
+            .collect()
+    }
+
+    fn prediction_block(
+        source_origin: usize,
+        width: usize,
+        height: usize,
+        half_horizontal: bool,
+        half_vertical: bool,
+    ) -> PredictionBlock {
+        PredictionBlock {
+            destination_origin: 3,
+            source_origin,
+            stride: 32,
+            width,
+            height,
+            half_horizontal,
+            half_vertical,
+        }
+    }
+
+    #[test]
+    fn phase_specialized_prediction_matches_scalar_reference() {
+        let reference = kernel_reference(7);
+        for width in [8, 16] {
+            for height in [8, 16] {
+                for half_horizontal in [false, true] {
+                    for half_vertical in [false, true] {
+                        let block =
+                            prediction_block(33, width, height, half_horizontal, half_vertical);
+                        let mut expected = vec![0x5a; 1024];
+                        let mut actual = expected.clone();
+                        predict_halfpel_block_reference(&mut expected, &reference, block);
+                        predict_halfpel_block(&mut actual, &reference, block);
+                        assert_eq!(actual, expected);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn phase_specialized_average_matches_scalar_reference() {
+        let forward_reference = kernel_reference(11);
+        let backward_reference = kernel_reference(19);
+        for width in [8, 16] {
+            for forward_horizontal in [false, true] {
+                for forward_vertical in [false, true] {
+                    for backward_horizontal in [false, true] {
+                        for backward_vertical in [false, true] {
+                            let forward = prediction_block(
+                                33,
+                                width,
+                                8,
+                                forward_horizontal,
+                                forward_vertical,
+                            );
+                            let backward = prediction_block(
+                                65,
+                                width,
+                                8,
+                                backward_horizontal,
+                                backward_vertical,
+                            );
+                            let mut expected = vec![0xa5; 1024];
+                            let mut actual = expected.clone();
+                            average_prediction_block_reference(
+                                &mut expected,
+                                &forward_reference,
+                                forward,
+                                &backward_reference,
+                                backward,
+                            );
+                            average_prediction_block(
+                                &mut actual,
+                                &forward_reference,
+                                forward,
+                                &backward_reference,
+                                backward,
+                            );
+                            assert_eq!(actual, expected);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn row_sliced_residual_add_matches_scalar_reference() {
+        let mut state = 0x8f3d_9a71_62c5_440b_u64;
+        for _ in 0..256 {
+            let mut block = SpatialBlock { samples: [0; 64] };
+            for residual in &mut block.samples {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1);
+                *residual = i16::from(state.to_le_bytes()[4]) * 2 - 256;
+            }
+            let frame = kernel_reference(state.to_le_bytes()[0]);
+            let mut expected = frame.clone();
+            let mut actual = frame;
+            add_residual_block_reference(&mut expected, 5, 32, &block);
+            add_residual_block(&mut actual, 5, 32, &block);
+            assert_eq!(actual, expected);
+        }
     }
 
     #[test]
