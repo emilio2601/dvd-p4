@@ -2,6 +2,9 @@
 
 use crate::BitReader;
 
+const SECONDARY_LOOKUP_BITS: u8 = 6;
+const NO_SECONDARY_PAGE: u8 = u8::MAX;
+
 /// One MSB-first variable-length code and its decoded value.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct VlcEntry<T> {
@@ -80,6 +83,38 @@ pub enum VlcReadError {
 pub struct VlcTable<'a, T> {
     entries: &'a [VlcEntry<T>],
     max_bit_len: u8,
+}
+
+/// Compact primary-prefix lookup with the checked scalar table as fallback.
+///
+/// An empty slot delegates to [`VlcTable::read`], covering long, invalid, and
+/// truncated prefixes without duplicating its error semantics. Filled slots
+/// contain the decoded value and its actual code length directly.
+#[derive(Debug)]
+pub(crate) struct VlcLookup<'a, T, const N: usize> {
+    table: VlcTable<'a, T>,
+    primary_bits: u8,
+    slots: [Option<VlcMatch<T>>; N],
+}
+
+/// Primary-prefix lookup with compact secondary pages for longer codes.
+///
+/// Each unresolved primary prefix owns one 64-entry page covering up to six
+/// additional bits. Invalid and truncated inputs retain the scalar table's
+/// exact error semantics through the fallback path.
+#[derive(Debug)]
+pub(crate) struct TwoLevelVlcLookup<'a, T, const N: usize, const PAGES: usize> {
+    table: VlcTable<'a, T>,
+    primary_bits: u8,
+    primary_slots: [Option<VlcMatch<T>>; N],
+    secondary_page_by_primary: [u8; N],
+    secondary_pages: [[Option<VlcMatch<T>>; 64]; PAGES],
+}
+
+#[derive(Clone, Copy, Debug)]
+struct VlcMatch<T> {
+    bit_len: u8,
+    value: T,
 }
 
 impl<'a, T> VlcTable<'a, T> {
@@ -203,6 +238,201 @@ impl<T: Copy> VlcTable<'_, T> {
     }
 }
 
+impl<'a, T: Copy> VlcLookup<'a, T, 1> {
+    /// Builds a compact lookup whose array size must equal `2^primary_bits`.
+    ///
+    /// Entries longer than the primary width deliberately leave their slots
+    /// empty so reads fall back to the scalar table.
+    pub(crate) const fn new<const N: usize>(
+        table: VlcTable<'a, T>,
+        primary_bits: u8,
+    ) -> Option<VlcLookup<'a, T, N>> {
+        if primary_bits == 0 || primary_bits > 16 || N != 1_usize << primary_bits {
+            return None;
+        }
+
+        let mut slots = [None; N];
+        let mut entry_index = 0_usize;
+        while entry_index < table.entries.len() {
+            let entry = &table.entries[entry_index];
+            if entry.bit_len <= primary_bits {
+                let suffix_bits = primary_bits - entry.bit_len;
+                let first = (entry.code as usize) << suffix_bits;
+                let end = first + (1_usize << suffix_bits);
+                let mut slot = first;
+                while slot < end {
+                    if slots[slot].is_some() {
+                        return None;
+                    }
+                    slots[slot] = Some(VlcMatch {
+                        bit_len: entry.bit_len,
+                        value: entry.value,
+                    });
+                    slot += 1;
+                }
+            }
+            entry_index += 1;
+        }
+
+        Some(VlcLookup {
+            table,
+            primary_bits,
+            slots,
+        })
+    }
+}
+
+impl<'a, T: Copy> TwoLevelVlcLookup<'a, T, 1, 1> {
+    /// Builds a primary lookup plus the requested number of secondary pages.
+    #[allow(clippy::cast_possible_truncation)]
+    pub(crate) const fn new<const N: usize, const PAGES: usize>(
+        table: VlcTable<'a, T>,
+        primary_bits: u8,
+    ) -> Option<TwoLevelVlcLookup<'a, T, N, PAGES>> {
+        if primary_bits == 0
+            || primary_bits > 10
+            || N != 1_usize << primary_bits
+            || PAGES == 0
+            || PAGES >= 255
+            || table.max_bit_len > primary_bits + SECONDARY_LOOKUP_BITS
+        {
+            return None;
+        }
+
+        let mut primary_slots = [None; N];
+        let mut secondary_page_by_primary = [NO_SECONDARY_PAGE; N];
+        let mut secondary_pages = [[None; 64]; PAGES];
+        let mut page_count = 0_usize;
+        let mut entry_index = 0_usize;
+        while entry_index < table.entries.len() {
+            let entry = &table.entries[entry_index];
+            if entry.bit_len <= primary_bits {
+                let suffix_bits = primary_bits - entry.bit_len;
+                let first = (entry.code as usize) << suffix_bits;
+                let end = first + (1_usize << suffix_bits);
+                let mut slot = first;
+                while slot < end {
+                    if primary_slots[slot].is_some() {
+                        return None;
+                    }
+                    primary_slots[slot] = Some(VlcMatch {
+                        bit_len: entry.bit_len,
+                        value: entry.value,
+                    });
+                    slot += 1;
+                }
+            } else {
+                let primary = (entry.code >> (entry.bit_len - primary_bits)) as usize;
+                let page = if secondary_page_by_primary[primary] == NO_SECONDARY_PAGE {
+                    if page_count == PAGES {
+                        return None;
+                    }
+                    secondary_page_by_primary[primary] = page_count as u8;
+                    page_count += 1;
+                    page_count - 1
+                } else {
+                    secondary_page_by_primary[primary] as usize
+                };
+                let suffix_len = entry.bit_len - primary_bits;
+                let suffix_mask = (1_u32 << suffix_len) - 1;
+                let suffix = (entry.code & suffix_mask) as usize;
+                let expansion_bits = SECONDARY_LOOKUP_BITS - suffix_len;
+                let first = suffix << expansion_bits;
+                let end = first + (1_usize << expansion_bits);
+                let mut slot = first;
+                while slot < end {
+                    if secondary_pages[page][slot].is_some() {
+                        return None;
+                    }
+                    secondary_pages[page][slot] = Some(VlcMatch {
+                        bit_len: entry.bit_len,
+                        value: entry.value,
+                    });
+                    slot += 1;
+                }
+            }
+            entry_index += 1;
+        }
+
+        Some(TwoLevelVlcLookup {
+            table,
+            primary_bits,
+            primary_slots,
+            secondary_page_by_primary,
+            secondary_pages,
+        })
+    }
+}
+
+impl<T: Copy, const N: usize> VlcLookup<'_, T, N> {
+    /// Reads through the compact primary table, falling back to the scalar
+    /// implementation whenever the prefix is incomplete or needs more bits.
+    #[inline]
+    pub(crate) fn read(&self, reader: &mut BitReader<'_>) -> Result<T, VlcReadError> {
+        if reader.remaining() >= usize::from(self.primary_bits) {
+            let prefix = reader
+                .peek_bits(self.primary_bits)
+                .expect("remaining bits cover the primary VLC prefix");
+            let matched = self.slots[usize::try_from(prefix).expect("a VLC prefix fits usize")];
+            if let Some(matched) = matched {
+                reader.advance_validated(matched.bit_len);
+                return Ok(matched.value);
+            }
+        }
+        self.table.read(reader)
+    }
+}
+
+impl<T: Copy, const N: usize, const PAGES: usize> TwoLevelVlcLookup<'_, T, N, PAGES> {
+    /// Reads through the primary table and then a compact secondary page.
+    #[inline]
+    pub(crate) fn read(&self, reader: &mut BitReader<'_>) -> Result<T, VlcReadError> {
+        if reader.remaining() >= usize::from(self.primary_bits) {
+            let primary = reader
+                .peek_bits(self.primary_bits)
+                .expect("remaining bits cover the primary VLC prefix")
+                as usize;
+            if let Some(matched) = self.primary_slots[primary] {
+                reader.advance_validated(matched.bit_len);
+                return Ok(matched.value);
+            }
+
+            let page = self.secondary_page_by_primary[primary];
+            let secondary_width = self.primary_bits + SECONDARY_LOOKUP_BITS;
+            if page != NO_SECONDARY_PAGE && reader.remaining() >= usize::from(secondary_width) {
+                let suffix_mask = (1_u32 << SECONDARY_LOOKUP_BITS) - 1;
+                let suffix = reader
+                    .peek_bits(secondary_width)
+                    .expect("remaining bits cover the secondary VLC prefix")
+                    & suffix_mask;
+                if let Some(matched) = self.secondary_pages[usize::from(page)][suffix as usize] {
+                    reader.advance_validated(matched.bit_len);
+                    return Ok(matched.value);
+                }
+            }
+        }
+        self.table.read(reader)
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn assert_lookup_matches_scalar<T, const N: usize>(
+    lookup: &VlcLookup<'_, T, N>,
+    table: VlcTable<'_, T>,
+) where
+    T: Copy + core::fmt::Debug + PartialEq,
+{
+    for prefix in 0..N {
+        let prefix = u16::try_from(prefix).expect("lookup prefixes fit sixteen bits");
+        let word = prefix << (16 - lookup.primary_bits);
+        let bytes = word.to_be_bytes();
+        let mut scalar = BitReader::new(&bytes);
+        let mut compact = scalar;
+        assert_eq!(lookup.read(&mut compact), table.read(&mut scalar));
+        assert_eq!(compact.position(), scalar.position());
+    }
+}
+
 const fn validate_prefixes<T>(entries: &[VlcEntry<T>]) -> Result<(), VlcTableError> {
     let mut first_index = 0;
     while first_index < entries.len() {
@@ -240,13 +470,21 @@ const fn leading_bits(code: u32, code_len: u8, prefix_len: u8) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{VlcEntry, VlcReadError, VlcTable, VlcTableError};
+    use super::{TwoLevelVlcLookup, VlcEntry, VlcLookup, VlcReadError, VlcTable, VlcTableError};
     use crate::BitReader;
 
     const ENTRIES: &[VlcEntry<char>] = &[
         VlcEntry::new(0b0, 1, 'a'),
         VlcEntry::new(0b10, 2, 'b'),
         VlcEntry::new(0b110, 3, 'c'),
+    ];
+
+    const LONG_ENTRIES: &[VlcEntry<char>] = &[
+        VlcEntry::new(0b0, 1, 'a'),
+        VlcEntry::new(0b10, 2, 'b'),
+        VlcEntry::new(0b11_0000, 6, 'c'),
+        VlcEntry::new(0b1100_0111, 8, 'd'),
+        VlcEntry::new(0b1111_1111, 8, 'e'),
     ];
 
     #[test]
@@ -330,5 +568,52 @@ mod tests {
         assert_eq!(table.max_bit_len(), 32);
         assert_eq!(table.read(&mut reader), Ok(9));
         assert!(reader.is_empty());
+    }
+
+    #[test]
+    fn compact_lookup_matches_scalar_results_and_reader_positions() {
+        let table = VlcTable::new(ENTRIES).expect("test table is prefix-free");
+        let lookup = VlcLookup::new::<8>(table, 3).expect("three primary bits need eight slots");
+
+        for byte in 0_u8..=u8::MAX {
+            for position in 0_u8..=8 {
+                let bytes = [byte];
+                let mut scalar = BitReader::new(&bytes);
+                let mut compact = scalar;
+                scalar
+                    .skip_bits(position)
+                    .expect("test position fits one byte");
+                compact
+                    .skip_bits(position)
+                    .expect("test position fits one byte");
+
+                assert_eq!(lookup.read(&mut compact), table.read(&mut scalar));
+                assert_eq!(compact.position(), scalar.position());
+            }
+        }
+    }
+
+    #[test]
+    fn two_level_lookup_matches_scalar_at_every_alignment() {
+        let table = VlcTable::new(LONG_ENTRIES).expect("test table is prefix-free");
+        let lookup = TwoLevelVlcLookup::new::<4, 1>(table, 2)
+            .expect("the long codes share one secondary page");
+
+        for word in 0_u16..=u16::MAX {
+            let bytes = word.to_be_bytes();
+            for position in 0_u8..=16 {
+                let mut scalar = BitReader::new(&bytes);
+                let mut compact = scalar;
+                scalar
+                    .skip_bits(position)
+                    .expect("test position fits two bytes");
+                compact
+                    .skip_bits(position)
+                    .expect("test position fits two bytes");
+
+                assert_eq!(lookup.read(&mut compact), table.read(&mut scalar));
+                assert_eq!(compact.position(), scalar.position());
+            }
+        }
     }
 }

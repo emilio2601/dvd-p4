@@ -6,6 +6,7 @@ use crate::{
     BitReader, DecodeError, FieldParity, IncompleteError, MalformedError, MalformedKind,
     StartCodeUnit, StreamPosition, SyntaxContext, SyntaxField, VlcEntry, VlcReadError, VlcTable,
     sequence::{read_bits, read_bool, read_marker},
+    vlc::VlcLookup,
 };
 
 const PRIMARY_VECTOR: usize = 0;
@@ -32,6 +33,17 @@ const MOTION_CODE_MAGNITUDES: &[VlcEntry<u8>] = &[
     VlcEntry::new(0b0000001101, 10, 15),
     VlcEntry::new(0b0000001100, 10, 16),
 ];
+
+const MOTION_CODE_TABLE: VlcTable<'static, u8> = match VlcTable::new(MOTION_CODE_MAGNITUDES) {
+    Ok(table) => table,
+    Err(_) => panic!("Table B.10 declaration must be prefix-free"),
+};
+
+static MOTION_CODE_LOOKUP: VlcLookup<'static, u8, 1024> =
+    match VlcLookup::new::<1024>(MOTION_CODE_TABLE, 10) {
+        Some(lookup) => lookup,
+        None => panic!("Table B.10 must fit its ten-bit primary lookup"),
+    };
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct MotionVector {
@@ -618,34 +630,33 @@ fn read_motion_code_magnitude(
     reader: &mut BitReader<'_>,
     base_offset: u64,
 ) -> Result<u8, DecodeError> {
-    let Ok(table) = VlcTable::new(MOTION_CODE_MAGNITUDES) else {
-        unreachable!("the literal Table B.10 declaration is prefix-free");
-    };
-    table.read(reader).map_err(|error| match error {
-        VlcReadError::EndOfInput {
-            position,
-            needed_bits,
-            remaining_bits,
-        } => IncompleteError {
-            position: StreamPosition::from_relative_bits(base_offset, position),
-            context: SyntaxContext::MotionVector,
-            needed_bits: usize::from(needed_bits),
-            remaining_bits,
-        }
-        .into(),
-        VlcReadError::InvalidCode {
-            position,
-            examined_bits,
-        } => MalformedError {
-            position: StreamPosition::from_relative_bits(base_offset, position),
-            context: SyntaxContext::MotionVector,
-            kind: MalformedKind::InvalidVlc {
-                field: SyntaxField::MotionCode,
+    MOTION_CODE_LOOKUP
+        .read(reader)
+        .map_err(|error| match error {
+            VlcReadError::EndOfInput {
+                position,
+                needed_bits,
+                remaining_bits,
+            } => IncompleteError {
+                position: StreamPosition::from_relative_bits(base_offset, position),
+                context: SyntaxContext::MotionVector,
+                needed_bits: usize::from(needed_bits),
+                remaining_bits,
+            }
+            .into(),
+            VlcReadError::InvalidCode {
+                position,
                 examined_bits,
-            },
-        }
-        .into(),
-    })
+            } => MalformedError {
+                position: StreamPosition::from_relative_bits(base_offset, position),
+                context: SyntaxContext::MotionVector,
+                kind: MalformedKind::InvalidVlc {
+                    field: SyntaxField::MotionCode,
+                    examined_bits,
+                },
+            }
+            .into(),
+        })
 }
 
 fn reconstruct_component(coded: CodedMotionComponent, f_code: u8, predictor: i16) -> i16 {
@@ -691,15 +702,21 @@ fn skip_to_offset(
 mod tests {
     use super::{
         CodedMotionComponent, FrameMotionFCode, FrameMotionType, FramePictureMotion,
-        MotionDirection, MotionVector, PmvState, consume_concealment_motion_vector,
-        consume_field_concealment_motion_vector, consume_field_dual_prime_motion,
-        consume_field_picture_motion, consume_frame_dual_prime_motion, consume_frame_motion_vector,
-        consume_frame_picture_motion, read_motion_component, reconstruct_component,
+        MOTION_CODE_LOOKUP, MOTION_CODE_TABLE, MotionDirection, MotionVector, PmvState,
+        consume_concealment_motion_vector, consume_field_concealment_motion_vector,
+        consume_field_dual_prime_motion, consume_field_picture_motion,
+        consume_frame_dual_prime_motion, consume_frame_motion_vector, consume_frame_picture_motion,
+        read_motion_component, reconstruct_component,
     };
     use crate::{
         BitReader, DecodeError, FieldParity, IncompleteError, MalformedError, MalformedKind,
-        StartCode, StartCodeUnit, StreamPosition, SyntaxContext,
+        StartCode, StartCodeUnit, StreamPosition, SyntaxContext, vlc::assert_lookup_matches_scalar,
     };
+
+    #[test]
+    fn motion_code_lookup_matches_scalar_table_for_every_primary_prefix() {
+        assert_lookup_matches_scalar(&MOTION_CODE_LOOKUP, MOTION_CODE_TABLE);
+    }
 
     #[derive(Default)]
     struct FixtureBits {

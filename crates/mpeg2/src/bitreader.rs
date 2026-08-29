@@ -180,7 +180,6 @@ impl<'a> BitReader<'a> {
     }
 
     #[inline]
-    #[allow(dead_code)]
     pub(crate) fn advance_validated(&mut self, count: u8) {
         debug_assert!(usize::from(count) <= self.remaining());
         self.bit_position += usize::from(count);

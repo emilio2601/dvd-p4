@@ -7,8 +7,8 @@ use crate::{
     PictureBlockCodingOptions, PictureCodingExtension, PictureStructure, QuantizerScaleType,
     SliceHeader, SpatialBlock, StartCodeUnit, StreamPosition, SyntaxContext, SyntaxField,
     b_slice::{
-        B_MODES, BMacroblockKind, BidirectionalReferences, FramePredictionMode, required_f_code,
-        uses_direction,
+        B_MODE_LOOKUP, BMacroblockKind, BidirectionalReferences, FramePredictionMode,
+        required_f_code, uses_direction,
     },
     dc::intra_dc_predictor_reset_value,
     decode_non_intra_block,
@@ -16,13 +16,15 @@ use crate::{
         IntraMacroblockContext, decode_and_reconstruct_intra_macroblock_with_dct_type,
     },
     inverse_dct_non_intra, inverse_quantize_non_intra_block,
-    macroblock::{address_range_error, read_address_increment, read_vlc, skip_to_macroblock},
+    macroblock::{
+        address_range_error, read_address_increment, read_vlc_lookup, skip_to_macroblock,
+    },
     motion::{
         FieldPictureMotionSyntax, FieldPictureMotionVectors, MotionDirection, MotionVector,
         PmvState, SelectedFieldMotion, consume_field_concealment_motion_vector,
         consume_field_dual_prime_motion, consume_field_picture_motion,
     },
-    p_slice::{CODED_BLOCK_PATTERNS, PREDICTED_MODES},
+    p_slice::{CODED_BLOCK_PATTERN_LOOKUP, PREDICTED_MODE_LOOKUP},
     predicted_slice::{
         DecodedPredictedSlice, PredictedSliceDecodeError, PredictedSliceStart, reader_at,
         required_forward_f_code,
@@ -127,11 +129,11 @@ pub(crate) fn decode_prepared_p_field_slice(
 
     loop {
         let mode_position = StreamPosition::from_relative_bits(base_offset, reader.position());
-        let mode = read_vlc(
+        let mode = read_vlc_lookup(
             &mut reader,
             base_offset,
             SyntaxField::MacroblockType,
-            PREDICTED_MODES,
+            &PREDICTED_MODE_LOOKUP,
         )?;
         validate_intra_slice_mode(slice, mode.intra, mode_position)?;
         if references.intra_first_pair && !mode.intra && !mode.forward {
@@ -361,11 +363,11 @@ pub(crate) fn decode_prepared_b_field_slice(
 
     loop {
         let mode_position = StreamPosition::from_relative_bits(base_offset, reader.position());
-        let mode = read_vlc(
+        let mode = read_vlc_lookup(
             &mut reader,
             base_offset,
             SyntaxField::MacroblockType,
-            B_MODES,
+            &B_MODE_LOOKUP,
         )?;
         validate_intra_slice_mode(
             slice,
@@ -675,11 +677,11 @@ fn decode_residuals<'a>(
     context: &FieldPredictedSliceContext<'_>,
 ) -> Result<[SpatialBlock; 6], PredictedSliceDecodeError> {
     let pattern = if pattern_present {
-        read_vlc(
+        read_vlc_lookup(
             reader,
             unit.start_code.payload_offset,
             SyntaxField::CodedBlockPattern,
-            CODED_BLOCK_PATTERNS,
+            &CODED_BLOCK_PATTERN_LOOKUP,
         )?
     } else {
         0

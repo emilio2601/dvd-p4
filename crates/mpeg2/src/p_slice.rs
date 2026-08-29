@@ -6,13 +6,14 @@ use crate::{
     DecodeError, FrameLayout, IntraQuantizerMatrix, MalformedError, MalformedKind,
     NonIntraQuantizerMatrix, PictureBlockCodingOptions, PictureCodingExtension, QuantizerScaleType,
     SliceHeader, SpatialBlock, StartCodeUnit, StreamPosition, SyntaxContext, SyntaxField, VlcEntry,
+    VlcTable,
     dc::intra_dc_predictor_reset_value,
     decode_non_intra_block,
     intra_macroblock::{
         IntraMacroblockContext, decode_and_reconstruct_intra_macroblock_with_dct_type,
     },
     inverse_dct_non_intra, inverse_quantize_non_intra_block,
-    macroblock::{address_range_error, read_address_increment, read_vlc},
+    macroblock::{address_range_error, read_address_increment, read_vlc_lookup},
     motion::{
         FrameDualPrimeMotion, FrameMotionType, FramePictureMotion, MotionDirection, MotionVector,
         PmvState, consume_concealment_motion_vector, consume_frame_dual_prime_motion,
@@ -28,6 +29,7 @@ use crate::{
         reconstruct_frame_predicted_macroblock_with_dct_type, validate_frame_len,
     },
     sequence::read_u8,
+    vlc::VlcLookup,
 };
 
 #[allow(clippy::struct_excessive_bools)]
@@ -113,6 +115,18 @@ pub(crate) const PREDICTED_MODES: &[VlcEntry<PredictedMode>] = &[
     ),
 ];
 
+const PREDICTED_MODE_TABLE: VlcTable<'static, PredictedMode> = match VlcTable::new(PREDICTED_MODES)
+{
+    Ok(table) => table,
+    Err(_) => panic!("Table B.3 declaration must be prefix-free"),
+};
+
+pub(crate) static PREDICTED_MODE_LOOKUP: VlcLookup<'static, PredictedMode, 64> =
+    match VlcLookup::new::<64>(PREDICTED_MODE_TABLE, 6) {
+        Some(lookup) => lookup,
+        None => panic!("Table B.3 must fit its six-bit primary lookup"),
+    };
+
 // H.262 (02/2000), Annex B Table B.9, independently ordered by code length.
 #[allow(clippy::unreadable_literal)]
 pub(crate) const CODED_BLOCK_PATTERNS: &[VlcEntry<u8>] = &[
@@ -180,6 +194,17 @@ pub(crate) const CODED_BLOCK_PATTERNS: &[VlcEntry<u8>] = &[
     VlcEntry::new(0b000000011, 9, 27),
     VlcEntry::new(0b000000010, 9, 39),
 ];
+
+const CODED_BLOCK_PATTERN_TABLE: VlcTable<'static, u8> = match VlcTable::new(CODED_BLOCK_PATTERNS) {
+    Ok(table) => table,
+    Err(_) => panic!("Table B.9 declaration must be prefix-free"),
+};
+
+pub(crate) static CODED_BLOCK_PATTERN_LOOKUP: VlcLookup<'static, u8, 512> =
+    match VlcLookup::new::<512>(CODED_BLOCK_PATTERN_TABLE, 9) {
+        Some(lookup) => lookup,
+        None => panic!("Table B.9 must fit its nine-bit primary lookup"),
+    };
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 #[cfg(test)]
@@ -265,11 +290,11 @@ pub(crate) fn decode_prepared_progressive_p_slice(
 
     loop {
         let mode_position = StreamPosition::from_relative_bits(base_offset, reader.position());
-        let mode = read_vlc(
+        let mode = read_vlc_lookup(
             &mut reader,
             base_offset,
             SyntaxField::MacroblockType,
-            PREDICTED_MODES,
+            &PREDICTED_MODE_LOOKUP,
         )?;
         if slice.intra_slice && !mode.intra {
             return Err(DecodeError::from(MalformedError {
@@ -386,11 +411,11 @@ pub(crate) fn decode_prepared_progressive_p_slice(
                 PFramePictureMotion::Ordinary(FramePictureMotion::Frame(MotionVector::default()))
             };
             let pattern = if mode.pattern {
-                read_vlc(
+                read_vlc_lookup(
                     &mut reader,
                     base_offset,
                     SyntaxField::CodedBlockPattern,
-                    CODED_BLOCK_PATTERNS,
+                    &CODED_BLOCK_PATTERN_LOOKUP,
                 )?
             } else {
                 0
@@ -554,7 +579,9 @@ mod tests {
     use alloc::{vec, vec::Vec};
 
     use super::{
-        CODED_BLOCK_PATTERNS, PREDICTED_MODES, decode_progressive_p_slice, read_frame_motion_type,
+        CODED_BLOCK_PATTERN_LOOKUP, CODED_BLOCK_PATTERN_TABLE, CODED_BLOCK_PATTERNS,
+        PREDICTED_MODE_LOOKUP, PREDICTED_MODE_TABLE, PREDICTED_MODES, decode_progressive_p_slice,
+        read_frame_motion_type,
     };
     use crate::{
         AspectRatio, BitReader, DecodeError, DecodeLimits, FrameLayout, FrameRate,
@@ -562,8 +589,14 @@ mod tests {
         PictureBlockCodingOptions, PictureCodingExtension, PictureCodingFlags, PictureStructure,
         QuantizerScaleType, SequenceParameters, StartCode, StartCodeUnit, StreamPosition,
         SyntaxContext, SyntaxField, macroblock::read_vlc, motion::FrameMotionType,
-        parse_slice_header,
+        parse_slice_header, vlc::assert_lookup_matches_scalar,
     };
+
+    #[test]
+    fn p_macroblock_lookups_match_scalar_tables_for_every_primary_prefix() {
+        assert_lookup_matches_scalar(&PREDICTED_MODE_LOOKUP, PREDICTED_MODE_TABLE);
+        assert_lookup_matches_scalar(&CODED_BLOCK_PATTERN_LOOKUP, CODED_BLOCK_PATTERN_TABLE);
+    }
 
     #[derive(Default)]
     struct FixtureBits {

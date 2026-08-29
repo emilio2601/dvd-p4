@@ -6,7 +6,7 @@ use crate::{
     BitReader, CoefficientScan, DecodeError, IncompleteError, IntraDcCoefficient, IntraDcComponent,
     IntraVlcFormat, MalformedError, MalformedKind, PictureBlockCodingOptions, StartCodeUnit,
     StreamPosition, SyntaxContext, SyntaxField, VlcEntry, VlcReadError, VlcTable,
-    dc::decode_intra_dc_block_with_precision, sequence::read_bits,
+    dc::decode_intra_dc_block_with_precision, sequence::read_bits, vlc::TwoLevelVlcLookup,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -141,6 +141,12 @@ const DEFAULT_AC_TABLE: VlcTable<'static, AcCode> = match VlcTable::new(DEFAULT_
     Err(_) => panic!("Table B.14 declaration must be prefix-free"),
 };
 
+static DEFAULT_AC_LOOKUP: TwoLevelVlcLookup<'static, AcCode, 1024, 8> =
+    match TwoLevelVlcLookup::new::<1024, 8>(DEFAULT_AC_TABLE, 10) {
+        Some(lookup) => lookup,
+        None => panic!("Table B.14 must fit its ten-bit primary lookup"),
+    };
+
 const ALTERNATE_AC_CODES: &[VlcEntry<AcCode>] = &[
     VlcEntry::new(0b0110, 4, AcCode::EndOfBlock),
     VlcEntry::new(0b10, 2, run_level(0, 1)),
@@ -261,6 +267,12 @@ const ALTERNATE_AC_TABLE: VlcTable<'static, AcCode> = match VlcTable::new(ALTERN
     Ok(table) => table,
     Err(_) => panic!("Table B.15 declaration must be prefix-free"),
 };
+
+static ALTERNATE_AC_LOOKUP: TwoLevelVlcLookup<'static, AcCode, 1024, 8> =
+    match TwoLevelVlcLookup::new::<1024, 8>(ALTERNATE_AC_TABLE, 10) {
+        Some(lookup) => lookup,
+        None => panic!("Table B.15 must fit its ten-bit primary lookup"),
+    };
 
 const ZIGZAG_TO_RASTER: [usize; 64] = [
     0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20,
@@ -560,11 +572,11 @@ fn read_ac_code(
     base_offset: u64,
     vlc_format: IntraVlcFormat,
 ) -> Result<AcCode, DecodeError> {
-    let table = match vlc_format {
-        IntraVlcFormat::Default => &DEFAULT_AC_TABLE,
-        IntraVlcFormat::Alternate => &ALTERNATE_AC_TABLE,
+    let lookup = match vlc_format {
+        IntraVlcFormat::Default => &DEFAULT_AC_LOOKUP,
+        IntraVlcFormat::Alternate => &ALTERNATE_AC_LOOKUP,
     };
-    table.read(reader).map_err(|error| match error {
+    lookup.read(reader).map_err(|error| match error {
         VlcReadError::EndOfInput {
             position,
             needed_bits,
@@ -685,4 +697,33 @@ fn skip_to_ac(
         bit_count -= usize::from(chunk);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod lookup_tests {
+    use super::{ALTERNATE_AC_LOOKUP, ALTERNATE_AC_TABLE, DEFAULT_AC_LOOKUP, DEFAULT_AC_TABLE};
+    use crate::BitReader;
+
+    #[test]
+    fn compact_ac_lookups_match_scalar_tables_for_every_sixteen_bit_prefix() {
+        for prefix in 0_u16..=u16::MAX {
+            let bytes = prefix.to_be_bytes();
+
+            let mut default_scalar = BitReader::new(&bytes);
+            let mut default_compact = default_scalar;
+            assert_eq!(
+                DEFAULT_AC_LOOKUP.read(&mut default_compact),
+                DEFAULT_AC_TABLE.read(&mut default_scalar)
+            );
+            assert_eq!(default_compact.position(), default_scalar.position());
+
+            let mut alternate_scalar = BitReader::new(&bytes);
+            let mut alternate_compact = alternate_scalar;
+            assert_eq!(
+                ALTERNATE_AC_LOOKUP.read(&mut alternate_compact),
+                ALTERNATE_AC_TABLE.read(&mut alternate_scalar)
+            );
+            assert_eq!(alternate_compact.position(), alternate_scalar.position());
+        }
+    }
 }

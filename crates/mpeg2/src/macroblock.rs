@@ -7,6 +7,7 @@ use crate::{
     VlcTable,
     reconstruction::LumaDctType,
     sequence::{read_bool, read_u8},
+    vlc::VlcLookup,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -52,6 +53,17 @@ const ADDRESS_CODES: &[VlcEntry<AddressCode>] = &[
     VlcEntry::new(0b000_0000_1000, 11, AddressCode::Escape),
 ];
 
+const ADDRESS_TABLE: VlcTable<'static, AddressCode> = match VlcTable::new(ADDRESS_CODES) {
+    Ok(table) => table,
+    Err(_) => panic!("Table B.1 declaration must be prefix-free"),
+};
+
+static ADDRESS_LOOKUP: VlcLookup<'static, AddressCode, 2048> =
+    match VlcLookup::new::<2048>(ADDRESS_TABLE, 11) {
+        Some(lookup) => lookup,
+        None => panic!("Table B.1 must fit its eleven-bit primary lookup"),
+    };
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum IntraMode {
     Intra,
@@ -62,6 +74,17 @@ const INTRA_MODES: &[VlcEntry<IntraMode>] = &[
     VlcEntry::new(0b1, 1, IntraMode::Intra),
     VlcEntry::new(0b01, 2, IntraMode::IntraQuant),
 ];
+
+const INTRA_MODE_TABLE: VlcTable<'static, IntraMode> = match VlcTable::new(INTRA_MODES) {
+    Ok(table) => table,
+    Err(_) => panic!("Table B.2 declaration must be prefix-free"),
+};
+
+static INTRA_MODE_LOOKUP: VlcLookup<'static, IntraMode, 4> =
+    match VlcLookup::new::<4>(INTRA_MODE_TABLE, 2) {
+        Some(lookup) => lookup,
+        None => panic!("Table B.2 must fit its two-bit primary lookup"),
+    };
 
 /// First supported intra macroblock fields before its six block payloads.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -308,11 +331,11 @@ fn read_intra_mode(
     quantizer_scale_code: u8,
     dct_type_present: bool,
 ) -> Result<(u8, bool, LumaDctType), DecodeError> {
-    let mode = read_vlc(
+    let mode = read_vlc_lookup(
         reader,
         base_offset,
         SyntaxField::MacroblockType,
-        INTRA_MODES,
+        &INTRA_MODE_LOOKUP,
     )?;
     let dct_type = if dct_type_present && read_bool(reader, base_offset, SyntaxContext::Macroblock)?
     {
@@ -347,11 +370,11 @@ pub(crate) fn read_address_increment(
 ) -> Result<u16, DecodeError> {
     let mut increment = 0_u16;
     loop {
-        match read_vlc(
+        match read_vlc_lookup(
             reader,
             base_offset,
             SyntaxField::MacroblockAddressIncrement,
-            ADDRESS_CODES,
+            &ADDRESS_LOOKUP,
         )? {
             AddressCode::Escape => increment = increment.saturating_add(33),
             AddressCode::Increment(value) => {
@@ -381,6 +404,7 @@ pub(crate) fn read_address_increment(
     Ok(increment)
 }
 
+#[cfg(test)]
 pub(crate) fn read_vlc<T: Copy>(
     reader: &mut BitReader<'_>,
     base_offset: u64,
@@ -398,7 +422,24 @@ pub(crate) fn read_vlc<T: Copy>(
         }
         .into());
     };
-    table.read(reader).map_err(|error| match error {
+    map_vlc_error(table.read(reader), base_offset, field)
+}
+
+pub(crate) fn read_vlc_lookup<T: Copy, const N: usize>(
+    reader: &mut BitReader<'_>,
+    base_offset: u64,
+    field: SyntaxField,
+    lookup: &VlcLookup<'_, T, N>,
+) -> Result<T, DecodeError> {
+    map_vlc_error(lookup.read(reader), base_offset, field)
+}
+
+fn map_vlc_error<T>(
+    result: Result<T, VlcReadError>,
+    base_offset: u64,
+    field: SyntaxField,
+) -> Result<T, DecodeError> {
+    result.map_err(|error| match error {
         VlcReadError::EndOfInput {
             position,
             needed_bits,
@@ -469,4 +510,16 @@ pub(crate) fn address_range_error(
         },
     }
     .into()
+}
+
+#[cfg(test)]
+mod lookup_tests {
+    use super::{ADDRESS_LOOKUP, ADDRESS_TABLE, INTRA_MODE_LOOKUP, INTRA_MODE_TABLE};
+    use crate::vlc::assert_lookup_matches_scalar;
+
+    #[test]
+    fn macroblock_lookups_match_scalar_tables_for_every_primary_prefix() {
+        assert_lookup_matches_scalar(&ADDRESS_LOOKUP, ADDRESS_TABLE);
+        assert_lookup_matches_scalar(&INTRA_MODE_LOOKUP, INTRA_MODE_TABLE);
+    }
 }
