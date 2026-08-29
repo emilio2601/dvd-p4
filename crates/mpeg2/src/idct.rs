@@ -65,6 +65,58 @@ pub fn inverse_dct_non_intra(block: &InverseQuantizedNonIntraBlock) -> SpatialBl
 }
 
 fn inverse_dct_coefficients(coefficients: &[i16; 64]) -> SpatialBlock {
+    if coefficients[1..]
+        .iter()
+        .all(|&coefficient| coefficient == 0)
+    {
+        let dc = i64::from(coefficients[0]);
+        let scaled = dc * IDCT_BASIS[0][0] * IDCT_BASIS[0][0];
+        return SpatialBlock {
+            samples: [saturate(round_scaled(scaled)); 64],
+        };
+    }
+
+    let mut horizontal = [0_i64; 64];
+    let source_rows = coefficients.as_chunks::<BLOCK_WIDTH>().0;
+    let horizontal_rows = horizontal.as_chunks_mut::<BLOCK_WIDTH>().0;
+    let mut active_rows = 0_u8;
+    for (row_index, (source_row, horizontal_row)) in source_rows
+        .iter()
+        .zip(horizontal_rows.iter_mut())
+        .enumerate()
+    {
+        for (frequency, &coefficient) in source_row.iter().enumerate() {
+            if coefficient == 0 {
+                continue;
+            }
+            active_rows |= 1 << row_index;
+            for (x, output) in horizontal_row.iter_mut().enumerate() {
+                *output += i64::from(coefficient) * IDCT_BASIS[x][frequency];
+            }
+        }
+    }
+
+    let mut scaled = [0_i64; 64];
+    let output_rows = scaled.as_chunks_mut::<BLOCK_WIDTH>().0;
+    let horizontal_rows = horizontal.as_chunks::<BLOCK_WIDTH>().0;
+    for (frequency, horizontal_row) in horizontal_rows.iter().enumerate() {
+        if active_rows & (1 << frequency) == 0 {
+            continue;
+        }
+        for (y, output_row) in output_rows.iter_mut().enumerate() {
+            let basis = IDCT_BASIS[y][frequency];
+            for (output, &value) in output_row.iter_mut().zip(horizontal_row.iter()) {
+                *output += value * basis;
+            }
+        }
+    }
+
+    let samples = scaled.map(|value| saturate(round_scaled(value)));
+    SpatialBlock { samples }
+}
+
+#[cfg(test)]
+fn inverse_dct_coefficients_reference(coefficients: &[i16; 64]) -> SpatialBlock {
     let mut horizontal = [0_i64; 64];
     let source_rows = coefficients.as_chunks::<BLOCK_WIDTH>().0;
     let horizontal_rows = horizontal.as_chunks_mut::<BLOCK_WIDTH>().0;
@@ -110,5 +162,44 @@ fn saturate(value: i64) -> i16 {
         255
     } else {
         i16::try_from(value).unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{inverse_dct_coefficients, inverse_dct_coefficients_reference};
+
+    #[test]
+    fn sparse_idct_matches_dense_scalar_reference_bit_for_bit() {
+        for index in 0..64 {
+            for value in [-2048_i16, -257, -1, 1, 255, 2047] {
+                let mut coefficients = [0_i16; 64];
+                coefficients[index] = value;
+                assert_eq!(
+                    inverse_dct_coefficients(&coefficients),
+                    inverse_dct_coefficients_reference(&coefficients)
+                );
+            }
+        }
+
+        let mut state = 0x4d59_5df4_d0f3_3173_u64;
+        for density_mask in [0_u64, 1, 3, 7, 15, 31, 63, u64::MAX] {
+            for _ in 0..128 {
+                let mut coefficients = [0_i16; 64];
+                for coefficient in &mut coefficients {
+                    state = state
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1);
+                    if state & density_mask == 0 {
+                        *coefficient =
+                            i16::try_from((state >> 32) & 0xff).expect("eight bits fit i16") - 128;
+                    }
+                }
+                assert_eq!(
+                    inverse_dct_coefficients(&coefficients),
+                    inverse_dct_coefficients_reference(&coefficients)
+                );
+            }
+        }
     }
 }
