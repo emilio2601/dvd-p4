@@ -3,8 +3,8 @@
 ## Status and scope
 
 This note records the accepted design for Main Profile/Main Level 4:2:0 field
-pictures in an interlaced sequence. Field-picture stages M1 through M4 are
-implemented, including intact-stream field concealment-vector syntax.
+pictures in an interlaced sequence. Field-based, 16x8, dual-prime, and intact-
+stream concealment-vector syntax are implemented.
 Damaged-stream recovery remains an explicit unsupported subset boundary;
 frame-picture dual-prime is covered by the interlaced-frame design note.
 
@@ -12,17 +12,6 @@ The complete-frame API remains the public boundary. Two coded field pictures
 are reconstructed into one frame, frozen once, and published as one
 `VideoEvent::Frame`. The first field is private assembly state: it is never
 frozen, emitted, or installed as a complete I/P anchor.
-
-The implementation is staged deliberately:
-
-1. field-picture M1: I/I pairs and complete-frame assembly;
-2. field-picture M2: simple P/B field prediction, including second-field
-   self-reference;
-3. field-picture M3: 16x8 motion compensation; and
-4. field-picture M4: dual-prime prediction.
-
-The stages in this note are separate from the repository-wide milestones in
-`docs/PLAN.md`.
 
 ## Normative basis
 
@@ -262,12 +251,12 @@ every macroblock of both fields must be enclosed in a slice.
 
 Table 6-18 defines the two-bit `field_motion_type`:
 
-| Value | Mode | Stage |
+| Value | Mode | Status |
 | --- | --- | --- |
 | `00` | Reserved | Always reject |
-| `01` | Field-based, one vector per active direction | M2 |
-| `10` | 16x8, upper and lower vectors per active direction | M3 |
-| `11` | Dual-prime | M4, P forward prediction only |
+| `01` | Field-based, one vector per active direction | Implemented |
+| `10` | 16x8, upper and lower vectors per active direction | Implemented |
+| `11` | Dual-prime | Implemented for P forward prediction only |
 
 16x8 is valid only in field pictures. It may be used by P and B macroblocks
 and carries separate reference selection and vectors for the upper and lower
@@ -379,104 +368,17 @@ frozen before later B frames can use it, so its eventual presentation cadence
 is checked when the preceding reordered frames become known; the next writable
 candidate is not frozen if that deferred check fails.
 
-## Implementation stages
+## Validation boundary
 
-### Field-picture M1 — I/I assembly
-
-Status: complete for the declared field-picture subset.
-
-- Add complete-frame syntax and `FrameAssembler` state.
-- Reconstruct both I fields into one lease with independent metadata and
-  coverage.
-- Validate pairing, boundaries, parity, temporal reference, flags, and cadence.
-- Freeze and publish exactly once after the second field.
-
-### Field-picture M2 — simple P/B fields
-
-Status: complete for the declared field-picture subset.
-
-- Add I/P, P/P, and B/B pairs with field-based prediction.
-- Add scoped first-field self-reference through prediction scratch.
-- Apply implied zero-vector and skipped-field rules.
-- Keep B references and anchor reordering at complete-frame granularity.
-
-This is the first broadly useful field-picture stage. It supplies ordinary
-field-coded anchors and B frames without the additional vector cardinality and
-arithmetic of later modes.
-
-### Field-picture M3 — 16x8
-
-Status: complete for the declared field-picture subset.
-
-- Add the second vector and field-select set for each active direction.
-- Form independent upper and lower prediction regions.
-- Extend bounds, PMV, truncation, and chunk-invariance coverage.
-
-M1 through M3 provide the preferred practical coverage/risk point for common
-interlaced material. M4 remains isolated in its own scalar syntax, derivation,
-and averaging path.
-
-### Field-picture M4 — dual-prime
-
-Status: complete for field pictures in the declared subset.
-
-- Differential-vector VLC handling and Tables 7-11/7-12 arithmetic are scalar
-  and specification-indexed.
-- P-only, forward-only, no-intervening-B, and I/P restrictions fail before an
-  invalid candidate can be allocated or frozen.
-- Both parity orders, all Table B.11 values, signed half rounding, PMV carry,
-  missing references, second-field truncation, and exact black-box parity are
-  covered by independent fixtures.
-
-### Field-picture concealment-vector syntax
-
-Status: complete for intact I, P, and B field pictures.
-
-- Field selection, forward vector reconstruction, PMV continuity, and the
-  trailing marker are consumed without reference access or prediction.
-- Both field parities and I/I, P/P, and B/B paths are chunk-invariant.
-- Marker failure is positional and discards the private pair without a freeze
-  or frame event.
-- Actual damaged-stream resynchronization and concealment remain future policy
-  work outside the strict decoder.
-
-## Test and fuzz plan
-
-Fixtures remain literal and independent: test builders shall not import
-production VLC tables, motion arithmetic, pair classifiers, or cadence logic.
-The field-picture suite covers:
-
-- I/I, I/P, P/P, and B/B, plus every illegal ordered type pair;
-- top-first and bottom-first pairs, same-parity errors, and global cadence
-  transitions;
-- independent legal per-field header controls and ordinary/big-picture temporal
-  cases within the decoder's declared support;
-- I/P and P/P sequence starts, current-first-field selection, and actual use of
-  an unavailable older reference;
-- field-based, 16x8, dual-prime, and syntax-only concealment vectors;
-- B fields using complete anchors and attempts to select the private candidate;
-- mixed frame-picture and field-pair I/P anchors;
-- I/P, P/P, and B/B presentation ordering around delayed anchors;
-- every split of the input and exact truncation after every symbol in the
-  second field;
-- overlap, gap, out-of-range, and missing final coverage in each field;
-- no freeze, event, cadence advance, or anchor mutation after only the first
-  field or after any second-field failure;
-- exactly one freeze after a successful pair;
-- deterministic first-lease allocation failure and absence of a second-field
-  allocation;
-- the two-anchor-plus-one-candidate codec live-frame bound; and
-- scalar/optimized equivalence before any accelerated path is accepted.
-
-Fuzz properties include chunk invariance, failure-position invariance,
-transactional state after every error, and pair-state transitions across every
-start-code class.
-
-Black-box comparisons may use an existing FFmpeg executable without inspecting
-its source. Each manifest records executable version, exact command, encoded
-input digest, output layout, and comparison result. Real-file probes may use
-lawfully available generated or personally controlled material, but commercial
-media, standards inserts, and decoded derivatives are not committed.
+Literal fixtures remain independent of production VLC tables, motion
+arithmetic, pair classifiers, and cadence logic. They cover every legal and
+illegal pair type, both parity orders, global cadence, unavailable references,
+field-based/16x8/dual-prime prediction, syntax-only concealment vectors,
+second-field truncation, coverage failures, allocation/freeze counts, and the
+two-anchor-plus-one-candidate bound. Chunk and fuzz checks require identical
+events, diagnostics, ownership, and output across input partitions. Black-box
+oracle records follow `docs/PROVENANCE.md` and `docs/TESTING.md`; commercial
+media and decoded derivatives are never committed.
 
 ## Normative interpretation notes
 

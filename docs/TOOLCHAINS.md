@@ -1,7 +1,7 @@
 # Toolchain and platform versions
 
-Verified on 2026-08-25. Toolchains are pinned for reproducibility; dependency
-updates should be made as explicit, tested changes rather than by floating CI.
+Toolchains are pinned for reproducibility; dependency updates should be made as
+explicit, tested changes rather than by floating CI.
 
 ## Host workspace
 
@@ -28,12 +28,10 @@ The root `rust-toolchain.toml` selects this version automatically.
 | ldproxy | 0.3.5 |
 | espflash | 4.5.0 |
 
-ESP-IDF v6.0.2 is the overall current stable IDF, and `esp-idf-sys` has announced
-basic IDF 6 compatibility. The current official `esp-idf-template` still offers
-v5.5.3 as its newest stable selection. The first hardware build therefore uses
-the latest template-supported combination instead of making bring-up depend on
-newer basic compatibility. Test IDF 6 in a separate upgrade branch when the
-template promotes it or when a required P4 feature justifies the move.
+The package remains on the template-supported ESP-IDF 5.5.3 combination rather
+than making the decoder depend on partial compatibility with a newer IDF.
+Evaluate an IDF upgrade as a separate tested change when a required P4 feature
+justifies it.
 
 The ESP Rust nightly is the newest version verified to build this package, not
 the newest published nightly. Starting with `nightly-2026-07-30`, Rust's `std`

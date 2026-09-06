@@ -1,14 +1,20 @@
 # dvd-p4
 
-`dvd-p4` is an experimental DVD-Video player written from scratch in Rust,
-exploring what a modern, lightweight player can look like on inexpensive
-hardware. It targets both desktop systems and the ESP32-P4, with an emphasis on
-portability, correctness, and modest hardware requirements.
+`dvd-p4` is an experimental DVD-Video player written from scratch in Rust for
+desktop systems and the ESP32-P4. The portable MPEG-2 and media contracts are
+`no_std`; platform applications own I/O, allocation policy, clocks, threads,
+logging, and devices.
 
-The decoder and media contracts are `no_std`; platform applications use `std`
-and own I/O, threads, clocks, logging, and frame allocation.
+The MPEG-2 elementary-stream decoder supports the contract in
+`docs/MPEG2_SUBSET.md`. On the measured ESP32-P4, the optimized decoder has
+reached real-time decoding of a bounded representative 24 fps I/P/B GOP on one
+400 MHz application core. That result excludes program-stream demultiplexing,
+navigation, audio, storage, and display transfer; see
+`docs/ESP32P4_PERFORMANCE.md` for the exact boundary. The ESP package selects
+that kernel bundle through its default `realtime` feature; `serial-stream` adds
+the host-fed validation and timing harness.
 
-## Host
+## Host commands
 
 ```sh
 cargo test --workspace --all-targets --locked
@@ -19,18 +25,32 @@ cargo run --release -p dvd-p4-host -- compare-m2v input.m2v reference.yuv
 cargo run --release -p dvd-p4-host -- benchmark-m2v input.m2v 5
 ```
 
-The isolated ESP package and commands are in `platform/esp32p4`.
+The isolated ESP package and its build, run, and hardware-benchmark commands are in
+`platform/esp32p4/README.md`.
 
-## Project notes
+## Current roadmap
 
-- `docs/PLAN.md`: milestones and acceptance gates
-- `docs/MPEG2_SUBSET.md`: authoritative current decoder contract
-- `docs/ARCHITECTURE.md`: crate and memory boundaries
-- `docs/TESTING.md`: fixtures, differential tests, and hardware checks
-- `docs/MPEG2_REFERENCES.md`: authorized specification and clause index
-- `docs/MPEG2_PROGRESSIVE_P_PICTURES.md`: current P-picture syntax, prediction,
-  and reference ownership
-- `docs/MPEG2_OUTPUT.md`: decoded-frame ownership and presentation events
+The elementary-video correctness and one-core throughput gates are complete
+for the declared subset and bounded benchmark. The next player-level work is:
+
+1. add program-stream/PES routing and timestamps;
+2. integrate storage and display while measuring the remaining ESP budget;
+3. add audio, DVD filesystem/IFO/navigation, and subpicture support; and
+4. broaden authored-material coverage and treat MPEG-1 compatibility,
+   reserved extensions, and damaged-stream recovery as explicit contract
+   changes.
+
+## Documentation
+
+- `docs/MPEG2_SUBSET.md`: authoritative accepted decoder contract
+- `docs/MPEG2_REFERENCES.md`: authorized H.262 edition and clause map
+- `docs/MPEG2_DECODER_DESIGN.md`: current syntax, reconstruction, and ownership
+  invariants
+- `docs/MPEG2_IDCT.md`: scalar and Q15 numerical contracts
+- `docs/MPEG2_FIELD_PICTURES.md`: paired-field assembly and reconstruction
+- `docs/ARCHITECTURE.md`: crate, streaming, and memory boundaries
+- `docs/TESTING.md`: fixtures, hashes, oracle comparisons, and fuzzing
+- `docs/PROVENANCE.md`: mandatory source-provenance rules
 - `docs/TOOLCHAINS.md`: pinned host and ESP versions
-- `docs/PROVENANCE.md`: mandatory clean-room rules
-- `docs/HOST_VALIDATION.md`: raw output, pixel comparison, and benchmarks
+- `docs/ESP32P4_OPTIMIZATIONS.md`: retained ESP kernel and layout decisions
+- `docs/ESP32P4_PERFORMANCE.md`: current one-core evidence and limitations

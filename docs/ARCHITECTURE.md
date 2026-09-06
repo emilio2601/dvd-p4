@@ -9,13 +9,16 @@ platform crate.
 The current implemented dependency shape is deliberately small:
 
 ```text
-platform/host ───────── mpeg2
-platform/esp32p4 ──┬── mpeg2
-                   └── media-io
+platform/host ───────────── mpeg2
+platform/esp32p4 ──┬───── mpeg2
+                   └───── frame-pool ── mpeg2
+media-io (standalone portable contracts)
 ```
 
-The ESP package compiles the portable media contracts in preparation for
-SD/device adapters. The host currently needs only the elementary-stream decoder.
+The ESP package uses the reusable frame pool with a PSRAM allocation factory.
+The host needs only the elementary-stream decoder and its host-owned frame
+store. `media-io` is not yet connected to a platform because storage and
+program-stream integration remain future work.
 
 As the other formats and playback policy are implemented, the intended shape is
 for both platform applications to enter through `player-core`, which coordinates
@@ -63,6 +66,8 @@ Implemented portable crates:
 - `media-io`: sequential, random-access, and block-device contracts.
 - `mpeg2`: MPEG-2 video elementary-stream syntax and reconstruction for the
   sole current contract in `docs/MPEG2_SUBSET.md`.
+- `frame-pool`: bounded, cloneable frame ownership and recycling over a
+  caller-supplied allocation factory.
 
 Planned boundaries, to be added only when their milestones require them:
 
@@ -85,8 +90,8 @@ Codec metadata, VLC tables, predictors, and macroblock scratch are logically hot
 Full YUV frames are logically large. The decoder requests unique writable
 frames through `FrameStore::try_allocate`, then freezes each completed frame
 into an immutable cloneable handle. The host wraps the original pixel allocation
-in a shared owner; ESP32-P4 can implement the same contract with
-generation-checked, reference-counted PSRAM pool leases.
+in a shared owner; ESP32-P4 uses generation-checked, reference-counted PSRAM
+pool leases supplied by `frame-pool`.
 
 Decoding is pull-based. Each `step` consumes an explicit input prefix and yields
 at most one event, `NeedInput`, or `NeedFrame`. Temporary pool exhaustion retains

@@ -60,28 +60,11 @@ coded P residuals. Separate chroma
 flags violate the accepted 4:2:0 syntax. This preserves precise diagnostics and
 prevents accidental desynchronization.
 
-## Historical implementation slices
-
-The original M2 implementation order through progressive I-picture output was:
-
-1. Bounded start-code units and structured stream offsets.
-2. Bit-reader peek/read/skip and a checked VLC primitive.
-3. Sequence, GOP, picture, extension, and slice header parsing.
-4. Strict subset validator and typed error taxonomy.
-5. Checked frame layout plus host allocator.
-6. Slice state, predictor reset, address increment, and I macroblock modes.
-7. Luma/chroma DC decoding, precision-selected resets, and independent predictors.
-8. Default/alternate intra AC decoding, EOB, MPEG-2 escape, and inverse scan.
-9. Inverse quantization, saturation, and mismatch control.
-10. Deterministic scalar IDCT and block placement.
-11. Streaming decoder integration and complete progressive I-picture emission.
-12. Visible-plane hashing, Y then Cb then Cr, excluding coded padding.
-13. Truncation/property/fuzz hardening, then the P4 adapter.
-
 Notable correctness traps include slice DC-predictor resets, the initial
 macroblock address within a slice row, MPEG-2 rather than MPEG-1 escape semantics,
 signed inverse-quantization truncation, coefficient-63 mismatch adjustment,
 macroblock-rounded storage, and excluding padding from hashes.
 
-Interlaced frame-picture syntax, addressing, transaction, and output policy is
-specified in `docs/MPEG2_INTERLACED_FRAME_PICTURES.md`.
+Current syntax, reconstruction, transaction, and output policy is specified in
+`docs/MPEG2_DECODER_DESIGN.md`; paired-field details are in
+`docs/MPEG2_FIELD_PICTURES.md`.
