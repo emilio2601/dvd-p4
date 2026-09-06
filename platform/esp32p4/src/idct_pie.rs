@@ -1,11 +1,11 @@
 #![allow(unsafe_code)]
 
 use core::mem::MaybeUninit;
-#[cfg(feature = "serial-stream")]
+#[cfg(feature = "usb-test")]
 use dvd_p4_mpeg2::ScalarQ15InverseDct;
 use dvd_p4_mpeg2::{
     IDCT_BASIS_Q15, InverseDctKernel, InverseQuantizedIntraBlock, InverseQuantizedNonIntraBlock,
-    SpatialBlock, inverse_dct, inverse_dct_dc_only, inverse_dct_non_intra,
+    SpatialBlock, inverse_dct_dc_only,
 };
 
 const WIDTH: usize = 8;
@@ -62,13 +62,6 @@ pub struct PieQ15InverseDct;
 
 impl InverseDctKernel for PieQ15InverseDct {
     fn transform_intra(&mut self, block: &InverseQuantizedIntraBlock) -> SpatialBlock {
-        if block.coefficients[1..]
-            .iter()
-            .all(|&coefficient| coefficient == 0)
-        {
-            return inverse_dct(block);
-        }
-
         transform_q15_coefficients(&block.coefficients)
     }
 
@@ -99,25 +92,19 @@ impl InverseDctKernel for PieQ15InverseDct {
     }
 
     fn transform_non_intra(&mut self, block: &InverseQuantizedNonIntraBlock) -> SpatialBlock {
-        if block.coefficients[1..]
-            .iter()
-            .all(|&coefficient| coefficient == 0)
-        {
-            return inverse_dct_non_intra(block);
-        }
         transform_q15_coefficients(&block.coefficients)
     }
 
     fn transform_non_intra_coefficients(&mut self, coefficients: &[i16; 64]) -> SpatialBlock {
-        if coefficients[1..]
-            .iter()
-            .all(|&coefficient| coefficient == 0)
-        {
-            return inverse_dct_non_intra(&InverseQuantizedNonIntraBlock {
-                coefficients: *coefficients,
-            });
-        }
         transform_q15_coefficients(coefficients)
+    }
+
+    fn transform_non_intra_coefficients_into(
+        &mut self,
+        coefficients: &[i16; 64],
+        output: &mut MaybeUninit<SpatialBlock>,
+    ) {
+        transform_q15_coefficients_into(coefficients, output);
     }
 
     #[unsafe(link_section = ".iram1")]
@@ -210,28 +197,35 @@ fn write_intra_macroblock(destination: &mut [u8], placements: &[(usize, usize, &
 }
 
 fn transform_q15_coefficients(coefficients: &[i16; 64]) -> SpatialBlock {
+    let mut samples = MaybeUninit::<SpatialBlock>::uninit();
+    transform_q15_coefficients_into(coefficients, &mut samples);
+    // SAFETY: the assembly helper writes all 64 samples.
+    unsafe { samples.assume_init() }
+}
+
+fn transform_q15_coefficients_into(
+    coefficients: &[i16; 64],
+    output: &mut MaybeUninit<SpatialBlock>,
+) {
     let mut horizontal = MaybeUninit::<AlignedI16x64>::uninit();
-    let mut samples = MaybeUninit::<AlignedI16x64>::uninit();
     // SAFETY: the three input pointers address complete 16-byte-aligned 8-by-8
     // i16 matrices. The assembly writes all 64 horizontal intermediates and
     // all 64 output samples before returning, without reading either output
     // allocation first, and restores CFG/SAR. Only the fully written samples
     // are assumed initialized below.
-    let samples = unsafe {
+    unsafe {
         dvd_p4_pie_q15_transform(
             coefficients.as_ptr(),
             Q15_BASIS_BY_FREQUENCY.0.as_ptr(),
             Q15_BASIS_BY_OUTPUT.0.as_ptr(),
             horizontal.as_mut_ptr().cast::<i16>(),
-            samples.as_mut_ptr().cast::<i16>(),
+            output.as_mut_ptr().cast::<i16>(),
         );
-        samples.assume_init()
-    };
-    SpatialBlock { samples: samples.0 }
+    }
 }
 
 /// Validates the non-intra PIE entry point against the portable Q15 contract.
-#[cfg(feature = "serial-stream")]
+#[cfg(feature = "usb-test")]
 pub fn validate_non_intra_against_scalar() -> Result<u32, String> {
     let mut scalar = ScalarQ15InverseDct;
     let mut pie = PieQ15InverseDct;
@@ -312,7 +306,7 @@ pub fn validate_non_intra_against_scalar() -> Result<u32, String> {
     Ok(cases)
 }
 
-#[cfg(feature = "serial-stream")]
+#[cfg(feature = "usb-test")]
 fn validate_non_intra_case(
     scalar: &mut ScalarQ15InverseDct,
     pie: &mut PieQ15InverseDct,
@@ -328,7 +322,7 @@ fn validate_non_intra_case(
     Ok(())
 }
 
-#[cfg(feature = "serial-stream")]
+#[cfg(feature = "usb-test")]
 fn report_non_intra_mismatch(
     path: &str,
     case: u32,

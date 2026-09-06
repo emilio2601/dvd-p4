@@ -23,3 +23,17 @@ CONFIG_SPIRAM_MEMTEST=y
 CONFIG_SPIRAM_XIP_FROM_PSRAM=y
 CONFIG_CACHE_L2_CACHE_256KB=y
 CONFIG_CACHE_L2_CACHE_LINE_128B=y
+
+# The production decoder intentionally keeps CPU0 busy for longer than the
+# default five-second idle-task window. Keep the task watchdog enabled, but do
+# not subscribe IDLE0 and emit repeated register dumps during valid decoding.
+# CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU0 is not set
+
+# Keep the USB-OTG TinyUSB CDC interface exclusively available to the USB test
+# data protocol. Firmware logs and the interactive console remain on UART0 so
+# they can never be inserted into a compressed byte stream.
+CONFIG_ESP_CONSOLE_SECONDARY_NONE=y
+CONFIG_TINYUSB_CDC_ENABLED=y
+CONFIG_TINYUSB_CDC_RX_BUFSIZE=10000
+CONFIG_TINYUSB_CDC_TX_BUFSIZE=4096
+CONFIG_TINYUSB_CDC_EP_BUFSIZE=8192

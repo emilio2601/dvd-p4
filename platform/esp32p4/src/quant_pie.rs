@@ -2,7 +2,7 @@
 
 use core::mem::MaybeUninit;
 
-#[cfg(feature = "serial-stream")]
+#[cfg(feature = "usb-test")]
 use dvd_p4_mpeg2::ScalarInverseQuantization;
 use dvd_p4_mpeg2::{
     IntraBlock, IntraQuantizationSettings, IntraQuantizerMatrix, InverseQuantizationError,
@@ -38,6 +38,7 @@ unsafe extern "C" {
 /// Exact ESP32-P4 PIE implementation of intra and non-intra inverse quantization.
 pub struct PieInverseQuantization {
     cached_intra_matrix: Option<IntraQuantizerMatrix>,
+    prepared_intra_address: usize,
     cached_intra_scale: i16,
     intra_scaled_weights: AlignedI16x64,
     cached_non_intra_matrix: Option<NonIntraQuantizerMatrix>,
@@ -49,6 +50,7 @@ impl Default for PieInverseQuantization {
     fn default() -> Self {
         Self {
             cached_intra_matrix: None,
+            prepared_intra_address: 0,
             cached_intra_scale: 0,
             intra_scaled_weights: AlignedI16x64([0; 64]),
             cached_non_intra_matrix: None,
@@ -59,6 +61,18 @@ impl Default for PieInverseQuantization {
 }
 
 impl InverseQuantizationKernel for PieInverseQuantization {
+    fn prepare_matrices(
+        &mut self,
+        intra: &IntraQuantizerMatrix,
+        _non_intra: &NonIntraQuantizerMatrix,
+    ) {
+        if self.cached_intra_matrix.as_ref() != Some(intra) {
+            self.cached_intra_matrix = Some(*intra);
+            self.cached_intra_scale = 0;
+        }
+        self.prepared_intra_address = intra as *const IntraQuantizerMatrix as usize;
+    }
+
     fn inverse_quantize_intra(
         &mut self,
         block: &IntraBlock,
@@ -140,21 +154,18 @@ impl InverseQuantizationKernel for PieInverseQuantization {
     ) -> Result<(), InverseQuantizationError> {
         let scale = scale_type.resolve(quantizer_scale_code)?;
         let mut sum = 0_i32;
-        let mut remaining = block.non_zero_count;
-        for (coefficient, &weight) in block.coefficients.iter_mut().zip(matrix.raster_order()) {
+        let weights = matrix.raster_order();
+        let mut non_zero_mask = block.non_zero_mask;
+        while non_zero_mask != 0 {
+            let index = non_zero_mask.trailing_zeros() as usize;
+            non_zero_mask &= non_zero_mask - 1;
+            let coefficient = &mut block.coefficients[index];
             let quantized = i32::from(*coefficient);
-            if quantized == 0 {
-                continue;
-            }
             let reconstructed =
-                (2 * quantized + quantized.signum()) * i32::from(weight) * scale / 32;
+                (2 * quantized + quantized.signum()) * i32::from(weights[index]) * scale / 32;
             let reconstructed = reconstructed.clamp(-2048, 2047);
             *coefficient = i16::try_from(reconstructed).expect("clamped coefficient fits i16");
             sum += reconstructed;
-            remaining = remaining.saturating_sub(1);
-            if remaining == 0 {
-                break;
-            }
         }
         if sum & 1 == 0 {
             let coefficient = &mut block.coefficients[63];
@@ -170,7 +181,11 @@ impl InverseQuantizationKernel for PieInverseQuantization {
 
 impl PieInverseQuantization {
     fn prepare_intra_weights(&mut self, matrix: &IntraQuantizerMatrix, scale: i16) {
-        if self.cached_intra_matrix.as_ref() == Some(matrix) && self.cached_intra_scale == scale {
+        let matrix_address = matrix as *const IntraQuantizerMatrix as usize;
+        if self.cached_intra_scale == scale
+            && (self.prepared_intra_address == matrix_address
+                || self.cached_intra_matrix.as_ref() == Some(matrix))
+        {
             return;
         }
         for (output, &weight) in self
@@ -207,7 +222,7 @@ impl PieInverseQuantization {
 }
 
 /// Validates both non-intra PIE entry points against the scalar reference.
-#[cfg(feature = "serial-stream")]
+#[cfg(feature = "usb-test")]
 pub fn validate_against_scalar() -> Result<u32, String> {
     const CASES: usize = 32;
 
@@ -239,6 +254,12 @@ pub fn validate_against_scalar() -> Result<u32, String> {
             coefficients,
             non_zero_count: u8::try_from(non_zero_count)
                 .expect("an 8x8 block has at most 64 values"),
+            non_zero_mask: coefficients
+                .iter()
+                .enumerate()
+                .fold(0_u64, |mask, (index, value)| {
+                    mask | (u64::from(*value != 0) << index)
+                }),
             next_bit_offset: 0,
         });
     }

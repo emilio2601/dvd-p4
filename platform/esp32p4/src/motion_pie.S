@@ -137,14 +137,14 @@
     load_pixels_fixed q0, \source, \width
     addi t3, \source, 1
     load_pixels_fixed q1, t3, \width
-    rounded_average q4, q0, q1
+    rounded_average_qacc q4, q0, q1
     j .Linterpolate_done_\@
 
 .Lvertical_\@:
     load_pixels_fixed q0, \source, \width
     add t3, \source, \stride
     load_pixels_fixed q1, t3, \width
-    rounded_average q4, q0, q1
+    rounded_average_qacc q4, q0, q1
     j .Linterpolate_done_\@
 
 .Linteger_\@:
@@ -182,9 +182,60 @@
     j .Lblock_done
     .endm
 
+    /* One compile-time-selected interpolation used by bidirectional rows. */
+    .macro interpolate_bidir_fixed source, stride, phase, width
+    .if \phase == 0
+    load_pixels_fixed q4, \source, \width
+    .elseif \phase == 1
+    li s1, 1
+    load_pixels_fixed q0, \source, \width
+    addi t3, \source, 1
+    load_pixels_fixed q1, t3, \width
+    rounded_average_qacc q4, q0, q1
+    .elseif \phase == 2
+    li s1, 1
+    load_pixels_fixed q0, \source, \width
+    add t3, \source, \stride
+    load_pixels_fixed q1, t3, \width
+    rounded_average_qacc q4, q0, q1
+    .else
+    li s1, 2
+    load_pixels_fixed q0, \source, \width
+    addi t3, \source, 1
+    load_pixels_fixed q1, t3, \width
+    add t3, \source, \stride
+    load_pixels_fixed q2, t3, \width
+    addi t3, t3, 1
+    load_pixels_fixed q3, t3, \width
+    esp.mov.u8.qacc q0
+    esp.vmulas.u8.qacc q1, q6
+    esp.vmulas.u8.qacc q2, q6
+    esp.vmulas.u8.qacc q3, q6
+    esp.vmulas.u8.qacc q6, q6
+    esp.vmulas.u8.qacc q6, q6
+    esp.srcmb.u8.qacc q4, s1, 0
+    .endif
+    .endm
+
+    .macro bidirectional_rows_fixed width, forward_phase, backward_phase
+.Lbidirectional_rows_\@:
+    interpolate_bidir_fixed a1, a4, \forward_phase, \width
+    esp.orq q7, q4, q4
+    interpolate_bidir_fixed a2, a5, \backward_phase, \width
+    rounded_average q4, q7, q4
+    store_pixels_fixed q4, a0, \width
+
+    add a0, a0, a3
+    add a1, a1, a4
+    add a2, a2, a5
+    addi t6, t6, -1
+    bnez t6, .Lbidirectional_rows_\@
+    j .Lblock_done
+    .endm
+
     /* Process every row after specializing the block width at assembly time. */
     .macro process_block_fixed width
-    bnez s10, .Lbidirectional_row_\@
+    bnez s10, .Lbidirectional_dispatch_\@
     beqz s8, .Lforward_integer_\@
     li t4, 1
     beq s8, t4, .Lforward_horizontal_\@
@@ -199,56 +250,97 @@
 .Lforward_vertical_\@:
     forward_rows_fixed \width, 2
 
-.Lbidirectional_row_\@:
-    interpolate_fixed a1, a4, s8, \width
+.Lbidirectional_dispatch_\@:
+    slli t4, s8, 2
+    or t4, t4, s9
+    beqz t4, .Lbidir_0_0_\@
+    li t5, 1
+    beq t4, t5, .Lbidir_0_1_\@
+    li t5, 2
+    beq t4, t5, .Lbidir_0_2_\@
+    li t5, 3
+    beq t4, t5, .Lbidir_0_3_\@
+    li t5, 4
+    beq t4, t5, .Lbidir_1_0_\@
+    li t5, 5
+    beq t4, t5, .Lbidir_1_1_\@
+    li t5, 6
+    beq t4, t5, .Lbidir_1_2_\@
+    li t5, 7
+    beq t4, t5, .Lbidir_1_3_\@
+    li t5, 8
+    beq t4, t5, .Lbidir_2_0_\@
+    li t5, 9
+    beq t4, t5, .Lbidir_2_1_\@
+    li t5, 10
+    beq t4, t5, .Lbidir_2_2_\@
+    li t5, 11
+    beq t4, t5, .Lbidir_2_3_\@
+    li t5, 12
+    beq t4, t5, .Lbidir_3_0_\@
+    li t5, 13
+    beq t4, t5, .Lbidir_3_1_\@
+    li t5, 14
+    beq t4, t5, .Lbidir_3_2_\@
+    bidirectional_rows_fixed \width, 3, 3
+.Lbidir_0_0_\@:
+    bidirectional_rows_fixed \width, 0, 0
+.Lbidir_0_1_\@:
+    bidirectional_rows_fixed \width, 0, 1
+.Lbidir_0_2_\@:
+    bidirectional_rows_fixed \width, 0, 2
+.Lbidir_0_3_\@:
+    bidirectional_rows_fixed \width, 0, 3
+.Lbidir_1_0_\@:
+    bidirectional_rows_fixed \width, 1, 0
+.Lbidir_1_1_\@:
+    bidirectional_rows_fixed \width, 1, 1
+.Lbidir_1_2_\@:
+    bidirectional_rows_fixed \width, 1, 2
+.Lbidir_1_3_\@:
+    bidirectional_rows_fixed \width, 1, 3
+.Lbidir_2_0_\@:
+    bidirectional_rows_fixed \width, 2, 0
+.Lbidir_2_1_\@:
+    bidirectional_rows_fixed \width, 2, 1
+.Lbidir_2_2_\@:
+    bidirectional_rows_fixed \width, 2, 2
+.Lbidir_2_3_\@:
+    bidirectional_rows_fixed \width, 2, 3
+.Lbidir_3_0_\@:
+    bidirectional_rows_fixed \width, 3, 0
+.Lbidir_3_1_\@:
+    bidirectional_rows_fixed \width, 3, 1
+.Lbidir_3_2_\@:
+    bidirectional_rows_fixed \width, 3, 2
 
-    /* Keep the forward row in PIE state while computing the backward row. */
-    esp.mov.u8.qacc q4
-    interpolate_fixed a2, a5, s9, \width
-    esp.vmulas.u8.qacc q4, q6
+.Lforward_diagonal_\@:
+    li s1, 2
+    /* Retain each bottom source row as the next iteration's top row. */
+    load_pixels_fixed q0, a1, \width
+    addi t3, a1, 1
+    load_pixels_fixed q1, t3, \width
+.Lforward_diagonal_rows_\@:
+    add t3, a1, a4
+    load_pixels_fixed q2, t3, \width
+    addi t3, t3, 1
+    load_pixels_fixed q3, t3, \width
+    esp.mov.u8.qacc q0
+    esp.vmulas.u8.qacc q1, q6
+    esp.vmulas.u8.qacc q2, q6
+    esp.vmulas.u8.qacc q3, q6
+    esp.vmulas.u8.qacc q6, q6
     esp.vmulas.u8.qacc q6, q6
     esp.srcmb.u8.qacc q4, s1, 0
     store_pixels_fixed q4, a0, \width
-
+    esp.orq q0, q2, q2
+    esp.orq q1, q3, q3
     add a0, a0, a3
     add a1, a1, a4
-    add a2, a2, a5
     addi t6, t6, -1
-    bnez t6, .Lbidirectional_row_\@
+    bnez t6, .Lforward_diagonal_rows_\@
+    li s1, 1
     j .Lblock_done
-
-.Lforward_diagonal_\@:
-    /* q4/q7 hold the reusable horizontal average/parity for the top row. */
-    load_pixels_fixed q0, a1, \width
-    addi t3, a1, 1
-    load_pixels_fixed q1, t3, \width
-    horizontal_pair q4, q7, q0, q1
-    add a1, a1, a4
-
-.Lforward_diagonal_a_\@:
-    load_pixels_fixed q0, a1, \width
-    addi t3, a1, 1
-    load_pixels_fixed q1, t3, \width
-    horizontal_pair q0, q1, q0, q1
-    diagonal_pairs q4, q4, q0, q7, q1
-    store_pixels_fixed q4, a0, \width
-    add a0, a0, a3
-    addi t6, t6, -1
-    beqz t6, .Lblock_done
-    add a1, a1, a4
-
-    /* Alternate register banks so the bottom pair becomes the next top. */
-    load_pixels_fixed q4, a1, \width
-    addi t3, a1, 1
-    load_pixels_fixed q7, t3, \width
-    horizontal_pair q4, q7, q4, q7
-    diagonal_pairs q0, q0, q4, q1, q7
-    store_pixels_fixed q0, a0, \width
-    add a0, a0, a3
-    addi t6, t6, -1
-    beqz t6, .Lblock_done
-    add a1, a1, a4
-    j .Lforward_diagonal_a_\@
     .endm
 
     /*
@@ -271,7 +363,7 @@ dvd_p4_pie_motion_block:
     .global dvd_p4_pie_motion_blocks
     .type dvd_p4_pie_motion_blocks, @function
 dvd_p4_pie_motion_blocks:
-    addi sp, sp, -32
+    addi sp, sp, -48
     sw s0, 0(sp)
     sw s1, 4(sp)
     sw s8, 8(sp)
@@ -279,12 +371,13 @@ dvd_p4_pie_motion_blocks:
     sw s10, 16(sp)
     sw s11, 20(sp)
 
-    sw a0, 24(sp)
-    sw a1, 28(sp)
+    sw a0, 32(sp)
+    sw a1, 36(sp)
 
     /* Permit the checked but generally unaligned frame addresses. */
     esp.movx.r.cfg s11
     esp.movx.r.sar t5
+    sw t5, 24(sp)
     /* DOWN plus an explicit +1 computes ceil(sum / 2) for unsigned lanes. */
     andi t4, s11, -241
     ori t4, t4, 3
@@ -295,7 +388,7 @@ dvd_p4_pie_motion_blocks:
     set_q_u8 q6, 1
 
 .Lblock:
-    lw t3, 24(sp)
+    lw t3, 32(sp)
     lw a0, 0(t3)
     lw a1, 4(t3)
     lw a2, 8(t3)
@@ -315,16 +408,16 @@ dvd_p4_pie_motion_blocks:
     process_block_fixed 16
 
 .Lblock_done:
-    lw t3, 24(sp)
+    lw t3, 32(sp)
     addi t3, t3, 44
-    sw t3, 24(sp)
-    lw t4, 28(sp)
+    sw t3, 32(sp)
+    lw t4, 36(sp)
     addi t4, t4, -1
-    sw t4, 28(sp)
+    sw t4, 36(sp)
     bnez t4, .Lblock
 
     esp.movx.w.cfg s11
-    mv s1, t5
+    lw s1, 24(sp)
     esp.movx.w.sar s1
     lw s0, 0(sp)
     lw s1, 4(sp)
@@ -332,7 +425,7 @@ dvd_p4_pie_motion_blocks:
     lw s9, 12(sp)
     lw s10, 16(sp)
     lw s11, 20(sp)
-    addi sp, sp, 32
+    addi sp, sp, 48
     ret
     .size dvd_p4_pie_motion_blocks, .-dvd_p4_pie_motion_blocks
 

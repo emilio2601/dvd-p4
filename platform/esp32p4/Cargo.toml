@@ -16,13 +16,8 @@ resolver = "3"
 unsafe_code = "deny"
 
 [features]
-default = ["realtime"]
-realtime = [
-    "dvd-p4-mpeg2/esp32p4-ac-packed",
-    "dvd-p4-mpeg2/esp32p4-hot-tables",
-    "dvd-p4-mpeg2/esp32p4-iram-hot",
-]
-serial-stream = ["realtime"]
+default = []
+usb-test = []
 
 [lints]
 workspace = true
@@ -41,6 +36,12 @@ dvd-p4-frame-pool = { path = "../../crates/frame-pool" }
 dvd-p4-mpeg2 = { path = "../../crates/mpeg2", default-features = false }
 esp-idf-svc = "0.52.1"
 log = "0.4"
+
+[[package.metadata.esp-idf-sys.extra_components]]
+component_dirs = ["components/dvd_p4_tinyusb"]
+
+[[package.metadata.esp-idf-sys.extra_components]]
+remote_component = { name = "espressif/esp_tinyusb", version = "^2.0.0" }
 
 [build-dependencies]
 cc = "1.4.4"

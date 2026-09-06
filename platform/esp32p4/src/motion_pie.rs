@@ -1,6 +1,6 @@
 #![allow(unsafe_code)]
 
-#[cfg(feature = "serial-stream")]
+#[cfg(feature = "usb-test")]
 use dvd_p4_mpeg2::ScalarMotionCompensation;
 use dvd_p4_mpeg2::{MotionCompensationKernel, PredictionBlock, SpatialBlock};
 
@@ -179,7 +179,7 @@ const fn phase(block: PredictionBlock) -> u32 {
 
 /// Exercises every forward phase and every bidirectional phase pairing against
 /// the portable scalar oracle, for both MPEG-2 4:2:0 block widths.
-#[cfg(feature = "serial-stream")]
+#[cfg(feature = "usb-test")]
 pub fn validate_against_scalar() -> Result<u32, String> {
     const STRIDE: usize = 40;
     const ALLOCATION_LEN: usize = STRIDE * 24;
@@ -288,7 +288,7 @@ pub fn validate_against_scalar() -> Result<u32, String> {
     Ok(cases)
 }
 
-#[cfg(feature = "serial-stream")]
+#[cfg(feature = "usb-test")]
 const fn validation_block(width: usize, source_origin: usize, phase: u8) -> PredictionBlock {
     PredictionBlock {
         destination_origin: 85,
@@ -301,7 +301,7 @@ const fn validation_block(width: usize, source_origin: usize, phase: u8) -> Pred
     }
 }
 
-#[cfg(feature = "serial-stream")]
+#[cfg(feature = "usb-test")]
 fn fill_reference(bytes: &mut [u8], seed: u8, backward: bool) {
     for (index, byte) in bytes.iter_mut().enumerate() {
         *byte = match seed {
@@ -322,7 +322,7 @@ fn fill_reference(bytes: &mut [u8], seed: u8, backward: bool) {
 }
 
 #[allow(clippy::too_many_arguments)]
-#[cfg(feature = "serial-stream")]
+#[cfg(feature = "usb-test")]
 fn compare_case(
     scalar: &[u8],
     pie: &[u8],

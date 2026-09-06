@@ -2,11 +2,6 @@ use std::path::{Path, PathBuf};
 
 fn main() {
     embuild::espidf::sysenv::output();
-
-    if std::env::var_os("CARGO_FEATURE_REALTIME").is_none() {
-        return;
-    }
-
     let compiler = find_compiler();
     compile_assembly(&compiler, "src/idct_pie.S", "dvd_p4_idct_pie");
     compile_assembly(&compiler, "src/motion_pie.S", "dvd_p4_motion_pie");

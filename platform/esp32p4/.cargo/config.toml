@@ -6,10 +6,12 @@ linker = "ldproxy"
 runner = "espflash flash --flash-size 16mb --flash-mode dio --flash-freq 80mhz --monitor"
 # ESP32-P4 performs unaligned scalar accesses in hardware. Advertising that
 # target property avoids byte-at-a-time expansion in the hot bitstream reader;
-# the serial-stream oracle exercises the resulting code on rev-3.1 silicon.
+# the USB target oracle exercises the resulting code on rev-3.1 silicon.
 rustflags = [
     "--cfg",
     "espidf_time64",
+    "-C",
+    "target-cpu=sifive-e76",
     "-C",
     "target-feature=+unaligned-scalar-mem",
 ]
