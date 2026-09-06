@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "crates/frame-pool",
     "crates/media-io",
     "crates/mpeg2",
     "platform/host",
