@@ -1,6 +1,8 @@
 /target/
 **/*.rs.bk
 .DS_Store
+__pycache__/
+*.py[cod]
 
 # ISO conformance inserts and other material whose redistribution is restricted.
 /testdata/restricted/**
