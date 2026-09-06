@@ -15,6 +15,15 @@ resolver = "3"
 [workspace.lints.rust]
 unsafe_code = "deny"
 
+[features]
+default = ["realtime"]
+realtime = [
+    "dvd-p4-mpeg2/esp32p4-ac-packed",
+    "dvd-p4-mpeg2/esp32p4-hot-tables",
+    "dvd-p4-mpeg2/esp32p4-iram-hot",
+]
+serial-stream = ["realtime"]
+
 [lints]
 workspace = true
 
@@ -28,11 +37,11 @@ debug = true
 opt-level = 1
 
 [dependencies]
-dvd-p4-media-io = { path = "../../crates/media-io" }
+dvd-p4-frame-pool = { path = "../../crates/frame-pool" }
 dvd-p4-mpeg2 = { path = "../../crates/mpeg2", default-features = false }
-esp-idf-svc = { version = "0.52.1", features = ["critical-section", "embassy-time-driver", "embassy-sync"] }
-embassy-time = { version = "0.5", features = ["generic-queue-8"] }
+esp-idf-svc = "0.52.1"
 log = "0.4"
 
 [build-dependencies]
+cc = "1.4.4"
 embuild = "0.33"
