@@ -1,8 +1,9 @@
 extern crate alloc;
 
 pub use dvd_p4_mpeg2::{
-    AspectRatio, DecodeLimits, FieldParity, FrameLayout, FrameRate, IntraQuantizerMatrix,
-    NonIntraQuantizerMatrix, SequenceParameters, SpatialBlock, StreamPosition,
+    AspectRatio, DecodeLimits, DecodeProfileEvent, DecodeProfileStage, DecodeProfiler, FieldParity,
+    FrameLayout, FrameRate, IntraQuantizerMatrix, InverseDctKernel, NonIntraQuantizerMatrix,
+    NoopDecodeProfiler, ScalarInverseDct, SequenceParameters, SpatialBlock, StreamPosition,
 };
 
 mod motion {

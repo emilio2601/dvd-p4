@@ -58,6 +58,8 @@ const ADDRESS_TABLE: VlcTable<'static, AddressCode> = match VlcTable::new(ADDRES
     Err(_) => panic!("Table B.1 declaration must be prefix-free"),
 };
 
+#[cfg_attr(feature = "esp32p4-hot-tables", allow(unsafe_code))]
+#[cfg_attr(feature = "esp32p4-hot-tables", unsafe(link_section = ".dram1"))]
 static ADDRESS_LOOKUP: VlcLookup<'static, AddressCode, 2048> =
     match VlcLookup::new::<2048>(ADDRESS_TABLE, 11) {
         Some(lookup) => lookup,
@@ -80,6 +82,8 @@ const INTRA_MODE_TABLE: VlcTable<'static, IntraMode> = match VlcTable::new(INTRA
     Err(_) => panic!("Table B.2 declaration must be prefix-free"),
 };
 
+#[cfg_attr(feature = "esp32p4-hot-tables", allow(unsafe_code))]
+#[cfg_attr(feature = "esp32p4-hot-tables", unsafe(link_section = ".dram1"))]
 static INTRA_MODE_LOOKUP: VlcLookup<'static, IntraMode, 4> =
     match VlcLookup::new::<4>(INTRA_MODE_TABLE, 2) {
         Some(lookup) => lookup,
@@ -261,20 +265,17 @@ fn parse_intra_slice_start_with_dimensions_and_dct(
     })
 }
 
-pub(crate) fn parse_next_intra_macroblock(
-    unit: StartCodeUnit<'_>,
-    bit_offset: usize,
+pub(crate) fn parse_next_intra_macroblock_from_reader(
+    reader: &mut BitReader<'_>,
+    base_offset: u64,
     previous_macroblock_address: u16,
     quantizer_scale_code: u8,
     macroblock_width: u16,
     macroblock_row: u16,
     dct_type_present: bool,
 ) -> Result<IntraMacroblockHeader, DecodeError> {
-    let base_offset = unit.start_code.payload_offset;
-    let mut reader = BitReader::new(unit.payload);
-    skip_to_macroblock(&mut reader, bit_offset, base_offset)?;
     let position = StreamPosition::from_relative_bits(base_offset, reader.position());
-    let address_increment = read_address_increment(&mut reader, base_offset, macroblock_width)?;
+    let address_increment = read_address_increment(reader, base_offset, macroblock_width)?;
     if address_increment != 1 {
         return Err(address_range_error(
             position,
@@ -306,12 +307,8 @@ pub(crate) fn parse_next_intra_macroblock(
             SyntaxField::MacroblockAddress,
         )
     })?;
-    let (quantizer_scale_code, quantizer_updated, dct_type) = read_intra_mode(
-        &mut reader,
-        base_offset,
-        quantizer_scale_code,
-        dct_type_present,
-    )?;
+    let (quantizer_scale_code, quantizer_updated, dct_type) =
+        read_intra_mode(reader, base_offset, quantizer_scale_code, dct_type_present)?;
 
     Ok(IntraMacroblockHeader {
         position,
@@ -363,6 +360,8 @@ fn read_intra_mode(
     Ok((value, true, dct_type))
 }
 
+#[cfg_attr(feature = "esp32p4-iram-hot", allow(unsafe_code))]
+#[cfg_attr(feature = "esp32p4-iram-hot", unsafe(link_section = ".iram1"))]
 pub(crate) fn read_address_increment(
     reader: &mut BitReader<'_>,
     base_offset: u64,
@@ -425,6 +424,8 @@ pub(crate) fn read_vlc<T: Copy>(
     map_vlc_error(table.read(reader), base_offset, field)
 }
 
+#[cfg_attr(feature = "esp32p4-iram-hot", allow(unsafe_code))]
+#[cfg_attr(feature = "esp32p4-iram-hot", unsafe(link_section = ".iram1"))]
 pub(crate) fn read_vlc_lookup<T: Copy, const N: usize>(
     reader: &mut BitReader<'_>,
     base_offset: u64,

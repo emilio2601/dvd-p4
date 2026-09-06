@@ -91,6 +91,37 @@ impl<'a> BitReader<'a> {
         Ok(self.extract_bits(count))
     }
 
+    /// Returns the next sixteen bits after the caller has established that
+    /// they are available.
+    ///
+    /// This fixed-width path avoids the general byte-window loop for hot VLC
+    /// lookups while retaining [`Self::peek_bits`] as the checked interface.
+    #[cfg_attr(feature = "esp32p4-ac-packed", allow(unsafe_code))]
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(crate) fn peek_u16_validated(&self) -> u16 {
+        debug_assert!(self.remaining() >= 16);
+        let byte_index = self.bit_position / 8;
+        let bit_offset = self.bit_position % 8;
+        #[cfg(feature = "esp32p4-ac-packed")]
+        let byte = |offset: usize| {
+            // SAFETY: sixteen remaining bits cover two bytes at alignment zero
+            // and three bytes at every other bit alignment, matching exactly
+            // the accesses below.
+            unsafe { *self.bytes.get_unchecked(byte_index + offset) }
+        };
+        #[cfg(not(feature = "esp32p4-ac-packed"))]
+        let byte = |offset: usize| self.bytes[byte_index + offset];
+        if bit_offset == 0 {
+            u16::from_be_bytes([byte(0), byte(1)])
+        } else {
+            let window =
+                (u32::from(byte(0)) << 16) | (u32::from(byte(1)) << 8) | u32::from(byte(2));
+            u16::try_from((window >> (8 - bit_offset)) & u32::from(u16::MAX))
+                .expect("the fixed window is masked to sixteen bits")
+        }
+    }
+
     /// Reads between zero and 32 bits as an unsigned integer.
     ///
     /// # Errors
@@ -344,6 +375,21 @@ mod tests {
                     assert_eq!(skipped.skip_bits(count), expected.map(|_| ()));
                     assert_eq!(skipped.position(), reader.position());
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn fixed_sixteen_bit_peek_matches_every_value_at_every_alignment() {
+        for expected in 0_u16..=u16::MAX {
+            for position in 0_u8..8 {
+                let framed = u32::from(expected) << (8 - position);
+                let encoded = framed.to_be_bytes();
+                let mut reader = BitReader::new(&encoded[1..]);
+                reader.advance_many_validated(usize::from(position));
+
+                assert_eq!(reader.peek_u16_validated(), expected);
+                assert_eq!(reader.position(), usize::from(position));
             }
         }
     }

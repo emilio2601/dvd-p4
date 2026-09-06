@@ -3,21 +3,26 @@
 //! and 7.1 through 7.6, including both Table 7-6 scale mappings.
 
 use crate::{
-    DecodeError, FrameLayout, FrameStorageError, IntraMacroblockReconstructionError,
-    IntraQuantizerMatrix, InverseQuantizationError, PictureBlockCodingOptions, QuantizerScaleType,
+    DecodeError, DecodeProfiler, FrameLayout, FrameStorageError,
+    IntraMacroblockReconstructionError, IntraQuantizerMatrix, InverseDctKernel,
+    InverseQuantizationError, InverseQuantizationKernel, NoopDecodeProfiler,
+    PictureBlockCodingOptions, QuantizerScaleType, ScalarInverseDct, ScalarInverseQuantization,
     SliceHeader, StartCodeUnit,
     dc::intra_dc_predictor_reset_value,
     intra_macroblock::{
         IntraMacroblockContext, IntraMacroblockDecodeError,
-        decode_and_reconstruct_intra_macroblock_with_dct_type,
+        decode_and_reconstruct_intra_macroblock_from_reader_profiled,
     },
-    macroblock::{parse_intra_slice_start_with_dimensions, parse_next_intra_macroblock},
+    macroblock::{
+        parse_intra_slice_start_with_dimensions, parse_next_intra_macroblock_from_reader,
+    },
     motion::{
-        FrameMotionFCode, PmvState, consume_concealment_motion_vector,
-        consume_field_concealment_motion_vector,
+        FrameMotionFCode, PmvState, consume_concealment_motion_vector_from_reader,
+        consume_field_concealment_motion_vector_from_reader,
     },
+    predicted_slice::reader_at,
     reconstruction::validate_frame_len,
-    slice_data::slice_ends_after,
+    slice_data::slice_ends_after_reader,
 };
 
 /// Failure while decoding or reconstructing a complete intra slice.
@@ -166,23 +171,71 @@ pub(crate) fn decode_prepared_intra_slice(
     concealment_f_code: Option<FrameMotionFCode>,
     frame: &mut [u8],
 ) -> Result<DecodedIntraSlice, IntraSliceDecodeError> {
+    decode_prepared_intra_slice_profiled(
+        unit,
+        start,
+        layout,
+        intra_quantizer_matrix,
+        quantizer_scale_type,
+        options,
+        dct_type_present,
+        picture_structure,
+        concealment_f_code,
+        frame,
+        &mut NoopDecodeProfiler,
+        &mut ScalarInverseQuantization,
+        &mut ScalarInverseDct,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decode_prepared_intra_slice_profiled<
+    Profiler: DecodeProfiler,
+    Quantizer: InverseQuantizationKernel,
+    Idct: InverseDctKernel,
+>(
+    unit: StartCodeUnit<'_>,
+    start: crate::IntraSliceStart,
+    layout: FrameLayout,
+    intra_quantizer_matrix: &IntraQuantizerMatrix,
+    quantizer_scale_type: QuantizerScaleType,
+    options: PictureBlockCodingOptions,
+    dct_type_present: bool,
+    picture_structure: crate::PictureStructure,
+    concealment_f_code: Option<FrameMotionFCode>,
+    frame: &mut [u8],
+    profiler: &mut Profiler,
+    quantizer: &mut Quantizer,
+    idct: &mut Idct,
+) -> Result<DecodedIntraSlice, IntraSliceDecodeError> {
     validate_frame_len(layout, frame.len())?;
     let first_macroblock_address = start.macroblock.address;
     let mut header = start.macroblock;
     let mut predictors = [intra_dc_predictor_reset_value(options.dc_precision); 3];
     let mut pmv = PmvState::default();
     let mut macroblock_count = 0_u16;
+    let base_offset = unit.start_code.payload_offset;
+    let mut reader = reader_at(unit, header.block_bit_offset)?;
 
     loop {
-        let mut bit_offset = header.block_bit_offset;
         if let Some(f_code) = concealment_f_code {
-            bit_offset = if picture_structure == crate::PictureStructure::Frame {
-                consume_concealment_motion_vector(unit, bit_offset, f_code, &mut pmv)?
+            if picture_structure == crate::PictureStructure::Frame {
+                consume_concealment_motion_vector_from_reader(
+                    &mut reader,
+                    base_offset,
+                    f_code,
+                    &mut pmv,
+                )?;
             } else {
-                consume_field_concealment_motion_vector(unit, bit_offset, f_code, &mut pmv)?
-            };
+                consume_field_concealment_motion_vector_from_reader(
+                    &mut reader,
+                    base_offset,
+                    f_code,
+                    &mut pmv,
+                )?;
+            }
         }
-        bit_offset = decode_and_reconstruct_intra_macroblock_with_dct_type(
+        decode_and_reconstruct_intra_macroblock_from_reader_profiled(
             IntraMacroblockContext {
                 layout,
                 matrix: intra_quantizer_matrix,
@@ -191,28 +244,31 @@ pub(crate) fn decode_prepared_intra_slice(
                 options,
                 picture_structure,
             },
-            unit,
-            bit_offset,
+            &mut reader,
+            base_offset,
             header.address,
             &mut predictors,
             frame,
             header.dct_type,
+            profiler,
+            quantizer,
+            idct,
         )?;
         macroblock_count += 1;
 
-        if slice_ends_after(unit, bit_offset)? {
+        if slice_ends_after_reader(&reader, base_offset)? {
             return Ok(DecodedIntraSlice {
                 first_macroblock_address,
                 last_macroblock_address: header.address,
                 macroblock_count,
                 quantizer_scale_code: header.quantizer_scale_code,
-                next_bit_offset: bit_offset,
+                next_bit_offset: reader.position(),
             });
         }
 
-        header = parse_next_intra_macroblock(
-            unit,
-            bit_offset,
+        header = parse_next_intra_macroblock_from_reader(
+            &mut reader,
+            base_offset,
             header.address,
             header.quantizer_scale_code,
             start.macroblock_width,

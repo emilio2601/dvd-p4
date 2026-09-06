@@ -39,6 +39,8 @@ const MOTION_CODE_TABLE: VlcTable<'static, u8> = match VlcTable::new(MOTION_CODE
     Err(_) => panic!("Table B.10 declaration must be prefix-free"),
 };
 
+#[cfg_attr(feature = "esp32p4-hot-tables", allow(unsafe_code))]
+#[cfg_attr(feature = "esp32p4-hot-tables", unsafe(link_section = ".dram1"))]
 static MOTION_CODE_LOOKUP: VlcLookup<'static, u8, 1024> =
     match VlcLookup::new::<1024>(MOTION_CODE_TABLE, 10) {
         Some(lookup) => lookup,
@@ -180,6 +182,7 @@ struct CodedMotionComponent {
 
 /// Consumes one intra concealment vector and its marker as a single
 /// transaction. The reconstructed vector is intentionally discarded.
+#[cfg(test)]
 pub(crate) fn consume_concealment_motion_vector(
     unit: StartCodeUnit<'_>,
     bit_offset: usize,
@@ -190,18 +193,28 @@ pub(crate) fn consume_concealment_motion_vector(
     let mut reader = BitReader::new(unit.payload);
     skip_to_offset(&mut reader, bit_offset, base_offset)?;
 
+    consume_concealment_motion_vector_from_reader(&mut reader, base_offset, f_code, pmv)?;
+    Ok(reader.position())
+}
+
+pub(crate) fn consume_concealment_motion_vector_from_reader(
+    reader: &mut BitReader<'_>,
+    base_offset: u64,
+    f_code: FrameMotionFCode,
+    pmv: &mut PmvState,
+) -> Result<(), DecodeError> {
     let mut draft = *pmv;
     let vector = decode_frame_motion_vector(
-        &mut reader,
+        reader,
         base_offset,
         f_code,
         draft.vector(MotionDirection::Forward, PRIMARY_VECTOR),
     )?;
     draft.update_frame(MotionDirection::Forward, vector);
-    read_marker(&mut reader, base_offset, SyntaxContext::MotionVector)?;
+    read_marker(reader, base_offset, SyntaxContext::MotionVector)?;
 
     *pmv = draft;
-    Ok(reader.position())
+    Ok(())
 }
 
 /// Consumes one implicit field-based intra concealment vector and marker.
@@ -217,19 +230,29 @@ pub(crate) fn consume_field_concealment_motion_vector(
     let mut reader = BitReader::new(unit.payload);
     skip_to_offset(&mut reader, bit_offset, base_offset)?;
 
+    consume_field_concealment_motion_vector_from_reader(&mut reader, base_offset, f_code, pmv)?;
+    Ok(reader.position())
+}
+
+pub(crate) fn consume_field_concealment_motion_vector_from_reader(
+    reader: &mut BitReader<'_>,
+    base_offset: u64,
+    f_code: FrameMotionFCode,
+    pmv: &mut PmvState,
+) -> Result<(), DecodeError> {
     let mut draft = *pmv;
-    let _field_select = read_bool(&mut reader, base_offset, SyntaxContext::MotionVector)?;
+    let _field_select = read_bool(reader, base_offset, SyntaxContext::MotionVector)?;
     let vector = decode_field_picture_motion_vector(
-        &mut reader,
+        reader,
         base_offset,
         f_code,
         draft.vector(MotionDirection::Forward, PRIMARY_VECTOR),
     )?;
     draft.vectors[MotionDirection::Forward.index()] = [vector; 2];
-    read_marker(&mut reader, base_offset, SyntaxContext::MotionVector)?;
+    read_marker(reader, base_offset, SyntaxContext::MotionVector)?;
 
     *pmv = draft;
-    Ok(reader.position())
+    Ok(())
 }
 
 /// Parses, reconstructs, and commits one frame-format motion vector.
@@ -237,6 +260,7 @@ pub(crate) fn consume_field_concealment_motion_vector(
 /// Forward and backward predictors are independent. A complete horizontal and
 /// vertical vector is decoded into a draft before the selected PMV bank is
 /// committed, so a truncated second component leaves `pmv` unchanged.
+#[cfg(test)]
 pub(crate) fn consume_frame_motion_vector(
     unit: StartCodeUnit<'_>,
     bit_offset: usize,
@@ -247,22 +271,35 @@ pub(crate) fn consume_frame_motion_vector(
     let base_offset = unit.start_code.payload_offset;
     let mut reader = BitReader::new(unit.payload);
     skip_to_offset(&mut reader, bit_offset, base_offset)?;
+    let vector =
+        consume_frame_motion_vector_from_reader(&mut reader, base_offset, direction, f_code, pmv)?;
+    Ok((vector, reader.position()))
+}
+
+fn consume_frame_motion_vector_from_reader(
+    reader: &mut BitReader<'_>,
+    base_offset: u64,
+    direction: MotionDirection,
+    f_code: FrameMotionFCode,
+    pmv: &mut PmvState,
+) -> Result<MotionVector, DecodeError> {
     let mut draft = *pmv;
     let vector = decode_frame_motion_vector(
-        &mut reader,
+        reader,
         base_offset,
         f_code,
         draft.vector(direction, PRIMARY_VECTOR),
     )?;
     draft.update_frame(direction, vector);
     *pmv = draft;
-    Ok((vector, reader.position()))
+    Ok(vector)
 }
 
 /// Parses all vectors for one temporal direction in a frame picture and
 /// commits the corresponding PMV bank only after the complete vector set is
 /// available. Field-format vertical vectors use field units for reconstruction
 /// and are stored back in frame units, per H.262 clause 7.6.3.1.
+#[cfg(test)]
 pub(crate) fn consume_frame_picture_motion(
     unit: StartCodeUnit<'_>,
     bit_offset: usize,
@@ -271,11 +308,40 @@ pub(crate) fn consume_frame_picture_motion(
     motion_type: FrameMotionType,
     pmv: &mut PmvState,
 ) -> Result<(FramePictureMotion, usize), DecodeError> {
+    let base_offset = unit.start_code.payload_offset;
+    let mut reader = BitReader::new(unit.payload);
+    skip_to_offset(&mut reader, bit_offset, base_offset)?;
+    let motion = consume_frame_picture_motion_from_reader(
+        &mut reader,
+        base_offset,
+        direction,
+        f_code,
+        motion_type,
+        pmv,
+    )?;
+    Ok((motion, reader.position()))
+}
+
+#[cfg_attr(feature = "esp32p4-iram-hot", allow(unsafe_code))]
+#[cfg_attr(feature = "esp32p4-iram-hot", unsafe(link_section = ".iram1"))]
+pub(crate) fn consume_frame_picture_motion_from_reader(
+    reader: &mut BitReader<'_>,
+    base_offset: u64,
+    direction: MotionDirection,
+    f_code: FrameMotionFCode,
+    motion_type: FrameMotionType,
+    pmv: &mut PmvState,
+) -> Result<FramePictureMotion, DecodeError> {
     match motion_type {
         FrameMotionType::Frame => {
-            let (vector, next) =
-                consume_frame_motion_vector(unit, bit_offset, direction, f_code, pmv)?;
-            return Ok((FramePictureMotion::Frame(vector), next));
+            let vector = consume_frame_motion_vector_from_reader(
+                reader,
+                base_offset,
+                direction,
+                f_code,
+                pmv,
+            )?;
+            return Ok(FramePictureMotion::Frame(vector));
         }
         FrameMotionType::Field => {}
         FrameMotionType::DualPrime => {
@@ -283,9 +349,6 @@ pub(crate) fn consume_frame_picture_motion(
         }
     }
 
-    let base_offset = unit.start_code.payload_offset;
-    let mut reader = BitReader::new(unit.payload);
-    skip_to_offset(&mut reader, bit_offset, base_offset)?;
     let mut draft = *pmv;
     let mut selected = [
         SelectedFieldMotion {
@@ -299,9 +362,9 @@ pub(crate) fn consume_frame_picture_motion(
     ];
 
     for (slot, field_motion) in selected.iter_mut().enumerate() {
-        let bottom = read_bool(&mut reader, base_offset, SyntaxContext::MotionVector)?;
+        let bottom = read_bool(reader, base_offset, SyntaxContext::MotionVector)?;
         let (vector, stored) = decode_frame_picture_field_motion_vector(
-            &mut reader,
+            reader,
             base_offset,
             f_code,
             draft.vector(direction, slot),
@@ -318,7 +381,7 @@ pub(crate) fn consume_frame_picture_motion(
     }
 
     *pmv = draft;
-    Ok((FramePictureMotion::Field(selected), reader.position()))
+    Ok(FramePictureMotion::Field(selected))
 }
 
 /// Parses field-based or 16x8 vectors for one field-picture direction.
@@ -441,6 +504,7 @@ pub(crate) fn consume_field_dual_prime_motion(
 /// `dmvector` components to be interleaved with the coded components. The
 /// coded vector is field-format, so its vertical predictor is divided by two
 /// and the reconstructed value is doubled when stored back in both PMV slots.
+#[cfg(test)]
 pub(crate) fn consume_frame_dual_prime_motion(
     unit: StartCodeUnit<'_>,
     bit_offset: usize,
@@ -451,12 +515,29 @@ pub(crate) fn consume_frame_dual_prime_motion(
     let base_offset = unit.start_code.payload_offset;
     let mut reader = BitReader::new(unit.payload);
     skip_to_offset(&mut reader, bit_offset, base_offset)?;
+    let motion = consume_frame_dual_prime_motion_from_reader(
+        &mut reader,
+        base_offset,
+        f_code,
+        top_field_first,
+        pmv,
+    )?;
+    Ok((motion, reader.position()))
+}
+
+pub(crate) fn consume_frame_dual_prime_motion_from_reader(
+    reader: &mut BitReader<'_>,
+    base_offset: u64,
+    f_code: FrameMotionFCode,
+    top_field_first: bool,
+    pmv: &mut PmvState,
+) -> Result<FrameDualPrimeMotion, DecodeError> {
     let predictor = pmv.vector(MotionDirection::Forward, PRIMARY_VECTOR);
 
-    let horizontal = read_motion_component(&mut reader, base_offset, f_code.horizontal)?;
-    let differential_horizontal = read_dmvector(&mut reader, base_offset)?;
-    let vertical = read_motion_component(&mut reader, base_offset, f_code.vertical)?;
-    let differential_vertical = read_dmvector(&mut reader, base_offset)?;
+    let horizontal = read_motion_component(reader, base_offset, f_code.horizontal)?;
+    let differential_horizontal = read_dmvector(reader, base_offset)?;
+    let vertical = read_motion_component(reader, base_offset, f_code.vertical)?;
+    let differential_vertical = read_dmvector(reader, base_offset)?;
     let same = MotionVector {
         horizontal: reconstruct_component(horizontal, f_code.horizontal, predictor.horizontal),
         vertical: reconstruct_component(
@@ -478,14 +559,11 @@ pub(crate) fn consume_frame_dual_prime_motion(
         vertical: same.vertical * 2,
     };
     pmv.vectors[MotionDirection::Forward.index()] = [stored; 2];
-    Ok((
-        FrameDualPrimeMotion {
-            same,
-            opposite_top,
-            opposite_bottom,
-        },
-        reader.position(),
-    ))
+    Ok(FrameDualPrimeMotion {
+        same,
+        opposite_top,
+        opposite_bottom,
+    })
 }
 
 fn decode_frame_motion_vector(
@@ -594,6 +672,8 @@ const fn round_half_away_from_zero(value: i16) -> i16 {
     }
 }
 
+#[cfg_attr(feature = "esp32p4-iram-hot", allow(unsafe_code))]
+#[cfg_attr(feature = "esp32p4-iram-hot", unsafe(link_section = ".iram1"))]
 fn read_motion_component(
     reader: &mut BitReader<'_>,
     base_offset: u64,
@@ -659,6 +739,8 @@ fn read_motion_code_magnitude(
         })
 }
 
+#[cfg_attr(feature = "esp32p4-iram-hot", allow(unsafe_code))]
+#[cfg_attr(feature = "esp32p4-iram-hot", unsafe(link_section = ".iram1"))]
 fn reconstruct_component(coded: CodedMotionComponent, f_code: u8, predictor: i16) -> i16 {
     let scale = 1_i32 << (f_code - 1);
     let magnitude = i32::from(coded.motion_code.unsigned_abs());
@@ -690,6 +772,14 @@ fn skip_to_offset(
     mut bit_count: usize,
     base_offset: u64,
 ) -> Result<(), DecodeError> {
+    if bit_count <= reader.remaining() {
+        reader.advance_many_validated(bit_count);
+        return Ok(());
+    }
+
+    // Preserve the original positional incomplete error for an invalid
+    // caller-supplied offset. Valid decode paths take the constant-time branch
+    // above instead of re-reading the prefix in 32-bit chunks.
     while bit_count != 0 {
         let chunk = u8::try_from(bit_count.min(32)).unwrap_or(32);
         read_bits(reader, chunk, base_offset, SyntaxContext::MotionVector)?;

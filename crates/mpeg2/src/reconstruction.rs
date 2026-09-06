@@ -3,8 +3,10 @@
 //! frame-picture field prediction, field-picture prediction through 16x8, and
 //! field-DCT addressing described by Figures 6-10, 6-13, and 6-14.
 
+use core::mem::MaybeUninit;
+
 use crate::{
-    FieldParity, FrameLayout, SpatialBlock,
+    DecodeProfileEvent, DecodeProfileStage, DecodeProfiler, FieldParity, FrameLayout, SpatialBlock,
     motion::{MotionDirection, MotionVector},
 };
 
@@ -12,12 +14,81 @@ const BLOCK_WIDTH: usize = 8;
 const LUMA_BLOCKS: usize = 4;
 const BLOCKS_PER_MACROBLOCK: usize = 6;
 
+/// Stack storage that initializes only blocks selected by `coded_block_pattern`.
+pub(crate) struct CodedResiduals {
+    blocks: [MaybeUninit<SpatialBlock>; BLOCKS_PER_MACROBLOCK],
+    indices: [u8; BLOCKS_PER_MACROBLOCK],
+    len: u8,
+}
+
+impl CodedResiduals {
+    pub(crate) const fn new() -> Self {
+        Self {
+            blocks: [const { MaybeUninit::uninit() }; BLOCKS_PER_MACROBLOCK],
+            indices: [0; BLOCKS_PER_MACROBLOCK],
+            len: 0,
+        }
+    }
+
+    pub(crate) fn push(&mut self, index: usize, block: SpatialBlock) {
+        debug_assert!(index < BLOCKS_PER_MACROBLOCK);
+        let position = usize::from(self.len);
+        debug_assert!(position < BLOCKS_PER_MACROBLOCK);
+        self.blocks[position].write(block);
+        self.indices[position] = u8::try_from(index).expect("macroblock block index fits u8");
+        self.len += 1;
+    }
+
+    fn get(&self, position: usize) -> (usize, &SpatialBlock) {
+        debug_assert!(position < usize::from(self.len));
+        let index = usize::from(self.indices[position]);
+        // SAFETY: `push` initializes entries in increasing order before
+        // incrementing `len`; callers are bounded by that initialized prefix.
+        #[allow(unsafe_code)]
+        let block = unsafe { self.blocks[position].assume_init_ref() };
+        (index, block)
+    }
+
+    fn len(&self) -> usize {
+        usize::from(self.len)
+    }
+}
+
+#[cfg(test)]
+mod coded_residual_tests {
+    use super::{CodedResiduals, SpatialBlock};
+
+    #[test]
+    fn visits_only_initialized_blocks_in_coded_order() {
+        let mut residuals = CodedResiduals::new();
+        residuals.push(0, SpatialBlock { samples: [3; 64] });
+        residuals.push(4, SpatialBlock { samples: [-7; 64] });
+
+        assert_eq!(residuals.len(), 2);
+        let (first_index, first) = residuals.get(0);
+        assert_eq!(first_index, 0);
+        assert_eq!(first.samples, [3; 64]);
+        let (second_index, second) = residuals.get(1);
+        assert_eq!(second_index, 4);
+        assert_eq!(second.samples, [-7; 64]);
+    }
+}
+
 /// Vertical organisation of the four luma residual or intra blocks in a frame
 /// picture macroblock. Chroma blocks remain frame organised for 4:2:0.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum LumaDctType {
     Frame,
     Field,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ResidualBlocks<'a> {
+    Dense {
+        blocks: &'a [SpatialBlock; BLOCKS_PER_MACROBLOCK],
+        coded_block_pattern: Option<u8>,
+    },
+    Coded(&'a CodedResiduals),
 }
 
 /// One field-format motion vector and its selected reference-field parity.
@@ -178,6 +249,124 @@ pub(crate) struct FramePredictionReconstructionError {
     pub error: InterMacroblockReconstructionError,
 }
 
+/// A checked rectangular prediction plan passed to a motion-compensation
+/// kernel after all source and destination bounds have been validated.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PredictionBlock {
+    /// First destination byte in the frame allocation.
+    pub destination_origin: usize,
+    /// First source byte in the reference allocation.
+    pub source_origin: usize,
+    /// Byte stride shared by source and destination rows.
+    pub stride: usize,
+    /// Number of samples in each row; eight or sixteen for 4:2:0 frame pictures.
+    pub width: usize,
+    /// Number of rows in the prediction region.
+    pub height: usize,
+    /// Whether each output uses the source sample immediately to its right.
+    pub half_horizontal: bool,
+    /// Whether each output uses the source sample immediately below it.
+    pub half_vertical: bool,
+}
+
+/// Platform policy for checked inter-picture reconstruction kernels.
+///
+/// Implementations receive only plans that the portable reconstruction layer
+/// has already validated. They must implement the rounding rules from H.262
+/// clauses 7.6.4, 7.6.7.1, and 7.6.8 exactly. Architecture-specific and unsafe
+/// code stays outside the portable codec crate.
+pub trait MotionCompensationKernel {
+    /// Writes one integer- or half-sample prediction block.
+    fn predict(&mut self, destination: &mut [u8], reference: &[u8], block: PredictionBlock);
+
+    /// Combines two independently interpolated predictions, rounding upward.
+    fn average(
+        &mut self,
+        destination: &mut [u8],
+        forward_reference: &[u8],
+        forward: PredictionBlock,
+        backward_reference: &[u8],
+        backward: PredictionBlock,
+    );
+
+    /// Writes the luma, Cb, and Cr prediction blocks for one macroblock.
+    fn predict_macroblock(
+        &mut self,
+        destination: &mut [u8],
+        reference: &[u8],
+        blocks: [PredictionBlock; 3],
+    ) {
+        for block in blocks {
+            self.predict(destination, reference, block);
+        }
+    }
+
+    /// Combines the three forward/backward prediction-block pairs for one
+    /// macroblock.
+    fn average_macroblock(
+        &mut self,
+        destination: &mut [u8],
+        forward_reference: &[u8],
+        forward: [PredictionBlock; 3],
+        backward_reference: &[u8],
+        backward: [PredictionBlock; 3],
+    ) {
+        for (forward_block, backward_block) in forward.into_iter().zip(backward) {
+            self.average(
+                destination,
+                forward_reference,
+                forward_block,
+                backward_reference,
+                backward_block,
+            );
+        }
+    }
+
+    /// Adds one signed 8-by-8 spatial residual block with unsigned saturation.
+    ///
+    /// The portable layer has already checked the destination geometry. The
+    /// default preserves the scalar correctness reference for platform kernels
+    /// that only specialize prediction.
+    fn add_residual_block(
+        &mut self,
+        destination: &mut [u8],
+        origin: usize,
+        stride: usize,
+        residual: &SpatialBlock,
+    ) {
+        add_residual_block_samples(destination, origin, stride, residual);
+    }
+}
+
+/// Portable scalar motion-compensation correctness reference.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ScalarMotionCompensation;
+
+impl MotionCompensationKernel for ScalarMotionCompensation {
+    #[inline]
+    fn predict(&mut self, destination: &mut [u8], reference: &[u8], block: PredictionBlock) {
+        predict_halfpel_block(destination, reference, block);
+    }
+
+    #[inline]
+    fn average(
+        &mut self,
+        destination: &mut [u8],
+        forward_reference: &[u8],
+        forward: PredictionBlock,
+        backward_reference: &[u8],
+        backward: PredictionBlock,
+    ) {
+        average_prediction_block(
+            destination,
+            forward_reference,
+            forward,
+            backward_reference,
+            backward,
+        );
+    }
+}
+
 impl From<FrameStorageError> for IntraMacroblockReconstructionError {
     fn from(error: FrameStorageError) -> Self {
         match error {
@@ -230,12 +419,32 @@ pub fn reconstruct_intra_macroblock(
 /// placement. H.262 Figure 6-14 assigns blocks zero and one to the top field
 /// and blocks two and three to the bottom field. The two 4:2:0 chroma blocks
 /// remain frame organised in either mode.
+#[cfg_attr(feature = "esp32p4-iram-hot", allow(unsafe_code))]
+#[cfg_attr(feature = "esp32p4-iram-hot", unsafe(link_section = ".iram1"))]
 pub(crate) fn reconstruct_intra_macroblock_with_dct_type(
     layout: FrameLayout,
     frame: &mut [u8],
     address: u16,
     blocks: &[SpatialBlock; BLOCKS_PER_MACROBLOCK],
     dct_type: LumaDctType,
+) -> Result<(), IntraMacroblockReconstructionError> {
+    reconstruct_intra_macroblock_with_kernel(
+        layout,
+        frame,
+        address,
+        blocks,
+        dct_type,
+        &mut crate::ScalarInverseDct,
+    )
+}
+
+pub(crate) fn reconstruct_intra_macroblock_with_kernel<Idct: crate::InverseDctKernel>(
+    layout: FrameLayout,
+    frame: &mut [u8],
+    address: u16,
+    blocks: &[SpatialBlock; BLOCKS_PER_MACROBLOCK],
+    dct_type: LumaDctType,
+    idct: &mut Idct,
 ) -> Result<(), IntraMacroblockReconstructionError> {
     let macroblock_width = usize::from(layout.coded_width) / (2 * BLOCK_WIDTH);
     let macroblock_height = usize::from(layout.coded_height) / (2 * BLOCK_WIDTH);
@@ -254,7 +463,9 @@ pub(crate) fn reconstruct_intra_macroblock_with_dct_type(
     let macroblock_column = address_index % macroblock_width;
     let luma_origin =
         macroblock_row * 2 * BLOCK_WIDTH * layout.y_stride + macroblock_column * 2 * BLOCK_WIDTH;
-    for (block_index, block) in blocks[..LUMA_BLOCKS].iter().enumerate() {
+    let mut origins = [0_usize; BLOCKS_PER_MACROBLOCK];
+    let mut strides = [0_usize; BLOCKS_PER_MACROBLOCK];
+    for block_index in 0..LUMA_BLOCKS {
         let block_column = block_index % 2;
         let (origin, stride) = match dct_type {
             LumaDctType::Frame => (
@@ -268,35 +479,49 @@ pub(crate) fn reconstruct_intra_macroblock_with_dct_type(
                 2 * layout.y_stride,
             ),
         };
-        write_block(frame, origin, stride, block);
+        origins[block_index] = origin;
+        strides[block_index] = stride;
     }
 
     let chroma_origin =
         macroblock_row * BLOCK_WIDTH * layout.chroma_stride + macroblock_column * BLOCK_WIDTH;
-    write_block(
-        frame,
-        layout.cb_offset + chroma_origin,
-        layout.chroma_stride,
-        &blocks[4],
-    );
-    write_block(
-        frame,
-        layout.cr_offset + chroma_origin,
-        layout.chroma_stride,
-        &blocks[5],
-    );
+    origins[4] = layout.cb_offset + chroma_origin;
+    origins[5] = layout.cr_offset + chroma_origin;
+    strides[4] = layout.chroma_stride;
+    strides[5] = layout.chroma_stride;
+    let placements = core::array::from_fn(|index| (origins[index], strides[index], &blocks[index]));
+    idct.write_intra_macroblock(frame, &placements);
 
     Ok(())
 }
 
 /// Places one field-picture intra macroblock into its parity lines of a full
 /// frame allocation. Addresses are in field-picture coordinates.
+#[allow(dead_code)]
 pub(crate) fn reconstruct_intra_field_macroblock(
     layout: FrameLayout,
     frame: &mut [u8],
     address: u16,
     blocks: &[SpatialBlock; BLOCKS_PER_MACROBLOCK],
     parity: FieldParity,
+) -> Result<(), IntraMacroblockReconstructionError> {
+    reconstruct_intra_field_macroblock_with_kernel(
+        layout,
+        frame,
+        address,
+        blocks,
+        parity,
+        &mut crate::ScalarInverseDct,
+    )
+}
+
+pub(crate) fn reconstruct_intra_field_macroblock_with_kernel<Idct: crate::InverseDctKernel>(
+    layout: FrameLayout,
+    frame: &mut [u8],
+    address: u16,
+    blocks: &[SpatialBlock; BLOCKS_PER_MACROBLOCK],
+    parity: FieldParity,
+    idct: &mut Idct,
 ) -> Result<(), IntraMacroblockReconstructionError> {
     let macroblock_width = usize::from(layout.coded_width) / 16;
     let macroblock_height = usize::from(layout.coded_height) / 32;
@@ -318,27 +543,23 @@ pub(crate) fn reconstruct_intra_field_macroblock(
     let macroblock_column = address_index % macroblock_width;
     let luma_origin =
         (macroblock_row * 32 + field_offset) * layout.y_stride + macroblock_column * 16;
-    for (block_index, block) in blocks[..LUMA_BLOCKS].iter().enumerate() {
-        let origin = luma_origin
+    let mut origins = [0_usize; BLOCKS_PER_MACROBLOCK];
+    let mut strides = [0_usize; BLOCKS_PER_MACROBLOCK];
+    for block_index in 0..LUMA_BLOCKS {
+        origins[block_index] = luma_origin
             + (block_index / 2) * 16 * layout.y_stride
             + (block_index % 2) * BLOCK_WIDTH;
-        write_block(frame, origin, 2 * layout.y_stride, block);
+        strides[block_index] = 2 * layout.y_stride;
     }
 
     let chroma_origin = (macroblock_row * 16 + field_offset) * layout.chroma_stride
         + macroblock_column * BLOCK_WIDTH;
-    write_block(
-        frame,
-        layout.cb_offset + chroma_origin,
-        2 * layout.chroma_stride,
-        &blocks[4],
-    );
-    write_block(
-        frame,
-        layout.cr_offset + chroma_origin,
-        2 * layout.chroma_stride,
-        &blocks[5],
-    );
+    origins[4] = layout.cb_offset + chroma_origin;
+    origins[5] = layout.cr_offset + chroma_origin;
+    strides[4] = 2 * layout.chroma_stride;
+    strides[5] = 2 * layout.chroma_stride;
+    let placements = core::array::from_fn(|index| (origins[index], strides[index], &blocks[index]));
+    idct.write_intra_macroblock(frame, &placements);
     Ok(())
 }
 
@@ -428,7 +649,15 @@ pub(crate) fn reconstruct_inter_macroblock(
     predict_halfpel_block(frame, reference, luma);
     predict_halfpel_block(frame, reference, cb);
     predict_halfpel_block(frame, reference, cr);
-    add_residual_blocks(layout, frame, address_index, residuals, LumaDctType::Frame);
+    add_residual_blocks(
+        layout,
+        frame,
+        address_index,
+        residuals,
+        LumaDctType::Frame,
+        None,
+        &mut ScalarMotionCompensation,
+    );
     Ok(())
 }
 
@@ -460,6 +689,7 @@ pub(crate) fn reconstruct_frame_predicted_macroblock(
 
 /// Reconstructs a frame-predicted macroblock and places luma residuals using
 /// either frame- or field-DCT organisation.
+#[allow(dead_code)]
 pub(crate) fn reconstruct_frame_predicted_macroblock_with_dct_type(
     layout: FrameLayout,
     frame: &mut [u8],
@@ -467,6 +697,63 @@ pub(crate) fn reconstruct_frame_predicted_macroblock_with_dct_type(
     address: u16,
     residuals: &[SpatialBlock; BLOCKS_PER_MACROBLOCK],
     dct_type: LumaDctType,
+) -> Result<(), FramePredictionReconstructionError> {
+    reconstruct_frame_predicted_macroblock_with_kernel(
+        layout,
+        frame,
+        prediction,
+        address,
+        residuals,
+        dct_type,
+        &mut ScalarMotionCompensation,
+    )
+}
+
+/// Reconstructs a checked frame-predicted macroblock with a caller-selected
+/// motion-compensation kernel.
+pub(crate) fn reconstruct_frame_predicted_macroblock_with_kernel<
+    Kernel: MotionCompensationKernel,
+>(
+    layout: FrameLayout,
+    frame: &mut [u8],
+    prediction: FramePrediction<'_>,
+    address: u16,
+    residuals: &[SpatialBlock; BLOCKS_PER_MACROBLOCK],
+    dct_type: LumaDctType,
+    kernel: &mut Kernel,
+) -> Result<(), FramePredictionReconstructionError> {
+    reconstruct_frame_predicted_macroblock_profiled(
+        layout,
+        frame,
+        prediction,
+        address,
+        ResidualBlocks::Dense {
+            blocks: residuals,
+            coded_block_pattern: None,
+        },
+        dct_type,
+        kernel,
+        &mut crate::NoopDecodeProfiler,
+    )
+}
+
+/// Reconstructs a checked frame-predicted macroblock with nested cycle-stage
+/// boundaries supplied by the caller.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[cfg_attr(feature = "esp32p4-iram-hot", allow(unsafe_code))]
+#[cfg_attr(feature = "esp32p4-iram-hot", unsafe(link_section = ".iram1"))]
+pub(crate) fn reconstruct_frame_predicted_macroblock_profiled<
+    Kernel: MotionCompensationKernel,
+    Profiler: DecodeProfiler,
+>(
+    layout: FrameLayout,
+    frame: &mut [u8],
+    prediction: FramePrediction<'_>,
+    address: u16,
+    residuals: ResidualBlocks<'_>,
+    dct_type: LumaDctType,
+    kernel: &mut Kernel,
+    profiler: &mut Profiler,
 ) -> Result<(), FramePredictionReconstructionError> {
     if frame.len() < layout.allocation_len() {
         return Err(FramePredictionReconstructionError {
@@ -493,24 +780,38 @@ pub(crate) fn reconstruct_frame_predicted_macroblock_with_dct_type(
 
     match prediction {
         FramePrediction::Forward { reference, vector } => {
+            profiler.event(DecodeProfileEvent::InterUnidirectionalMacroblock);
+            profiler.begin(DecodeProfileStage::InterPredictionPlanning);
             let plans = checked_macroblock_prediction(
                 layout,
                 reference,
                 address_index,
                 vector,
                 MotionDirection::Forward,
-            )?;
-            predict_macroblock(frame, reference, plans);
+            );
+            profiler.end(DecodeProfileStage::InterPredictionPlanning);
+            let plans = plans?;
+            profile_prediction_phases(profiler, &plans);
+            profiler.begin(DecodeProfileStage::InterPredictionKernel);
+            predict_macroblock_with_kernel(frame, reference, plans, kernel);
+            profiler.end(DecodeProfileStage::InterPredictionKernel);
         }
         FramePrediction::Backward { reference, vector } => {
+            profiler.event(DecodeProfileEvent::InterUnidirectionalMacroblock);
+            profiler.begin(DecodeProfileStage::InterPredictionPlanning);
             let plans = checked_macroblock_prediction(
                 layout,
                 reference,
                 address_index,
                 vector,
                 MotionDirection::Backward,
-            )?;
-            predict_macroblock(frame, reference, plans);
+            );
+            profiler.end(DecodeProfileStage::InterPredictionPlanning);
+            let plans = plans?;
+            profile_prediction_phases(profiler, &plans);
+            profiler.begin(DecodeProfileStage::InterPredictionKernel);
+            predict_macroblock_with_kernel(frame, reference, plans, kernel);
+            profiler.end(DecodeProfileStage::InterPredictionKernel);
         }
         FramePrediction::Bidirectional {
             forward_reference,
@@ -518,31 +819,80 @@ pub(crate) fn reconstruct_frame_predicted_macroblock_with_dct_type(
             backward_reference,
             backward_vector,
         } => {
-            let forward = checked_macroblock_prediction(
-                layout,
-                forward_reference,
-                address_index,
-                forward_vector,
-                MotionDirection::Forward,
-            )?;
-            let backward = checked_macroblock_prediction(
-                layout,
-                backward_reference,
-                address_index,
-                backward_vector,
-                MotionDirection::Backward,
-            )?;
-            average_macroblock(
+            profiler.event(DecodeProfileEvent::InterBidirectionalMacroblock);
+            profiler.begin(DecodeProfileStage::InterPredictionPlanning);
+            let plans = (|| {
+                let forward = checked_macroblock_prediction(
+                    layout,
+                    forward_reference,
+                    address_index,
+                    forward_vector,
+                    MotionDirection::Forward,
+                )?;
+                let backward = checked_macroblock_prediction(
+                    layout,
+                    backward_reference,
+                    address_index,
+                    backward_vector,
+                    MotionDirection::Backward,
+                )?;
+                Ok::<_, FramePredictionReconstructionError>((forward, backward))
+            })();
+            profiler.end(DecodeProfileStage::InterPredictionPlanning);
+            let (forward, backward) = plans?;
+            profile_prediction_phases(profiler, &forward);
+            profile_prediction_phases(profiler, &backward);
+            profiler.begin(DecodeProfileStage::InterPredictionKernel);
+            average_macroblock_with_kernel(
                 frame,
                 forward_reference,
                 forward,
                 backward_reference,
                 backward,
+                kernel,
             );
+            profiler.end(DecodeProfileStage::InterPredictionKernel);
         }
     }
-    add_residual_blocks(layout, frame, address_index, residuals, dct_type);
+    profiler.begin(DecodeProfileStage::InterResidualAddition);
+    match residuals {
+        ResidualBlocks::Dense {
+            blocks,
+            coded_block_pattern,
+        } => add_residual_blocks(
+            layout,
+            frame,
+            address_index,
+            blocks,
+            dct_type,
+            coded_block_pattern,
+            kernel,
+        ),
+        ResidualBlocks::Coded(blocks) => {
+            add_coded_residual_blocks(layout, frame, address_index, blocks, dct_type, kernel);
+        }
+    }
+    profiler.end(DecodeProfileStage::InterResidualAddition);
     Ok(())
+}
+
+// This event-only helper is instantiated with the no-op profiler in release
+// firmware. Keeping it inline lets LLVM erase the complete phase accounting
+// path from the measured decoder.
+#[allow(clippy::inline_always)]
+#[inline(always)]
+fn profile_prediction_phases<Profiler: DecodeProfiler>(
+    profiler: &mut Profiler,
+    plans: &MacroblockPrediction,
+) {
+    for plan in [plans.luma, plans.cb, plans.cr] {
+        profiler.event(match (plan.half_horizontal, plan.half_vertical) {
+            (false, false) => DecodeProfileEvent::InterPredictionIntegerPhase,
+            (true, false) => DecodeProfileEvent::InterPredictionHorizontalPhase,
+            (false, true) => DecodeProfileEvent::InterPredictionVerticalPhase,
+            (true, true) => DecodeProfileEvent::InterPredictionDiagonalPhase,
+        });
+    }
 }
 
 /// Reconstructs one frame-picture macroblock using field-based prediction.
@@ -558,6 +908,46 @@ pub(crate) fn reconstruct_field_predicted_frame_macroblock(
     prediction: FieldBasedFramePrediction<'_>,
     address: u16,
     residuals: &[SpatialBlock; BLOCKS_PER_MACROBLOCK],
+    dct_type: LumaDctType,
+) -> Result<(), FramePredictionReconstructionError> {
+    reconstruct_field_predicted_frame_macroblock_with_residuals(
+        layout,
+        frame,
+        prediction,
+        address,
+        ResidualBlocks::Dense {
+            blocks: residuals,
+            coded_block_pattern: None,
+        },
+        dct_type,
+    )
+}
+
+pub(crate) fn reconstruct_field_predicted_frame_macroblock_coded(
+    layout: FrameLayout,
+    frame: &mut [u8],
+    prediction: FieldBasedFramePrediction<'_>,
+    address: u16,
+    residuals: &CodedResiduals,
+    dct_type: LumaDctType,
+) -> Result<(), FramePredictionReconstructionError> {
+    reconstruct_field_predicted_frame_macroblock_with_residuals(
+        layout,
+        frame,
+        prediction,
+        address,
+        ResidualBlocks::Coded(residuals),
+        dct_type,
+    )
+}
+
+#[allow(clippy::too_many_lines)]
+fn reconstruct_field_predicted_frame_macroblock_with_residuals(
+    layout: FrameLayout,
+    frame: &mut [u8],
+    prediction: FieldBasedFramePrediction<'_>,
+    address: u16,
+    residuals: ResidualBlocks<'_>,
     dct_type: LumaDctType,
 ) -> Result<(), FramePredictionReconstructionError> {
     if frame.len() < layout.allocation_len() {
@@ -645,7 +1035,28 @@ pub(crate) fn reconstruct_field_predicted_frame_macroblock(
             );
         }
     }
-    add_residual_blocks(layout, frame, address_index, residuals, dct_type);
+    match residuals {
+        ResidualBlocks::Dense {
+            blocks,
+            coded_block_pattern,
+        } => add_residual_blocks(
+            layout,
+            frame,
+            address_index,
+            blocks,
+            dct_type,
+            coded_block_pattern,
+            &mut ScalarMotionCompensation,
+        ),
+        ResidualBlocks::Coded(blocks) => add_coded_residual_blocks(
+            layout,
+            frame,
+            address_index,
+            blocks,
+            dct_type,
+            &mut ScalarMotionCompensation,
+        ),
+    }
     Ok(())
 }
 
@@ -1163,17 +1574,6 @@ fn checked_macroblock_prediction(
     Ok(MacroblockPrediction { luma, cb, cr })
 }
 
-#[derive(Clone, Copy)]
-struct PredictionBlock {
-    destination_origin: usize,
-    source_origin: usize,
-    stride: usize,
-    width: usize,
-    height: usize,
-    half_horizontal: bool,
-    half_vertical: bool,
-}
-
 #[allow(clippy::too_many_arguments)]
 fn checked_prediction(
     plane: u8,
@@ -1343,9 +1743,25 @@ fn predict_halfpel_block_reference(
 }
 
 fn predict_macroblock(destination: &mut [u8], reference: &[u8], prediction: MacroblockPrediction) {
-    predict_halfpel_block(destination, reference, prediction.luma);
-    predict_halfpel_block(destination, reference, prediction.cb);
-    predict_halfpel_block(destination, reference, prediction.cr);
+    predict_macroblock_with_kernel(
+        destination,
+        reference,
+        prediction,
+        &mut ScalarMotionCompensation,
+    );
+}
+
+fn predict_macroblock_with_kernel<Kernel: MotionCompensationKernel>(
+    destination: &mut [u8],
+    reference: &[u8],
+    prediction: MacroblockPrediction,
+    kernel: &mut Kernel,
+) {
+    kernel.predict_macroblock(
+        destination,
+        reference,
+        [prediction.luma, prediction.cb, prediction.cr],
+    );
 }
 
 fn predict_field_macroblock(
@@ -1364,25 +1780,41 @@ fn average_macroblock(
     backward_reference: &[u8],
     backward: MacroblockPrediction,
 ) {
-    for (forward_block, backward_block) in [
-        (forward.luma, backward.luma),
-        (forward.cb, backward.cb),
-        (forward.cr, backward.cr),
-    ] {
+    average_macroblock_with_kernel(
+        destination,
+        forward_reference,
+        forward,
+        backward_reference,
+        backward,
+        &mut ScalarMotionCompensation,
+    );
+}
+
+fn average_macroblock_with_kernel<Kernel: MotionCompensationKernel>(
+    destination: &mut [u8],
+    forward_reference: &[u8],
+    forward: MacroblockPrediction,
+    backward_reference: &[u8],
+    backward: MacroblockPrediction,
+    kernel: &mut Kernel,
+) {
+    let forward = [forward.luma, forward.cb, forward.cr];
+    let backward = [backward.luma, backward.cb, backward.cr];
+    for (forward_block, backward_block) in forward.iter().zip(backward.iter()) {
         debug_assert_eq!(
             forward_block.destination_origin,
             backward_block.destination_origin
         );
         debug_assert_eq!(forward_block.width, backward_block.width);
         debug_assert_eq!(forward_block.height, backward_block.height);
-        average_prediction_block(
-            destination,
-            forward_reference,
-            forward_block,
-            backward_reference,
-            backward_block,
-        );
     }
+    kernel.average_macroblock(
+        destination,
+        forward_reference,
+        forward,
+        backward_reference,
+        backward,
+    );
 }
 
 fn average_prediction_block(
@@ -1507,18 +1939,23 @@ fn average_field_macroblock(
     );
 }
 
-fn add_residual_blocks(
+fn add_residual_blocks<Kernel: MotionCompensationKernel>(
     layout: FrameLayout,
     frame: &mut [u8],
     address: usize,
     residuals: &[SpatialBlock; BLOCKS_PER_MACROBLOCK],
     dct_type: LumaDctType,
+    coded_block_pattern: Option<u8>,
+    kernel: &mut Kernel,
 ) {
     let macroblock_width = usize::from(layout.coded_width) / 16;
     let row = address / macroblock_width;
     let column = address % macroblock_width;
     let luma_origin = row * 16 * layout.y_stride + column * 16;
     for (block_index, block) in residuals[..4].iter().enumerate() {
+        if coded_block_pattern.is_some_and(|pattern| pattern & (1 << (5 - block_index)) == 0) {
+            continue;
+        }
         let block_column = block_index % 2;
         let (origin, stride) = match dct_type {
             LumaDctType::Frame => (
@@ -1530,24 +1967,103 @@ fn add_residual_blocks(
                 2 * layout.y_stride,
             ),
         };
-        add_residual_block(frame, origin, stride, block);
+        add_known_residual_block(
+            frame,
+            origin,
+            stride,
+            block,
+            coded_block_pattern.is_some(),
+            kernel,
+        );
     }
     let chroma_origin = row * 8 * layout.chroma_stride + column * 8;
-    add_residual_block(
-        frame,
-        layout.cb_offset + chroma_origin,
-        layout.chroma_stride,
-        &residuals[4],
-    );
-    add_residual_block(
-        frame,
-        layout.cr_offset + chroma_origin,
-        layout.chroma_stride,
-        &residuals[5],
-    );
+    if coded_block_pattern.is_none_or(|pattern| pattern & 0b10 != 0) {
+        add_known_residual_block(
+            frame,
+            layout.cb_offset + chroma_origin,
+            layout.chroma_stride,
+            &residuals[4],
+            coded_block_pattern.is_some(),
+            kernel,
+        );
+    }
+    if coded_block_pattern.is_none_or(|pattern| pattern & 0b01 != 0) {
+        add_known_residual_block(
+            frame,
+            layout.cr_offset + chroma_origin,
+            layout.chroma_stride,
+            &residuals[5],
+            coded_block_pattern.is_some(),
+            kernel,
+        );
+    }
+}
+
+#[cfg_attr(feature = "esp32p4-iram-hot", allow(unsafe_code))]
+#[cfg_attr(feature = "esp32p4-iram-hot", unsafe(link_section = ".iram1"))]
+fn add_coded_residual_blocks<Kernel: MotionCompensationKernel>(
+    layout: FrameLayout,
+    frame: &mut [u8],
+    address: usize,
+    residuals: &CodedResiduals,
+    dct_type: LumaDctType,
+    kernel: &mut Kernel,
+) {
+    let macroblock_width = usize::from(layout.coded_width) / 16;
+    let row = address / macroblock_width;
+    let column = address % macroblock_width;
+    let luma_origin = row * 16 * layout.y_stride + column * 16;
+    let chroma_origin = row * 8 * layout.chroma_stride + column * 8;
+    for position in 0..residuals.len() {
+        let (index, block) = residuals.get(position);
+        let (origin, stride) = match index {
+            0..=3 => {
+                let block_column = index % 2;
+                match dct_type {
+                    LumaDctType::Frame => (
+                        luma_origin + (index / 2) * 8 * layout.y_stride + block_column * 8,
+                        layout.y_stride,
+                    ),
+                    LumaDctType::Field => (
+                        luma_origin + (index / 2) * layout.y_stride + block_column * 8,
+                        2 * layout.y_stride,
+                    ),
+                }
+            }
+            4 => (layout.cb_offset + chroma_origin, layout.chroma_stride),
+            5 => (layout.cr_offset + chroma_origin, layout.chroma_stride),
+            _ => unreachable!("coded residual index is below six"),
+        };
+        kernel.add_residual_block(frame, origin, stride, block);
+    }
 }
 
 fn add_residual_block(frame: &mut [u8], origin: usize, stride: usize, block: &SpatialBlock) {
+    if block.samples.iter().all(|&residual| residual == 0) {
+        return;
+    }
+    add_residual_block_samples(frame, origin, stride, block);
+}
+
+fn add_known_residual_block<Kernel: MotionCompensationKernel>(
+    frame: &mut [u8],
+    origin: usize,
+    stride: usize,
+    block: &SpatialBlock,
+    known_coded: bool,
+    kernel: &mut Kernel,
+) {
+    if known_coded || block.samples.iter().any(|&residual| residual != 0) {
+        kernel.add_residual_block(frame, origin, stride, block);
+    }
+}
+
+fn add_residual_block_samples(
+    frame: &mut [u8],
+    origin: usize,
+    stride: usize,
+    block: &SpatialBlock,
+) {
     for (row, samples) in block.samples.as_chunks::<8>().0.iter().enumerate() {
         let destination_start = origin + row * stride;
         let destination_row = &mut frame[destination_start..destination_start + 8];
@@ -1591,26 +2107,6 @@ pub(crate) fn validate_frame_len(
         });
     }
     Ok(())
-}
-
-fn write_block(frame: &mut [u8], origin: usize, stride: usize, block: &SpatialBlock) {
-    for (row_index, source_row) in block
-        .samples
-        .as_chunks::<BLOCK_WIDTH>()
-        .0
-        .iter()
-        .enumerate()
-    {
-        let destination_start = origin + row_index * stride;
-        let destination_row = &mut frame[destination_start..destination_start + BLOCK_WIDTH];
-        for (destination, &sample) in destination_row.iter_mut().zip(source_row.iter()) {
-            *destination = saturate_sample(sample);
-        }
-    }
-}
-
-fn saturate_sample(sample: i16) -> u8 {
-    u8::try_from(sample.clamp(0, 255)).unwrap_or_default()
 }
 
 #[cfg(test)]

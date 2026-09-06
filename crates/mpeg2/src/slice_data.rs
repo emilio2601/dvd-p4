@@ -14,9 +14,17 @@ pub(crate) fn slice_ends_after(
     let base_offset = unit.start_code.payload_offset;
     let mut reader = BitReader::new(unit.payload);
     skip_to_offset(&mut reader, bit_offset, base_offset)?;
-    let lookahead_bits = reader.remaining().min(SLICE_END_LOOKAHEAD_BITS);
+    slice_ends_after_reader(&reader, base_offset)
+}
+
+pub(crate) fn slice_ends_after_reader(
+    reader: &BitReader<'_>,
+    base_offset: u64,
+) -> Result<bool, DecodeError> {
+    let mut lookahead_reader = *reader;
+    let lookahead_bits = lookahead_reader.remaining().min(SLICE_END_LOOKAHEAD_BITS);
     let lookahead = read_bits(
-        &mut reader,
+        &mut lookahead_reader,
         u8::try_from(lookahead_bits).unwrap_or_default(),
         base_offset,
         SyntaxContext::Macroblock,
@@ -25,8 +33,7 @@ pub(crate) fn slice_ends_after(
         return Ok(false);
     }
 
-    let mut padding = BitReader::new(unit.payload);
-    skip_to_offset(&mut padding, bit_offset, base_offset)?;
+    let mut padding = *reader;
     require_zero_tail(&mut padding, base_offset, SyntaxContext::Macroblock)?;
     Ok(true)
 }
@@ -36,6 +43,13 @@ fn skip_to_offset(
     mut bit_count: usize,
     base_offset: u64,
 ) -> Result<(), DecodeError> {
+    if bit_count <= reader.remaining() {
+        reader.advance_many_validated(bit_count);
+        return Ok(());
+    }
+
+    // Keep exact malformed-offset diagnostics without making the valid hot
+    // path walk the already-consumed slice prefix again.
     while bit_count != 0 {
         let chunk = u8::try_from(bit_count.min(32)).unwrap_or(32);
         read_bits(reader, chunk, base_offset, SyntaxContext::Macroblock)?;

@@ -6,24 +6,27 @@
 
 use crate::{
     CodedFrameSyntax, CodedPictureInfo, CodedPictureRange, DecodeError, DecodeLimits,
-    FrameAllocation, FrameLayout, FrameStore, HeaderTraceEvent, IntraQuantizerMatrix,
-    IntraSliceDecodeError, MalformedError, MalformedKind, PictureBlockCodingOptions,
-    PictureCodingExtension, PictureHeader, PictureStructure, PresentationInfo, QuantizerScaleType,
-    SequenceParameters, StartCode, StartCodeUnit, StartCodeUnitAssembler, StreamPosition,
-    SyntaxContext, VideoFormat,
+    DecodeProfileStage, DecodeProfiler, FrameAllocation, FrameLayout, FrameStore, HeaderTraceEvent,
+    IntraQuantizerMatrix, IntraSliceDecodeError, InverseDctKernel, InverseQuantizationKernel,
+    MalformedError, MalformedKind, MotionCompensationKernel, NoopDecodeProfiler,
+    PictureBlockCodingOptions, PictureCodingExtension, PictureHeader, PictureStructure,
+    PresentationInfo, QuantizerScaleType, ScalarInverseDct, ScalarInverseQuantization,
+    ScalarMotionCompensation, SequenceParameters, StartCode, StartCodeUnit, StartCodeUnitAssembler,
+    StreamPosition, SyntaxContext, VideoFormat,
     anchor_reorder::{AnchorReorder, CadenceError, CompleteFrameError, ReferenceError},
     b_slice::{
-        BidirectionalReferences, BidirectionalSliceContext, decode_prepared_progressive_b_slice,
+        BidirectionalReferences, BidirectionalSliceContext,
+        decode_prepared_progressive_b_slice_profiled,
     },
     field_slice::{
         FieldPredictedSliceContext, PFieldReferences, decode_prepared_b_field_slice,
         decode_prepared_p_field_slice, parse_field_predicted_slice_start,
     },
-    intra_slice::decode_prepared_intra_slice,
+    intra_slice::decode_prepared_intra_slice_profiled,
     macroblock::parse_intra_slice_start_for_picture,
     motion::FrameMotionFCode,
     output::{field_pair_presentation, frame_presentation},
-    p_slice::{PredictedSliceContext, decode_prepared_progressive_p_slice},
+    p_slice::{PredictedSliceContext, decode_prepared_progressive_p_slice_profiled},
     predicted_slice::{PredictedSliceStart, parse_predicted_slice_start},
     stream::HeaderState,
 };
@@ -149,31 +152,166 @@ pub enum FinishProgress<Frame> {
 /// pictures are published immediately and are never retained as references.
 ///
 /// A decoder must not be reused after any returned error.
-pub struct Mpeg2Decoder<Store>
-where
+pub struct Mpeg2Decoder<
+    Store,
+    Profiler = NoopDecodeProfiler,
+    Idct = ScalarInverseDct,
+    Quantizer = ScalarInverseQuantization,
+    MotionKernel = ScalarMotionCompensation,
+> where
     Store: FrameStore,
+    Profiler: DecodeProfiler,
+    Idct: InverseDctKernel,
+    Quantizer: InverseQuantizationKernel,
+    MotionKernel: MotionCompensationKernel,
 {
     assembler: Option<StartCodeUnitAssembler>,
     state: DecoderState<Store>,
     events: EventSpill<Store::SharedFrame>,
     finished_position: u64,
     eof_processed: bool,
+    profiler: Profiler,
+    idct: Idct,
+    quantizer: Quantizer,
+    motion_kernel: MotionKernel,
 }
 
-impl<Store> Mpeg2Decoder<Store>
+impl<Store>
+    Mpeg2Decoder<
+        Store,
+        NoopDecodeProfiler,
+        ScalarInverseDct,
+        ScalarInverseQuantization,
+        ScalarMotionCompensation,
+    >
 where
     Store: FrameStore,
 {
     /// Creates a streaming decoder with explicit bounds and allocation policy.
     #[must_use]
     pub const fn new(limits: DecodeLimits, frame_store: Store) -> Self {
+        Self::new_profiled(limits, frame_store, NoopDecodeProfiler)
+    }
+}
+
+impl<Store, Profiler>
+    Mpeg2Decoder<
+        Store,
+        Profiler,
+        ScalarInverseDct,
+        ScalarInverseQuantization,
+        ScalarMotionCompensation,
+    >
+where
+    Store: FrameStore,
+    Profiler: DecodeProfiler,
+{
+    /// Creates a streaming decoder with a caller-owned stage observer.
+    #[must_use]
+    pub const fn new_profiled(
+        limits: DecodeLimits,
+        frame_store: Store,
+        profiler: Profiler,
+    ) -> Self {
+        Self::new_profiled_with_idct(limits, frame_store, profiler, ScalarInverseDct)
+    }
+}
+
+impl<Store, Profiler, Idct>
+    Mpeg2Decoder<Store, Profiler, Idct, ScalarInverseQuantization, ScalarMotionCompensation>
+where
+    Store: FrameStore,
+    Profiler: DecodeProfiler,
+    Idct: InverseDctKernel,
+{
+    /// Creates a streaming decoder with caller-owned stage observation and IDCT policy.
+    #[must_use]
+    pub const fn new_profiled_with_idct(
+        limits: DecodeLimits,
+        frame_store: Store,
+        profiler: Profiler,
+        idct: Idct,
+    ) -> Self {
+        Self::new_profiled_with_kernels(
+            limits,
+            frame_store,
+            profiler,
+            idct,
+            ScalarInverseQuantization,
+        )
+    }
+}
+
+impl<Store, Profiler, Idct, Quantizer>
+    Mpeg2Decoder<Store, Profiler, Idct, Quantizer, ScalarMotionCompensation>
+where
+    Store: FrameStore,
+    Profiler: DecodeProfiler,
+    Idct: InverseDctKernel,
+    Quantizer: InverseQuantizationKernel,
+{
+    /// Creates a decoder with caller-owned observation, IDCT, and inverse quantization.
+    #[must_use]
+    pub const fn new_profiled_with_kernels(
+        limits: DecodeLimits,
+        frame_store: Store,
+        profiler: Profiler,
+        idct: Idct,
+        quantizer: Quantizer,
+    ) -> Self {
+        Self::new_profiled_with_all_kernels(
+            limits,
+            frame_store,
+            profiler,
+            idct,
+            quantizer,
+            ScalarMotionCompensation,
+        )
+    }
+}
+
+impl<Store, Profiler, Idct, Quantizer, MotionKernel>
+    Mpeg2Decoder<Store, Profiler, Idct, Quantizer, MotionKernel>
+where
+    Store: FrameStore,
+    Profiler: DecodeProfiler,
+    Idct: InverseDctKernel,
+    Quantizer: InverseQuantizationKernel,
+    MotionKernel: MotionCompensationKernel,
+{
+    /// Creates a decoder with caller-owned observation and all kernel policies.
+    #[must_use]
+    pub const fn new_profiled_with_all_kernels(
+        limits: DecodeLimits,
+        frame_store: Store,
+        profiler: Profiler,
+        idct: Idct,
+        quantizer: Quantizer,
+        motion_kernel: MotionKernel,
+    ) -> Self {
         Self {
             assembler: Some(StartCodeUnitAssembler::new(limits.max_unit_bytes)),
             state: DecoderState::new(limits, frame_store),
             events: EventSpill::new(),
             finished_position: 0,
             eof_processed: false,
+            profiler,
+            idct,
+            quantizer,
+            motion_kernel,
         }
+    }
+
+    /// Returns the decoder's stage observer.
+    #[must_use]
+    pub const fn profiler(&self) -> &Profiler {
+        &self.profiler
+    }
+
+    /// Consumes the decoder and returns its stage observer.
+    #[must_use]
+    pub fn into_profiler(self) -> Profiler {
+        self.profiler
     }
 
     /// Absolute offset immediately following all accepted input.
@@ -226,12 +364,25 @@ where
                 .expect("step cannot follow EOF finalization");
             let state = &mut self.state;
             let events = &mut self.events;
+            let profiler = &mut self.profiler;
+            let idct = &mut self.idct;
+            let quantizer = &mut self.quantizer;
+            let motion_kernel = &mut self.motion_kernel;
             let mut decode_error = None;
             let step_consumed = assembler
                 .push_one_with_boundary(&bytes[consumed..], |unit, boundary| {
                     if decode_error.is_none()
-                        && let Err(error) = state
-                            .process_unit(unit, Some(boundary), &mut |event| events.push(event))
+                        && let Err(error) = state.process_unit(
+                            unit,
+                            Some(boundary),
+                            profiler,
+                            quantizer,
+                            idct,
+                            motion_kernel,
+                            &mut |event| {
+                                events.push(event);
+                            },
+                        )
                     {
                         decode_error = Some(error);
                     }
@@ -282,12 +433,25 @@ where
         self.finished_position = position;
         let state = &mut self.state;
         let events = &mut self.events;
+        let profiler = &mut self.profiler;
+        let idct = &mut self.idct;
+        let quantizer = &mut self.quantizer;
+        let motion_kernel = &mut self.motion_kernel;
         let mut decode_error = None;
         assembler
             .finish(|unit| {
                 if decode_error.is_none()
-                    && let Err(error) =
-                        state.process_unit(unit, None, &mut |event| events.push(event))
+                    && let Err(error) = state.process_unit(
+                        unit,
+                        None,
+                        profiler,
+                        quantizer,
+                        idct,
+                        motion_kernel,
+                        &mut |event| {
+                            events.push(event);
+                        },
+                    )
                 {
                     decode_error = Some(error);
                 }
@@ -378,10 +542,20 @@ where
         }
     }
 
-    fn process_unit(
+    #[allow(clippy::too_many_arguments)]
+    fn process_unit<
+        Profiler: DecodeProfiler,
+        Quantizer: InverseQuantizationKernel,
+        Idct: InverseDctKernel,
+        MotionKernel: MotionCompensationKernel,
+    >(
         &mut self,
         unit: StartCodeUnit<'_>,
         boundary: Option<StartCode>,
+        profiler: &mut Profiler,
+        quantizer: &mut Quantizer,
+        idct: &mut Idct,
+        motion_kernel: &mut MotionKernel,
         emit: &mut impl FnMut(VideoEvent<Store::SharedFrame>),
     ) -> Result<(), StreamingDecodeError<Store::Error>> {
         let event = self.header.process_unit(unit)?;
@@ -428,7 +602,7 @@ where
                 }
             }
             HeaderTraceEvent::Slice(slice) => {
-                self.decode_slice(unit, slice)?;
+                self.decode_slice(unit, slice, profiler, quantizer, idct, motion_kernel)?;
                 if let Some(next_start_code) = boundary
                     && !(0x01..=0xaf).contains(&next_start_code.code)
                 {
@@ -598,10 +772,19 @@ where
     }
 
     #[allow(clippy::too_many_lines)]
-    fn decode_slice(
+    fn decode_slice<
+        Profiler: DecodeProfiler,
+        Quantizer: InverseQuantizationKernel,
+        Idct: InverseDctKernel,
+        MotionKernel: MotionCompensationKernel,
+    >(
         &mut self,
         unit: StartCodeUnit<'_>,
         slice: crate::SliceHeader,
+        profiler: &mut Profiler,
+        quantizer: &mut Quantizer,
+        idct: &mut Idct,
+        motion_kernel: &mut MotionKernel,
     ) -> Result<(), StreamingDecodeError<Store::Error>> {
         let (assembly, anchors) = (&mut self.assembly, &self.anchors);
         let FrameAssembly::Decoding(active) = assembly else {
@@ -660,7 +843,8 @@ where
                 let PreparedSlice::Intra(start) = prepared else {
                     unreachable!("I picture has prepared I slice state")
                 };
-                decode_prepared_intra_slice(
+                profiler.begin(DecodeProfileStage::IntraSliceDecode);
+                let decoded = decode_prepared_intra_slice_profiled(
                     unit,
                     start,
                     active.layout,
@@ -672,18 +856,23 @@ where
                     active.coding.picture_structure,
                     concealment_f_code,
                     active.frame.as_mut(),
-                )?
-                .last_macroblock_address
+                    profiler,
+                    quantizer,
+                    idct,
+                );
+                profiler.end(DecodeProfileStage::IntraSliceDecode);
+                decoded?.last_macroblock_address
             }
             crate::PictureCodingType::P => {
                 let PreparedSlice::Predicted(start) = prepared else {
                     unreachable!("P picture has prepared P slice state")
                 };
-                if active.coding.picture_structure == PictureStructure::Frame {
+                profiler.begin(DecodeProfileStage::PredictedSliceDecode);
+                let decoded = if active.coding.picture_structure == PictureStructure::Frame {
                     let reference = anchors
                         .p_reference()
                         .expect("P frame picture began with a reference");
-                    let decoded = decode_prepared_progressive_p_slice(
+                    decode_prepared_progressive_p_slice_profiled(
                         unit,
                         slice,
                         start,
@@ -697,9 +886,11 @@ where
                         },
                         active.frame.as_mut(),
                         reference.as_ref(),
-                    )?;
-                    active.used_dual_prime |= decoded.dual_prime_macroblock_count != 0;
-                    decoded.last_macroblock_address
+                        profiler,
+                        quantizer,
+                        idct,
+                        motion_kernel,
+                    )
                 } else {
                     let previous = anchors.optional_p_reference().map(AsRef::as_ref);
                     let current_first = active
@@ -709,7 +900,7 @@ where
                     let intra_first_pair = active.role.first_field().is_some_and(|first| {
                         first.header.coding_type == crate::PictureCodingType::I
                     });
-                    let decoded = decode_prepared_p_field_slice(
+                    decode_prepared_p_field_slice(
                         unit,
                         slice,
                         start,
@@ -727,10 +918,12 @@ where
                             current_first,
                             intra_first_pair,
                         },
-                    )?;
-                    active.used_dual_prime |= decoded.dual_prime_macroblock_count != 0;
-                    decoded.last_macroblock_address
-                }
+                    )
+                };
+                profiler.end(DecodeProfileStage::PredictedSliceDecode);
+                let decoded = decoded?;
+                active.used_dual_prime |= decoded.dual_prime_macroblock_count != 0;
+                decoded.last_macroblock_address
             }
             crate::PictureCodingType::B => {
                 let references = anchors
@@ -743,8 +936,9 @@ where
                     forward: references.past.map(AsRef::as_ref),
                     backward: references.future.as_ref(),
                 };
-                if active.coding.picture_structure == PictureStructure::Frame {
-                    let decoded = decode_prepared_progressive_b_slice(
+                profiler.begin(DecodeProfileStage::PredictedSliceDecode);
+                let decoded = if active.coding.picture_structure == PictureStructure::Frame {
+                    decode_prepared_progressive_b_slice_profiled(
                         unit,
                         slice,
                         start,
@@ -758,11 +952,13 @@ where
                         },
                         active.frame.as_mut(),
                         references,
-                    )?;
-                    active.used_dual_prime |= decoded.dual_prime_macroblock_count != 0;
-                    decoded.last_macroblock_address
+                        profiler,
+                        quantizer,
+                        idct,
+                        motion_kernel,
+                    )
                 } else {
-                    let decoded = decode_prepared_b_field_slice(
+                    decode_prepared_b_field_slice(
                         unit,
                         slice,
                         start,
@@ -776,10 +972,12 @@ where
                         },
                         active.frame.as_mut(),
                         references,
-                    )?;
-                    active.used_dual_prime |= decoded.dual_prime_macroblock_count != 0;
-                    decoded.last_macroblock_address
-                }
+                    )
+                };
+                profiler.end(DecodeProfileStage::PredictedSliceDecode);
+                let decoded = decoded?;
+                active.used_dual_prime |= decoded.dual_prime_macroblock_count != 0;
+                decoded.last_macroblock_address
             }
         };
         active.next_uncovered_address = last_address.saturating_add(1);

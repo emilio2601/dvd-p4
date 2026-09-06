@@ -1,12 +1,16 @@
 //! Shared intra-macroblock decoding used by I- and P-picture slice state machines.
 
 use crate::{
-    DecodeError, FrameLayout, IntraDcComponent, IntraMacroblockReconstructionError,
-    IntraQuantizationSettings, IntraQuantizerMatrix, InverseQuantizationError,
-    PictureBlockCodingOptions, PictureStructure, QuantizerScaleType, SpatialBlock, StartCodeUnit,
-    decode_intra_block_with_options, inverse_dct, inverse_quantize_intra_block,
+    BitReader, DecodeError, FrameLayout, IntraDcComponent, IntraMacroblockReconstructionError,
+    IntraQuantizationSettings, IntraQuantizerMatrix, InverseDctKernel, InverseQuantizationError,
+    InverseQuantizationKernel, PictureBlockCodingOptions, PictureStructure, QuantizerScaleType,
+    ScalarInverseDct, ScalarInverseQuantization, SpatialBlock, StartCodeUnit,
+    block::decode_intra_block_with_options_from_reader_profiled,
+    predicted_slice::reader_at,
+    profile::{DecodeProfileStage, DecodeProfiler, NoopDecodeProfiler},
     reconstruction::{
-        LumaDctType, reconstruct_intra_field_macroblock, reconstruct_intra_macroblock_with_dct_type,
+        LumaDctType, reconstruct_intra_field_macroblock_with_kernel,
+        reconstruct_intra_macroblock_with_kernel,
     },
 };
 
@@ -70,38 +74,122 @@ pub(crate) fn decode_and_reconstruct_intra_macroblock_with_dct_type(
     frame: &mut [u8],
     dct_type: LumaDctType,
 ) -> Result<usize, IntraMacroblockDecodeError> {
+    decode_and_reconstruct_intra_macroblock_profiled(
+        context,
+        unit,
+        bit_offset,
+        address,
+        dc_predictors,
+        frame,
+        dct_type,
+        &mut NoopDecodeProfiler,
+        &mut ScalarInverseQuantization,
+        &mut ScalarInverseDct,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decode_and_reconstruct_intra_macroblock_profiled<
+    Profiler: DecodeProfiler,
+    Quantizer: InverseQuantizationKernel,
+    Idct: InverseDctKernel,
+>(
+    context: IntraMacroblockContext<'_>,
+    unit: StartCodeUnit<'_>,
+    bit_offset: usize,
+    address: u16,
+    dc_predictors: &mut [i16; 3],
+    frame: &mut [u8],
+    dct_type: LumaDctType,
+    profiler: &mut Profiler,
+    quantizer: &mut Quantizer,
+    idct: &mut Idct,
+) -> Result<usize, IntraMacroblockDecodeError> {
+    let base_offset = unit.start_code.payload_offset;
+    let mut reader = reader_at(unit, bit_offset)?;
+    decode_and_reconstruct_intra_macroblock_from_reader_profiled(
+        context,
+        &mut reader,
+        base_offset,
+        address,
+        dc_predictors,
+        frame,
+        dct_type,
+        profiler,
+        quantizer,
+        idct,
+    )?;
+    Ok(reader.position())
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(feature = "esp32p4-iram-hot", allow(unsafe_code))]
+#[cfg_attr(feature = "esp32p4-iram-hot", unsafe(link_section = ".iram1"))]
+pub(crate) fn decode_and_reconstruct_intra_macroblock_from_reader_profiled<
+    Profiler: DecodeProfiler,
+    Quantizer: InverseQuantizationKernel,
+    Idct: InverseDctKernel,
+>(
+    context: IntraMacroblockContext<'_>,
+    reader: &mut BitReader<'_>,
+    base_offset: u64,
+    address: u16,
+    dc_predictors: &mut [i16; 3],
+    frame: &mut [u8],
+    dct_type: LumaDctType,
+    profiler: &mut Profiler,
+    quantizer: &mut Quantizer,
+    idct: &mut Idct,
+) -> Result<(), IntraMacroblockDecodeError> {
     let mut blocks = [SpatialBlock { samples: [0; 64] }; 6];
-    let mut next_bit_offset = bit_offset;
     for (component, spatial) in BLOCK_COMPONENTS.iter().zip(blocks.iter_mut()) {
-        let block = decode_intra_block_with_options(
-            unit,
-            next_bit_offset,
+        profiler.begin(DecodeProfileStage::IntraCoefficientDecode);
+        let block = decode_intra_block_with_options_from_reader_profiled(
+            reader,
+            base_offset,
             *component,
             dc_predictors,
             context.options,
-        )?;
-        next_bit_offset = block.next_bit_offset;
-        let coefficients = inverse_quantize_intra_block(
-            &block,
-            context.quantizer_scale_code,
-            IntraQuantizationSettings {
-                matrix: context.matrix,
-                scale_type: context.scale_type,
-                dc_precision: context.options.dc_precision,
-            },
-        )?;
-        *spatial = inverse_dct(&coefficients);
+            profiler,
+        );
+        profiler.end(DecodeProfileStage::IntraCoefficientDecode);
+        let block = block?;
+        profiler.intra_block_density(block.non_zero_count);
+        let dc_only = block.non_zero_count == u8::from(block.coefficients[0] != 0);
+        profiler.begin(DecodeProfileStage::InverseQuantization);
+        let settings = IntraQuantizationSettings {
+            matrix: context.matrix,
+            scale_type: context.scale_type,
+            dc_precision: context.options.dc_precision,
+        };
+        let coefficients = if dc_only {
+            quantizer.inverse_quantize_intra_dc_only(&block, context.quantizer_scale_code, settings)
+        } else {
+            quantizer.inverse_quantize_intra(&block, context.quantizer_scale_code, settings)
+        };
+        profiler.end(DecodeProfileStage::InverseQuantization);
+        let coefficients = coefficients?;
+        profiler.begin(DecodeProfileStage::InverseDct);
+        let transformed = if dc_only {
+            idct.transform_intra_dc_only(&coefficients)
+        } else {
+            idct.transform_intra(&coefficients)
+        };
+        profiler.end(DecodeProfileStage::InverseDct);
+        *spatial = transformed;
     }
-    match context.picture_structure {
-        PictureStructure::Frame => reconstruct_intra_macroblock_with_dct_type(
+    profiler.begin(DecodeProfileStage::IntraSamplePlacement);
+    let reconstruction = match context.picture_structure {
+        PictureStructure::Frame => reconstruct_intra_macroblock_with_kernel(
             context.layout,
             frame,
             address,
             &blocks,
             dct_type,
-        )?,
+            idct,
+        ),
         PictureStructure::TopField | PictureStructure::BottomField => {
-            reconstruct_intra_field_macroblock(
+            reconstruct_intra_field_macroblock_with_kernel(
                 context.layout,
                 frame,
                 address,
@@ -110,8 +198,11 @@ pub(crate) fn decode_and_reconstruct_intra_macroblock_with_dct_type(
                     .picture_structure
                     .field_parity()
                     .expect("field picture has a parity"),
-            )?;
+                idct,
+            )
         }
-    }
-    Ok(next_bit_offset)
+    };
+    profiler.end(DecodeProfileStage::IntraSamplePlacement);
+    reconstruction?;
+    Ok(())
 }

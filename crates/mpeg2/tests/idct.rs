@@ -1,6 +1,10 @@
 use std::f64::consts::PI;
 
-use dvd_p4_mpeg2::{InverseQuantizedIntraBlock, inverse_dct};
+use dvd_p4_mpeg2::{
+    IDCT_BASIS_Q15, InverseQuantizedIntraBlock, InverseQuantizedNonIntraBlock, inverse_dct,
+    inverse_dct_dc_only, inverse_dct_non_intra, inverse_dct_q15, inverse_dct_q15_dc_only,
+    inverse_dct_q15_non_intra,
+};
 
 const WIDTH: usize = 8;
 
@@ -50,6 +54,18 @@ fn assert_peak_error_at_most_one(actual: &[i16; 64], expected: &[i16; 64]) {
             actual.abs_diff(expected) <= 1,
             "sample {index}: actual {actual}, reference {expected}"
         );
+    }
+}
+
+#[test]
+#[allow(clippy::cast_possible_truncation)]
+fn q15_basis_matches_the_independent_annex_a_formula() {
+    let basis = reference_basis();
+    for x in 0..WIDTH {
+        for u in 0..WIDTH {
+            let expected = (basis[x][u] * 32_768.0).round() as i16;
+            assert_eq!(IDCT_BASIS_Q15[x][u], expected, "basis[{x}][{u}]");
+        }
     }
 }
 
@@ -125,6 +141,27 @@ fn meets_annex_a_peak_error_for_all_4096_dc_mismatch_blocks() {
 }
 
 #[test]
+fn dc_only_fast_paths_match_general_kernels_for_every_reconstructed_dc() {
+    for dc in -2048_i16..=2047 {
+        let mut coefficients = [0_i16; 64];
+        coefficients[0] = dc;
+        coefficients[63] = i16::from(dc & 1 == 0);
+        let block = block(coefficients);
+
+        assert_eq!(
+            inverse_dct_dc_only(&block),
+            inverse_dct(&block),
+            "Q22 DC {dc}"
+        );
+        assert_eq!(
+            inverse_dct_q15_dc_only(&block),
+            inverse_dct_q15(&block),
+            "Q15 DC {dc}"
+        );
+    }
+}
+
+#[test]
 fn tracks_the_independent_reference_for_dense_blocks() {
     let basis = reference_basis();
     let mut state = 0x4d59_5df4_d0f3_3173_u64;
@@ -153,6 +190,34 @@ fn tracks_the_independent_reference_for_dense_blocks() {
 }
 
 #[test]
+fn q15_two_round_tracks_the_independent_reference_for_dense_blocks() {
+    let basis = reference_basis();
+    let mut state = 0x6f4d_91c8_332a_75b1_u64;
+
+    for _ in 0..1_024 {
+        let mut coefficients = [0_i16; 64];
+        for coefficient in &mut coefficients {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            let value = i32::try_from((state >> 32) & 0x1ff).expect("nine bits fit i32") - 256;
+            *coefficient = i16::try_from(value).expect("fixture value fits i16");
+        }
+        let sum = coefficients
+            .iter()
+            .map(|&value| i32::from(value))
+            .sum::<i32>();
+        if sum & 1 == 0 {
+            coefficients[63] ^= 1;
+        }
+
+        let expected = reference_idct(&coefficients, &basis);
+        let actual = inverse_dct_q15(&block(coefficients));
+        assert_peak_error_at_most_one(&actual.samples, &expected);
+    }
+}
+
+#[test]
 fn leaves_the_inverse_quantized_input_unchanged() {
     let coefficients = std::array::from_fn(|index| {
         let value = i16::try_from(index).expect("block index fits i16");
@@ -163,4 +228,26 @@ fn leaves_the_inverse_quantized_input_unchanged() {
 
     let _ = inverse_dct(&input);
     assert_eq!(input, original);
+}
+
+#[test]
+fn non_intra_entry_points_share_each_numerical_contract() {
+    let mut state = 0xb820_7a4d_6f93_c115_u64;
+    for _ in 0..256 {
+        let mut coefficients = [0_i16; 64];
+        for coefficient in &mut coefficients {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            let value = i32::try_from((state >> 32) & 0xfff).expect("twelve bits fit i32") - 2048;
+            *coefficient = i16::try_from(value).expect("fixture value fits i16");
+        }
+        let intra = InverseQuantizedIntraBlock { coefficients };
+        let non_intra = InverseQuantizedNonIntraBlock { coefficients };
+        assert_eq!(inverse_dct_non_intra(&non_intra), inverse_dct(&intra));
+        assert_eq!(
+            inverse_dct_q15_non_intra(&non_intra),
+            inverse_dct_q15(&intra)
+        );
+    }
 }

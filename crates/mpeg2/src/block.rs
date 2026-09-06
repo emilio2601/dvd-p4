@@ -3,10 +3,12 @@
 //! Annex B Tables B.14 to B.16.
 
 use crate::{
-    BitReader, CoefficientScan, DecodeError, IncompleteError, IntraDcCoefficient, IntraDcComponent,
-    IntraVlcFormat, MalformedError, MalformedKind, PictureBlockCodingOptions, StartCodeUnit,
+    BitReader, CoefficientScan, DecodeError, DecodeProfileEvent, DecodeProfileStage,
+    DecodeProfiler, IncompleteError, IntraDcCoefficient, IntraDcComponent, IntraVlcFormat,
+    MalformedError, MalformedKind, NoopDecodeProfiler, PictureBlockCodingOptions, StartCodeUnit,
     StreamPosition, SyntaxContext, SyntaxField, VlcEntry, VlcReadError, VlcTable,
-    dc::decode_intra_dc_block_with_precision, sequence::read_bits, vlc::TwoLevelVlcLookup,
+    dc::decode_intra_dc_block_with_precision_from_reader_profiled, sequence::read_bits,
+    vlc::TwoLevelVlcLookup,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -274,13 +276,108 @@ static ALTERNATE_AC_LOOKUP: TwoLevelVlcLookup<'static, AcCode, 1024, 8> =
         None => panic!("Table B.15 must fit its ten-bit primary lookup"),
     };
 
-const ZIGZAG_TO_RASTER: [usize; 64] = [
+#[cfg(feature = "esp32p4-ac-packed")]
+const PACKED_AC_ESCAPE: u16 = 1 << 15;
+
+#[cfg(feature = "esp32p4-ac-packed")]
+const NO_PACKED_AC_PAGE: u8 = u8::MAX;
+
+#[cfg(feature = "esp32p4-ac-packed")]
+struct PackedAcLookup {
+    primary: [u16; 1024],
+    page_by_primary: [u8; 1024],
+    secondary: [[u16; 64]; 8],
+}
+
+#[cfg(feature = "esp32p4-ac-packed")]
+const fn pack_ac_match(code: AcCode, bit_len: u8) -> u16 {
+    let encoded_len = (bit_len - 1) as u16;
+    match code {
+        AcCode::EndOfBlock => encoded_len,
+        AcCode::Escape => PACKED_AC_ESCAPE | encoded_len,
+        AcCode::RunLevel { run, level } => {
+            encoded_len | ((run as u16) << 4) | ((level as u16) << 9)
+        }
+    }
+}
+
+#[cfg(feature = "esp32p4-ac-packed")]
+#[allow(clippy::cast_possible_truncation)]
+const fn build_packed_ac_lookup(entries: &[VlcEntry<AcCode>]) -> PackedAcLookup {
+    let mut primary = [0_u16; 1024];
+    let mut page_by_primary = [NO_PACKED_AC_PAGE; 1024];
+    let mut secondary = [[0_u16; 64]; 8];
+    let mut page_count = 0_usize;
+    let mut entry_index = 0_usize;
+    while entry_index < entries.len() {
+        let entry = entries[entry_index];
+        let packed = pack_ac_match(entry.value, entry.bit_len);
+        assert!(packed != 0, "zero is reserved for an empty AC slot");
+        if entry.bit_len <= 10 {
+            let expansion_bits = 10 - entry.bit_len;
+            let first = (entry.code as usize) << expansion_bits;
+            let end = first + (1_usize << expansion_bits);
+            let mut slot = first;
+            while slot < end {
+                assert!(primary[slot] == 0, "AC VLC table must remain prefix-free");
+                primary[slot] = packed;
+                slot += 1;
+            }
+        } else {
+            let primary_prefix = (entry.code >> (entry.bit_len - 10)) as usize;
+            let page = if page_by_primary[primary_prefix] == NO_PACKED_AC_PAGE {
+                assert!(page_count < 8, "AC VLC secondary page capacity exceeded");
+                page_by_primary[primary_prefix] = page_count as u8;
+                page_count += 1;
+                page_count - 1
+            } else {
+                page_by_primary[primary_prefix] as usize
+            };
+            let suffix_len = entry.bit_len - 10;
+            let suffix = (entry.code & ((1_u32 << suffix_len) - 1)) as usize;
+            let expansion_bits = 6 - suffix_len;
+            let first = suffix << expansion_bits;
+            let end = first + (1_usize << expansion_bits);
+            let mut slot = first;
+            while slot < end {
+                assert!(
+                    secondary[page][slot] == 0,
+                    "AC VLC table must remain prefix-free"
+                );
+                secondary[page][slot] = packed;
+                slot += 1;
+            }
+        }
+        entry_index += 1;
+    }
+    PackedAcLookup {
+        primary,
+        page_by_primary,
+        secondary,
+    }
+}
+
+#[cfg(feature = "esp32p4-ac-packed")]
+#[cfg_attr(target_os = "espidf", allow(unsafe_code))]
+#[cfg_attr(target_os = "espidf", unsafe(link_section = ".dram1"))]
+static DEFAULT_AC_PACKED: PackedAcLookup = build_packed_ac_lookup(DEFAULT_AC_CODES);
+
+#[cfg(feature = "esp32p4-ac-packed")]
+#[cfg_attr(target_os = "espidf", allow(unsafe_code))]
+#[cfg_attr(target_os = "espidf", unsafe(link_section = ".dram1"))]
+static ALTERNATE_AC_PACKED: PackedAcLookup = build_packed_ac_lookup(ALTERNATE_AC_CODES);
+
+#[cfg_attr(feature = "esp32p4-hot-tables", allow(unsafe_code))]
+#[cfg_attr(feature = "esp32p4-hot-tables", unsafe(link_section = ".dram1"))]
+static ZIGZAG_TO_RASTER: [usize; 64] = [
     0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20,
     13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59,
     52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
 ];
 
-const ALTERNATE_TO_RASTER: [usize; 64] = [
+#[cfg_attr(feature = "esp32p4-hot-tables", allow(unsafe_code))]
+#[cfg_attr(feature = "esp32p4-hot-tables", unsafe(link_section = ".dram1"))]
+static ALTERNATE_TO_RASTER: [usize; 64] = [
     0, 8, 16, 24, 1, 9, 2, 10, 17, 25, 32, 40, 48, 56, 57, 49, 41, 33, 26, 18, 3, 11, 4, 12, 19,
     27, 34, 42, 50, 58, 35, 43, 51, 59, 20, 28, 5, 13, 6, 14, 21, 29, 36, 44, 52, 60, 37, 45, 53,
     61, 22, 30, 7, 15, 23, 31, 38, 46, 54, 62, 39, 47, 55, 63,
@@ -300,6 +397,7 @@ pub struct IntraBlock {
 }
 
 /// One completely variable-length-decoded non-intra block.
+#[repr(C, align(16))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct NonIntraBlock {
     /// Quantized coefficients in row-major 8-by-8 raster order after inverse scan.
@@ -308,6 +406,16 @@ pub struct NonIntraBlock {
     pub non_zero_count: u8,
     /// Payload-relative bit position immediately after end-of-block.
     pub next_bit_offset: usize,
+}
+
+impl NonIntraBlock {
+    pub(crate) const fn empty() -> Self {
+        Self {
+            coefficients: [0; 64],
+            non_zero_count: 0,
+            next_bit_offset: 0,
+        }
+    }
 }
 
 /// Decodes one complete intra block using the default AC VLC and normal zigzag scan.
@@ -356,15 +464,62 @@ pub fn decode_intra_block_with_options(
     predictors: &mut [i16; 3],
     options: PictureBlockCodingOptions,
 ) -> Result<IntraBlock, DecodeError> {
-    let saved_predictors = *predictors;
-    let dc = decode_intra_dc_block_with_precision(
+    decode_intra_block_with_options_profiled(
         unit,
         bit_offset,
         component,
         predictors,
+        options,
+        &mut NoopDecodeProfiler,
+    )
+}
+
+pub(crate) fn decode_intra_block_with_options_profiled<Profiler: DecodeProfiler>(
+    unit: StartCodeUnit<'_>,
+    bit_offset: usize,
+    component: IntraDcComponent,
+    predictors: &mut [i16; 3],
+    options: PictureBlockCodingOptions,
+    profiler: &mut Profiler,
+) -> Result<IntraBlock, DecodeError> {
+    let base_offset = unit.start_code.payload_offset;
+    let mut reader = BitReader::new(unit.payload);
+    skip_to_ac(&mut reader, bit_offset, base_offset)?;
+    decode_intra_block_with_options_from_reader_profiled(
+        &mut reader,
+        base_offset,
+        component,
+        predictors,
+        options,
+        profiler,
+    )
+}
+
+pub(crate) fn decode_intra_block_with_options_from_reader_profiled<Profiler: DecodeProfiler>(
+    reader: &mut BitReader<'_>,
+    base_offset: u64,
+    component: IntraDcComponent,
+    predictors: &mut [i16; 3],
+    options: PictureBlockCodingOptions,
+    profiler: &mut Profiler,
+) -> Result<IntraBlock, DecodeError> {
+    let saved_predictors = *predictors;
+    let dc = decode_intra_dc_block_with_precision_from_reader_profiled(
+        reader,
+        base_offset,
+        component,
+        predictors,
         options.dc_precision,
+        profiler,
     )?;
-    match decode_ac_coefficients(unit, dc, options.vlc_format, options.scan) {
+    match decode_ac_coefficients_from_reader_profiled(
+        reader,
+        base_offset,
+        dc,
+        options.vlc_format,
+        options.scan,
+        profiler,
+    ) {
         Ok(block) => Ok(block),
         Err(error) => {
             *predictors = saved_predictors;
@@ -388,16 +543,55 @@ pub fn decode_non_intra_block(
     let base_offset = unit.start_code.payload_offset;
     let mut reader = BitReader::new(unit.payload);
     skip_to_ac(&mut reader, bit_offset, base_offset)?;
-    let mut coefficients = [0_i16; 64];
+    let mut block = NonIntraBlock::empty();
+    decode_non_intra_block_into_from_reader(&mut reader, scan, base_offset, &mut block)?;
+    Ok(block)
+}
+
+/// Decodes one non-intra block into caller-owned storage from an already
+/// positioned slice reader.
+///
+/// `block` must initially contain zero coefficients. The internal predicted
+/// picture path supplies a fresh empty block for each coded block, avoiding a
+/// second 128-byte copy while retaining the public transactional API above.
+#[cfg_attr(feature = "esp32p4-iram-hot", allow(unsafe_code))]
+#[cfg_attr(feature = "esp32p4-iram-hot", unsafe(link_section = ".iram1"))]
+pub(crate) fn decode_non_intra_block_into_from_reader(
+    reader: &mut BitReader<'_>,
+    scan: CoefficientScan,
+    base_offset: u64,
+    block: &mut NonIntraBlock,
+) -> Result<(), DecodeError> {
+    debug_assert!(
+        block
+            .coefficients
+            .iter()
+            .all(|&coefficient| coefficient == 0)
+    );
     let mut scan_index = 0_usize;
     let mut non_zero_count = 0_u8;
 
     let code_position = reader.position();
-    let saved = reader;
-    if read_bits(&mut reader, 1, base_offset, SyntaxContext::Block)? != 0 {
-        let negative = read_bits(&mut reader, 1, base_offset, SyntaxContext::Block)? != 0;
+    let first_coefficient_sign = if reader.remaining() >= 16 {
+        let window = reader.peek_u16_validated();
+        if window & 0x8000 != 0 {
+            reader.advance_validated(2);
+            Some(window & 0x4000 != 0)
+        } else {
+            None
+        }
+    } else {
+        let saved_reader = *reader;
+        if read_bits(reader, 1, base_offset, SyntaxContext::Block)? != 0 {
+            Some(read_bits(reader, 1, base_offset, SyntaxContext::Block)? != 0)
+        } else {
+            *reader = saved_reader;
+            None
+        }
+    };
+    if let Some(negative) = first_coefficient_sign {
         place_coefficient(
-            &mut coefficients,
+            &mut block.coefficients,
             &mut scan_index,
             0,
             if negative { -1 } else { 1 },
@@ -408,12 +602,11 @@ pub fn decode_non_intra_block(
         )?;
         non_zero_count = 1;
     } else {
-        reader = saved;
-        let code = read_ac_code(&mut reader, base_offset, IntraVlcFormat::Default)?;
+        let code = read_ac_code(reader, base_offset, IntraVlcFormat::Default)?;
         decode_non_intra_ac_code(
             code,
-            &mut reader,
-            &mut coefficients,
+            reader,
+            &mut block.coefficients,
             &mut scan_index,
             &mut non_zero_count,
             scan,
@@ -424,18 +617,16 @@ pub fn decode_non_intra_block(
 
     loop {
         let code_position = reader.position();
-        let code = read_ac_code(&mut reader, base_offset, IntraVlcFormat::Default)?;
+        let code = read_ac_code(reader, base_offset, IntraVlcFormat::Default)?;
         if code == AcCode::EndOfBlock {
-            return Ok(NonIntraBlock {
-                coefficients,
-                non_zero_count,
-                next_bit_offset: reader.position(),
-            });
+            block.non_zero_count = non_zero_count;
+            block.next_bit_offset = reader.position();
+            return Ok(());
         }
         decode_non_intra_ac_code(
             code,
-            &mut reader,
-            &mut coefficients,
+            reader,
+            &mut block.coefficients,
             &mut scan_index,
             &mut non_zero_count,
             scan,
@@ -446,6 +637,9 @@ pub fn decode_non_intra_block(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(feature = "esp32p4-ac-packed", inline(always))]
+#[cfg_attr(feature = "esp32p4-iram-hot", allow(unsafe_code))]
+#[cfg_attr(feature = "esp32p4-iram-hot", unsafe(link_section = ".iram1"))]
 fn decode_non_intra_ac_code(
     code: AcCode,
     reader: &mut BitReader<'_>,
@@ -502,23 +696,40 @@ fn decode_non_intra_ac_code(
     Ok(())
 }
 
-fn decode_ac_coefficients(
-    unit: StartCodeUnit<'_>,
+fn decode_ac_coefficients_from_reader_profiled<Profiler: DecodeProfiler>(
+    reader: &mut BitReader<'_>,
+    base_offset: u64,
     dc: IntraDcCoefficient,
     vlc_format: IntraVlcFormat,
     scan: CoefficientScan,
+    profiler: &mut Profiler,
 ) -> Result<IntraBlock, DecodeError> {
-    let base_offset = unit.start_code.payload_offset;
-    let mut reader = BitReader::new(unit.payload);
-    skip_to_ac(&mut reader, dc.next_bit_offset, base_offset)?;
+    profiler.begin(DecodeProfileStage::IntraCoefficientBlockClear);
     let mut coefficients = [0_i16; 64];
     coefficients[0] = dc.value;
+    profiler.end(DecodeProfileStage::IntraCoefficientBlockClear);
     let mut non_zero_count = u8::from(dc.value != 0);
     let mut scan_index = 1_usize;
 
     loop {
         let code_position = reader.position();
-        match read_ac_code(&mut reader, base_offset, vlc_format)? {
+        profiler.begin(DecodeProfileStage::IntraAcVlc);
+        let code = read_ac_code(reader, base_offset, vlc_format);
+        profiler.end(DecodeProfileStage::IntraAcVlc);
+        if let Ok(code) = code {
+            let code_bits = reader.position() - code_position;
+            profiler.event(if code_bits <= 10 {
+                DecodeProfileEvent::IntraAcPrimaryCode
+            } else {
+                DecodeProfileEvent::IntraAcLongCode
+            });
+            profiler.event(match code {
+                AcCode::EndOfBlock => DecodeProfileEvent::IntraAcEndOfBlock,
+                AcCode::Escape => DecodeProfileEvent::IntraAcEscape,
+                AcCode::RunLevel { .. } => DecodeProfileEvent::IntraAcRunLevel,
+            });
+        }
+        match code? {
             AcCode::EndOfBlock => {
                 return Ok(IntraBlock {
                     dc,
@@ -528,30 +739,47 @@ fn decode_ac_coefficients(
                 });
             }
             AcCode::Escape => {
-                let run = read_bits(&mut reader, 6, base_offset, SyntaxContext::Block)?;
-                let level_position = reader.position();
-                let raw_level = read_bits(&mut reader, 12, base_offset, SyntaxContext::Block)?;
-                let level = decode_escape_level(raw_level, base_offset, level_position)?;
-                place_coefficient(
+                profiler.begin(DecodeProfileStage::IntraAcPayload);
+                let payload = (|| {
+                    let run = read_bits(reader, 6, base_offset, SyntaxContext::Block)?;
+                    let level_position = reader.position();
+                    let raw_level = read_bits(reader, 12, base_offset, SyntaxContext::Block)?;
+                    let level = decode_escape_level(raw_level, base_offset, level_position)?;
+                    Ok::<_, DecodeError>((u8::try_from(run).expect("six-bit run fits u8"), level))
+                })();
+                profiler.end(DecodeProfileStage::IntraAcPayload);
+                let (run, level) = payload?;
+
+                profiler.begin(DecodeProfileStage::IntraCoefficientPlacement);
+                let placement = place_coefficient(
                     &mut coefficients,
                     &mut scan_index,
-                    u8::try_from(run).expect("six-bit run fits u8"),
+                    run,
                     level,
                     scan,
                     1,
                     base_offset,
                     code_position,
-                )?;
+                );
+                profiler.end(DecodeProfileStage::IntraCoefficientPlacement);
+                placement?;
                 non_zero_count += 1;
             }
             AcCode::RunLevel { run, level } => {
-                let negative = read_bits(&mut reader, 1, base_offset, SyntaxContext::Block)? != 0;
-                let signed_level = if negative {
-                    -i16::from(level)
-                } else {
-                    i16::from(level)
-                };
-                place_coefficient(
+                profiler.begin(DecodeProfileStage::IntraAcPayload);
+                let signed_level =
+                    read_bits(reader, 1, base_offset, SyntaxContext::Block).map(|negative| {
+                        if negative != 0 {
+                            -i16::from(level)
+                        } else {
+                            i16::from(level)
+                        }
+                    });
+                profiler.end(DecodeProfileStage::IntraAcPayload);
+                let signed_level = signed_level?;
+
+                profiler.begin(DecodeProfileStage::IntraCoefficientPlacement);
+                let placement = place_coefficient(
                     &mut coefficients,
                     &mut scan_index,
                     run,
@@ -560,23 +788,82 @@ fn decode_ac_coefficients(
                     1,
                     base_offset,
                     code_position,
-                )?;
+                );
+                profiler.end(DecodeProfileStage::IntraCoefficientPlacement);
+                placement?;
                 non_zero_count += 1;
             }
         }
     }
 }
 
+#[cfg(feature = "esp32p4-ac-packed")]
+#[allow(clippy::inline_always)]
+#[inline(always)]
+fn unpack_ac_match(packed: u16) -> (u8, AcCode) {
+    let bit_len = ((packed & 0x0f) as u8) + 1;
+    if packed & PACKED_AC_ESCAPE != 0 {
+        return (bit_len, AcCode::Escape);
+    }
+    let level = ((packed >> 9) & 0x3f) as u8;
+    if level == 0 {
+        return (bit_len, AcCode::EndOfBlock);
+    }
+    (
+        bit_len,
+        AcCode::RunLevel {
+            run: ((packed >> 4) & 0x1f) as u8,
+            level,
+        },
+    )
+}
+
+#[cfg(feature = "esp32p4-ac-packed")]
+#[allow(clippy::inline_always)]
+#[inline(always)]
+fn read_packed_ac_match(reader: &mut BitReader<'_>, vlc_format: IntraVlcFormat) -> Option<AcCode> {
+    if reader.remaining() < 16 {
+        return None;
+    }
+    let lookup = match vlc_format {
+        IntraVlcFormat::Default => &DEFAULT_AC_PACKED,
+        IntraVlcFormat::Alternate => &ALTERNATE_AC_PACKED,
+    };
+    let window = reader.peek_u16_validated();
+    let primary = usize::from(window >> 6);
+    let mut packed = lookup.primary[primary];
+    if packed == 0 {
+        let page = lookup.page_by_primary[primary];
+        if page != NO_PACKED_AC_PAGE {
+            packed = lookup.secondary[usize::from(page)][usize::from(window & 0x3f)];
+        }
+    }
+    if packed == 0 {
+        return None;
+    }
+    let (bit_len, code) = unpack_ac_match(packed);
+    reader.advance_validated(bit_len);
+    Some(code)
+}
+
+#[cfg_attr(feature = "esp32p4-iram-hot", allow(unsafe_code))]
+#[cfg_attr(feature = "esp32p4-iram-hot", unsafe(link_section = ".iram1"))]
+#[cfg_attr(feature = "esp32p4-ac-packed", inline(always))]
 fn read_ac_code(
     reader: &mut BitReader<'_>,
     base_offset: u64,
     vlc_format: IntraVlcFormat,
 ) -> Result<AcCode, DecodeError> {
+    #[cfg(feature = "esp32p4-ac-packed")]
+    if let Some(code) = read_packed_ac_match(reader, vlc_format) {
+        return Ok(code);
+    }
+
     let lookup = match vlc_format {
         IntraVlcFormat::Default => &DEFAULT_AC_LOOKUP,
         IntraVlcFormat::Alternate => &ALTERNATE_AC_LOOKUP,
     };
-    lookup.read(reader).map_err(|error| match error {
+    lookup.read_10_6(reader).map_err(|error| match error {
         VlcReadError::EndOfInput {
             position,
             needed_bits,
@@ -704,6 +991,30 @@ mod lookup_tests {
     use super::{ALTERNATE_AC_LOOKUP, ALTERNATE_AC_TABLE, DEFAULT_AC_LOOKUP, DEFAULT_AC_TABLE};
     use crate::BitReader;
 
+    #[cfg(feature = "esp32p4-ac-packed")]
+    use super::read_packed_ac_match;
+    #[cfg(feature = "esp32p4-ac-packed")]
+    use crate::IntraVlcFormat;
+
+    #[cfg(feature = "esp32p4-ac-packed")]
+    #[test]
+    fn packed_ac_lookups_match_scalar_tables_for_every_sixteen_bit_prefix() {
+        for prefix in 0_u16..=u16::MAX {
+            let bytes = prefix.to_be_bytes();
+            for (format, table) in [
+                (IntraVlcFormat::Default, DEFAULT_AC_TABLE),
+                (IntraVlcFormat::Alternate, ALTERNATE_AC_TABLE),
+            ] {
+                let mut packed_reader = BitReader::new(&bytes);
+                let mut scalar_reader = packed_reader;
+                let packed = read_packed_ac_match(&mut packed_reader, format);
+                let scalar = table.read(&mut scalar_reader).ok();
+                assert_eq!(packed, scalar);
+                assert_eq!(packed_reader.position(), scalar_reader.position());
+            }
+        }
+    }
+
     #[test]
     fn compact_ac_lookups_match_scalar_tables_for_every_sixteen_bit_prefix() {
         for prefix in 0_u16..=u16::MAX {
@@ -724,6 +1035,46 @@ mod lookup_tests {
                 ALTERNATE_AC_TABLE.read(&mut alternate_scalar)
             );
             assert_eq!(alternate_compact.position(), alternate_scalar.position());
+        }
+    }
+
+    #[test]
+    fn single_window_ac_lookups_match_scalar_at_every_alignment() {
+        for prefix in 0_u16..=u16::MAX {
+            for position in 0_u8..8 {
+                let framed = u32::from(prefix) << (8 - position);
+                let encoded = framed.to_be_bytes();
+                let bytes = &encoded[1..];
+
+                for (lookup, table) in [
+                    (&DEFAULT_AC_LOOKUP, DEFAULT_AC_TABLE),
+                    (&ALTERNATE_AC_LOOKUP, ALTERNATE_AC_TABLE),
+                ] {
+                    let mut scalar = BitReader::new(bytes);
+                    let mut compact = scalar;
+                    scalar.skip_bits(position).expect("alignment fits");
+                    compact.skip_bits(position).expect("alignment fits");
+
+                    assert_eq!(lookup.read_10_6(&mut compact), table.read(&mut scalar));
+                    assert_eq!(compact.position(), scalar.position());
+                }
+            }
+
+            let bytes = prefix.to_be_bytes();
+            for position in 1_u8..=16 {
+                for (lookup, table) in [
+                    (&DEFAULT_AC_LOOKUP, DEFAULT_AC_TABLE),
+                    (&ALTERNATE_AC_LOOKUP, ALTERNATE_AC_TABLE),
+                ] {
+                    let mut scalar = BitReader::new(&bytes);
+                    let mut compact = scalar;
+                    scalar.skip_bits(position).expect("position fits");
+                    compact.skip_bits(position).expect("position fits");
+
+                    assert_eq!(lookup.read_10_6(&mut compact), table.read(&mut scalar));
+                    assert_eq!(compact.position(), scalar.position());
+                }
+            }
         }
     }
 }

@@ -7,6 +7,9 @@ publish.workspace = true
 
 [features]
 default = ["visible-hash"]
+esp32p4-ac-packed = []
+esp32p4-hot-tables = []
+esp32p4-iram-hot = []
 visible-hash = ["dep:sha2"]
 
 [dependencies]

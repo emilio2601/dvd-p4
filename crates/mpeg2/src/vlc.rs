@@ -175,6 +175,8 @@ impl<T: Copy> VlcTable<'_, T> {
     /// Returns [`VlcReadError::EndOfInput`] only when the available bits are a
     /// prefix of a longer code. A prefix that cannot be completed is
     /// [`VlcReadError::InvalidCode`], even at end of input.
+    #[cfg_attr(feature = "esp32p4-iram-hot", allow(unsafe_code))]
+    #[cfg_attr(feature = "esp32p4-iram-hot", unsafe(link_section = ".iram1"))]
     pub fn read(self, reader: &mut BitReader<'_>) -> Result<T, VlcReadError> {
         let position = reader.position();
         let available = reader.remaining().min(usize::from(self.max_bit_len));
@@ -368,6 +370,8 @@ impl<T: Copy, const N: usize> VlcLookup<'_, T, N> {
     /// Reads through the compact primary table, falling back to the scalar
     /// implementation whenever the prefix is incomplete or needs more bits.
     #[inline]
+    #[cfg_attr(feature = "esp32p4-iram-hot", allow(unsafe_code))]
+    #[cfg_attr(feature = "esp32p4-iram-hot", unsafe(link_section = ".iram1"))]
     pub(crate) fn read(&self, reader: &mut BitReader<'_>) -> Result<T, VlcReadError> {
         if reader.remaining() >= usize::from(self.primary_bits) {
             let prefix = reader
@@ -412,6 +416,35 @@ impl<T: Copy, const N: usize, const PAGES: usize> TwoLevelVlcLookup<'_, T, N, PA
             }
         }
         self.table.read(reader)
+    }
+
+    /// Reads a ten-bit primary plus six-bit secondary lookup from one window.
+    ///
+    /// Inputs shorter than sixteen bits retain the general lookup's exact
+    /// truncation and invalid-code behavior.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(crate) fn read_10_6(&self, reader: &mut BitReader<'_>) -> Result<T, VlcReadError> {
+        debug_assert_eq!(self.primary_bits, 10);
+        debug_assert_eq!(N, 1024);
+        if reader.remaining() >= 16 {
+            let window = reader.peek_u16_validated();
+            let primary = usize::from(window >> SECONDARY_LOOKUP_BITS);
+            if let Some(matched) = self.primary_slots[primary] {
+                reader.advance_validated(matched.bit_len);
+                return Ok(matched.value);
+            }
+
+            let page = self.secondary_page_by_primary[primary];
+            if page != NO_SECONDARY_PAGE
+                && let Some(matched) = self.secondary_pages[usize::from(page)]
+                    [usize::from(window & ((1_u16 << SECONDARY_LOOKUP_BITS) - 1))]
+            {
+                reader.advance_validated(matched.bit_len);
+                return Ok(matched.value);
+            }
+        }
+        self.read(reader)
     }
 }
 

@@ -25,6 +25,7 @@ mod output;
 mod p_slice;
 mod picture;
 mod predicted_slice;
+mod profile;
 mod reconstruction;
 mod sequence;
 mod slice_data;
@@ -56,15 +57,20 @@ pub use error::{
 };
 #[cfg(feature = "visible-hash")]
 pub use frame_hash::{VisibleFrameHash, VisibleFrameHashError, hash_visible_frame};
-pub use idct::{SpatialBlock, inverse_dct, inverse_dct_non_intra};
+pub use idct::{
+    IDCT_BASIS_Q15, IDCT_BASIS_Q22, InverseDctKernel, ScalarInverseDct, ScalarQ15InverseDct,
+    SpatialBlock, inverse_dct, inverse_dct_dc_only, inverse_dct_non_intra, inverse_dct_q15,
+    inverse_dct_q15_dc_only, inverse_dct_q15_non_intra,
+};
 pub use intra_options::{CoefficientScan, IntraVlcFormat, PictureBlockCodingOptions};
 pub use intra_slice::{
     DecodedIntraSlice, IntraSliceContext, IntraSliceDecodeError, decode_intra_slice,
 };
 pub use inverse_quantization::{
-    IntraQuantizationSettings, InverseQuantizationError, InverseQuantizedIntraBlock,
-    InverseQuantizedNonIntraBlock, QuantizerScaleType, inverse_quantize_intra_block,
-    inverse_quantize_non_intra_block,
+    IntraQuantizationSettings, InverseQuantizationError, InverseQuantizationKernel,
+    InverseQuantizedIntraBlock, InverseQuantizedNonIntraBlock, QuantizerScaleType,
+    ScalarInverseQuantization, apply_mismatch_control, inverse_quantize_intra_block,
+    inverse_quantize_intra_dc_only, inverse_quantize_non_intra_block,
 };
 pub use macroblock::{IntraMacroblockHeader, IntraSliceStart, parse_intra_slice_start};
 pub use output::{
@@ -81,8 +87,10 @@ pub use picture::{
     validate_quant_matrix_extension_subset,
 };
 pub use predicted_slice::PredictedSliceDecodeError;
+pub use profile::{DecodeProfileEvent, DecodeProfileStage, DecodeProfiler, NoopDecodeProfiler};
 pub use reconstruction::{
     FrameStorageError, InterMacroblockReconstructionError, IntraMacroblockReconstructionError,
+    MotionCompensationKernel, PredictionBlock, ScalarMotionCompensation,
     reconstruct_intra_macroblock,
 };
 pub use sequence::{

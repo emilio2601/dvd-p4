@@ -1,7 +1,8 @@
 use dvd_p4_mpeg2::{
     IntraBlock, IntraDcCoefficient, IntraDcComponent, IntraDcPrecision, IntraQuantizationSettings,
-    IntraQuantizerMatrix, InverseQuantizationError, NonIntraBlock, NonIntraQuantizerMatrix,
-    QuantizerScaleType, StreamPosition, inverse_quantize_intra_block,
+    IntraQuantizerMatrix, InverseQuantizationError, InverseQuantizedIntraBlock,
+    InverseQuantizedNonIntraBlock, NonIntraBlock, NonIntraQuantizerMatrix, QuantizerScaleType,
+    StreamPosition, inverse_quantize_intra_block, inverse_quantize_intra_dc_only,
     inverse_quantize_non_intra_block,
 };
 
@@ -20,6 +21,13 @@ fn fixture_block(coefficients: [i16; 64]) -> IntraBlock {
         non_zero_count: u8::try_from(non_zero_count).expect("an 8x8 block has at most 64 values"),
         next_bit_offset: 5,
     }
+}
+
+#[test]
+fn coefficient_blocks_preserve_simd_alignment() {
+    assert_eq!(core::mem::align_of::<NonIntraBlock>(), 16);
+    assert_eq!(core::mem::align_of::<InverseQuantizedIntraBlock>(), 16);
+    assert_eq!(core::mem::align_of::<InverseQuantizedNonIntraBlock>(), 16);
 }
 
 #[test]
@@ -409,5 +417,30 @@ fn precision_path_saturates_dc_before_mismatch_control() {
         .expect("minimum scale code is valid");
         assert_eq!(reconstructed.coefficients[0], 2_047);
         assert_eq!(reconstructed.coefficients[63], 0);
+    }
+}
+
+#[test]
+fn dc_only_quantizer_matches_general_path_for_every_input_and_precision() {
+    for precision in [
+        IntraDcPrecision::EightBit,
+        IntraDcPrecision::NineBit,
+        IntraDcPrecision::TenBit,
+        IntraDcPrecision::ElevenBit,
+    ] {
+        let settings = IntraQuantizationSettings {
+            dc_precision: precision,
+            ..IntraQuantizationSettings::default()
+        };
+        for quantized_dc in i16::MIN..=i16::MAX {
+            let mut coefficients = [0_i16; 64];
+            coefficients[0] = quantized_dc;
+            let block = fixture_block(coefficients);
+            assert_eq!(
+                inverse_quantize_intra_dc_only(&block, 1, settings),
+                inverse_quantize_intra_block(&block, 1, settings),
+                "precision {precision:?}, quantized DC {quantized_dc}"
+            );
+        }
     }
 }

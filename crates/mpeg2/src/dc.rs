@@ -2,9 +2,10 @@
 //! 6.2.6, 6.3.18, and 7.2.1, Tables 7-1–7-2, and Annex B Tables B.12–B.13.
 
 use crate::{
-    BitReader, BitReaderError, DecodeError, IncompleteError, IntraDcPrecision, MalformedError,
-    MalformedKind, StartCodeUnit, StreamPosition, SyntaxContext, SyntaxField, VlcEntry,
-    VlcReadError, VlcTable,
+    BitReader, BitReaderError, DecodeError, DecodeProfileEvent, DecodeProfileStage, DecodeProfiler,
+    IncompleteError, IntraDcPrecision, MalformedError, MalformedKind, NoopDecodeProfiler,
+    StartCodeUnit, StreamPosition, SyntaxContext, SyntaxField, VlcEntry, VlcReadError, VlcTable,
+    vlc::VlcLookup,
 };
 
 const LUMA_DC_SIZE_CODES: &[VlcEntry<u8>] = &[
@@ -37,6 +38,32 @@ const CHROMA_DC_SIZE_CODES: &[VlcEntry<u8>] = &[
     VlcEntry::new(0b11_1111_1111, 10, 11),
 ];
 
+const LUMA_DC_SIZE_TABLE: VlcTable<'static, u8> = match VlcTable::new(LUMA_DC_SIZE_CODES) {
+    Ok(table) => table,
+    Err(_) => panic!("Table B.12 declaration must be prefix-free"),
+};
+
+const CHROMA_DC_SIZE_TABLE: VlcTable<'static, u8> = match VlcTable::new(CHROMA_DC_SIZE_CODES) {
+    Ok(table) => table,
+    Err(_) => panic!("Table B.13 declaration must be prefix-free"),
+};
+
+#[cfg_attr(feature = "esp32p4-hot-tables", allow(unsafe_code))]
+#[cfg_attr(feature = "esp32p4-hot-tables", unsafe(link_section = ".dram1"))]
+static LUMA_DC_SIZE_LOOKUP: VlcLookup<'static, u8, 256> =
+    match VlcLookup::new::<256>(LUMA_DC_SIZE_TABLE, 8) {
+        Some(lookup) => lookup,
+        None => panic!("Table B.12 must fit its eight-bit primary lookup"),
+    };
+
+#[cfg_attr(feature = "esp32p4-hot-tables", allow(unsafe_code))]
+#[cfg_attr(feature = "esp32p4-hot-tables", unsafe(link_section = ".dram1"))]
+static CHROMA_DC_SIZE_LOOKUP: VlcLookup<'static, u8, 256> =
+    match VlcLookup::new::<256>(CHROMA_DC_SIZE_TABLE, 8) {
+        Some(lookup) => lookup,
+        None => panic!("Table B.13 must fit its eight-bit primary lookup"),
+    };
+
 /// Colour component selecting an intra DC-size table and predictor.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum IntraDcComponent {
@@ -64,10 +91,10 @@ impl IntraDcComponent {
         }
     }
 
-    const fn size_codes(self) -> &'static [VlcEntry<u8>] {
+    const fn size_lookup(self) -> &'static VlcLookup<'static, u8, 256> {
         match self {
-            Self::Luma => LUMA_DC_SIZE_CODES,
-            Self::Cb | Self::Cr => CHROMA_DC_SIZE_CODES,
+            Self::Luma => &LUMA_DC_SIZE_LOOKUP,
+            Self::Cb | Self::Cr => &CHROMA_DC_SIZE_LOOKUP,
         }
     }
 }
@@ -143,19 +170,81 @@ pub fn decode_intra_dc_block_with_precision(
     predictors: &mut [i16; 3],
     precision: IntraDcPrecision,
 ) -> Result<IntraDcCoefficient, DecodeError> {
+    decode_intra_dc_block_with_precision_profiled(
+        unit,
+        bit_offset,
+        component,
+        predictors,
+        precision,
+        &mut NoopDecodeProfiler,
+    )
+}
+
+pub(crate) fn decode_intra_dc_block_with_precision_profiled<Profiler: DecodeProfiler>(
+    unit: StartCodeUnit<'_>,
+    bit_offset: usize,
+    component: IntraDcComponent,
+    predictors: &mut [i16; 3],
+    precision: IntraDcPrecision,
+    profiler: &mut Profiler,
+) -> Result<IntraDcCoefficient, DecodeError> {
     let base_offset = unit.start_code.payload_offset;
     let mut reader = BitReader::new(unit.payload);
     skip_to_dc(&mut reader, bit_offset, base_offset)?;
 
+    decode_intra_dc_block_with_precision_from_reader_profiled(
+        &mut reader,
+        base_offset,
+        component,
+        predictors,
+        precision,
+        profiler,
+    )
+}
+
+pub(crate) fn decode_intra_dc_block_with_precision_from_reader_profiled<
+    Profiler: DecodeProfiler,
+>(
+    reader: &mut BitReader<'_>,
+    base_offset: u64,
+    component: IntraDcComponent,
+    predictors: &mut [i16; 3],
+    precision: IntraDcPrecision,
+    profiler: &mut Profiler,
+) -> Result<IntraDcCoefficient, DecodeError> {
     let relative_position = reader.position();
     let position = StreamPosition::from_relative_bits(base_offset, relative_position);
-    let size = read_dc_size(&mut reader, base_offset, component)?;
-    let differential = read_dc_differential(&mut reader, base_offset, size)?;
+    profiler.begin(DecodeProfileStage::IntraDcSizeVlc);
+    let size = read_dc_size(reader, base_offset, component);
+    profiler.end(DecodeProfileStage::IntraDcSizeVlc);
+    let size = size?;
+    match (component, size) {
+        (IntraDcComponent::Luma, 10 | 11) => {
+            profiler.event(DecodeProfileEvent::IntraDcLumaNineBitCode);
+        }
+        (IntraDcComponent::Cb | IntraDcComponent::Cr, 9) => {
+            profiler.event(DecodeProfileEvent::IntraDcChromaNineBitCode);
+        }
+        (IntraDcComponent::Cb | IntraDcComponent::Cr, 10 | 11) => {
+            profiler.event(DecodeProfileEvent::IntraDcChromaTenBitCode);
+        }
+        _ => {}
+    }
+
+    profiler.begin(DecodeProfileStage::IntraDcDifferential);
+    let differential = read_dc_differential(reader, base_offset, size);
+    let differential = match differential {
+        Ok(differential) => differential,
+        Err(error) => {
+            profiler.end(DecodeProfileStage::IntraDcDifferential);
+            return Err(error);
+        }
+    };
     let predictor_index = component.predictor_index();
     let coefficient = i32::from(predictors[predictor_index]) + i32::from(differential);
     let maximum = intra_dc_coefficient_maximum(precision);
     if !(0..=i32::from(maximum)).contains(&coefficient) {
-        return Err(MalformedError {
+        let error = MalformedError {
             position,
             context: SyntaxContext::Block,
             kind: MalformedKind::SignedValueOutOfRange {
@@ -164,20 +253,23 @@ pub fn decode_intra_dc_block_with_precision(
                 maximum: i32::from(maximum),
                 actual: coefficient,
             },
-        }
-        .into());
+        };
+        profiler.end(DecodeProfileStage::IntraDcDifferential);
+        return Err(error.into());
     }
     let value = i16::try_from(coefficient).unwrap_or_default();
 
     predictors[predictor_index] = value;
-    Ok(IntraDcCoefficient {
+    let coefficient = IntraDcCoefficient {
         position,
         component,
         size,
         differential,
         value,
         next_bit_offset: reader.position(),
-    })
+    };
+    profiler.end(DecodeProfileStage::IntraDcDifferential);
+    Ok(coefficient)
 }
 
 /// Predictor reset value for the selected intra DC precision.
@@ -198,39 +290,34 @@ fn read_dc_size(
     base_offset: u64,
     component: IntraDcComponent,
 ) -> Result<u8, DecodeError> {
-    let table = VlcTable::new(component.size_codes()).map_err(|_| MalformedError {
-        position: StreamPosition::from_relative_bits(base_offset, reader.position()),
-        context: SyntaxContext::Block,
-        kind: MalformedKind::InvalidVlc {
-            field: component.size_field(),
-            examined_bits: 0,
-        },
-    })?;
-    table.read(reader).map_err(|error| match error {
-        VlcReadError::EndOfInput {
-            position,
-            needed_bits,
-            remaining_bits,
-        } => IncompleteError {
-            position: StreamPosition::from_relative_bits(base_offset, position),
-            context: SyntaxContext::Block,
-            needed_bits: usize::from(needed_bits),
-            remaining_bits,
-        }
-        .into(),
-        VlcReadError::InvalidCode {
-            position,
-            examined_bits,
-        } => MalformedError {
-            position: StreamPosition::from_relative_bits(base_offset, position),
-            context: SyntaxContext::Block,
-            kind: MalformedKind::InvalidVlc {
-                field: component.size_field(),
+    component
+        .size_lookup()
+        .read(reader)
+        .map_err(|error| match error {
+            VlcReadError::EndOfInput {
+                position,
+                needed_bits,
+                remaining_bits,
+            } => IncompleteError {
+                position: StreamPosition::from_relative_bits(base_offset, position),
+                context: SyntaxContext::Block,
+                needed_bits: usize::from(needed_bits),
+                remaining_bits,
+            }
+            .into(),
+            VlcReadError::InvalidCode {
+                position,
                 examined_bits,
-            },
-        }
-        .into(),
-    })
+            } => MalformedError {
+                position: StreamPosition::from_relative_bits(base_offset, position),
+                context: SyntaxContext::Block,
+                kind: MalformedKind::InvalidVlc {
+                    field: component.size_field(),
+                    examined_bits,
+                },
+            }
+            .into(),
+        })
 }
 
 fn read_dc_differential(
@@ -294,4 +381,18 @@ fn skip_to_dc(
         bit_count -= usize::from(chunk);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod lookup_tests {
+    use super::{
+        CHROMA_DC_SIZE_LOOKUP, CHROMA_DC_SIZE_TABLE, LUMA_DC_SIZE_LOOKUP, LUMA_DC_SIZE_TABLE,
+    };
+    use crate::vlc::assert_lookup_matches_scalar;
+
+    #[test]
+    fn compact_dc_size_lookups_match_scalar_tables_for_every_eight_bit_prefix() {
+        assert_lookup_matches_scalar(&LUMA_DC_SIZE_LOOKUP, LUMA_DC_SIZE_TABLE);
+        assert_lookup_matches_scalar(&CHROMA_DC_SIZE_LOOKUP, CHROMA_DC_SIZE_TABLE);
+    }
 }
