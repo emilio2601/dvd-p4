@@ -39,8 +39,8 @@ const MOTION_CODE_TABLE: VlcTable<'static, u8> = match VlcTable::new(MOTION_CODE
     Err(_) => panic!("Table B.10 declaration must be prefix-free"),
 };
 
-#[cfg_attr(feature = "esp32p4-hot-tables", allow(unsafe_code))]
-#[cfg_attr(feature = "esp32p4-hot-tables", unsafe(link_section = ".dram1"))]
+#[cfg_attr(target_os = "espidf", allow(unsafe_code))]
+#[cfg_attr(target_os = "espidf", unsafe(link_section = ".dram1"))]
 static MOTION_CODE_LOOKUP: VlcLookup<'static, u8, 1024> =
     match VlcLookup::new::<1024>(MOTION_CODE_TABLE, 10) {
         Some(lookup) => lookup,
@@ -322,8 +322,8 @@ pub(crate) fn consume_frame_picture_motion(
     Ok((motion, reader.position()))
 }
 
-#[cfg_attr(feature = "esp32p4-iram-hot", allow(unsafe_code))]
-#[cfg_attr(feature = "esp32p4-iram-hot", unsafe(link_section = ".iram1"))]
+#[cfg_attr(target_os = "espidf", allow(unsafe_code))]
+#[cfg_attr(target_os = "espidf", unsafe(link_section = ".iram1"))]
 pub(crate) fn consume_frame_picture_motion_from_reader(
     reader: &mut BitReader<'_>,
     base_offset: u64,
@@ -672,13 +672,43 @@ const fn round_half_away_from_zero(value: i16) -> i16 {
     }
 }
 
-#[cfg_attr(feature = "esp32p4-iram-hot", allow(unsafe_code))]
-#[cfg_attr(feature = "esp32p4-iram-hot", unsafe(link_section = ".iram1"))]
+#[cfg_attr(target_os = "espidf", allow(unsafe_code))]
+#[cfg_attr(target_os = "espidf", unsafe(link_section = ".iram1"))]
 fn read_motion_component(
     reader: &mut BitReader<'_>,
     base_offset: u64,
     f_code: u8,
 ) -> Result<CodedMotionComponent, DecodeError> {
+    #[cfg(target_os = "espidf")]
+    if reader.remaining() >= 16 {
+        let window = reader.peek_u16_validated();
+        if let Some((magnitude, code_bits)) = MOTION_CODE_LOOKUP.peek_primary_u16(window) {
+            let residual_bits = if magnitude == 0 { 0 } else { f_code - 1 };
+            let total_bits = code_bits + u8::from(magnitude != 0) + residual_bits;
+            if total_bits <= 16 {
+                reader.advance_validated(total_bits);
+                if magnitude == 0 {
+                    return Ok(CodedMotionComponent {
+                        motion_code: 0,
+                        residual: 0,
+                    });
+                }
+                let negative = window & (0x8000_u16 >> code_bits) != 0;
+                let magnitude = i8::try_from(magnitude).expect("Table B.10 magnitude fits i8");
+                let residual = if residual_bits == 0 {
+                    0
+                } else {
+                    let mask = (1_u16 << residual_bits) - 1;
+                    (window >> (16 - total_bits)) & mask
+                };
+                return Ok(CodedMotionComponent {
+                    motion_code: if negative { -magnitude } else { magnitude },
+                    residual,
+                });
+            }
+        }
+    }
+
     let magnitude = read_motion_code_magnitude(reader, base_offset)?;
     let motion_code = if magnitude == 0 {
         0
@@ -739,8 +769,8 @@ fn read_motion_code_magnitude(
         })
 }
 
-#[cfg_attr(feature = "esp32p4-iram-hot", allow(unsafe_code))]
-#[cfg_attr(feature = "esp32p4-iram-hot", unsafe(link_section = ".iram1"))]
+#[cfg_attr(target_os = "espidf", allow(unsafe_code))]
+#[cfg_attr(target_os = "espidf", unsafe(link_section = ".iram1"))]
 fn reconstruct_component(coded: CodedMotionComponent, f_code: u8, predictor: i16) -> i16 {
     let scale = 1_i32 << (f_code - 1);
     let magnitude = i32::from(coded.motion_code.unsigned_abs());

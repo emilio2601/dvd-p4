@@ -8,8 +8,8 @@ use crate::{
 
 const MIN_RECONSTRUCTED_COEFFICIENT: i32 = -2048;
 const MAX_RECONSTRUCTED_COEFFICIENT: i32 = 2047;
-#[cfg_attr(feature = "esp32p4-hot-tables", allow(unsafe_code))]
-#[cfg_attr(feature = "esp32p4-hot-tables", unsafe(link_section = ".dram1"))]
+#[cfg_attr(target_os = "espidf", allow(unsafe_code))]
+#[cfg_attr(target_os = "espidf", unsafe(link_section = ".dram1"))]
 static NON_LINEAR_QUANTIZER_SCALE: [i32; 32] = [
     0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 18, 20, 22, 24, 28, 32, 36, 40, 44, 48, 52, 56, 64,
     72, 80, 88, 96, 104, 112,
@@ -94,6 +94,19 @@ impl Default for IntraQuantizationSettings<'_> {
 /// and [`inverse_quantize_non_intra_block`] exactly. The portable scalar
 /// implementation remains the correctness oracle.
 pub trait InverseQuantizationKernel {
+    /// Announces the matrices that subsequent block calls will use.
+    ///
+    /// The decoder invokes this once at each slice boundary. The default is a
+    /// no-op; platform kernels may use it to move exact matrix-change checks
+    /// out of per-block hot paths. Block entry points must remain correct when
+    /// called without this hint.
+    fn prepare_matrices(
+        &mut self,
+        _intra: &IntraQuantizerMatrix,
+        _non_intra: &NonIntraQuantizerMatrix,
+    ) {
+    }
+
     /// Reconstructs one intra block, including saturation and mismatch control.
     ///
     /// # Errors

@@ -830,6 +830,11 @@ where
             ));
         }
 
+        quantizer.prepare_matrices(
+            &active.intra_quantizer_matrix,
+            &active.non_intra_quantizer_matrix,
+        );
+
         let last_address = match active.picture.coding_type {
             crate::PictureCodingType::I => {
                 let concealment_f_code =

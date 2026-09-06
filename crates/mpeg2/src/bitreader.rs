@@ -96,21 +96,21 @@ impl<'a> BitReader<'a> {
     ///
     /// This fixed-width path avoids the general byte-window loop for hot VLC
     /// lookups while retaining [`Self::peek_bits`] as the checked interface.
-    #[cfg_attr(feature = "esp32p4-ac-packed", allow(unsafe_code))]
+    #[cfg_attr(target_os = "espidf", allow(unsafe_code))]
     #[allow(clippy::inline_always)]
     #[inline(always)]
     pub(crate) fn peek_u16_validated(&self) -> u16 {
         debug_assert!(self.remaining() >= 16);
         let byte_index = self.bit_position / 8;
         let bit_offset = self.bit_position % 8;
-        #[cfg(feature = "esp32p4-ac-packed")]
+        #[cfg(target_os = "espidf")]
         let byte = |offset: usize| {
             // SAFETY: sixteen remaining bits cover two bytes at alignment zero
             // and three bytes at every other bit alignment, matching exactly
             // the accesses below.
             unsafe { *self.bytes.get_unchecked(byte_index + offset) }
         };
-        #[cfg(not(feature = "esp32p4-ac-packed"))]
+        #[cfg(not(target_os = "espidf"))]
         let byte = |offset: usize| self.bytes[byte_index + offset];
         if bit_offset == 0 {
             u16::from_be_bytes([byte(0), byte(1)])
@@ -119,6 +119,42 @@ impl<'a> BitReader<'a> {
                 (u32::from(byte(0)) << 16) | (u32::from(byte(1)) << 8) | u32::from(byte(2));
             u16::try_from((window >> (8 - bit_offset)) & u32::from(u16::MAX))
                 .expect("the fixed window is masked to sixteen bits")
+        }
+    }
+
+    /// Returns whether the next 23 bits are zero after the caller has
+    /// established that they are available.
+    ///
+    /// Slice termination tests this fixed width after every macroblock. The
+    /// specialized window avoids the general variable-length byte loop.
+    #[cfg_attr(target_os = "espidf", allow(unsafe_code))]
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(crate) fn next_u23_is_zero_validated(&self) -> bool {
+        const MASK: u32 = (1 << 23) - 1;
+
+        debug_assert!(self.remaining() >= 23);
+        let byte_index = self.bit_position / 8;
+        let bit_offset = self.bit_position % 8;
+        #[cfg(target_os = "espidf")]
+        let byte = |offset: usize| {
+            // SAFETY: 23 remaining bits cover three bytes at bit offsets zero
+            // and one, and four bytes at offsets two through seven.
+            unsafe { *self.bytes.get_unchecked(byte_index + offset) }
+        };
+        #[cfg(not(target_os = "espidf"))]
+        let byte = |offset: usize| self.bytes[byte_index + offset];
+
+        if bit_offset <= 1 {
+            let window =
+                (u32::from(byte(0)) << 16) | (u32::from(byte(1)) << 8) | u32::from(byte(2));
+            ((window >> (1 - bit_offset)) & MASK) == 0
+        } else {
+            let window = (u32::from(byte(0)) << 24)
+                | (u32::from(byte(1)) << 16)
+                | (u32::from(byte(2)) << 8)
+                | u32::from(byte(3));
+            ((window >> (9 - bit_offset)) & MASK) == 0
         }
     }
 
@@ -159,7 +195,6 @@ impl<'a> BitReader<'a> {
         if count == 0 {
             return 0;
         }
-
         let first_byte = self.bit_position / 8;
         let first_bit = self.bit_position % 8;
         let bit_count = usize::from(count);
@@ -179,8 +214,25 @@ impl<'a> BitReader<'a> {
     /// # Errors
     ///
     /// Returns [`BitReaderError::EndOfInput`] when no bit remains.
+    #[cfg_attr(target_os = "espidf", allow(unsafe_code))]
+    #[inline]
     pub fn read_bool(&mut self) -> Result<bool, BitReaderError> {
-        self.read_bits(1).map(|bit| bit != 0)
+        if self.bit_position == self.bytes.len() * 8 {
+            return Err(BitReaderError::EndOfInput {
+                position: self.bit_position,
+                requested: 1,
+                remaining: 0,
+            });
+        }
+        let byte_index = self.bit_position / 8;
+        let shift = 7 - self.bit_position % 8;
+        #[cfg(target_os = "espidf")]
+        // SAFETY: the nonempty check above proves `byte_index` is in range.
+        let byte = unsafe { *self.bytes.get_unchecked(byte_index) };
+        #[cfg(not(target_os = "espidf"))]
+        let byte = self.bytes[byte_index];
+        self.bit_position += 1;
+        Ok(byte & (1 << shift) != 0)
     }
 
     /// Reads and verifies a required one-bit marker.
@@ -391,6 +443,33 @@ mod tests {
                 assert_eq!(reader.peek_u16_validated(), expected);
                 assert_eq!(reader.position(), usize::from(position));
             }
+        }
+    }
+
+    #[test]
+    fn fixed_twenty_three_bit_zero_test_matches_general_peek() {
+        let mut state = 0x71c4_920d_u32;
+        for _ in 0..10_000 {
+            let mut bytes = [0_u8; 5];
+            for byte in &mut bytes {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                *byte = state.to_be_bytes()[0];
+            }
+            for position in 0..8 {
+                let mut reader = BitReader::new(&bytes);
+                reader.advance_many_validated(position);
+                assert_eq!(
+                    reader.next_u23_is_zero_validated(),
+                    reader.peek_bits(23) == Ok(0)
+                );
+            }
+        }
+
+        for position in 0..8 {
+            let bytes = [0_u8; 4];
+            let mut reader = BitReader::new(&bytes);
+            reader.advance_many_validated(position);
+            assert!(reader.next_u23_is_zero_validated());
         }
     }
 }

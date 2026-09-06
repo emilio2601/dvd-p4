@@ -6,7 +6,8 @@
 use core::mem::MaybeUninit;
 
 use crate::{
-    DecodeProfileEvent, DecodeProfileStage, DecodeProfiler, FieldParity, FrameLayout, SpatialBlock,
+    DecodeProfileEvent, DecodeProfileStage, DecodeProfiler, FieldParity, FrameLayout,
+    InverseDctKernel, SpatialBlock,
     motion::{MotionDirection, MotionVector},
 };
 
@@ -30,11 +31,32 @@ impl CodedResiduals {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn push(&mut self, index: usize, block: SpatialBlock) {
         debug_assert!(index < BLOCKS_PER_MACROBLOCK);
         let position = usize::from(self.len);
         debug_assert!(position < BLOCKS_PER_MACROBLOCK);
         self.blocks[position].write(block);
+        self.indices[position] = u8::try_from(index).expect("macroblock block index fits u8");
+        self.len += 1;
+    }
+
+    pub(crate) fn push_transformed<Idct: InverseDctKernel>(
+        &mut self,
+        index: usize,
+        coefficients: &[i16; 64],
+        dc_only: bool,
+        idct: &mut Idct,
+    ) {
+        debug_assert!(index < BLOCKS_PER_MACROBLOCK);
+        let position = usize::from(self.len);
+        debug_assert!(position < BLOCKS_PER_MACROBLOCK);
+        let output = &mut self.blocks[position];
+        if dc_only {
+            idct.transform_non_intra_dc_only_coefficients_into(coefficients, output);
+        } else {
+            idct.transform_non_intra_coefficients_into(coefficients, output);
+        }
         self.indices[position] = u8::try_from(index).expect("macroblock block index fits u8");
         self.len += 1;
     }
@@ -419,8 +441,8 @@ pub fn reconstruct_intra_macroblock(
 /// placement. H.262 Figure 6-14 assigns blocks zero and one to the top field
 /// and blocks two and three to the bottom field. The two 4:2:0 chroma blocks
 /// remain frame organised in either mode.
-#[cfg_attr(feature = "esp32p4-iram-hot", allow(unsafe_code))]
-#[cfg_attr(feature = "esp32p4-iram-hot", unsafe(link_section = ".iram1"))]
+#[cfg_attr(target_os = "espidf", allow(unsafe_code))]
+#[cfg_attr(target_os = "espidf", unsafe(link_section = ".iram1"))]
 pub(crate) fn reconstruct_intra_macroblock_with_dct_type(
     layout: FrameLayout,
     frame: &mut [u8],
@@ -740,8 +762,8 @@ pub(crate) fn reconstruct_frame_predicted_macroblock_with_kernel<
 /// Reconstructs a checked frame-predicted macroblock with nested cycle-stage
 /// boundaries supplied by the caller.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-#[cfg_attr(feature = "esp32p4-iram-hot", allow(unsafe_code))]
-#[cfg_attr(feature = "esp32p4-iram-hot", unsafe(link_section = ".iram1"))]
+#[cfg_attr(target_os = "espidf", allow(unsafe_code))]
+#[cfg_attr(target_os = "espidf", unsafe(link_section = ".iram1"))]
 pub(crate) fn reconstruct_frame_predicted_macroblock_profiled<
     Kernel: MotionCompensationKernel,
     Profiler: DecodeProfiler,
@@ -1999,8 +2021,8 @@ fn add_residual_blocks<Kernel: MotionCompensationKernel>(
     }
 }
 
-#[cfg_attr(feature = "esp32p4-iram-hot", allow(unsafe_code))]
-#[cfg_attr(feature = "esp32p4-iram-hot", unsafe(link_section = ".iram1"))]
+#[cfg_attr(target_os = "espidf", allow(unsafe_code))]
+#[cfg_attr(target_os = "espidf", unsafe(link_section = ".iram1"))]
 fn add_coded_residual_blocks<Kernel: MotionCompensationKernel>(
     layout: FrameLayout,
     frame: &mut [u8],

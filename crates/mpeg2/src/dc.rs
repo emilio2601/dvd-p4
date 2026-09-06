@@ -48,16 +48,16 @@ const CHROMA_DC_SIZE_TABLE: VlcTable<'static, u8> = match VlcTable::new(CHROMA_D
     Err(_) => panic!("Table B.13 declaration must be prefix-free"),
 };
 
-#[cfg_attr(feature = "esp32p4-hot-tables", allow(unsafe_code))]
-#[cfg_attr(feature = "esp32p4-hot-tables", unsafe(link_section = ".dram1"))]
+#[cfg_attr(target_os = "espidf", allow(unsafe_code))]
+#[cfg_attr(target_os = "espidf", unsafe(link_section = ".dram1"))]
 static LUMA_DC_SIZE_LOOKUP: VlcLookup<'static, u8, 256> =
     match VlcLookup::new::<256>(LUMA_DC_SIZE_TABLE, 8) {
         Some(lookup) => lookup,
         None => panic!("Table B.12 must fit its eight-bit primary lookup"),
     };
 
-#[cfg_attr(feature = "esp32p4-hot-tables", allow(unsafe_code))]
-#[cfg_attr(feature = "esp32p4-hot-tables", unsafe(link_section = ".dram1"))]
+#[cfg_attr(target_os = "espidf", allow(unsafe_code))]
+#[cfg_attr(target_os = "espidf", unsafe(link_section = ".dram1"))]
 static CHROMA_DC_SIZE_LOOKUP: VlcLookup<'static, u8, 256> =
     match VlcLookup::new::<256>(CHROMA_DC_SIZE_TABLE, 8) {
         Some(lookup) => lookup,

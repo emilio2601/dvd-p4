@@ -38,6 +38,7 @@ fn applies_non_intra_sign_term_matrix_and_mismatch_control() {
     let block = NonIntraBlock {
         coefficients,
         non_zero_count: 2,
+        non_zero_mask: 0b11,
         next_bit_offset: 4,
     };
     let reconstructed = inverse_quantize_non_intra_block(

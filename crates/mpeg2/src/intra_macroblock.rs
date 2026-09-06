@@ -1,11 +1,16 @@
 //! Shared intra-macroblock decoding used by I- and P-picture slice state machines.
 
+#[cfg(not(target_os = "espidf"))]
+use crate::IntraQuantizationSettings;
+#[cfg(not(target_os = "espidf"))]
+use crate::block::decode_intra_block_with_options_from_reader_profiled;
+#[cfg(target_os = "espidf")]
+use crate::block::decode_quantized_intra_block_from_reader_profiled;
 use crate::{
     BitReader, DecodeError, FrameLayout, IntraDcComponent, IntraMacroblockReconstructionError,
-    IntraQuantizationSettings, IntraQuantizerMatrix, InverseDctKernel, InverseQuantizationError,
-    InverseQuantizationKernel, PictureBlockCodingOptions, PictureStructure, QuantizerScaleType,
-    ScalarInverseDct, ScalarInverseQuantization, SpatialBlock, StartCodeUnit,
-    block::decode_intra_block_with_options_from_reader_profiled,
+    IntraQuantizerMatrix, InverseDctKernel, InverseQuantizationError, InverseQuantizationKernel,
+    PictureBlockCodingOptions, PictureStructure, QuantizerScaleType, ScalarInverseDct,
+    ScalarInverseQuantization, SpatialBlock, StartCodeUnit,
     predicted_slice::reader_at,
     profile::{DecodeProfileStage, DecodeProfiler, NoopDecodeProfiler},
     reconstruction::{
@@ -122,9 +127,9 @@ pub(crate) fn decode_and_reconstruct_intra_macroblock_profiled<
     Ok(reader.position())
 }
 
-#[allow(clippy::too_many_arguments)]
-#[cfg_attr(feature = "esp32p4-iram-hot", allow(unsafe_code))]
-#[cfg_attr(feature = "esp32p4-iram-hot", unsafe(link_section = ".iram1"))]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[cfg_attr(target_os = "espidf", allow(unsafe_code))]
+#[cfg_attr(target_os = "espidf", unsafe(link_section = ".iram1"))]
 pub(crate) fn decode_and_reconstruct_intra_macroblock_from_reader_profiled<
     Profiler: DecodeProfiler,
     Quantizer: InverseQuantizationKernel,
@@ -141,9 +146,14 @@ pub(crate) fn decode_and_reconstruct_intra_macroblock_from_reader_profiled<
     quantizer: &mut Quantizer,
     idct: &mut Idct,
 ) -> Result<(), IntraMacroblockDecodeError> {
+    #[cfg(target_os = "espidf")]
+    let quantizer_scale = context.scale_type.resolve(context.quantizer_scale_code)?;
+    #[cfg(target_os = "espidf")]
+    let _ = quantizer;
     let mut blocks = [SpatialBlock { samples: [0; 64] }; 6];
     for (component, spatial) in BLOCK_COMPONENTS.iter().zip(blocks.iter_mut()) {
         profiler.begin(DecodeProfileStage::IntraCoefficientDecode);
+        #[cfg(not(target_os = "espidf"))]
         let block = decode_intra_block_with_options_from_reader_profiled(
             reader,
             base_offset,
@@ -152,30 +162,65 @@ pub(crate) fn decode_and_reconstruct_intra_macroblock_from_reader_profiled<
             context.options,
             profiler,
         );
+        #[cfg(target_os = "espidf")]
+        let block = decode_quantized_intra_block_from_reader_profiled(
+            reader,
+            base_offset,
+            *component,
+            dc_predictors,
+            context.options,
+            quantizer_scale,
+            context.matrix.raster_order(),
+            profiler,
+        );
         profiler.end(DecodeProfileStage::IntraCoefficientDecode);
         let block = block?;
         profiler.intra_block_density(block.non_zero_count);
+        #[cfg(not(target_os = "espidf"))]
         let dc_only = block.non_zero_count == u8::from(block.coefficients[0] != 0);
-        profiler.begin(DecodeProfileStage::InverseQuantization);
-        let settings = IntraQuantizationSettings {
-            matrix: context.matrix,
-            scale_type: context.scale_type,
-            dc_precision: context.options.dc_precision,
+        #[cfg(target_os = "espidf")]
+        let dc_only = block.non_zero_count == u8::from(block.coefficients.coefficients[0] != 0);
+        #[cfg(not(target_os = "espidf"))]
+        let transformed = {
+            profiler.begin(DecodeProfileStage::InverseQuantization);
+            let settings = IntraQuantizationSettings {
+                matrix: context.matrix,
+                scale_type: context.scale_type,
+                dc_precision: context.options.dc_precision,
+            };
+            let coefficients = if dc_only {
+                quantizer.inverse_quantize_intra_dc_only(
+                    &block,
+                    context.quantizer_scale_code,
+                    settings,
+                )
+            } else {
+                quantizer.inverse_quantize_intra(&block, context.quantizer_scale_code, settings)
+            };
+            profiler.end(DecodeProfileStage::InverseQuantization);
+            let coefficients = coefficients?;
+            profiler.begin(DecodeProfileStage::InverseDct);
+            let transformed = if dc_only {
+                idct.transform_intra_dc_only(&coefficients)
+            } else {
+                idct.transform_intra(&coefficients)
+            };
+            profiler.end(DecodeProfileStage::InverseDct);
+            transformed
         };
-        let coefficients = if dc_only {
-            quantizer.inverse_quantize_intra_dc_only(&block, context.quantizer_scale_code, settings)
-        } else {
-            quantizer.inverse_quantize_intra(&block, context.quantizer_scale_code, settings)
+        #[cfg(target_os = "espidf")]
+        let transformed = {
+            profiler.begin(DecodeProfileStage::InverseQuantization);
+            profiler.end(DecodeProfileStage::InverseQuantization);
+            profiler.begin(DecodeProfileStage::InverseDct);
+            let transformed = if dc_only {
+                idct.transform_intra_dc_only(&block.coefficients)
+            } else {
+                idct.transform_intra(&block.coefficients)
+            };
+            profiler.end(DecodeProfileStage::InverseDct);
+            transformed
         };
-        profiler.end(DecodeProfileStage::InverseQuantization);
-        let coefficients = coefficients?;
-        profiler.begin(DecodeProfileStage::InverseDct);
-        let transformed = if dc_only {
-            idct.transform_intra_dc_only(&coefficients)
-        } else {
-            idct.transform_intra(&coefficients)
-        };
-        profiler.end(DecodeProfileStage::InverseDct);
         *spatial = transformed;
     }
     profiler.begin(DecodeProfileStage::IntraSamplePlacement);

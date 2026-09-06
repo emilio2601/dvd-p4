@@ -9,7 +9,7 @@ use crate::{
     MotionCompensationKernel, PictureBlockCodingOptions, PictureCodingExtension,
     QuantizerScaleType, SliceHeader, SpatialBlock, StartCodeUnit, StreamPosition, SyntaxContext,
     SyntaxField, VlcEntry, VlcTable,
-    block::{NonIntraBlock, decode_non_intra_block_into_from_reader},
+    block::NonIntraBlock,
     dc::intra_dc_predictor_reset_value,
     intra_macroblock::{
         IntraMacroblockContext, IntraMacroblockDecodeError,
@@ -36,6 +36,11 @@ use crate::{
     sequence::{position_from, read_u8},
     vlc::VlcLookup,
 };
+
+#[cfg(not(target_os = "espidf"))]
+use crate::block::decode_non_intra_block_into_from_reader;
+#[cfg(target_os = "espidf")]
+use crate::block::decode_quantized_non_intra_block_into_from_reader;
 
 /// Semantic temporal prediction selected by one Table B.4 macroblock type.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -114,8 +119,8 @@ const B_MODE_TABLE: VlcTable<'static, BMacroblockMode> = match VlcTable::new(B_M
     Err(_) => panic!("Table B.4 declaration must be prefix-free"),
 };
 
-#[cfg_attr(feature = "esp32p4-hot-tables", allow(unsafe_code))]
-#[cfg_attr(feature = "esp32p4-hot-tables", unsafe(link_section = ".dram1"))]
+#[cfg_attr(target_os = "espidf", allow(unsafe_code))]
+#[cfg_attr(target_os = "espidf", unsafe(link_section = ".dram1"))]
 pub(crate) static B_MODE_LOOKUP: VlcLookup<'static, BMacroblockMode, 64> =
     match VlcLookup::new::<64>(B_MODE_TABLE, 6) {
         Some(lookup) => lookup,
@@ -195,8 +200,8 @@ const CODED_BLOCK_PATTERN_TABLE: VlcTable<'static, u8> = match VlcTable::new(COD
     Err(_) => panic!("Table B.9 declaration must be prefix-free"),
 };
 
-#[cfg_attr(feature = "esp32p4-hot-tables", allow(unsafe_code))]
-#[cfg_attr(feature = "esp32p4-hot-tables", unsafe(link_section = ".dram1"))]
+#[cfg_attr(target_os = "espidf", allow(unsafe_code))]
+#[cfg_attr(target_os = "espidf", unsafe(link_section = ".dram1"))]
 static CODED_BLOCK_PATTERN_LOOKUP: VlcLookup<'static, u8, 512> =
     match VlcLookup::new::<512>(CODED_BLOCK_PATTERN_TABLE, 9) {
         Some(lookup) => lookup,
@@ -256,8 +261,8 @@ pub(crate) fn decode_prepared_progressive_b_slice(
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-#[cfg_attr(feature = "esp32p4-iram-hot", allow(unsafe_code))]
-#[cfg_attr(feature = "esp32p4-iram-hot", unsafe(link_section = ".iram1"))]
+#[cfg_attr(target_os = "espidf", allow(unsafe_code))]
+#[cfg_attr(target_os = "espidf", unsafe(link_section = ".iram1"))]
 pub(crate) fn decode_prepared_progressive_b_slice_profiled<
     Profiler: DecodeProfiler,
     Quantizer: InverseQuantizationKernel,
@@ -283,6 +288,8 @@ pub(crate) fn decode_prepared_progressive_b_slice_profiled<
         options,
         coding,
     } = context;
+    let linear_default_non_intra = scale_type == QuantizerScaleType::Linear
+        && *non_intra_matrix == crate::NonIntraQuantizerMatrix::DEFAULT;
     validate_frame_len(layout, frame.len())?;
     let base_offset = unit.start_code.payload_offset;
     let width = layout.coded_width / 16;
@@ -485,6 +492,7 @@ pub(crate) fn decode_prepared_progressive_b_slice_profiled<
                     draft_quantizer_scale_code,
                     non_intra_matrix,
                     scale_type,
+                    linear_default_non_intra,
                     options,
                     profiler,
                     quantizer,
@@ -647,8 +655,8 @@ fn make_prediction(
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-#[cfg_attr(feature = "esp32p4-iram-hot", allow(unsafe_code))]
-#[cfg_attr(feature = "esp32p4-iram-hot", unsafe(link_section = ".iram1"))]
+#[cfg_attr(target_os = "espidf", allow(unsafe_code))]
+#[cfg_attr(target_os = "espidf", unsafe(link_section = ".iram1"))]
 fn reconstruct_b_macroblock<Kernel: MotionCompensationKernel, Profiler: DecodeProfiler>(
     layout: crate::FrameLayout,
     frame: &mut [u8],
@@ -810,12 +818,17 @@ fn decode_residuals_into<
     quantizer_scale_code: u8,
     matrix: &crate::NonIntraQuantizerMatrix,
     scale_type: QuantizerScaleType,
+    linear_default: bool,
     options: PictureBlockCodingOptions,
     profiler: &mut Profiler,
     quantizer: &mut Quantizer,
     idct: &mut Idct,
     residuals: &mut CodedResiduals,
 ) -> Result<(), PredictedSliceDecodeError> {
+    #[cfg(target_os = "espidf")]
+    let _ = quantizer;
+    #[cfg(not(target_os = "espidf"))]
+    let _ = linear_default;
     profiler.begin(DecodeProfileStage::NonIntraResidualBlockLoop);
     let decoded = (|| {
         for index in 0..6 {
@@ -825,6 +838,29 @@ fn decode_residuals_into<
                     profiler.event(DecodeProfileEvent::NonIntraCodedBlock);
                     profiler.begin(DecodeProfileStage::NonIntraCoefficientDecode);
                     let mut block = NonIntraBlock::empty();
+                    #[cfg(target_os = "espidf")]
+                    let decoded = if linear_default {
+                        decode_quantized_non_intra_block_into_from_reader::<true>(
+                            reader,
+                            options.scan,
+                            unit.start_code.payload_offset,
+                            &mut block,
+                            scale_type.resolve(quantizer_scale_code)?,
+                            quantizer_scale_code,
+                            matrix.raster_order(),
+                        )
+                    } else {
+                        decode_quantized_non_intra_block_into_from_reader::<false>(
+                            reader,
+                            options.scan,
+                            unit.start_code.payload_offset,
+                            &mut block,
+                            scale_type.resolve(quantizer_scale_code)?,
+                            quantizer_scale_code,
+                            matrix.raster_order(),
+                        )
+                    };
+                    #[cfg(not(target_os = "espidf"))]
                     let decoded = decode_non_intra_block_into_from_reader(
                         reader,
                         options.scan,
@@ -834,6 +870,7 @@ fn decode_residuals_into<
                     profiler.end(DecodeProfileStage::NonIntraCoefficientDecode);
                     decoded?;
                     profiler.begin(DecodeProfileStage::NonIntraInverseQuantization);
+                    #[cfg(not(target_os = "espidf"))]
                     let quantization = quantizer.inverse_quantize_non_intra_in_place(
                         &mut block,
                         quantizer_scale_code,
@@ -841,14 +878,15 @@ fn decode_residuals_into<
                         scale_type,
                     );
                     profiler.end(DecodeProfileStage::NonIntraInverseQuantization);
+                    #[cfg(not(target_os = "espidf"))]
                     quantization?;
                     profiler.begin(DecodeProfileStage::NonIntraInverseDct);
-                    let residual = if block.non_zero_count == 1 && block.coefficients[0] != 0 {
-                        idct.transform_non_intra_dc_only_coefficients(&block.coefficients)
-                    } else {
-                        idct.transform_non_intra_coefficients(&block.coefficients)
-                    };
-                    residuals.push(index, residual);
+                    residuals.push_transformed(
+                        index,
+                        &block.coefficients,
+                        block.non_zero_count == 1 && block.coefficients[0] != 0,
+                        idct,
+                    );
                     profiler.end(DecodeProfileStage::NonIntraInverseDct);
                     Ok::<_, PredictedSliceDecodeError>(())
                 })();

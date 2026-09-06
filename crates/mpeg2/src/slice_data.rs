@@ -17,19 +17,41 @@ pub(crate) fn slice_ends_after(
     slice_ends_after_reader(&reader, base_offset)
 }
 
+#[allow(clippy::inline_always)]
+#[inline(always)]
 pub(crate) fn slice_ends_after_reader(
+    reader: &BitReader<'_>,
+    base_offset: u64,
+) -> Result<bool, DecodeError> {
+    if reader.remaining() >= SLICE_END_LOOKAHEAD_BITS && !reader.next_u23_is_zero_validated() {
+        return Ok(false);
+    }
+
+    slice_ends_after_reader_slow(reader, base_offset)
+}
+
+// A valid slice reaches this path only at its final macroblock. Keeping tail
+// validation and exact error construction out of the per-macroblock path is
+// important when the predicted-slice loop executes from internal RAM.
+#[cold]
+#[inline(never)]
+fn slice_ends_after_reader_slow(
     reader: &BitReader<'_>,
     base_offset: u64,
 ) -> Result<bool, DecodeError> {
     let mut lookahead_reader = *reader;
     let lookahead_bits = lookahead_reader.remaining().min(SLICE_END_LOOKAHEAD_BITS);
-    let lookahead = read_bits(
-        &mut lookahead_reader,
-        u8::try_from(lookahead_bits).unwrap_or_default(),
-        base_offset,
-        SyntaxContext::Macroblock,
-    )?;
-    if lookahead != 0 {
+    let has_nonzero_lookahead = if lookahead_bits == SLICE_END_LOOKAHEAD_BITS {
+        !lookahead_reader.next_u23_is_zero_validated()
+    } else {
+        read_bits(
+            &mut lookahead_reader,
+            u8::try_from(lookahead_bits).unwrap_or_default(),
+            base_offset,
+            SyntaxContext::Macroblock,
+        )? != 0
+    };
+    if has_nonzero_lookahead {
         return Ok(false);
     }
 

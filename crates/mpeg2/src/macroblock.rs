@@ -58,8 +58,8 @@ const ADDRESS_TABLE: VlcTable<'static, AddressCode> = match VlcTable::new(ADDRES
     Err(_) => panic!("Table B.1 declaration must be prefix-free"),
 };
 
-#[cfg_attr(feature = "esp32p4-hot-tables", allow(unsafe_code))]
-#[cfg_attr(feature = "esp32p4-hot-tables", unsafe(link_section = ".dram1"))]
+#[cfg_attr(target_os = "espidf", allow(unsafe_code))]
+#[cfg_attr(target_os = "espidf", unsafe(link_section = ".dram1"))]
 static ADDRESS_LOOKUP: VlcLookup<'static, AddressCode, 2048> =
     match VlcLookup::new::<2048>(ADDRESS_TABLE, 11) {
         Some(lookup) => lookup,
@@ -82,8 +82,8 @@ const INTRA_MODE_TABLE: VlcTable<'static, IntraMode> = match VlcTable::new(INTRA
     Err(_) => panic!("Table B.2 declaration must be prefix-free"),
 };
 
-#[cfg_attr(feature = "esp32p4-hot-tables", allow(unsafe_code))]
-#[cfg_attr(feature = "esp32p4-hot-tables", unsafe(link_section = ".dram1"))]
+#[cfg_attr(target_os = "espidf", allow(unsafe_code))]
+#[cfg_attr(target_os = "espidf", unsafe(link_section = ".dram1"))]
 static INTRA_MODE_LOOKUP: VlcLookup<'static, IntraMode, 4> =
     match VlcLookup::new::<4>(INTRA_MODE_TABLE, 2) {
         Some(lookup) => lookup,
@@ -360,8 +360,8 @@ fn read_intra_mode(
     Ok((value, true, dct_type))
 }
 
-#[cfg_attr(feature = "esp32p4-iram-hot", allow(unsafe_code))]
-#[cfg_attr(feature = "esp32p4-iram-hot", unsafe(link_section = ".iram1"))]
+#[cfg_attr(target_os = "espidf", allow(unsafe_code))]
+#[cfg_attr(target_os = "espidf", unsafe(link_section = ".iram1"))]
 pub(crate) fn read_address_increment(
     reader: &mut BitReader<'_>,
     base_offset: u64,
@@ -424,8 +424,8 @@ pub(crate) fn read_vlc<T: Copy>(
     map_vlc_error(table.read(reader), base_offset, field)
 }
 
-#[cfg_attr(feature = "esp32p4-iram-hot", allow(unsafe_code))]
-#[cfg_attr(feature = "esp32p4-iram-hot", unsafe(link_section = ".iram1"))]
+#[cfg_attr(target_os = "espidf", allow(unsafe_code))]
+#[cfg_attr(target_os = "espidf", unsafe(link_section = ".iram1"))]
 pub(crate) fn read_vlc_lookup<T: Copy, const N: usize>(
     reader: &mut BitReader<'_>,
     base_offset: u64,

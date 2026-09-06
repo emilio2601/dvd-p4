@@ -1,6 +1,8 @@
 //! Scalar 8-by-8 inverse DCT from ITU-T H.262 (02/2000), clause 7.5
 //! and normative Annex A.
 
+use core::mem::MaybeUninit;
+
 use crate::{InverseQuantizedIntraBlock, InverseQuantizedNonIntraBlock};
 
 const BLOCK_WIDTH: usize = 8;
@@ -71,6 +73,7 @@ pub const IDCT_BASIS_Q15: [[i16; BLOCK_WIDTH]; BLOCK_WIDTH] = [
 ];
 
 /// One spatial-domain 8-by-8 block produced by the inverse DCT.
+#[repr(C, align(16))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SpatialBlock {
     /// Signed samples in row-major order, each saturated to `[-256, 255]`.
@@ -105,6 +108,17 @@ pub trait InverseDctKernel {
         })
     }
 
+    /// Writes transformed non-intra coefficients directly into caller-owned
+    /// uninitialized storage.
+    #[inline]
+    fn transform_non_intra_coefficients_into(
+        &mut self,
+        coefficients: &[i16; 64],
+        output: &mut MaybeUninit<SpatialBlock>,
+    ) {
+        output.write(self.transform_non_intra_coefficients(coefficients));
+    }
+
     /// Transforms a non-intra block known to have contained only coefficient
     /// zero before mismatch control.
     ///
@@ -127,6 +141,16 @@ pub trait InverseDctKernel {
         self.transform_non_intra_dc_only(&InverseQuantizedNonIntraBlock {
             coefficients: *coefficients,
         })
+    }
+
+    /// DC-only counterpart to [`Self::transform_non_intra_coefficients_into`].
+    #[inline]
+    fn transform_non_intra_dc_only_coefficients_into(
+        &mut self,
+        coefficients: &[i16; 64],
+        output: &mut MaybeUninit<SpatialBlock>,
+    ) {
+        output.write(self.transform_non_intra_dc_only_coefficients(coefficients));
     }
 
     /// Transforms a block known to have contained only DC before mismatch control.

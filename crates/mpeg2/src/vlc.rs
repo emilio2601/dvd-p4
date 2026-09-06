@@ -175,8 +175,8 @@ impl<T: Copy> VlcTable<'_, T> {
     /// Returns [`VlcReadError::EndOfInput`] only when the available bits are a
     /// prefix of a longer code. A prefix that cannot be completed is
     /// [`VlcReadError::InvalidCode`], even at end of input.
-    #[cfg_attr(feature = "esp32p4-iram-hot", allow(unsafe_code))]
-    #[cfg_attr(feature = "esp32p4-iram-hot", unsafe(link_section = ".iram1"))]
+    #[cfg_attr(target_os = "espidf", allow(unsafe_code))]
+    #[cfg_attr(target_os = "espidf", unsafe(link_section = ".iram1"))]
     pub fn read(self, reader: &mut BitReader<'_>) -> Result<T, VlcReadError> {
         let position = reader.position();
         let available = reader.remaining().min(usize::from(self.max_bit_len));
@@ -367,12 +367,35 @@ impl<'a, T: Copy> TwoLevelVlcLookup<'a, T, 1, 1> {
 }
 
 impl<T: Copy, const N: usize> VlcLookup<'_, T, N> {
+    /// Returns a primary-table match from an already validated sixteen-bit
+    /// window without advancing the reader.
+    ///
+    /// The ESP32-P4 motion path uses this to consume a VLC, sign, and residual
+    /// from one shared lookahead. Empty primary entries retain the checked
+    /// general fallback.
+    #[cfg(target_os = "espidf")]
+    #[inline(always)]
+    pub(crate) fn peek_primary_u16(&self, window: u16) -> Option<(T, u8)> {
+        let prefix = usize::from(window >> (16 - self.primary_bits));
+        self.slots[prefix].map(|matched| (matched.value, matched.bit_len))
+    }
+
     /// Reads through the compact primary table, falling back to the scalar
     /// implementation whenever the prefix is incomplete or needs more bits.
     #[inline]
-    #[cfg_attr(feature = "esp32p4-iram-hot", allow(unsafe_code))]
-    #[cfg_attr(feature = "esp32p4-iram-hot", unsafe(link_section = ".iram1"))]
+    #[cfg_attr(target_os = "espidf", allow(unsafe_code))]
+    #[cfg_attr(target_os = "espidf", unsafe(link_section = ".iram1"))]
     pub(crate) fn read(&self, reader: &mut BitReader<'_>) -> Result<T, VlcReadError> {
+        #[cfg(target_os = "espidf")]
+        if reader.remaining() >= 16 {
+            let window = reader.peek_u16_validated();
+            let prefix = usize::from(window >> (16 - self.primary_bits));
+            if let Some(matched) = self.slots[prefix] {
+                reader.advance_validated(matched.bit_len);
+                return Ok(matched.value);
+            }
+            return self.table.read(reader);
+        }
         if reader.remaining() >= usize::from(self.primary_bits) {
             let prefix = reader
                 .peek_bits(self.primary_bits)

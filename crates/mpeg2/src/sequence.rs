@@ -1103,8 +1103,8 @@ pub(crate) fn require_zero_tail(
     Ok(())
 }
 
-#[cfg_attr(feature = "esp32p4-iram-hot", allow(unsafe_code))]
-#[cfg_attr(feature = "esp32p4-iram-hot", unsafe(link_section = ".iram1"))]
+#[cfg_attr(target_os = "espidf", allow(unsafe_code))]
+#[cfg_attr(target_os = "espidf", unsafe(link_section = ".iram1"))]
 pub(crate) fn read_bool(
     reader: &mut BitReader<'_>,
     base_offset: u64,
@@ -1115,8 +1115,8 @@ pub(crate) fn read_bool(
         .map_err(|error| map_reader_error(error, base_offset, context))
 }
 
-#[cfg_attr(feature = "esp32p4-iram-hot", allow(unsafe_code))]
-#[cfg_attr(feature = "esp32p4-iram-hot", unsafe(link_section = ".iram1"))]
+#[cfg_attr(target_os = "espidf", allow(unsafe_code))]
+#[cfg_attr(target_os = "espidf", unsafe(link_section = ".iram1"))]
 pub(crate) fn read_bits(
     reader: &mut BitReader<'_>,
     count: u8,

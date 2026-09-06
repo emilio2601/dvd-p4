@@ -92,11 +92,65 @@ impl StartCodeUnitAssembler {
     pub(crate) fn push_one_with_boundary(
         &mut self,
         bytes: &[u8],
-        mut emit: impl FnMut(StartCodeUnit<'_>, StartCode),
+        mut emit: impl for<'unit> FnMut(StartCodeUnit<'unit>, StartCode),
     ) -> Result<usize, DecodeError> {
-        for (index, &byte) in bytes.iter().enumerate() {
+        if self.pending_prefix.is_none()
+            && self.zero_count == 0
+            && self.payload.is_empty()
+            && let Some(start_code) = self.current_start_code
+            && let Some((payload_end, consumed, next_code_byte)) = find_complete_start_code(bytes)
+        {
+            if payload_end > self.max_unit_bytes {
+                return Err(LimitError {
+                    position: StreamPosition::byte(
+                        self.absolute_offset
+                            .saturating_add(self.max_unit_bytes as u64),
+                    ),
+                    context: SyntaxContext::StartCodeUnit,
+                    kind: LimitKind::UnitBytes {
+                        limit: self.max_unit_bytes,
+                        attempted: self.max_unit_bytes.saturating_add(1),
+                    },
+                }
+                .into());
+            }
+
+            let prefix_offset = self.absolute_offset.saturating_add(payload_end as u64);
+            let next_start_code = StartCode {
+                prefix_offset,
+                code: next_code_byte,
+                payload_offset: prefix_offset.saturating_add(4),
+            };
+            emit(
+                StartCodeUnit {
+                    start_code,
+                    payload: &bytes[..payload_end],
+                },
+                next_start_code,
+            );
+            self.absolute_offset = self.absolute_offset.saturating_add(consumed as u64);
+            self.current_start_code = Some(next_start_code);
+            return Ok(consumed);
+        }
+
+        let mut index = 0;
+        while index < bytes.len() {
+            if self.pending_prefix.is_none() && self.zero_count == 0 {
+                let run = find_zero(&bytes[index..]);
+                if run != 0 {
+                    self.push_payload_bytes(&bytes[index..index + run], self.absolute_offset)?;
+                    self.absolute_offset = self.absolute_offset.saturating_add(run as u64);
+                    index += run;
+                    if index == bytes.len() {
+                        break;
+                    }
+                }
+            }
+
+            let byte = bytes[index];
             let offset = self.absolute_offset;
             self.absolute_offset = self.absolute_offset.saturating_add(1);
+            index += 1;
 
             if let Some(prefix_offset) = self.pending_prefix.take() {
                 let next_start_code = StartCode {
@@ -117,7 +171,7 @@ impl StartCodeUnitAssembler {
 
                 self.current_start_code = Some(next_start_code);
                 self.zero_count = 0;
-                return Ok(index + 1);
+                return Ok(index);
             }
 
             if byte == 0 {
@@ -143,7 +197,7 @@ impl StartCodeUnitAssembler {
             self.push_payload_byte(byte, offset)?;
         }
 
-        Ok(bytes.len())
+        Ok(index)
     }
 
     /// Finishes the stream and emits its final complete unit.
@@ -200,6 +254,96 @@ impl StartCodeUnitAssembler {
         self.payload.push(byte);
         Ok(())
     }
+
+    fn push_payload_bytes(&mut self, bytes: &[u8], byte_offset: u64) -> Result<(), DecodeError> {
+        if self.current_start_code.is_none() {
+            return Ok(());
+        }
+
+        let attempted = self.payload.len().saturating_add(bytes.len());
+        if attempted > self.max_unit_bytes {
+            let accepted = self.max_unit_bytes.saturating_sub(self.payload.len());
+            return Err(LimitError {
+                position: StreamPosition::byte(byte_offset.saturating_add(accepted as u64)),
+                context: SyntaxContext::StartCodeUnit,
+                kind: LimitKind::UnitBytes {
+                    limit: self.max_unit_bytes,
+                    attempted: self.max_unit_bytes.saturating_add(1),
+                },
+            }
+            .into());
+        }
+        self.payload.extend_from_slice(bytes);
+        Ok(())
+    }
+}
+
+#[inline]
+fn find_zero(bytes: &[u8]) -> usize {
+    let mut offset = 0;
+    while offset + 16 <= bytes.len() {
+        let first = word_at(bytes, offset);
+        let second = word_at(bytes, offset + 4);
+        let third = word_at(bytes, offset + 8);
+        let fourth = word_at(bytes, offset + 12);
+        if has_zero_byte(first)
+            || has_zero_byte(second)
+            || has_zero_byte(third)
+            || has_zero_byte(fourth)
+        {
+            break;
+        }
+        offset += 16;
+    }
+    while offset + 4 <= bytes.len() {
+        if has_zero_byte(word_at(bytes, offset)) {
+            break;
+        }
+        offset += 4;
+    }
+    while offset < bytes.len() && bytes[offset] != 0 {
+        offset += 1;
+    }
+    offset
+}
+
+fn find_complete_start_code(bytes: &[u8]) -> Option<(usize, usize, u8)> {
+    let mut offset = 0;
+    while offset < bytes.len() {
+        offset += find_zero(&bytes[offset..]);
+        if offset == bytes.len() {
+            return None;
+        }
+
+        let zero_start = offset;
+        while offset < bytes.len() && bytes[offset] == 0 {
+            offset += 1;
+        }
+        if offset - zero_start >= 2 && bytes.get(offset) == Some(&1) {
+            let &code = bytes.get(offset + 1)?;
+            let payload_end = offset - 2;
+            return Some((payload_end, offset + 2, code));
+        }
+        offset = offset.saturating_add(1);
+    }
+    None
+}
+
+#[allow(clippy::inline_always)]
+#[inline(always)]
+fn word_at(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_ne_bytes([
+        bytes[offset],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3],
+    ])
+}
+
+#[allow(clippy::inline_always)]
+#[inline(always)]
+const fn has_zero_byte(word: u32) -> bool {
+    word.wrapping_sub(0x0101_0101) & !word & 0x8080_8080 != 0
 }
 
 #[cfg(test)]
