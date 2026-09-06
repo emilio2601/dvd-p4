@@ -7,9 +7,10 @@ directory so Cargo discovers the local target, nightly, linker, and runner.
 
 The portable codec retains scalar correctness references. This package owns
 PSRAM allocation, the recycling frame pool, PIE kernels, cycle measurement,
-UART transport, logging, and target-specific code placement. The retained
-kernel contracts are documented in `../../docs/ESP32P4_OPTIMIZATIONS.md`; the
-current one-core result is in `../../docs/ESP32P4_PERFORMANCE.md`.
+native-USB testing, logging, and target-specific code placement. The
+retained kernel contracts are documented in
+`../../docs/ESP32P4_OPTIMIZATIONS.md`; the current one-core result is in
+`../../docs/ESP32P4_PERFORMANCE.md`.
 
 ## Pinned target
 
@@ -30,9 +31,9 @@ internal RAM.
 
 ## Build and run
 
-The default feature is `realtime`, which selects the retained one-core PIE,
-packed-table, and hot-code configuration without the benchmark-only comparison
-paths:
+The default build is the retained one-core PIE, fused-coefficient, packed-table,
+and hot-code configuration. These optimizations are the ESP32-P4 baseline, not
+Cargo features:
 
 ```sh
 cargo build --release --locked
@@ -60,35 +61,71 @@ copying, and recycles storage only after the decoder and all output handles
 release it. `mem` reports free and largest-block sizes for internal RAM and
 PSRAM; verify that one contiguous frame allocation fits before long runs.
 
-## Host-fed benchmark
+## Live USB decode
 
-`serial-stream` adds the raw 2,000,000-baud receiver and cycle counter around
-the same `realtime` configuration. Before timing, it runs the target kernel
-oracles and compares one complete scalar-Q15 decode with one complete real-time
-decode. It then warms the real-time path and measures only repeated real-time
-decodes. It is a measurement harness, not the production feature selection.
+`usb-test` turns the ESP32-P4's high-speed USB-OTG interface into a data-only
+TinyUSB CDC streaming port. Its USB OUT/IN endpoints carry a small
+request/status protocol and MPEG-2 bytes; UART0 remains the console and log
+transport. The firmware decodes each chunk as it arrives, immediately drops
+published frame handles, and relies on the TinyUSB RX FIFO and USB NAKs for
+backpressure. It never retains the complete compressed stream or returns pixel
+data to the host. ESP-IDF pins the main decode task to CPU0; the default
+multicore `esp_tinyusb` task runs on CPU1 and performs transport work only.
 
-Build and flash it with:
+Build and flash the server from this directory:
 
 ```sh
-cargo build --release --locked --features serial-stream
-cargo run --release --locked --features serial-stream
+cargo build --release --locked --features usb-test
+cargo run --release --locked --features usb-test
 ```
 
-Send a verified stream from a second terminal. For the 13-picture bounded
-sample documented in `../../docs/ESP32P4_PERFORMANCE.md`:
+The configured `cargo run` runner opens a monitor after flashing. Close that
+monitor before starting the host sender if it selected the same USB-OTG CDC
+device; only one process should own the data port. Application logs are on
+UART0 in this mode.
+
+Then use the USB-OTG CDC device (default Espressif VID/PID `303a:4001`) from the
+host. On macOS, use the `/dev/cu.*` path rather than `/dev/tty.*`:
 
 ```sh
-python3 scripts/stream-benchmark.py PORT /path/to/verified-sample.m2v 5 \
-  --expected-frames-per-iteration 13 \
+python3 scripts/usb-stream.py /dev/cu.usbmodemXXXX INPUT.m2v \
+  --expected-frames 5395 \
+  --expected-checksum 0xa1045667a253cbd7 \
+  --min-fps 24
+```
+
+The input must currently be an MPEG-2 **video elementary stream**, normally
+named `.m2v`. Program streams (`.mpg`), transport streams, PES packets, and VOB
+files still require a demuxer that this repository does not yet implement.
+The reported FPS is end-to-end wall-clock receive/decode throughput, including
+USB stalls; this mode intentionally runs as fast as host/device backpressure
+allows instead of pacing from MPEG timestamps. The expected frame/checksum
+arguments are optional reproducibility guards for known inputs. See
+[`../../docs/USB_STREAMING.md`](../../docs/USB_STREAMING.md) for the protocol,
+failure behavior, and transport rationale.
+
+## Unified USB tests
+
+The same `usb-test` image can run the target kernel oracles without input:
+
+```sh
+python3 scripts/usb-stream.py /dev/cu.usbmodemXXXX --self-test
+```
+
+For a buffered decode-only benchmark, it accepts up to 1 MiB into PSRAM, runs
+the kernel and complete scalar-versus-PIE oracles, warms the production path,
+and measures repeated CPU0 decodes with `rdcycle`. USB transfer is excluded:
+
+```sh
+python3 scripts/usb-stream.py PORT /path/to/verified-sample.m2v \
+  --benchmark-iterations 5 \
+  --expected-frames 13 \
   --expected-checksum 0x0a1e33358bfa7208
 ```
 
-The sender validates the input byte count, frame count, output checksum, and a
-minimum 24.0 fps by default. It computes the FNV-1a-64 transport guard before
-sending and waits for the firmware's `serial_stream_summary`, whose current
-performance fields are `realtime_cycles_per_frame` and `realtime_fps`. Serial
-transfer time and the untimed oracle/warm-up decodes are excluded.
+The sender verifies the FNV-1a-64 transport guard. The result reports
+`cycles_per_frame` and `fps`; USB transfer and the untimed oracle/warm-up
+decodes are excluded.
 
 ## Verification
 
@@ -96,6 +133,7 @@ The platform-specific static check is:
 
 ```sh
 cargo clippy --release --locked -- -D warnings
+cargo clippy --release --locked --features usb-test -- -D warnings
 ```
 
 Run the root workspace checks and the separate fuzz-workspace compile described

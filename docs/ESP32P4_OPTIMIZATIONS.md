@@ -36,11 +36,10 @@ narrowing semantics on 2026-09-05.
 
 `mpeg2` exposes `InverseDctKernel`, `InverseQuantizationKernel`, and
 `MotionCompensationKernel` policies. Portable decoder constructors select Q22
-IDCT, scalar inverse quantization, and scalar motion compensation. The ESP
-package's default `realtime` feature explicitly selects the Q15 PIE IDCT, PIE
-quantization, and PIE motion policies together with measured table/code
-placement. `serial-stream` adds validation and timing around that same
-production selection; it does not define a different kernel bundle.
+IDCT, scalar inverse quantization, and scalar motion compensation. Every ESP32-P4
+build selects the Q15 PIE IDCT, PIE quantization, PIE motion policies, fused
+coefficient paths, and measured table/code placement. These are the platform
+baseline rather than independently selectable performance features.
 
 Every checked geometry, bounds, syntax, reference-selection, and transaction
 decision remains portable Rust. Assembly receives validated fixed-size blocks
@@ -61,7 +60,9 @@ one output unit from, the single-round Q22 oracle.
 The same kernel handles intra and non-intra coefficient matrices. Inputs used
 by 128-bit loads carry an explicit 16-byte alignment contract; relying on the
 natural two-byte alignment of an `i16` array previously produced layout-
-dependent results and is forbidden. The final board oracle compares 8,707 Q15
+dependent results and is forbidden. Non-intra entry points write directly into
+the caller-owned residual slot, avoiding a returned 128-byte spatial block and
+its subsequent copy. The final board oracle compares 8,707 Q15
 cases, including boundary-heavy placement cases, against the portable Q15
 reference before decoding the benchmark stream.
 
@@ -73,6 +74,15 @@ quantization can still gain coefficient 63 through mismatch control, so the
 specialized transform handles both a pure DC fill and the exact DC-plus-
 coefficient-63 case. The portable tests exhaust the reconstructed DC range and
 both mismatch outcomes.
+
+On ESP32-P4, intra VLC decode reconstructs DC and
+inverse-quantizes each AC coefficient directly at its inverse-scan destination.
+It applies saturation and mismatch control at end-of-block, preserving checked
+reader positions and transactional DC-predictor rollback. This removes the
+separate quantized coefficient array and full inverse-quantization pass. A
+feature-gated regression compares default and alternate VLCs, both scan modes,
+linear and nonlinear scales, escapes, saturation, mismatch control, reader
+position, and predictor state with the portable decode-plus-quantize reference.
 
 ## Inverse quantization
 
@@ -98,11 +108,34 @@ chrominance codes; long codes, short tails, and empty primary entries use the
 checked scalar reader and preserve its exact position and malformed-versus-
 truncated errors.
 
+When at least 16 validated bits remain, primary VLC lookup extracts its prefix
+from the existing 16-bit reader window rather than issuing another checked
+read.
+
 AC lookup uses a validated ten-bit primary table and compact secondary pages.
 When at least 16 bits remain, one alignment-safe window supplies both the
 primary prefix and secondary suffix. Short tails and unresolved entries retain
 the general checked path. Tests compare all 65,536 two-byte values at all eight
 bit alignments, including every shorter tail, against the scalar declarations.
+
+The ESP32-P4 non-intra path inverse-quantizes each signed run-level value as it is
+placed. For the common linear-scale/default-matrix case, the H.262 equation
+reduces exactly to `(2*q + sign(q)) * quantiser_scale_code`; a const-generic
+specialization removes the matrix load, multiply, and division. Mismatch
+control is applied from the accumulated reconstructed sum at end-of-block.
+The fused path writes only the reconstructed value, rather than first storing
+and then reloading the quantized level, and does not maintain the sparse mask
+used only by the separate quantizer policy. This removes the separate sparse
+dequantization pass and its dead metadata work without changing the portable
+scalar reference.
+
+When a slice has the maximum 1,536 bits required by any legal 64-coefficient
+escape-coded non-intra block, a bounded specialization omits per-VLC tail
+checks. After coefficient index 63 it re-enters the checked reader for the
+required end-of-block code, and shorter slice tails use the checked
+implementation throughout. Invalid/truncated fallback and coefficient-range
+error construction are out of line, retaining absolute diagnostic positions
+without expanding the valid hot loop.
 
 The retained predicted-picture loop keeps one authoritative reader through
 coefficient and motion syntax. The common first non-intra `1s` code consumes
@@ -111,6 +144,15 @@ checked AC-code reader and payload helper are forced into their single caller;
 this removes a large `Result` call ABI while retaining the portable fallback
 and exact diagnostics. A general bit-reservoir cache was measured and rejected:
 state synchronization and larger live state cost more than repeated windows.
+
+The start-code unit assembler scans ordinary nonzero payload in 16-byte groups
+and appends each run in one bounded slice copy. Zero bytes still take the
+byte-exact state machine, so prefix recognition, chunk-boundary behavior, and
+the first over-limit byte remain unchanged. Complete start-code units already
+contained wholly in an input chunk are borrowed directly by the decoder; only
+cross-chunk units use assembly storage. This is material for live USB decode
+because compressed input no longer incurs one `Vec::push` and one state
+transition per ordinary byte or an avoidable copy for every complete unit.
 
 ## Motion compensation and residuals
 
@@ -124,14 +166,15 @@ ceil((a + b) / 2) = (a | b) - ((a ^ b) >> 1).
 ```
 
 The byte shift is corrected to act as unsigned on the tested silicon. Exact
-diagonal interpolation avoids byte overflow with
+diagonal interpolation accumulates four unsigned byte vectors in widened QACC
+lanes and narrows with the H.262 rounding term:
 
 ```text
-(a + b + c + d + 2) >> 2
-  = sum(x >> 2) + ((sum(x & 3) + 2) >> 2).
+(a + b + c + d + 2) >> 2.
 ```
 
-The high-part sum is at most 252 and the low-part-plus-rounding sum at most 14.
+For forward diagonal blocks, the bottom pair of source rows becomes the next
+iteration's top pair, eliminating two PSRAM vector loads after the first row.
 Bidirectional prediction forms both sources and their rounded average in one
 assembly call. Signed residual addition uses an unrolled fixed eight-row PIE
 loop. The board runs 123 scalar-versus-PIE motion cases covering both widths,
@@ -145,9 +188,9 @@ PSRAM pass. The retained kernel keeps the 16-by-16 shape.
 ## Code and memory placement
 
 The platform places the small, repeatedly entered PIE assembly section in
-internal instruction RAM. The `esp32p4-iram-hot` codec feature is code-placement
-only and is selected by the platform's `hot-code-iram` feature; normal codec
-builds remain architecture-neutral. The retained set is deliberately selective:
+internal instruction RAM. Codec table and function placement is selected
+automatically when compiling for ESP-IDF; normal codec builds remain
+architecture-neutral. The retained set is deliberately selective:
 predicted-slice bodies and hot reconstruction, bit-reader, and VLC helpers are
 placed only where whole-stream measurements justified the internal-memory cost.
 Broad placement and code-size-only decisions were rejected because instruction-
@@ -157,3 +200,8 @@ The ESP-only target advertises the silicon's working unaligned scalar access to
 LLVM, but vector coefficient inputs still retain their explicit 16-byte
 alignment. Current memory-controller settings and final throughput evidence are
 recorded in `docs/ESP32P4_PERFORMANCE.md`.
+
+The USB reader uses 10,000-byte chunks, matching the bounded TinyUSB CDC RX
+FIFO. This reduces host-read calls and increases the share of start-code units
+that can stay on the borrowed complete-unit path without accumulating the
+elementary stream.

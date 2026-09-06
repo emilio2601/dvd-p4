@@ -1,5 +1,28 @@
 # ESP32-P4 one-core performance
 
+## Current live USB result
+
+On 2026-09-06 EDT, the unified `usb-test` image decoded the complete requested
+202,459,932-byte, 5,395-frame, 720x480 MPEG-2 elementary stream at **29.783
+frames/s** end to end. The timed interval of 181,144,213 microseconds includes
+USB ingress, incremental decode, EOF finalization, and frame-event accounting.
+The input rate was 1.066 MiB/s and the output checksum was
+`0xa1045667a253cbd7`. A 300-frame prefix reproduced the prior image's **28.839
+frames/s** result exactly to the reported precision.
+
+The ELF SHA-256 was
+`9ee781dad681e832279a193204bd462894369e093a8d7375aaf40c7813bd1cc6`.
+ESP-IDF pins the main task and all MPEG-2 decode work to CPU0; CPU1 runs only
+the TinyUSB device task. The exact input digest, wire protocol, host command,
+and shorter-prefix result are recorded in `docs/USB_STREAMING.md`. The same
+image's buffered decode-only test passed all target and scalar-Q15 oracles and
+measured **11,401,578.815 cycles/frame**, or **35.083 frames/s**, over five
+iterations.
+
+The immediately preceding feature-split USB image measured 30.083 frames/s on
+the complete stream. The current end-to-end run is 0.62% below the stream's
+30000/1001 frame rate, while its decode-only result retains 17.1% headroom.
+
 ## Claim and boundary
 
 On 2026-09-05 EDT, the recorded final optimization image decoded a bounded,
@@ -105,10 +128,9 @@ recorded in `docs/MPEG2_IDCT.md` and `docs/ESP32P4_OPTIMIZATIONS.md`.
 
 ## Reproducing with the current harness
 
-Run embedded commands from `platform/esp32p4`. The ordinary firmware now uses
-the production `realtime` feature set by default. The `serial-stream` feature
-is the host-fed benchmark harness: it adds the raw UART receiver and cycle
-counter around that production configuration. Before timing, it runs the three
+Run embedded commands from `platform/esp32p4`. Every firmware build uses the
+production optimized decoder. The `usb-test` feature adds the native-USB test
+harness and cycle counter. Before timing, its buffered benchmark runs the three
 target-kernel oracle suites, compares one complete scalar-Q15 decode against
 one complete real-time decode, and warms the real-time path. Its timed loop then
 runs only the production real-time decoder.
@@ -117,8 +139,8 @@ After reconstructing the exact sample and verifying its SHA-256 and FNV-1a-64,
 build and flash the benchmark image using the checked-in runner configuration:
 
 ```sh
-cargo build --release --locked --features serial-stream
-cargo run --release --locked --features serial-stream
+cargo build --release --locked --features usb-test
+cargo run --release --locked --features usb-test
 ```
 
 `cargo run` invokes the configured `espflash` runner with 16 MiB flash, DIO,
@@ -128,16 +150,17 @@ to `espflash` explicitly if automatic discovery is ambiguous.
 From another terminal, send the verified sample and request five iterations:
 
 ```sh
-python3 scripts/stream-benchmark.py PORT /path/to/verified-sample.m2v 5 \
-  --expected-frames-per-iteration 13 \
+python3 scripts/usb-stream.py PORT /path/to/verified-sample.m2v \
+  --benchmark-iterations 5 \
+  --expected-frames 13 \
   --expected-checksum 0x0a1e33358bfa7208
 ```
 
 The script computes and transmits the FNV-1a-64 guard, waits for the firmware
-handshake, sends at 2,000,000 baud, and waits for `serial_stream_summary`. It
-also validates the frame count, checksum, and a minimum 24.0 fps by default.
+handshake, sends over high-speed USB CDC, and waits for `DVDP4-BENCH-OK/1`. It
+also validates the frame count, checksum, and a minimum 24.0 fps when requested.
 Compare that summary's input size, decoded-frame count, checksum,
-`realtime_cycles_per_frame`, and `realtime_fps` with the uninstrumented values
+`cycles_per_frame`, and `fps` with the uninstrumented values
 above. The current harness does not reproduce the historical corrected-profile
 number. Record the new ELF digest and complete output rather than assuming a
 rebuilt image will reproduce the historical cycle count exactly.
