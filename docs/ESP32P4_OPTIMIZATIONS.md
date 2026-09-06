@@ -4,8 +4,8 @@ This note records the retained architecture-specific and portable optimization
 contracts used by the ESP32-P4 real-time decoder. It intentionally omits the
 sequence of intermediate measurements and discarded firmware artifacts. The
 portable scalar implementations remain correctness references; platform code
-owns PIE assembly, memory placement, and unsafe FFI. The serial benchmark
-harness additionally owns its cycle counter.
+owns PIE assembly, memory placement, and unsafe FFI. The `usb-test` harness
+additionally owns USB I/O and its cycle counter.
 
 The codec behavior is independently derived from **ITU-T Recommendation H.262
 (02/2000), second edition**:
@@ -29,17 +29,15 @@ loads/stores, and clamps:
 - <https://github.com/espressif/esp-dl/blob/master/tools/agents/skills/esp32p4-pie-simd/SKILL.md>
 - <https://github.com/espressif/esp-dl/blob/master/tools/agents/skills/esp32p4-pie-simd/references/instructions.md>
 
-Those documents were accessed on 2026-09-03 and rechecked for accumulator and
-narrowing semantics on 2026-09-05.
-
 ## Policy and safety boundary
 
 `mpeg2` exposes `InverseDctKernel`, `InverseQuantizationKernel`, and
 `MotionCompensationKernel` policies. Portable decoder constructors select Q22
-IDCT, scalar inverse quantization, and scalar motion compensation. Every ESP32-P4
-build selects the Q15 PIE IDCT, PIE quantization, PIE motion policies, fused
-coefficient paths, and measured table/code placement. These are the platform
-baseline rather than independently selectable performance features.
+IDCT, scalar inverse quantization, and scalar motion compensation. Every
+ESP32-P4 build selects the Q15 PIE IDCT, PIE quantization, PIE motion policies,
+fused coefficient paths, and target-specific table/code placement. These are
+the platform baseline rather than independently selectable performance
+features.
 
 Every checked geometry, bounds, syntax, reference-selection, and transaction
 decision remains portable Rust. Assembly receives validated fixed-size blocks
@@ -58,13 +56,12 @@ accumulator. This contract is intentionally distinct from, and may differ by
 one output unit from, the single-round Q22 oracle.
 
 The same kernel handles intra and non-intra coefficient matrices. Inputs used
-by 128-bit loads carry an explicit 16-byte alignment contract; relying on the
-natural two-byte alignment of an `i16` array previously produced layout-
-dependent results and is forbidden. Non-intra entry points write directly into
-the caller-owned residual slot, avoiding a returned 128-byte spatial block and
-its subsequent copy. The final board oracle compares 8,707 Q15
-cases, including boundary-heavy placement cases, against the portable Q15
-reference before decoding the benchmark stream.
+by 128-bit loads carry an explicit 16-byte alignment contract; the natural
+two-byte alignment of an `i16` array is insufficient. Non-intra entry points
+write directly into the caller-owned residual slot, avoiding a returned
+128-byte spatial block and its subsequent copy. The target oracle compares
+8,707 Q15 cases, including boundary-heavy placement cases, against the portable
+Q15 reference before decoding the benchmark stream.
 
 The intra placement entry clamps and packs eight samples to bytes with PIE.
 The six-block entry preserves PIE state once for the complete macroblock while
@@ -80,7 +77,7 @@ inverse-quantizes each AC coefficient directly at its inverse-scan destination.
 It applies saturation and mismatch control at end-of-block, preserving checked
 reader positions and transactional DC-predictor rollback. This removes the
 separate quantized coefficient array and full inverse-quantization pass. A
-feature-gated regression compares default and alternate VLCs, both scan modes,
+host regression compares default and alternate VLCs, both scan modes,
 linear and nonlinear scales, escapes, saturation, mismatch control, reader
 position, and predictor state with the portable decode-plus-quantize reference.
 
@@ -95,7 +92,7 @@ the caller-owned aligned array and stops after the decoder's recorded nonzero
 coefficient prefix; it avoids redundant initialization and intermediate
 128-byte copies while retaining the scalar equation and error boundary.
 
-Before each streamed benchmark, 3,968 deterministic non-intra cases cover
+The buffered USB benchmark runs 3,968 deterministic non-intra cases covering
 both scale mappings, default and generated matrices, every nonzero scale code,
 zero, signed, and saturation-boundary inputs. The complete stream is also
 decoded with the portable Q15/quantization oracle and must match the PIE path.
@@ -139,11 +136,10 @@ without expanding the valid hot loop.
 
 The retained predicted-picture loop keeps one authoritative reader through
 coefficient and motion syntax. The common first non-intra `1s` code consumes
-its sign from the validated lookahead. In the ESP packed-table build, the
+its sign from the validated lookahead. On the ESP packed-table path, the
 checked AC-code reader and payload helper are forced into their single caller;
 this removes a large `Result` call ABI while retaining the portable fallback
-and exact diagnostics. A general bit-reservoir cache was measured and rejected:
-state synchronization and larger live state cost more than repeated windows.
+and exact diagnostics.
 
 The start-code unit assembler scans ordinary nonzero payload in 16-byte groups
 and appends each run in one bounded slice copy. Zero bytes still take the
@@ -181,10 +177,6 @@ loop. The board runs 123 scalar-versus-PIE motion cases covering both widths,
 all phase pairs, forward and bidirectional prediction, residuals, and boundary-
 heavy patterns before the stream benchmark.
 
-Splitting a 16-by-16 luma operation into four 8-by-8 records was exact but
-slower because record construction and narrower calls outweighed one saved
-PSRAM pass. The retained kernel keeps the 16-by-16 shape.
-
 ## Code and memory placement
 
 The platform places the small, repeatedly entered PIE assembly section in
@@ -192,16 +184,22 @@ internal instruction RAM. Codec table and function placement is selected
 automatically when compiling for ESP-IDF; normal codec builds remain
 architecture-neutral. The retained set is deliberately selective:
 predicted-slice bodies and hot reconstruction, bit-reader, and VLC helpers are
-placed only where whole-stream measurements justified the internal-memory cost.
-Broad placement and code-size-only decisions were rejected because instruction-
-cache layout, not total image size, controlled the observed result.
+placed in internal memory; cold parsing and diagnostic paths remain outside it.
 
 The ESP-only target advertises the silicon's working unaligned scalar access to
 LLVM, but vector coefficient inputs still retain their explicit 16-byte
-alignment. Current memory-controller settings and final throughput evidence are
-recorded in `docs/ESP32P4_PERFORMANCE.md`.
+alignment.
 
 The USB reader uses 10,000-byte chunks, matching the bounded TinyUSB CDC RX
 FIFO. This reduces host-read calls and increases the share of start-code units
 that can stay on the borrowed complete-unit path without accumulating the
 elementary stream.
+
+## Performance target
+
+On the reference rev-3.1 ESP32-P4 at 400 MHz with 250 MHz PSRAM, the current
+720x480 Main Profile/Main Level path sustains about 35 frames/s for buffered
+CPU0-only decode and about 30 frames/s while receiving the stream over USB.
+These are regression targets for elementary-stream decode, not guarantees for
+complete DVD playback; demultiplexing, audio, display, and presentation
+scheduling are outside the measurement.

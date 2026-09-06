@@ -9,20 +9,14 @@ The portable codec retains scalar correctness references. This package owns
 PSRAM allocation, the recycling frame pool, PIE kernels, cycle measurement,
 native-USB testing, logging, and target-specific code placement. The
 retained kernel contracts are documented in
-`../../docs/ESP32P4_OPTIMIZATIONS.md`; the current one-core result is in
-`../../docs/ESP32P4_PERFORMANCE.md`.
+`../../docs/ESP32P4_OPTIMIZATIONS.md`.
 
-## Pinned target
+## Target configuration
 
-- Rust `nightly-2026-07-29` with `rust-src`
-- target `riscv32imafc-esp-espidf`
-- ESP-IDF `v5.5.3`
-- `esp-idf-svc` `0.52.1`
-- `embuild` `0.33`
-- `ldproxy` `0.3.5`
-- `espflash` `4.5.0`
+Toolchain and dependency versions are pinned in `../../docs/TOOLCHAINS.md` and
+the package lockfiles.
 
-The measured rev-3.1 module has a 400 MHz CPU, 16 MiB flash, and 32 MiB x16
+The reference rev-3.1 module has a 400 MHz CPU, 16 MiB flash, and 32 MiB x16
 Hex-PSRAM. `sdkconfig.defaults` selects 250 MHz PSRAM, PSRAM execute-in-place,
 a 256 KiB L2 cache with 128-byte lines, and a protected 32 KiB main-task stack.
 General allocation stays in internal RAM; frame and stream buffers opt into
@@ -89,8 +83,6 @@ host. On macOS, use the `/dev/cu.*` path rather than `/dev/tty.*`:
 
 ```sh
 python3 scripts/usb-stream.py /dev/cu.usbmodemXXXX INPUT.m2v \
-  --expected-frames 5395 \
-  --expected-checksum 0xa1045667a253cbd7 \
   --min-fps 24
 ```
 
@@ -118,9 +110,7 @@ and measures repeated CPU0 decodes with `rdcycle`. USB transfer is excluded:
 
 ```sh
 python3 scripts/usb-stream.py PORT /path/to/verified-sample.m2v \
-  --benchmark-iterations 5 \
-  --expected-frames 13 \
-  --expected-checksum 0x0a1e33358bfa7208
+  --benchmark-iterations 5
 ```
 
 The sender verifies the FNV-1a-64 transport guard. The result reports
@@ -137,6 +127,4 @@ cargo clippy --release --locked --features usb-test -- -D warnings
 ```
 
 Run the root workspace checks and the separate fuzz-workspace compile described
-in `../../AGENTS.md` as well. A performance record should include the input
-digest, ELF digest, feature set, CPU/PSRAM/flash configuration, run count,
-cycles/frame, checksum, and stack/memory observations.
+in `../../AGENTS.md` as well.

@@ -32,5 +32,4 @@ The isolated ESP package and commands are in `platform/esp32p4`.
 - `docs/TOOLCHAINS.md`: pinned host and ESP versions
 - `docs/PROVENANCE.md`: mandatory clean-room rules
 - `docs/ESP32P4_OPTIMIZATIONS.md`: retained ESP-specific optimizations
-- `docs/ESP32P4_PERFORMANCE.md`: one-core measurements and limitations
 - `docs/USB_STREAMING.md`: live host-to-ESP elementary-stream transport

@@ -23,6 +23,9 @@ The root `rust-toolchain.toml` selects this version automatically.
 | Target | riscv32imafc-esp-espidf |
 | ESP-IDF | v5.5.3 |
 | esp-idf-svc | 0.52.1 |
+| esp-idf-sys | 0.37.2 |
+| esp_tinyusb | 2.2.1 |
+| TinyUSB component | 0.21.0~1 |
 | embuild | 0.33 |
 | cargo-generate | 0.23.14 |
 | ldproxy | 0.3.5 |
@@ -33,19 +36,19 @@ than making the decoder depend on partial compatibility with a newer IDF.
 Evaluate an IDF upgrade as a separate tested change when a required P4 feature
 justifies it.
 
-The ESP Rust nightly is the newest version verified to build this package, not
-the newest published nightly. Starting with `nightly-2026-07-30`, Rust's `std`
-filesystem implementation references `libc::AT_FDCWD` for this target, while
-the current `libc` crate does not expose that constant on ESP-IDF. Both
-`nightly-2026-07-30` and `nightly-2026-08-24` fail while rebuilding `std`;
-`nightly-2026-07-29` completes the release build. Re-test the latest nightly
-when either Rust or `libc` lands the compatibility fix.
+`platform/esp32p4/components_esp32p4.lock` is source-controlled and pins both
+USB components. The local C compatibility shim works around the current
+`esp-idf-sys` TinyUSB bindgen/include mismatch; it is not a stable interface.
+Upgrade `esp-idf-sys`, ESP-IDF, or either USB component only as one coordinated
+change with a clean `usb-test` build and board self-test.
 
-## Installed host prerequisites
+The pinned nightly avoids an ESP-IDF `std`/`libc` incompatibility around
+`AT_FDCWD`. Advance it only with a clean firmware rebuild.
 
-The verified development machine has Apple Clang 17, CMake 4.0.1, and Python
-3.13.2. ESP-IDF 6 requires Python 3.10 or newer; the selected IDF 5.5.3 toolchain
-is also covered.
+## Host prerequisites
+
+Firmware builds require Clang/libclang, CMake, Python 3, `cargo-generate`,
+`ldproxy`, and `espflash` in addition to the pinned Rust toolchain.
 
 Check versions with:
 
