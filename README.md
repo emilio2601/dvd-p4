@@ -5,8 +5,8 @@ exploring what a modern, lightweight player can look like on inexpensive
 hardware. It targets both desktop systems and the ESP32-P4, with an emphasis on
 portability, correctness, and modest hardware requirements.
 
-The decoder and media contracts are `no_std`; platform applications use `std`
-and own I/O, threads, clocks, logging, and frame allocation.
+The core decoder is `no_std`. I/O and frame allocation live in the platform
+crates.
 
 ## Host
 
