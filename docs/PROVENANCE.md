@@ -14,6 +14,9 @@ This is a development rule and provenance description, not a legal or
 - Published standards and authorized specification material.
 - Public format documentation, errata, conformance descriptions, and authoring
   documentation.
+- For syntax specified only in unavailable proprietary DVD Books, public
+  unofficial or reverse-engineered format documentation, subject to the
+  DVD-Book exception below.
 - Streams generated specifically for this project.
 - Observed input/output or navigation behavior from existing tools and players.
 - Our own design notes, tests, tables, algorithms, and code.
@@ -46,10 +49,30 @@ tables into documentation; record concise implementation notes and clause links.
 
 `docs/DVD_VIDEO_MVP.md` is the scope record for the first disc-to-HDMI vertical
 slice. Before implementing each new format boundary, its design note must name
-the authorized specification, edition, and exact clauses used for field syntax,
-address origins, constraints, and error handling. This applies independently to
-MMC, USB bulk-only transport, UDF, IFO/navigation data, MPEG program streams,
-and DVD LPCM.
+the specification, edition, and exact clauses used for field syntax, address
+origins, constraints, and error handling when that material is available to the
+project. This applies independently to MMC, USB bulk-only transport, UDF,
+IFO/navigation data, MPEG program streams, and DVD LPCM.
+
+### DVD-Book exception
+
+The DVD Forum application-format books, including **DVD Specifications for
+Read-Only Disc, Part 3: Video Specifications**, are not expected to be available
+to the project. For behavior whose controlling definition exists only in those
+books, implementation may instead be derived from publicly accessible,
+unofficial or reverse-engineered format documentation. This exception covers
+DVD-Video container, navigation, subpicture, and private-stream syntax; it does
+not relax the prohibition on inspecting or adapting player, filesystem, codec,
+or authoring implementation source.
+
+The relevant design note must identify the unavailable DVD Book and record each
+substitute source's title, author or maintainer when known, revision or access
+date, URL, and section used. It must distinguish corroborated facts from
+inferences, record material disagreements or unknowns, and describe the chosen
+strict rejection behavior. Prefer agreement between independent descriptions
+and check surprising behavior with independently constructed streams or
+black-box oracles. Lack of a DVD Book clause number alone is not a provenance
+block under this exception.
 
 Self-authored discs and images require a fixture manifest containing source
 asset digests, authoring and image-builder executable versions, complete
