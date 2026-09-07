@@ -6,7 +6,19 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+cpal = "0.18.2"
+dvd-p4-companion-protocol = { path = "../../crates/companion-protocol" }
+dvd-p4-media-io = { path = "../../crates/media-io" }
+dvd-p4-mmc = { path = "../../crates/mmc" }
+dvd-p4-mpeg-ps = { path = "../../crates/mpeg-ps" }
 dvd-p4-mpeg2 = { path = "../../crates/mpeg2" }
+dvd-p4-player-core = { path = "../../crates/player-core" }
+dvd-p4-udf = { path = "../../crates/udf" }
+glium = "0.36.0"
+serial2 = "0.2.38"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+dvd-p4-linux-scsi = { path = "../linux-scsi" }
 
 [dev-dependencies]
 sha2 = { version = "0.11.0", default-features = false }

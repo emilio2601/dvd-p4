@@ -8,6 +8,10 @@ use std::{
 };
 
 mod io_retry;
+mod ps_probe;
+#[cfg(target_os = "linux")]
+mod scsi_probe;
+mod udf_probe;
 
 use io_retry::read_retrying_interrupted;
 
@@ -34,11 +38,38 @@ fn main() -> Result<(), Box<dyn Error>> {
         }),
         Some("benchmark-m2v") => benchmark_arguments(&mut args)
             .and_then(|(input, iterations)| benchmark_path(Path::new(&input), iterations)),
+        Some("probe-drive") => {
+            exactly_one_path(&mut args).and_then(|device| probe_drive(Path::new(&device)))
+        }
+        Some("trace-drive") => {
+            exactly_one_path(&mut args).and_then(|device| trace_drive(Path::new(&device)))
+        }
+        Some("inspect-udf") => {
+            exactly_one_path(&mut args).and_then(|image| udf_probe::inspect(Path::new(&image)))
+        }
+        Some("inspect-ps") => {
+            exactly_one_path(&mut args).and_then(|input| ps_probe::inspect(Path::new(&input)))
+        }
+        Some("probe-audio") => no_more_arguments(&mut args).and_then(|()| probe_audio()),
+        Some("probe-video") => no_more_arguments(&mut args).and_then(|()| probe_video()),
+        Some("serve") => exactly_two_paths(&mut args)
+            .and_then(|(link, drive)| serve(Path::new(&link), Path::new(&drive))),
+        Some("play") => exactly_two_paths(&mut args)
+            .and_then(|(link, drive)| play(Path::new(&link), Path::new(&drive))),
         _ => {
             print_usage(Path::new(&program));
             Err("invalid arguments".into())
         }
     }
+}
+
+fn no_more_arguments(
+    args: &mut impl Iterator<Item = std::ffi::OsString>,
+) -> Result<(), Box<dyn Error>> {
+    if args.next().is_some() {
+        return Err("command accepts no arguments".into());
+    }
+    Ok(())
 }
 
 fn exactly_one_path(
@@ -82,8 +113,129 @@ fn benchmark_arguments(
 fn print_usage(program: &Path) {
     let program = program.file_name().unwrap_or_default().to_string_lossy();
     eprintln!(
-        "usage:\n  {program} inspect-m2v INPUT.m2v\n  {program} decode-m2v INPUT.m2v OUTPUT.yuv\n  {program} compare-m2v INPUT.m2v REFERENCE.yuv\n  {program} benchmark-m2v INPUT.m2v [ITERATIONS]"
+        "usage:\n  {program} inspect-m2v INPUT.m2v\n  {program} decode-m2v INPUT.m2v OUTPUT.yuv\n  {program} compare-m2v INPUT.m2v REFERENCE.yuv\n  {program} benchmark-m2v INPUT.m2v [ITERATIONS]\n  {program} inspect-ps INPUT.mpg\n  {program} inspect-udf IMAGE.iso\n  {program} probe-audio\n  {program} probe-video\n  {program} probe-drive DEVICE\n  {program} trace-drive DEVICE\n  {program} serve LINK_DEVICE DRIVE_DEVICE\n  {program} play LINK_DEVICE DRIVE_DEVICE"
     );
+}
+
+fn probe_video() -> Result<(), Box<dyn Error>> {
+    dvd_p4_host::video::run_video_probe(std::time::Duration::from_secs(2))?;
+    Ok(())
+}
+
+fn probe_audio() -> Result<(), Box<dyn Error>> {
+    use std::{thread, time::Duration};
+
+    use dvd_p4_companion_protocol::{AudioConfig, AudioData, SampleFormat};
+    use dvd_p4_host::audio::{AudioSink, CpalAudioSink};
+
+    let sink = CpalAudioSink::open_default(
+        AudioConfig {
+            epoch: 1,
+            sample_rate: 48_000,
+            channels: 2,
+            format: SampleFormat::Signed16LittleEndian,
+        },
+        24_000,
+    )?;
+    let silence = vec![0_u8; 24_000 * 4];
+    sink.enqueue(AudioData {
+        epoch: 1,
+        pts_90khz: 0,
+        first_sample: 0,
+        frames: 24_000,
+        samples_le: &silence,
+    })?;
+    thread::sleep(Duration::from_millis(250));
+    let clock = sink.clock();
+    let released_frames = sink.take_released_frames();
+    println!(
+        "device={:?} sample_rate={} rendered_frames={} queued_frames={} released_frames={} underruns={} monotonic_ns={}",
+        sink.device_description(),
+        clock.sample_rate,
+        clock.rendered_frames,
+        clock.queued_frames,
+        released_frames,
+        clock.underruns,
+        clock.monotonic_ns
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn probe_drive(path: &Path) -> Result<(), Box<dyn Error>> {
+    scsi_probe::probe_drive(path)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn probe_drive(_path: &Path) -> Result<(), Box<dyn Error>> {
+    Err("probe-drive currently requires Linux".into())
+}
+
+#[cfg(target_os = "linux")]
+fn trace_drive(path: &Path) -> Result<(), Box<dyn Error>> {
+    scsi_probe::trace_drive(path)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn trace_drive(_path: &Path) -> Result<(), Box<dyn Error>> {
+    Err("trace-drive currently requires Linux".into())
+}
+
+#[cfg(target_os = "linux")]
+fn serve(link_path: &Path, drive_path: &Path) -> Result<(), Box<dyn Error>> {
+    use std::time::Duration;
+
+    use dvd_p4_linux_scsi::LinuxScsiTransport;
+
+    let mut link = serial2::SerialPort::open(link_path, 115_200)?;
+    link.set_read_timeout(Duration::from_secs(130))?;
+    link.set_write_timeout(Duration::from_secs(10))?;
+    let mut drive = LinuxScsiTransport::open(drive_path)?;
+    eprintln!(
+        "serving M0 link={} drive={}",
+        link_path.display(),
+        drive_path.display()
+    );
+    let ended = dvd_p4_host::companion::serve_m0(&mut link, &mut drive)?;
+    eprintln!("M0 session ended: {ended:?}");
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn serve(_link_path: &Path, _drive_path: &Path) -> Result<(), Box<dyn Error>> {
+    Err("serve currently requires a Linux SCSI passthrough backend".into())
+}
+
+#[cfg(target_os = "linux")]
+fn play(link_path: &Path, drive_path: &Path) -> Result<(), Box<dyn Error>> {
+    use std::{path::PathBuf, sync::mpsc, thread};
+
+    use dvd_p4_host::video::{VideoCommand, VideoFeedback};
+
+    let link_path = PathBuf::from(link_path);
+    let drive_path = PathBuf::from(drive_path);
+    let (video_sender, video_receiver) = mpsc::sync_channel::<VideoCommand>(4);
+    let (feedback_sender, feedback_receiver) = mpsc::sync_channel::<VideoFeedback>(8);
+    let session = thread::spawn(move || {
+        dvd_p4_host::playback::run_linux_session(
+            &link_path,
+            &drive_path,
+            &video_sender,
+            &feedback_receiver,
+        )
+    });
+    let video_result = dvd_p4_host::video::run_video_session(video_receiver, feedback_sender);
+    let session_result = session
+        .join()
+        .map_err(|_| "playback session worker panicked")?;
+    video_result?;
+    session_result?;
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn play(_link_path: &Path, _drive_path: &Path) -> Result<(), Box<dyn Error>> {
+    Err("play currently requires the Linux BSG backend".into())
 }
 
 fn decode_to_raw(input_path: &Path, output_path: &Path) -> Result<(), Box<dyn Error>> {

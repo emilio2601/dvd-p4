@@ -1,9 +1,15 @@
 [workspace]
 members = [
+    "crates/companion-protocol",
     "crates/frame-pool",
     "crates/media-io",
+    "crates/mmc",
+    "crates/mpeg-ps",
     "crates/mpeg2",
+    "crates/player-core",
+    "crates/udf",
     "platform/host",
+    "platform/linux-scsi",
 ]
 exclude = ["platform/esp32p4"]
 resolver = "3"

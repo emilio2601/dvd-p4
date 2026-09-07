@@ -2,10 +2,14 @@ use std::sync::Arc;
 
 use dvd_p4_mpeg2::{FrameAllocation, FrameLayout, FrameStore};
 
+pub mod audio;
 mod benchmark;
+pub mod companion;
 mod compare;
 mod decode;
 mod io_retry;
+pub mod playback;
+pub mod video;
 
 pub use benchmark::{BenchmarkReport, BenchmarkRun, benchmark_m2v};
 pub use compare::{ComparisonReport, PlaneMetrics, compare_m2v};
