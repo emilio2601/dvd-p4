@@ -3,7 +3,7 @@ target = "riscv32imafc-esp-espidf"
 
 [target.'cfg(target_os = "espidf")']
 linker = "ldproxy"
-runner = "espflash flash --flash-size 16mb --flash-mode dio --flash-freq 80mhz --monitor"
+runner = "scripts/flash.sh"
 # ESP32-P4 performs unaligned scalar accesses in hardware. Advertising that
 # target property avoids byte-at-a-time expansion in the hot bitstream reader;
 # the USB target oracle exercises the resulting code on rev-3.1 silicon.

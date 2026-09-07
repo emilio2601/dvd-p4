@@ -31,12 +31,28 @@ Cargo features:
 
 ```sh
 cargo build --release --locked
-cargo run --release --locked
+ESPFLASH_PORT=/dev/serial/by-id/YOUR_UART_BRIDGE \
+  cargo run --release --locked
 ```
 
-The configured runner flashes 16 MiB DIO at 80 MHz and starts the monitor. Use
-`espflash` directly with `--port PORT` if automatic serial-port discovery is
-ambiguous.
+The configured runner flashes 16 MiB DIO at 80 MHz through the ESP-IDF-pinned
+`esptool` image converter. Set the UART bridge explicitly so the loader cannot
+mistake the application's USB-OTG CDC data endpoint for the ROM loader:
+
+```sh
+ESPFLASH_PORT=/dev/serial/by-id/YOUR_UART_BRIDGE cargo run --release --locked
+```
+
+The wrapper writes the project-built bootloader and partition table, and stamps
+the application for the configured ESP32-P4 revision range (3.01 through 3.99).
+This avoids an `espflash 4.5.0` conversion bug observed on rev-3.1 hardware,
+where a merged application was incorrectly limited to revisions 0.00 through
+1.99. Run the following separately when a UART monitor is needed:
+
+```sh
+espflash monitor --port PORT \
+  --elf target/riscv32imafc-esp-espidf/release/dvd-p4-esp32p4
+```
 
 At the serial prompt:
 
@@ -66,17 +82,17 @@ backpressure. It never retains the complete compressed stream or returns pixel
 data to the host. ESP-IDF pins the main decode task to CPU0; the default
 multicore `esp_tinyusb` task runs on CPU1 and performs transport work only.
 
-Build and flash the server from this directory:
+Build and flash the server from this directory, supplying the UART bridge as
+shown above:
 
 ```sh
 cargo build --release --locked --features usb-test
-cargo run --release --locked --features usb-test
+ESPFLASH_PORT=/dev/serial/by-id/YOUR_UART_BRIDGE \
+  cargo run --release --locked --features usb-test
 ```
 
-The configured `cargo run` runner opens a monitor after flashing. Close that
-monitor before starting the host sender if it selected the same USB-OTG CDC
-device; only one process should own the data port. Application logs are on
-UART0 in this mode.
+Application logs are on UART0 in this mode. The runner exits after flashing, so
+the USB-OTG CDC data endpoint is free for the host sender.
 
 Then use the USB-OTG CDC device (default Espressif VID/PID `303a:4001`) from the
 host. On macOS, use the `/dev/cu.*` path rather than `/dev/tty.*`:
@@ -117,6 +133,74 @@ The sender verifies the FNV-1a-64 transport guard. The result reports
 `cycles_per_frame` and `fps`; USB transfer and the untimed oracle/warm-up
 decodes are excluded.
 
+## M0 remote drive
+
+`mmc-proxy` replaces the one-way stream test protocol with the frozen binary
+drive-RPC profile. It connects to the host companion, probes the remote optical
+drive, and reads physical LBAs 0 and 256 through the portable 2048-byte block
+device. UART0 records the capacity, sector prefixes, and FNV-1a-64 digests; the
+USB-OTG CDC interface remains binary-only.
+
+```sh
+cargo build --release --locked --features mmc-proxy
+```
+
+On K3, run the companion against the stable P4 and BSG paths after flashing:
+
+```sh
+sudo /tmp/dvd-p4-host serve \
+  /dev/serial/by-id/usb-Espressif_Systems_Espressif_Device_123456-if00 \
+  /dev/bsg/1:0:0:0
+```
+
+`usb-test` and `mmc-proxy` intentionally cannot be enabled together because
+they assign incompatible protocols to the same CDC byte stream.
+
+## Version-2 playback proxy
+
+`playback-proxy` selects the provisional unified companion protocol. Its
+`RemoteMmcTransportV2` retains one synchronous drive request while accepting
+asynchronous credit and audio-clock messages, so adding A/V transmission does
+not change the storage boundary. The current firmware negotiates v2, probes the
+remote drive, mounts UDF, requires `VIDEO_TS.IFO` and `VTS_01_0.IFO`, and reads
+the contiguous `VTS_01_1.VOB` through `VTS_01_9.VOB` first-title set. It
+associates video PES timestamps with decoder picture-source offsets, decodes
+frames in presentation order, and sends tightly packed visible YUV420 under
+receiver credit. Its bounded packing scratch is one protocol frame; coded frame
+padding stays on the P4.
+
+DVD LPCM parsing is still provenance-gated. Until that parser lands, this
+feature sends bounded synthetic silence through the audio queue, derived from
+the decoded video timeline. This keeps the rendered-sample master clock moving
+for physical video tests without pretending to decode disc audio. The resulting
+path is a video-only integration milestone, not M2/M3 audio acceptance. It also
+still selects a numbered title VOB set by UDF path rather than IFO cells. A
+presentation-timestamp regression inside the VOB set, such as a cell boundary,
+opens a new A/V epoch rather than restarting the title.
+
+Both proxy features treat a link or protocol failure as the end of the session:
+the firmware waits for the active CDC DTR generation to end, discards stale
+input, and renegotiates only on the replacement connection. Media failures
+retry on the same session every two seconds. A write stalls for up to ten
+seconds before the link is declared dead, matching the companion's timeout.
+
+```sh
+cargo build --release --locked --features playback-proxy
+```
+
+After flashing, run the K3 companion in its existing Weston session:
+
+```sh
+XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=wayland-kiosk \
+  /tmp/dvd-p4-host-av play \
+  /dev/serial/by-id/usb-Espressif_Systems_Espressif_Device_123456-if00 \
+  /dev/bsg/1:0:0:0
+```
+
+The configured runner generates the application with pinned ESP-IDF tooling and
+validates the ESP32-P4 revision range before flashing the matching project
+bootloader and partition table.
+
 ## Verification
 
 The platform-specific static check is:
@@ -124,6 +208,8 @@ The platform-specific static check is:
 ```sh
 cargo clippy --release --locked -- -D warnings
 cargo clippy --release --locked --features usb-test -- -D warnings
+cargo clippy --release --locked --features mmc-proxy -- -D warnings
+cargo clippy --release --locked --features playback-proxy -- -D warnings
 ```
 
 Run the root workspace checks and the separate fuzz-workspace compile described

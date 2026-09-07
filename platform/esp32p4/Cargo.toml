@@ -18,6 +18,8 @@ unsafe_code = "deny"
 [features]
 default = []
 usb-test = []
+mmc-proxy = []
+playback-proxy = []
 
 [lints]
 workspace = true
@@ -32,8 +34,14 @@ debug = true
 opt-level = 1
 
 [dependencies]
+dvd-p4-companion-protocol = { path = "../../crates/companion-protocol" }
 dvd-p4-frame-pool = { path = "../../crates/frame-pool" }
+dvd-p4-media-io = { path = "../../crates/media-io" }
+dvd-p4-mmc = { path = "../../crates/mmc" }
+dvd-p4-mpeg-ps = { path = "../../crates/mpeg-ps" }
 dvd-p4-mpeg2 = { path = "../../crates/mpeg2", default-features = false }
+dvd-p4-player-core = { path = "../../crates/player-core" }
+dvd-p4-udf = { path = "../../crates/udf" }
 esp-idf-svc = "0.52.1"
 log = "0.4"
 

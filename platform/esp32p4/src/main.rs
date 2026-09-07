@@ -1,42 +1,81 @@
-#[cfg(not(feature = "usb-test"))]
+#[cfg(all(
+    not(feature = "usb-test"),
+    not(feature = "mmc-proxy"),
+    not(feature = "playback-proxy")
+))]
 use std::io::{self, Read};
 
+#[cfg(not(any(feature = "mmc-proxy", feature = "playback-proxy")))]
 use dvd_p4_mpeg2::DecodeLimits;
 
 #[cfg(feature = "usb-test")]
 mod cycles;
+#[cfg(not(feature = "mmc-proxy"))]
 mod idct_pie;
+#[cfg(not(any(feature = "mmc-proxy", feature = "playback-proxy")))]
 mod memory;
+#[cfg(any(feature = "mmc-proxy", feature = "playback-proxy"))]
+mod mmc_proxy;
+#[cfg(not(feature = "mmc-proxy"))]
 mod motion_pie;
+#[cfg(feature = "playback-proxy")]
+mod playback_proxy;
+#[cfg(not(feature = "mmc-proxy"))]
 mod psram;
+#[cfg(not(feature = "mmc-proxy"))]
 mod quant_pie;
+#[cfg(not(any(feature = "mmc-proxy", feature = "playback-proxy")))]
 mod runner;
+#[cfg(any(feature = "mmc-proxy", feature = "playback-proxy"))]
+mod usb_cdc;
 #[cfg(feature = "usb-test")]
 mod usb_stream;
+
+#[cfg(all(feature = "usb-test", feature = "mmc-proxy"))]
+compile_error!("usb-test and mmc-proxy select incompatible USB protocols");
+#[cfg(all(feature = "usb-test", feature = "playback-proxy"))]
+compile_error!("usb-test and playback-proxy select incompatible USB protocols");
+#[cfg(all(feature = "mmc-proxy", feature = "playback-proxy"))]
+compile_error!("mmc-proxy and playback-proxy select incompatible USB protocols");
 
 fn main() {
     esp_idf_svc::sys::link_patches();
     esp_idf_svc::log::EspLogger::initialize_default();
 
-    let limits = DecodeLimits::default();
-    log::info!("DVD-P4 REALTIME READY");
-    log::info!(
-        "decoder_limits width={} height={} unit_bytes={}",
-        limits.max_width,
-        limits.max_height,
-        limits.max_unit_bytes
-    );
-    print_memory();
+    #[cfg(not(any(feature = "mmc-proxy", feature = "playback-proxy")))]
+    {
+        let limits = DecodeLimits::default();
+        log::info!("DVD-P4 REALTIME READY");
+        log::info!(
+            "decoder_limits width={} height={} unit_bytes={}",
+            limits.max_width,
+            limits.max_height,
+            limits.max_unit_bytes
+        );
+        print_memory();
+    }
     #[cfg(feature = "usb-test")]
     usb_stream::run_server();
-    #[cfg(not(feature = "usb-test"))]
+    #[cfg(feature = "mmc-proxy")]
+    mmc_proxy::run();
+    #[cfg(feature = "playback-proxy")]
+    playback_proxy::run();
+    #[cfg(all(
+        not(feature = "usb-test"),
+        not(feature = "mmc-proxy"),
+        not(feature = "playback-proxy")
+    ))]
     {
         print_help();
         command_loop();
     }
 }
 
-#[cfg(not(feature = "usb-test"))]
+#[cfg(all(
+    not(feature = "usb-test"),
+    not(feature = "mmc-proxy"),
+    not(feature = "playback-proxy")
+))]
 fn command_loop() {
     let stdin = io::stdin();
     let mut input = stdin.lock();
@@ -77,7 +116,11 @@ fn command_loop() {
     }
 }
 
-#[cfg(not(feature = "usb-test"))]
+#[cfg(all(
+    not(feature = "usb-test"),
+    not(feature = "mmc-proxy"),
+    not(feature = "playback-proxy")
+))]
 fn run_command(line: &str) {
     let mut words = line.split_ascii_whitespace();
     let Some(command) = words.next() else {
@@ -100,11 +143,16 @@ fn run_command(line: &str) {
     }
 }
 
-#[cfg(not(feature = "usb-test"))]
+#[cfg(all(
+    not(feature = "usb-test"),
+    not(feature = "mmc-proxy"),
+    not(feature = "playback-proxy")
+))]
 fn print_help() {
     log::info!("commands: mem | decode INPUT.m2v [ITERATIONS] | help");
 }
 
+#[cfg(not(any(feature = "mmc-proxy", feature = "playback-proxy")))]
 fn print_memory() {
     let snapshot = memory::snapshot();
     log::info!(
