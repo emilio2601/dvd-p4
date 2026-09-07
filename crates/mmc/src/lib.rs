@@ -1,0 +1,20 @@
+#![no_std]
+#![doc = "Portable MMC commands, transport contracts, and DVD block access."]
+
+#[cfg(test)]
+extern crate std;
+
+mod block;
+mod command;
+pub mod wire;
+
+pub use block::{DvdMmcDevice, MmcCommandFailure, MmcDeviceError};
+pub use command::{
+    Cdb, CdbError, DataDirection, InquiryData, MmcCompletion, MmcRequest, MmcTransport,
+    ReadCapacity, SenseData, commands,
+};
+
+/// Largest command descriptor block carried by USB bulk-only transport.
+pub const MAX_CDB_LEN: usize = 16;
+/// Maximum fixed-format sense data retained by the portable transport result.
+pub const MAX_SENSE_LEN: usize = 252;
