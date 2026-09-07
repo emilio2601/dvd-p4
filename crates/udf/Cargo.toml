@@ -1,0 +1,12 @@
+[package]
+name = "dvd-p4-udf"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+dvd-p4-media-io = { path = "../media-io" }
+
+[lints]
+workspace = true
