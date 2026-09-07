@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/companion-protocol",
+    "crates/dvd-lpcm",
     "crates/frame-pool",
     "crates/media-io",
     "crates/mmc",

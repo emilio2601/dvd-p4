@@ -448,6 +448,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "dvd-p4-dvd-lpcm"
+version = "0.1.0"
+
+[[package]]
 name = "dvd-p4-frame-pool"
 version = "0.1.0"
 dependencies = [
