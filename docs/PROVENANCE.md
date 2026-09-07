@@ -42,6 +42,22 @@ Do not check restricted standards, commercial disc material, or ISO electronic
 inserts into the repository. Do not copy substantial specification prose or
 tables into documentation; record concise implementation notes and clause links.
 
+## DVD-Video milestone records
+
+`docs/DVD_VIDEO_MVP.md` is the scope record for the first disc-to-HDMI vertical
+slice. Before implementing each new format boundary, its design note must name
+the authorized specification, edition, and exact clauses used for field syntax,
+address origins, constraints, and error handling. This applies independently to
+MMC, USB bulk-only transport, UDF, IFO/navigation data, MPEG program streams,
+and DVD LPCM.
+
+Self-authored discs and images require a fixture manifest containing source
+asset digests, authoring and image-builder executable versions, complete
+commands, output image digest, and observed result. Authoring, burning, and
+playback executables remain black boxes. A mountable filesystem or successful
+third-party playback is test evidence, not a substitute for the applicable
+specification clauses.
+
 ## Oracle discipline
 
 Oracle output is evidence, not implementation guidance. Prefer two independent

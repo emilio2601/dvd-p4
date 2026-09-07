@@ -30,6 +30,7 @@ The root `rust-toolchain.toml` selects this version automatically.
 | cargo-generate | 0.23.14 |
 | ldproxy | 0.3.5 |
 | espflash | 4.5.0 |
+| esptool.py (ESP-IDF environment) | 4.12.0 |
 
 The package remains on the template-supported ESP-IDF 5.5.3 combination rather
 than making the decoder depend on partial compatibility with a newer IDF.
@@ -48,7 +49,9 @@ The pinned nightly avoids an ESP-IDF `std`/`libc` incompatibility around
 ## Host prerequisites
 
 Firmware builds require Clang/libclang, CMake, Python 3, `cargo-generate`,
-`ldproxy`, and `espflash` in addition to the pinned Rust toolchain.
+`ldproxy`, and `espflash` in addition to the pinned Rust toolchain. The
+ESP-IDF-managed Python environment supplies the pinned `esptool.py` used by the
+P4 flash runner.
 
 Check versions with:
 
@@ -59,6 +62,8 @@ rustup run nightly-2026-07-29 rustc --version --verbose
 cargo generate --version
 cargo install --list | grep -E 'cargo-generate|ldproxy|espflash'
 espflash --version
+platform/esp32p4/.embuild/espressif/python_env/idf5.5_py3.13_env/bin/python3 \
+  -m esptool version
 clang --version
 cmake --version
 python3 --version
