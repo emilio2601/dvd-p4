@@ -527,7 +527,7 @@ fn validate_config(config: VideoConfig) -> Result<(), VideoSinkError> {
 /// Allocates a mutable single-channel plane texture with an initial upload.
 ///
 /// The texture is created through the immediate-data path rather than
-/// `empty_with_format`: at least one GLES 3.2 driver (the K3's) accepts
+/// `empty_with_format`: at least one GLES 3.2 driver accepts
 /// `TexSubImage2D` only into an R8 texture created that way and silently
 /// drops writes into an immutable one, leaving every plane at zero.
 fn plane_texture(

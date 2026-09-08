@@ -5,10 +5,62 @@ exploring what a modern, lightweight player can look like on inexpensive
 hardware. It targets both desktop systems and the ESP32-P4, with an emphasis on
 portability, correctness, and modest hardware requirements.
 
-The core decoder is `no_std`. I/O and frame allocation live in the platform
-crates.
+The core decoder is `no_std`. Platform crates own I/O and frame allocation. No
+existing DVD, player, or codec source was inspected.
 
-## Host
+## Toolchain pins
+
+Host workspace (`rust-toolchain.toml`):
+
+| Component | Version |
+| --- | --- |
+| Rust / Cargo | 1.98.0 |
+| Rust edition | 2024 |
+| MSRV | 1.98 |
+| Components | rustfmt, clippy |
+
+ESP32-P4 firmware (run Cargo from `platform/esp32p4`):
+
+| Component | Version |
+| --- | --- |
+| Rust compiler | nightly-2026-07-29 (`rustc 1.99.0-nightly`) |
+| Rust component | rust-src |
+| Target | riscv32imafc-esp-espidf |
+| ESP-IDF | v5.5.3 |
+| esp-idf-svc | 0.52.1 |
+| esp-idf-sys | 0.37.2 |
+| esp_tinyusb | 2.2.1 |
+| TinyUSB component | 0.21.0~1 |
+| embuild | 0.33 |
+| cargo-generate | 0.23.14 |
+| ldproxy | 0.3.5 |
+| espflash | 4.5.0 |
+| esptool.py (ESP-IDF env) | 4.12.0 |
+
+`platform/esp32p4/components_esp32p4.lock` pins both USB components. Upgrade
+`esp-idf-sys`, ESP-IDF, the nightly, or a USB component only as one change
+with a clean `usb-test` build and a board self-test. The nightly pin avoids an
+ESP-IDF `std`/`libc` mismatch around `AT_FDCWD`.
+
+## Host prerequisites
+
+Firmware builds need Clang/libclang, CMake, Python 3, `cargo-generate`,
+`ldproxy`, and `espflash`. The ESP-IDF Python environment supplies
+`esptool.py`. Check it with
+`platform/esp32p4/.embuild/espressif/python_env/idf5.5_py3.13_env/bin/python3
+-m esptool version`. Check the nightly with
+`rustup run nightly-2026-07-29 rustc --version --verbose`. Check the rest:
+
+```sh
+rustc --version --verbose; cargo --version --verbose; cargo generate --version
+cargo install --list | grep -E 'cargo-generate|ldproxy|espflash'
+espflash --version; clang --version; cmake --version; python3 --version
+```
+
+`platform/esp32p4/components/dvd_p4_tinyusb/tinyusb_shim.c` works around the
+`esp-idf-sys` TinyUSB bindgen include mismatch. Its interface can change.
+
+## Host commands
 
 ```sh
 cargo test --workspace --all-targets --locked
@@ -26,25 +78,13 @@ cargo run --release -p dvd-p4-host -- probe-drive /dev/bsg/1:0:0:0
 cargo run --release -p dvd-p4-host -- play LINK_DEVICE /dev/bsg/1:0:0:0
 ```
 
-The player-facing host companion is the same executable. Its portable service
-boundary and first K3 backend profile are described in
-[`docs/HOST_COMPANION.md`](docs/HOST_COMPANION.md).
+## Documents
 
-The isolated ESP package and commands are in `platform/esp32p4`.
-
-## Project notes
-
-- `docs/MPEG2_SUBSET.md`: authoritative current decoder contract
 - `docs/ARCHITECTURE.md`: crate and memory boundaries
-- `docs/DVD_VIDEO_MVP.md`: planned disc-to-HDMI A/V vertical slice
-- `docs/MMC_DESIGN.md`: portable MMC, drive-probe, and M0 RPC boundary
-- `docs/UDF_DESIGN.md`: constrained UDF 1.02 reader and clause map
-- `docs/MPEG_PS_DESIGN.md`: bounded Program Stream parser and clause map
-- `docs/TESTING.md`: fixtures, differential tests, and hardware checks
-- `docs/MPEG2_REFERENCES.md`: authorized specification and clause index
-- `docs/MPEG2_DECODER_DESIGN.md`: current syntax, reconstruction, and frame
-  ownership
-- `docs/TOOLCHAINS.md`: pinned host and ESP versions
-- `docs/PROVENANCE.md`: mandatory clean-room rules
-- `docs/ESP32P4_OPTIMIZATIONS.md`: retained ESP-specific optimizations
-- `docs/USB_STREAMING.md`: live host-to-ESP elementary-stream transport
+- `docs/MPEG2.md`: decoder design and clause map
+- `docs/DVD_FORMATS.md`: UDF, MPEG-PS, LPCM, MMC subsets and clause maps
+- `docs/COMPANION.md`: companion boundary, wire format, backends
+- `docs/PROVENANCE.md`: allowed and prohibited implementation inputs
+- `docs/TESTING.md`: fixtures, differential tests, hardware checks
+- `platform/esp32p4/README.md`: firmware build, flash, and self-test
+- `AGENTS.md`: rules for coding agents

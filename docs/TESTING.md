@@ -1,132 +1,100 @@
-# Testing and validation
+# Testing
 
 ## Layers
 
-1. Unit tests cover bit/start-code boundaries, VLC properties, predictors,
-   inverse quantization, mismatch control, IDCT, motion, and ownership kernels.
-2. Tiny independently constructed streams cover positive, negative, and exact
-   error-position behavior.
-3. Official applicable conformance inserts are kept locally under
-   `testdata/restricted/` and never committed or uploaded as artifacts.
-4. Larger generated DVD-resolution streams carry pinned commands, executable
-   identities, and black-box oracle evidence.
-5. Successful and malformed streams are exercised with whole, bytewise,
-   start-code-boundary, and deterministic input-derived chunking.
-6. Hardware parity and performance runs reuse the same inputs and invariants.
+1. Unit tests on codec kernels: bit and start-code boundaries, VLC, prediction, inverse quantization, IDCT, motion, ownership.
+2. Tiny constructed streams: positive, negative, exact error positions.
+3. Conformance inserts under `testdata/restricted/`, not committed or uploaded. See `testdata/restricted/README.md`.
+4. Generated DVD-resolution streams with pinned commands, executable identities, and oracle evidence.
+5. Good and malformed streams fed whole, bytewise, at every start-code boundary, and in deterministic input-derived partitions. Each plan must yield the declared events, hashes, digest, and dimensions.
+6. Hardware parity and performance runs on the same inputs.
 
-Fixtures must remain independent of production tables and algorithms. The
-fixture recipes under `testdata/generated/recipes/` and the manifests under
-`testdata/manifests/` record that boundary. All oracle use follows
-`docs/PROVENANCE.md`.
+Fixtures stay independent of production tables and algorithms. Oracle use follows `docs/PROVENANCE.md`.
+
+```text
+testdata/generated/recipes/    vector descriptions
+testdata/generated/streams/    redistributable streams
+testdata/generated/malformed/  negative fixtures
+testdata/manifests/            provenance and expected evidence
+testdata/expected/             traces and metrics
+testdata/restricted/           gitignored inserts
+testdata/oracle-cache/         gitignored oracle output
+testdata/commercial/           gitignored owned discs, not in CI
+```
+
+Generated data runs in public CI. Restricted vectors run only in a separate job and are not uploaded.
 
 ## Visible-frame hashes
 
-Plane geometry follows **ITU-T Recommendation H.262 (02/2000), second
-edition**, clauses 6.1.1.2, 6.1.1.8, and 6.1.3. SHA-256 follows **NIST FIPS
-180-4**. The standards remain external:
+Geometry: ITU-T H.262 (02/2000), second edition, clauses 6.1.1.2, 6.1.1.8, 6.1.3 (<https://www.itu.int/rec/T-REC-H.262-200002-S/en>). SHA-256: NIST FIPS 180-4 (<https://doi.org/10.6028/NIST.FIPS.180-4>).
 
-- <https://www.itu.int/rec/T-REC-H.262-200002-S/en>
-- <https://doi.org/10.6028/NIST.FIPS.180-4>
+A hash covers visible Y rows, then Cb, then Cr. 4:2:0 chroma is half the luma size. Padding, dimensions, labels, delimiters, and metadata are excluded. Frames and coded fields are named in coded order. Complete-frame hashes are identity-keyed in presentation order. The `mpeg2` feature `visible-hash` uses RustCrypto `sha2` 0.11 without default features, keeping `no_std`. The caller hashes a completed frame.
 
-A frame hash contains only these bytes:
+Hashes are regression evidence. Black-box comparison reports differing samples, max absolute error, MAE, RMSE, and PSNR per plane and overall, with no implicit tolerance. Conformance vectors keep their prescribed procedure.
 
-1. visible Y samples, row by row and left to right;
-2. visible Cb samples in the same order; and
-3. visible Cr samples in the same order.
+## Manifest format
 
-Accepted 4:2:0 chroma dimensions are half the visible luma dimensions. Coded
-macroblock padding, stride padding, dimensions, plane labels, delimiters, and
-presentation metadata are excluded. Frame pictures and coded fields are named
-separately in coded order; complete-frame hash evidence is identity-keyed in
-normative presentation order.
+No schema version or comparison mode. Each manifest records stream path, layout, SHA-256, supported-subset expectation, coded and output orders, frame count, redistribution class, and a source kind:
 
-The `mpeg2` crate's optional `visible-hash` feature uses RustCrypto `sha2` 0.11
-without default features, preserving `no_std`. Hashing is an explicit operation
-on a completed borrowed frame; the streaming decoder does not hash
-automatically. Platforms can therefore measure reconstruction without hashing
-or choose a lighter diagnostic without changing decoded pixels.
+- `source_kind=manual`: `source_description` required, `source_recipe` and `input_digest` optional.
+- `source_kind=tool-generated`: generator name, version, executable SHA-256, arguments, input digest.
 
-Exact hashes are regression evidence. Black-box comparison reports differing
-samples, maximum absolute error, MAE, RMSE, and PSNR per plane and overall,
-without silently choosing a tolerance. Applicable conformance vectors retain
-their prescribed comparison procedure rather than being converted into generic
-hash or pixel-threshold tests.
+Facets:
 
-## Manifest contract
+- `expected_trace`: parser.
+- `expected_video_events` plus `expected_error` and position: decoder.
+- Sample: `visible_dimensions`, `sample_evidence_order=presentation`, then `expected_frame_sha256` (comma-separated `identity@digest` set over any frame subset) and/or `decoder_output_sha256` (aggregate over all presentation-order frames).
+- Oracle: identity, command, `oracle_output_sha256`, `oracle_metrics`, comparison details. These come from the oracle, not from decoder output.
 
-Every manifest records stream identity, tagged source provenance,
-redistribution classification, supported-subset expectations, coded and output
-orders, frame count, and one or more composable evidence facets:
+Identity: `g<group-index>:<coding-type>:<temporal-reference>`, e.g. `g0:B:1`. Fields append `:T` or `:B`. `g0:I:7:T,g0:P:7:B` builds `g0:I:7`. `none` is empty. Events: `format`, `frame:<identity>`, `stream-ended:sequence-end-code`, `stream-ended:clean-eof`.
 
-```text
-stream path and SHA-256
-source kind and its applicable manual or tool-generated provenance fields
-machine-readable coded-picture and presentation-frame orders
-ordered video events and typed errors with exact positions
-presentation-order visible dimensions, hashes, and pixel metrics
-optional aggregate decoder-output digest
-oracle identity, command, output digest, and metrics when applicable
-licence and redistribution classification
-```
-
-The host manifest integration test requires exactly one manifest for every
-tracked `.hex` or `.m2v` under `testdata/generated/streams/` and
-`testdata/generated/malformed/`. It rejects unknown, duplicate, incomplete, or
-cross-facet-inconsistent fields, verifies encoded input digests, and checks
-parser traces, ordered events, errors, identity-keyed hashes, aggregate output,
-and oracle evidence independently.
-
-Generated streams and manifests may run in public CI. Restricted vectors run
-only in a separately provisioned job and must never be uploaded as artifacts.
+The host integration test requires one manifest per tracked `.hex` or `.m2v` under `testdata/generated/streams/` and `testdata/generated/malformed/`. It rejects unknown, duplicate, incomplete, or inconsistent fields, verifies digests, and checks each facet independently.
 
 ## Host tools
 
-File I/O, clocks, raw output, and floating-point reporting belong to the host
-application rather than the `no_std` codec.
-
-Write tightly packed, presentation-order visible YUV420 with:
-
 ```sh
-cargo run --release -p dvd-p4-host -- \
-  decode-m2v input.m2v decoded.yuv
+cargo run --release -p dvd-p4-host -- decode-m2v input.m2v decoded.yuv
 ```
 
-Raw output carries no dimensions or frame rate; obtain them from `inspect-m2v`
-and record them with the evidence. Success requires a complete supported
-elementary stream ending with `sequence_end_code` or accepted clean EOF after
-a complete frame.
-
-Compare against a separately installed decoder used only as a black-box oracle:
+Writes packed presentation-order visible YUV420. Get dimensions and frame rate from `inspect-m2v`. Success requires `sequence_end_code` or clean EOF after a complete frame.
 
 ```sh
-ffmpeg -hide_banner -loglevel error -i input.m2v \
-  -an -pix_fmt yuv420p -f rawvideo -y reference.yuv
-cargo run --release -p dvd-p4-host -- \
-  compare-m2v input.m2v reference.yuv
+ffmpeg -hide_banner -loglevel error -i input.m2v -an -pix_fmt yuv420p -f rawvideo -y reference.yuv
+cargo run --release -p dvd-p4-host -- compare-m2v input.m2v reference.yuv
 ```
 
-Record the oracle name/version, executable digest, exact command, input digest,
-output layout, coded and presentation order, dimensions, frame count, and
-outcome. Never commit restricted input or decoded derivatives. Oracle output is
-behavioral evidence, not implementation guidance or formal conformance.
-
-Benchmark the in-memory decoder with:
+Record oracle identity, executable digest, command, input digest, output layout, orders, dimensions, frame count, outcome. Do not commit restricted input or decoded output.
 
 ```sh
-cargo run --release -p dvd-p4-host -- \
-  benchmark-m2v input.m2v 5
+cargo run --release -p dvd-p4-host -- benchmark-m2v input.m2v 5
 ```
 
-The host read is reported separately. One untimed warm-up precedes decode-only
-and decode-plus-visible-hash iterations. Record host, Rust toolchain, build
-profile, command, input digest, and relevant thermal/power controls.
+One untimed warm-up precedes decode-only and decode-plus-hash iterations. Record host, toolchain, profile, command, input digest, thermal controls.
 
 ## Fuzzing
 
-The separate `fuzz/` workspace contains bounded parser and complete-decoder
-targets. Both compare whole input with one-byte and deterministic variable
-partitions; changes in ordered formats, frames, stream ends, hashes, metadata,
-allocation observations, or error diagnostics fail in addition to crashes and
-panics. `fuzz/README.md` contains the run commands. Generated corpora and crash
-artifacts remain gitignored; record bounded manual campaigns with a `Test:`
-trailer.
+`fuzz/` is a separate host-only libFuzzer workspace for H.262 (02/2000) clauses 6.2 to 6.3 and 7.1 to 7.6, indexed in `docs/MPEG2.md`. Resolve findings from the specification per `docs/PROVENANCE.md`. Install `cargo-fuzz`, then run in `fuzz/`:
+
+```sh
+sh prepare-corpus.sh
+cargo fuzz run stream_parser corpus/stream_parser corpus/generated/stream_parser -- -max_len=131072 -max_total_time=600
+cargo fuzz run supported_decoder corpus/supported_decoder corpus/generated/supported_decoder corpus/intra_decoder -- -max_len=131072 -max_total_time=600
+cargo check --all-targets --locked
+```
+
+`prepare-corpus.sh` rebuilds only `corpus/generated/`. `corpus/stream_parser/` and `corpus/supported_decoder/` hold learned corpora. `corpus/intra_decoder/` is read-only extra input. `cargo check` is the CI compile check.
+
+Both targets compare whole, one-byte, and input-derived chunk partitions. `supported_decoder` runs the full supported decoder in `docs/MPEG2.md`. It asserts at most three live allocations, no leak after drop, one allocation and freeze per frame, and one failed input-selected allocation in a second pass. All plans must agree on event prefix, typed error, and live-slot count. Any panic or difference in events, hashes, field headers, metadata, or diagnostics fails. Limits: 128 KiB input, 64 KiB start-code unit, PAL-sized frames. Corpora and crashes are gitignored. Record manual campaigns with a `Test:` trailer.
+
+## Controlled DVD-Video input
+
+The acceptance fixture is a closed single-layer DVD-R or DVD+RW image: UDF 1.02, compliant `VIDEO_TS`, one title set, one program, no menus, MP@ML video within `docs/MPEG2.md`, 48 kHz 16-bit stereo DVD LPCM, aligned flashes and clicks. CSS, region locks, subtitles, angles, and commercial input are rejected. Fixtures, manifests, media, and decoded derivatives stay outside the repository.
+
+- [ ] Starts from insertion with no configured path or LBA.
+- [ ] Plays the whole title with audible LPCM.
+- [ ] Keeps drive, audio, video, parser, and frame-pool storage bounded.
+- [ ] Schedules by PTS and rendered audio, not by link arrival.
+- [ ] Survives clean end, short transfer, disconnect, and sense failures without losing framing.
+- [ ] Reproduces sector, video, and PCM digests across proxy runs.
+- [ ] Meets the flash/click A/V offset and drift tolerance.
+- [ ] Direct-drive backend matches proxy traces and digests.
