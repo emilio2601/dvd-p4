@@ -20,6 +20,7 @@ default = []
 usb-test = []
 mmc-proxy = []
 playback-proxy = []
+playback-profile = ["playback-proxy"]
 
 [lints]
 workspace = true
@@ -35,6 +36,7 @@ opt-level = 1
 
 [dependencies]
 dvd-p4-companion-protocol = { path = "../../crates/companion-protocol" }
+dvd-p4-dvd-lpcm = { path = "../../crates/dvd-lpcm" }
 dvd-p4-frame-pool = { path = "../../crates/frame-pool" }
 dvd-p4-media-io = { path = "../../crates/media-io" }
 dvd-p4-mmc = { path = "../../crates/mmc" }

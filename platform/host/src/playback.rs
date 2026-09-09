@@ -668,7 +668,7 @@ fn require_next_id(previous: u32, next: u32) -> Result<(), PlaybackProtocolError
 #[cfg(target_os = "linux")]
 mod linux_runtime {
     use std::{
-        io,
+        io::{self, Write},
         path::Path,
         sync::{Arc, Mutex, PoisonError, mpsc},
         thread,
@@ -700,6 +700,57 @@ mod linux_runtime {
     const CLOCK_INTERVAL: Duration = Duration::from_millis(50);
     const CONFIGURE_TIMEOUT: Duration = Duration::from_secs(5);
     const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+    const LINK_READ_CHUNK_BYTES: usize = 64 * 1024;
+    const LINK_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    struct VideoClockFallback {
+        anchor: Option<super::PresentationClock>,
+    }
+
+    impl VideoClockFallback {
+        fn observe(
+            &mut self,
+            epoch: u32,
+            pts_90khz: u64,
+            monotonic_ns: u64,
+        ) -> super::PresentationClock {
+            *self.anchor.get_or_insert(super::PresentationClock {
+                epoch,
+                pts_90khz,
+                monotonic_ns,
+            })
+        }
+
+        fn reset(&mut self) {
+            self.anchor = None;
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    struct RecentLinkBytes {
+        bytes: [u8; 32],
+        used: usize,
+    }
+
+    impl RecentLinkBytes {
+        fn observe(&mut self, input: &[u8]) {
+            let capacity = self.bytes.len();
+            if input.len() >= capacity {
+                self.bytes.copy_from_slice(&input[input.len() - capacity..]);
+                self.used = capacity;
+                return;
+            }
+            let retained = self.used.min(capacity - input.len());
+            self.bytes.copy_within(self.used - retained..self.used, 0);
+            self.bytes[retained..retained + input.len()].copy_from_slice(input);
+            self.used = retained + input.len();
+        }
+
+        fn as_slice(&self) -> &[u8] {
+            &self.bytes[..self.used]
+        }
+    }
 
     /// Fatal platform playback-session failure.
     #[derive(Debug)]
@@ -787,6 +838,38 @@ mod linux_runtime {
 
     type ScsiResult = Result<ScsiDone, String>;
 
+    /// One CDC ACM port shared by the sole reader and sole writer.
+    struct CdcLink {
+        port: SerialPort,
+    }
+
+    impl CdcLink {
+        fn open(path: &Path) -> io::Result<Self> {
+            let mut port = SerialPort::open(path, 115_200)?;
+            port.set_read_timeout(LINK_READ_TIMEOUT)?;
+            port.set_write_timeout(LINK_WRITE_TIMEOUT)?;
+            port.discard_buffers()?;
+            port.set_dtr(true)?;
+            Ok(Self { port })
+        }
+    }
+
+    impl Drop for CdcLink {
+        fn drop(&mut self) {
+            let _ = self.port.set_dtr(false);
+        }
+    }
+
+    impl Write for &CdcLink {
+        fn write(&mut self, source: &[u8]) -> io::Result<usize> {
+            self.port.write(source)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.port.flush()
+        }
+    }
+
     /// Sole serializer of outgoing link frames.
     ///
     /// Frames are handed to a dedicated thread so the session loop never
@@ -800,12 +883,12 @@ mod linux_runtime {
     }
 
     impl LinkWriter {
-        fn spawn(link: Arc<SerialPort>) -> Self {
+        fn spawn(link: Arc<CdcLink>) -> Self {
             let (frames, queue) = mpsc::channel::<Vec<u8>>();
             let failure = Arc::new(Mutex::new(None));
             let worker_failure = Arc::clone(&failure);
             let worker = thread::spawn(move || {
-                let sink: &SerialPort = &link;
+                let mut sink: &CdcLink = &link;
                 for frame in queue {
                     if let Err(error) = sink.write_all(&frame).and_then(|()| sink.flush()) {
                         *worker_failure
@@ -855,11 +938,44 @@ mod linux_runtime {
         }
     }
 
+    /// Sole reader for the CDC ACM byte stream.
+    struct LinkReader {
+        link: Arc<CdcLink>,
+    }
+
+    impl LinkReader {
+        fn spawn(link: Arc<CdcLink>) -> Self {
+            Self { link }
+        }
+
+        fn receive(&self) -> Result<Option<Vec<u8>>, PlaybackRunError> {
+            let mut bytes = vec![0_u8; LINK_READ_CHUNK_BYTES];
+            match self.link.port.read(&mut bytes) {
+                Ok(0) => Ok(None),
+                Ok(count) => {
+                    bytes.truncate(count);
+                    Ok(Some(bytes))
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    Ok(None)
+                }
+                Err(error) => Err(PlaybackRunError::Io(error)),
+            }
+        }
+
+        fn finish(self) {}
+    }
+
     /// Runs a complete Linux v2 link session while the caller owns the
     /// main-thread Winit presentation loop.
     ///
-    /// The calling thread reads the link; a dedicated writer thread serializes
-    /// every outgoing frame and is drained before this returns.
+    /// Dedicated reader and writer threads drain both link directions while
+    /// the calling worker owns protocol and playback state.
     ///
     /// # Errors
     ///
@@ -885,26 +1001,24 @@ mod linux_runtime {
         video_commands: &mpsc::SyncSender<VideoCommand>,
         video_feedback: &mpsc::Receiver<VideoFeedback>,
     ) -> Result<(), PlaybackRunError> {
-        let mut link = SerialPort::open(link_path, 115_200)?;
-        link.set_read_timeout(LINK_READ_TIMEOUT)?;
-        link.set_write_timeout(Duration::from_secs(10))?;
-        link.discard_input_buffer()?;
-        let link = Arc::new(link);
+        let link = Arc::new(CdcLink::open(link_path)?);
+        let reader = LinkReader::spawn(Arc::clone(&link));
         let writer = LinkWriter::spawn(Arc::clone(&link));
         let result =
-            run_linux_session_inner(&link, &writer, drive_path, video_commands, video_feedback);
+            run_linux_session_inner(&reader, &writer, drive_path, video_commands, video_feedback);
+        reader.finish();
         let flushed = writer.finish();
         result.and(flushed)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn run_linux_session_inner(
-        link: &SerialPort,
+        reader: &LinkReader,
         writer: &LinkWriter,
         drive_path: &Path,
         video_commands: &mpsc::SyncSender<VideoCommand>,
         video_feedback: &mpsc::Receiver<VideoFeedback>,
     ) -> Result<(), PlaybackRunError> {
-        let reader: &SerialPort = link;
         let drive = LinuxScsiTransport::open(drive_path)
             .map_err(|error| PlaybackRunError::Scsi(error.to_string()))?;
         let (scsi_jobs, job_receiver) = mpsc::sync_channel::<ScsiJob>(1);
@@ -915,28 +1029,28 @@ mod linux_runtime {
         let mut audio: Option<Arc<CpalAudioSink>> = None;
         let mut scratch = vec![0_u8; MAX_FRAME_PAYLOAD as usize];
         let mut decoder = FrameDecoder::new(&mut scratch);
-        let mut input = [0_u8; 4_096];
+        let mut fallback_video_clock = VideoClockFallback::default();
+        let mut recent_link_bytes = RecentLinkBytes::default();
+        let mut last_link_frame = None;
         let mut next_clock = Instant::now() + CLOCK_INTERVAL;
+        let mut next_audio_diagnostics = Instant::now() + Duration::from_secs(5);
         let mut preamble = Some(Vec::new());
 
         loop {
             poll_scsi(writer, &mut session, &scsi_results)?;
-            poll_audio(writer, &mut session, audio.as_deref(), &mut next_clock)?;
+            poll_audio(
+                writer,
+                &mut session,
+                audio.as_deref(),
+                &mut next_clock,
+                &mut next_audio_diagnostics,
+            )?;
             poll_video(writer, &mut session, video_feedback)?;
 
-            let mut count = match reader.read(&mut input) {
-                Ok(0) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into()),
-                Ok(count) => count,
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    continue;
-                }
-                Err(error) => return Err(error.into()),
+            let Some(mut input) = reader.receive()? else {
+                continue;
             };
+            let mut count = input.len();
             let mut offset = 0;
             if let Some(pending) = preamble.as_mut() {
                 pending.extend_from_slice(&input[..count]);
@@ -955,25 +1069,43 @@ mod linux_runtime {
                 if start != 0 {
                     eprintln!("discarded {start} stale bytes before the session start");
                 }
-                let tail = pending.split_off(start);
-                input[..tail.len()].copy_from_slice(&tail);
-                count = tail.len();
+                input = pending.split_off(start);
+                count = input.len();
                 preamble = None;
             }
             while offset < count {
+                let chunk_start = offset;
                 let progress = decoder.push(&input[offset..count]);
                 offset += progress.consumed;
+                recent_link_bytes.observe(&input[chunk_start..offset]);
                 let frame = match progress.status {
                     DecodeStatus::NeedInput => continue,
                     DecodeStatus::Error(error) => {
+                        let unread_end = count.min(offset.saturating_add(32));
+                        eprintln!(
+                            "invalid link frame error={error:?} last={last_link_frame:?} recent={:02x?} unread={:02x?}",
+                            recent_link_bytes.as_slice(),
+                            &input[offset..unread_end],
+                        );
                         send_error_frame(writer, 0, ErrorCode::Malformed, "invalid v2 frame")?;
                         return Err(PlaybackProtocolError::Wire(error).into());
                     }
                     DecodeStatus::Frame(frame) => frame,
                 };
+                let prefix_len = frame.payload.len().min(8);
+                let mut payload_prefix = [0; 8];
+                payload_prefix[..prefix_len].copy_from_slice(&frame.payload[..prefix_len]);
+                last_link_frame = Some((frame.header, payload_prefix, prefix_len));
                 let action = match session.accept(frame) {
                     Ok(action) => action,
                     Err(error) => {
+                        eprintln!(
+                            "rejected frame kind={:?} id={} flags=0x{:04x} payload_len={} error={error}",
+                            frame.header.kind,
+                            frame.header.id,
+                            frame.header.flags,
+                            frame.header.payload_len,
+                        );
                         let code = protocol_error_code(&error);
                         send_error_frame(writer, frame.header.id, code, "invalid v2 session")?;
                         return Err(error.into());
@@ -987,6 +1119,7 @@ mod linux_runtime {
                     &scsi_jobs,
                     video_commands,
                     video_feedback,
+                    &mut fallback_video_clock,
                 )?;
                 if ended {
                     drain_session(
@@ -1011,6 +1144,7 @@ mod linux_runtime {
         scsi_jobs: &mpsc::SyncSender<ScsiJob>,
         video_commands: &mpsc::SyncSender<VideoCommand>,
         video_feedback: &mpsc::Receiver<VideoFeedback>,
+        fallback_video_clock: &mut VideoClockFallback,
     ) -> Result<bool, PlaybackRunError> {
         match action {
             SessionAction::None => {}
@@ -1029,6 +1163,7 @@ mod linux_runtime {
                 })
                 .map_err(|_| PlaybackRunError::WorkerStopped)?,
             SessionAction::AudioConfig(config) => {
+                fallback_video_clock.reset();
                 if let Some(sink) = audio.as_ref() {
                     video_commands
                         .send(VideoCommand::Flush(config.epoch))
@@ -1051,13 +1186,14 @@ mod linux_runtime {
                         ))?;
                 send_credit(writer, credit)?;
             }
-            SessionAction::AudioData(packet) => audio
-                .as_ref()
-                .ok_or(PlaybackProtocolError::InvalidState(
+            SessionAction::AudioData(packet) => {
+                let sink = audio.as_ref().ok_or(PlaybackProtocolError::InvalidState(
                     "audio sink missing after configuration",
-                ))?
-                .enqueue(packet)?,
+                ))?;
+                sink.enqueue(packet)?;
+            }
             SessionAction::VideoConfig(config) => {
+                fallback_video_clock.reset();
                 video_commands
                     .send(VideoCommand::Configure(config))
                     .map_err(|_| PlaybackRunError::WorkerStopped)?;
@@ -1075,36 +1211,14 @@ mod linux_runtime {
                     PlaybackProtocolError::InvalidState("video arrived before audio clock"),
                 )?);
                 let clock = sink.clock();
-                let observation = session.observe_audio_clock(clock)?;
-                match PresentationPolicy::default()
-                    .decide(frame.epoch, frame.pts_90khz, observation)
-                    .map_err(PlaybackProtocolError::Presentation)?
-                {
-                    VideoDecision::DropLate { .. } => {
-                        send_credit(writer, session.release_video(1)?)?;
-                    }
-                    VideoDecision::Present { drop_after_ns } => video_commands
-                        .send(VideoCommand::Frame {
-                            frame,
-                            pixels,
-                            deadline_ns: None,
-                            drop_after_ns,
-                            audio: sink,
-                        })
-                        .map_err(|_| PlaybackRunError::WorkerStopped)?,
-                    VideoDecision::WaitUntil {
-                        deadline_ns,
-                        drop_after_ns,
-                    } => video_commands
-                        .send(VideoCommand::Frame {
-                            frame,
-                            pixels,
-                            deadline_ns: Some(deadline_ns),
-                            drop_after_ns,
-                            audio: sink,
-                        })
-                        .map_err(|_| PlaybackRunError::WorkerStopped)?,
-                }
+                let observation = select_video_clock(
+                    fallback_video_clock,
+                    session.observe_audio_clock(clock),
+                    frame.epoch,
+                    frame.pts_90khz,
+                    clock.monotonic_ns,
+                )?;
+                dispatch_video(video_commands, sink, frame, pixels, observation)?;
             }
             SessionAction::End(_) => return Ok(true),
             SessionAction::PeerError { code, diagnostic } => {
@@ -1115,6 +1229,56 @@ mod linux_runtime {
             }
         }
         Ok(false)
+    }
+
+    fn select_video_clock(
+        fallback: &mut VideoClockFallback,
+        audio_observation: Result<super::PresentationClock, PlaybackProtocolError>,
+        frame_epoch: u32,
+        frame_pts_90khz: u64,
+        monotonic_ns: u64,
+    ) -> Result<super::PresentationClock, PlaybackProtocolError> {
+        match audio_observation {
+            Ok(observation) => {
+                fallback.reset();
+                Ok(observation)
+            }
+            Err(PlaybackProtocolError::Presentation(PresentationError::MissingAudioAnchor)) => {
+                Ok(fallback.observe(frame_epoch, frame_pts_90khz, monotonic_ns))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn dispatch_video(
+        video_commands: &mpsc::SyncSender<VideoCommand>,
+        audio: Arc<CpalAudioSink>,
+        frame: dvd_p4_companion_protocol::VideoFrame,
+        pixels: Vec<u8>,
+        observation: dvd_p4_player_core::PresentationClock,
+    ) -> Result<(), PlaybackRunError> {
+        let (deadline_ns, drop_after_ns) = match PresentationPolicy::default()
+            .decide(frame.epoch, frame.pts_90khz, observation)
+            .map_err(PlaybackProtocolError::Presentation)?
+        {
+            // Route even an already-late frame through the presentation loop
+            // so one place owns and reports every presented/dropped outcome.
+            VideoDecision::DropLate { .. } => (None, 0),
+            VideoDecision::Present { drop_after_ns } => (None, drop_after_ns),
+            VideoDecision::WaitUntil {
+                deadline_ns,
+                drop_after_ns,
+            } => (Some(deadline_ns), drop_after_ns),
+        };
+        video_commands
+            .send(VideoCommand::Frame {
+                frame,
+                pixels,
+                deadline_ns,
+                drop_after_ns,
+                audio,
+            })
+            .map_err(|_| PlaybackRunError::WorkerStopped)
     }
 
     #[allow(clippy::needless_pass_by_value)]
@@ -1193,6 +1357,7 @@ mod linux_runtime {
         session: &mut PlaybackSession,
         audio: Option<&CpalAudioSink>,
         next_clock: &mut Instant,
+        next_diagnostics: &mut Instant,
     ) -> Result<(), PlaybackRunError> {
         let Some(audio) = audio else {
             return Ok(());
@@ -1210,6 +1375,14 @@ mod linux_runtime {
                 Err(error) => return Err(error.into()),
             }
             *next_clock = Instant::now() + CLOCK_INTERVAL;
+        }
+        if Instant::now() >= *next_diagnostics {
+            let diagnostics = audio.diagnostics();
+            eprintln!(
+                "audio outcomes media={} late={} silence={}",
+                diagnostics.media_frames, diagnostics.late_frames, diagnostics.silence_frames
+            );
+            *next_diagnostics = Instant::now() + Duration::from_secs(5);
         }
         Ok(())
     }
@@ -1488,6 +1661,62 @@ mod linux_runtime {
             | PlaybackProtocolError::Allocation => ErrorCode::Malformed,
         }
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn missing_anchor() -> Result<super::super::PresentationClock, PlaybackProtocolError> {
+            Err(PlaybackProtocolError::Presentation(
+                PresentationError::MissingAudioAnchor,
+            ))
+        }
+
+        #[test]
+        fn video_fallback_paces_from_first_frame_without_audio_anchor() {
+            let mut fallback = VideoClockFallback::default();
+            let first = select_video_clock(&mut fallback, missing_anchor(), 7, 90_000, 1_000)
+                .expect("missing audio anchor should select video fallback");
+            assert_eq!(
+                first,
+                super::super::PresentationClock {
+                    epoch: 7,
+                    pts_90khz: 90_000,
+                    monotonic_ns: 1_000,
+                }
+            );
+
+            let later = select_video_clock(&mut fallback, missing_anchor(), 7, 93_003, 4_000)
+                .expect("later video should retain the bounded fallback anchor");
+            assert_eq!(later, first);
+        }
+
+        #[test]
+        fn audio_clock_handoff_releases_and_rebases_fallback() {
+            let mut fallback = VideoClockFallback::default();
+            select_video_clock(&mut fallback, missing_anchor(), 7, 90_000, 1_000).unwrap();
+            let audio = super::super::PresentationClock {
+                epoch: 7,
+                pts_90khz: 91_800,
+                monotonic_ns: 21_000_000,
+            };
+            assert_eq!(
+                select_video_clock(&mut fallback, Ok(audio), 7, 93_003, 22_000_000),
+                Ok(audio)
+            );
+
+            let next = select_video_clock(&mut fallback, missing_anchor(), 8, 180_000, 30_000_000)
+                .expect("a later epoch should establish a fresh fallback");
+            assert_eq!(
+                next,
+                super::super::PresentationClock {
+                    epoch: 8,
+                    pts_90khz: 180_000,
+                    monotonic_ns: 30_000_000,
+                }
+            );
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1540,7 +1769,10 @@ mod tests {
             session.accept(frame(FrameKind::AudioConfig, FLAG_END, 0, &config.encode())),
             Ok(SessionAction::AudioConfig(config))
         );
-        assert_eq!(session.initial_audio_credit().unwrap().units, 24_000);
+        assert_eq!(
+            session.initial_audio_credit().unwrap().units,
+            Capabilities::M3.audio_credit_frames
+        );
         let mut payload = [0_u8; 32];
         encode_audio_data(1, 0, 0, 2, &[0; 8], &mut payload).unwrap();
         assert!(matches!(

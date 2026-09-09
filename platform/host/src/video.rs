@@ -9,7 +9,9 @@ use std::{
     time::Duration,
 };
 
-use dvd_p4_companion_protocol::{ColourMatrix, PixelFormat, VideoConfig, VideoFrame, VideoRange};
+use dvd_p4_companion_protocol::{
+    Capabilities, ColourMatrix, PixelFormat, VideoConfig, VideoFrame, VideoRange,
+};
 use glium::{
     Display, DrawParameters, Program, Surface, VertexBuffer, implement_vertex,
     index::{NoIndices, PrimitiveType},
@@ -356,8 +358,10 @@ pub fn run_video_session(
         .build(&event_loop);
     let mut display = Some(display);
     let mut sink: Option<GliumVideoSink> = None;
-    let mut queued = VecDeque::with_capacity(3);
+    let mut queued = VecDeque::with_capacity(usize::from(Capabilities::M3.video_credit_frames));
     let mut ending = false;
+    let mut presented_frames = 0_u64;
+    let mut dropped_frames = 0_u64;
 
     #[allow(deprecated)]
     event_loop
@@ -471,6 +475,8 @@ pub fn run_video_session(
                             .remaining_until(scheduled.drop_after_ns)
                             .is_zero()
                         {
+                            dropped_frames = dropped_frames.saturating_add(1);
+                            log_video_outcomes(presented_frames, dropped_frames);
                             send_feedback(&feedback, released);
                             continue;
                         }
@@ -480,7 +486,11 @@ pub fn run_video_session(
                         match result.and_then(|renderer| {
                             renderer.present(scheduled.frame, &scheduled.pixels)
                         }) {
-                            Ok(()) => send_feedback(&feedback, released),
+                            Ok(()) => {
+                                presented_frames = presented_frames.saturating_add(1);
+                                log_video_outcomes(presented_frames, dropped_frames);
+                                send_feedback(&feedback, released);
+                            }
                             Err(error) => {
                                 send_feedback(&feedback, VideoFeedback::Failed(error.to_string()));
                                 target.exit();
@@ -498,6 +508,15 @@ pub fn run_video_session(
             let _ = &window;
         })
         .map_err(|error| VideoSinkError::Backend(error.to_string()))
+}
+
+fn log_video_outcomes(presented_frames: u64, dropped_frames: u64) {
+    let total = presented_frames.saturating_add(dropped_frames);
+    if total != 0 && total.is_multiple_of(300) {
+        eprintln!(
+            "video outcomes total={total} presented={presented_frames} dropped={dropped_frames}"
+        );
+    }
 }
 
 struct ScheduledFrame {

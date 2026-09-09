@@ -6,7 +6,7 @@ use std::{
     fmt,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -21,6 +21,7 @@ use dvd_p4_companion_protocol::{AudioConfig, AudioData, Clock, SampleFormat as W
 const CHANNELS: usize = 2;
 const SAMPLE_RATE: u32 = 48_000;
 const MAX_CLOCK_SEGMENTS: usize = 64;
+const START_BUFFER_FRAMES: usize = 24_000;
 
 /// Failure to configure or feed the platform audio sink.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -75,11 +76,23 @@ pub trait AudioSink {
     fn reset(&self);
 }
 
+/// Cumulative callback outcomes for end-to-end playback diagnostics.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct AudioDiagnostics {
+    /// Media sample frames copied to the device.
+    pub media_frames: u64,
+    /// Media sample frames discarded because their device positions passed.
+    pub late_frames: u64,
+    /// Device sample frames filled with silence.
+    pub silence_frames: u64,
+}
+
 /// CPAL-backed 48 kHz stereo audio sink.
 pub struct CpalAudioSink {
     stream: Stream,
     shared: Arc<Mutex<CallbackState>>,
     underrun_events: Arc<AtomicU32>,
+    started: AtomicBool,
     monotonic_origin: Instant,
     device_description: String,
 }
@@ -128,14 +141,11 @@ impl CpalAudioSink {
             Arc::clone(&shared),
             Arc::clone(&underrun_events),
         )?;
-        stream
-            .play()
-            .map_err(|error| AudioSinkError::Backend(error.to_string()))?;
-
         Ok(Self {
             stream,
             shared,
             underrun_events,
+            started: AtomicBool::new(false),
             monotonic_origin: Instant::now(),
             device_description,
         })
@@ -155,6 +165,11 @@ impl CpalAudioSink {
     /// Returns an error when `config` is not the canonical sink format.
     pub fn start_epoch(&self, config: AudioConfig) -> Result<(), AudioSinkError> {
         validate_config(config)?;
+        if self.started.swap(false, Ordering::AcqRel) {
+            self.stream
+                .pause()
+                .map_err(|error| AudioSinkError::Backend(error.to_string()))?;
+        }
         self.underrun_events.store(0, Ordering::Relaxed);
         lock_recover(&self.shared).start_epoch(config.epoch);
         Ok(())
@@ -167,13 +182,35 @@ impl CpalAudioSink {
         let now = u64::try_from(self.monotonic_origin.elapsed().as_nanos()).unwrap_or(u64::MAX);
         Duration::from_nanos(monotonic_ns.saturating_sub(now))
     }
+
+    /// Returns cumulative media, late-discard, and silence frame counts.
+    #[must_use]
+    pub fn diagnostics(&self) -> AudioDiagnostics {
+        lock_recover(&self.shared).diagnostics
+    }
 }
 
 impl AudioSink for CpalAudioSink {
     type Error = AudioSinkError;
 
     fn enqueue(&self, packet: AudioData<'_>) -> Result<(), Self::Error> {
-        lock_recover(&self.shared).enqueue(packet)
+        let ready = {
+            let mut shared = lock_recover(&self.shared);
+            shared.enqueue(packet)?;
+            shared.ready_to_start()
+        };
+        if ready
+            && self
+                .started
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            && let Err(error) = self.stream.play()
+        {
+            self.started.store(false, Ordering::Release);
+            lock_recover(&self.shared).reset();
+            return Err(AudioSinkError::Backend(error.to_string()));
+        }
+        Ok(())
     }
 
     fn clock(&self) -> Clock {
@@ -192,6 +229,9 @@ impl AudioSink for CpalAudioSink {
     }
 
     fn reset(&self) {
+        if self.started.swap(false, Ordering::AcqRel) {
+            let _ = self.stream.pause();
+        }
         self.underrun_events.store(0, Ordering::Relaxed);
         lock_recover(&self.shared).reset();
     }
@@ -264,12 +304,11 @@ fn build_typed_stream<T>(
 where
     T: SizedSample + Sample + FromSample<i16>,
 {
-    let callback_underruns = Arc::clone(&underrun_events);
     device
         .build_output_stream(
             config,
             move |output: &mut [T], info| {
-                write_callback(output, info, &shared, &callback_underruns);
+                write_callback(output, info, &shared);
             },
             move |_| {
                 underrun_events.fetch_add(1, Ordering::Relaxed);
@@ -283,42 +322,12 @@ fn write_callback<T>(
     output: &mut [T],
     info: &OutputCallbackInfo,
     shared: &Arc<Mutex<CallbackState>>,
-    underrun_events: &AtomicU32,
 ) where
     T: Sample + FromSample<i16>,
 {
     let silence = T::from_sample(0_i16);
-    let Ok(mut state) = shared.try_lock() else {
-        output.fill(silence);
-        underrun_events.fetch_add(1, Ordering::Relaxed);
-        return;
-    };
-    let output_frames = output.len() / CHANNELS;
-    let queued_frames = state.samples.len() / CHANNELS;
-    let media_frames = output_frames.min(queued_frames);
-    let first_sample = state
-        .next_enqueue_sample
-        .unwrap_or(0)
-        .saturating_sub(u64::try_from(queued_frames).unwrap_or(u64::MAX));
-
-    for sample in &mut output[..media_frames * CHANNELS] {
-        *sample = T::from_sample(state.samples.pop_front().unwrap_or(0));
-    }
-    output[media_frames * CHANNELS..].fill(silence);
-
-    if media_frames != 0 {
-        state.push_segment(PlaybackSegment {
-            first_sample,
-            frames: u32::try_from(media_frames).unwrap_or(u32::MAX),
-            starts_at: info.timestamp().playback,
-        });
-        state.released_frames = state
-            .released_frames
-            .saturating_add(u32::try_from(media_frames).unwrap_or(u32::MAX));
-    }
-    if media_frames < output_frames {
-        state.underruns = state.underruns.saturating_add(1);
-    }
+    let mut state = lock_recover(shared);
+    state.write_output(output, info.timestamp().playback, silence);
 }
 
 #[derive(Debug)]
@@ -327,9 +336,11 @@ struct CallbackState {
     capacity_frames: u32,
     samples: VecDeque<i16>,
     next_enqueue_sample: Option<u64>,
+    next_output_sample: Option<u64>,
     segments: VecDeque<PlaybackSegment>,
     released_frames: u32,
     underruns: u32,
+    diagnostics: AudioDiagnostics,
 }
 
 impl CallbackState {
@@ -339,9 +350,11 @@ impl CallbackState {
             capacity_frames,
             samples: VecDeque::with_capacity(sample_capacity),
             next_enqueue_sample: None,
+            next_output_sample: None,
             segments: VecDeque::with_capacity(MAX_CLOCK_SEGMENTS),
             released_frames: 0,
             underruns: 0,
+            diagnostics: AudioDiagnostics::default(),
         }
     }
 
@@ -389,6 +402,75 @@ impl CallbackState {
         Ok(())
     }
 
+    fn ready_to_start(&self) -> bool {
+        let queued_frames = self.samples.len() / CHANNELS;
+        let capacity_frames = usize::try_from(self.capacity_frames).unwrap_or(usize::MAX);
+        let threshold = capacity_frames.min(START_BUFFER_FRAMES);
+        queued_frames >= threshold
+    }
+
+    fn write_output<T>(&mut self, output: &mut [T], starts_at: StreamInstant, silence: T)
+    where
+        T: Sample + FromSample<i16>,
+    {
+        output.fill(silence);
+        let output_frames = output.len() / CHANNELS;
+        let queued_frames = self.samples.len() / CHANNELS;
+        let queue_first = self
+            .next_enqueue_sample
+            .unwrap_or(0)
+            .saturating_sub(u64::try_from(queued_frames).unwrap_or(u64::MAX));
+        let first_sample = self.next_output_sample.unwrap_or(queue_first);
+
+        // Silence already submitted to the device owns these sample positions.
+        // Discard any subsequently arriving media for them and return its
+        // storage credit instead of stretching the presentation timeline.
+        let late_frames = usize::try_from(first_sample.saturating_sub(queue_first))
+            .unwrap_or(usize::MAX)
+            .min(queued_frames);
+        for _ in 0..late_frames * CHANNELS {
+            self.samples.pop_front();
+        }
+        let queued_frames = queued_frames - late_frames;
+        let queue_first =
+            queue_first.saturating_add(u64::try_from(late_frames).unwrap_or(u64::MAX));
+        let silence_frames = usize::try_from(queue_first.saturating_sub(first_sample))
+            .unwrap_or(usize::MAX)
+            .min(output_frames);
+        let media_frames = (output_frames - silence_frames).min(queued_frames);
+        let media_start = silence_frames * CHANNELS;
+        let media_end = media_start + media_frames * CHANNELS;
+        for sample in &mut output[media_start..media_end] {
+            *sample = T::from_sample(self.samples.pop_front().unwrap_or(0));
+        }
+
+        let released_frames = late_frames.saturating_add(media_frames);
+        self.released_frames = self
+            .released_frames
+            .saturating_add(u32::try_from(released_frames).unwrap_or(u32::MAX));
+        self.diagnostics.media_frames = self
+            .diagnostics
+            .media_frames
+            .saturating_add(u64::try_from(media_frames).unwrap_or(u64::MAX));
+        self.diagnostics.late_frames = self
+            .diagnostics
+            .late_frames
+            .saturating_add(u64::try_from(late_frames).unwrap_or(u64::MAX));
+        self.diagnostics.silence_frames = self.diagnostics.silence_frames.saturating_add(
+            u64::try_from(output_frames.saturating_sub(media_frames)).unwrap_or(u64::MAX),
+        );
+        self.next_output_sample =
+            Some(first_sample.saturating_add(u64::try_from(output_frames).unwrap_or(u64::MAX)));
+        self.push_segment(PlaybackSegment {
+            first_sample,
+            frames: u32::try_from(output_frames).unwrap_or(u32::MAX),
+            starts_at,
+        });
+        if silence_frames.saturating_add(media_frames) < output_frames {
+            self.underruns = self.underruns.saturating_add(1);
+        }
+    }
+
     fn push_segment(&mut self, segment: PlaybackSegment) {
         if self.segments.len() == MAX_CLOCK_SEGMENTS {
             self.segments.pop_front();
@@ -401,22 +483,26 @@ impl CallbackState {
             self.segments.pop_front();
         }
         let rendered_frames = self.segments.front().map_or(0, |segment| {
-            let elapsed = now.duration_since(segment.starts_at).as_nanos();
-            let elapsed_frames = elapsed
-                .saturating_mul(u128::from(SAMPLE_RATE))
-                .checked_div(1_000_000_000)
-                .unwrap_or(0)
-                .min(u128::from(segment.frames));
+            let elapsed_frames = segment_elapsed_frames(*segment, now);
             segment
                 .first_sample
-                .saturating_add(u64::try_from(elapsed_frames).unwrap_or(u64::MAX))
+                .saturating_add(u64::from(elapsed_frames))
+        });
+        let software_queued = u64::try_from(self.samples.len() / CHANNELS).unwrap_or(u64::MAX);
+        let device_queued = self.segments.iter().fold(0_u64, |queued, segment| {
+            queued.saturating_add(u64::from(
+                segment
+                    .frames
+                    .saturating_sub(segment_elapsed_frames(*segment, now)),
+            ))
         });
         Clock {
             epoch: self.epoch,
             sample_rate: SAMPLE_RATE,
             rendered_frames,
             monotonic_ns,
-            queued_frames: u32::try_from(self.samples.len() / CHANNELS).unwrap_or(u32::MAX),
+            queued_frames: u32::try_from(software_queued.saturating_add(device_queued))
+                .unwrap_or(u32::MAX),
             underruns: self.underruns.saturating_add(underrun_events),
         }
     }
@@ -424,9 +510,11 @@ impl CallbackState {
     fn reset(&mut self) {
         self.samples.clear();
         self.next_enqueue_sample = None;
+        self.next_output_sample = None;
         self.segments.clear();
         self.released_frames = 0;
         self.underruns = 0;
+        self.diagnostics = AudioDiagnostics::default();
     }
 
     fn start_epoch(&mut self, epoch: u32) {
@@ -440,6 +528,16 @@ struct PlaybackSegment {
     first_sample: u64,
     frames: u32,
     starts_at: StreamInstant,
+}
+
+fn segment_elapsed_frames(segment: PlaybackSegment, now: StreamInstant) -> u32 {
+    let elapsed = now.duration_since(segment.starts_at).as_nanos();
+    let frames = elapsed
+        .saturating_mul(u128::from(SAMPLE_RATE))
+        .checked_div(1_000_000_000)
+        .unwrap_or(0)
+        .min(u128::from(segment.frames));
+    u32::try_from(frames).unwrap_or(u32::MAX)
 }
 
 fn lock_recover<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -466,7 +564,9 @@ mod tests {
     fn callback_state_accepts_exact_bounded_contiguous_pcm() {
         let mut state = CallbackState::new(4, 3, 6);
         let two_frames = [1, 0, 2, 0, 3, 0, 4, 0];
+        assert!(!state.ready_to_start());
         assert_eq!(state.enqueue(packet(4, 10, 2, &two_frames)), Ok(()));
+        assert!(!state.ready_to_start());
         assert_eq!(
             state.samples.iter().copied().collect::<Vec<_>>(),
             [1, 2, 3, 4]
@@ -485,6 +585,8 @@ mod tests {
                 requested: 2
             })
         );
+        assert_eq!(state.enqueue(packet(4, 12, 1, &[0; 4])), Ok(()));
+        assert!(state.ready_to_start());
     }
 
     #[test]
@@ -515,9 +617,74 @@ mod tests {
         assert_eq!(state.epoch, 5);
         assert!(state.samples.is_empty());
         assert_eq!(state.next_enqueue_sample, None);
+        assert_eq!(state.next_output_sample, None);
         assert!(state.segments.is_empty());
         assert_eq!(state.released_frames, 0);
         assert_eq!(state.underruns, 0);
         assert_eq!(state.enqueue(packet(5, 0, 1, &[0; 4])), Ok(()));
+    }
+
+    #[test]
+    fn clock_counts_software_and_device_queued_media() {
+        let mut state = CallbackState::new(4, 4, 8);
+        state.enqueue(packet(4, 60_000, 2, &[0; 8])).unwrap();
+        state.push_segment(PlaybackSegment {
+            first_sample: 10,
+            frames: 48_000,
+            starts_at: StreamInstant::ZERO,
+        });
+        state.push_segment(PlaybackSegment {
+            first_sample: 48_010,
+            frames: 12_000,
+            starts_at: StreamInstant::ZERO
+                .checked_add(Duration::from_secs(2))
+                .unwrap(),
+        });
+
+        let now = StreamInstant::ZERO
+            .checked_add(Duration::from_millis(500))
+            .unwrap();
+        let clock = state.clock(now, 1, 0);
+
+        assert_eq!(clock.rendered_frames, 24_010);
+        assert_eq!(clock.queued_frames, 36_002);
+    }
+
+    #[test]
+    fn callback_advances_through_silence_and_discards_late_media() {
+        let mut state = CallbackState::new(4, 8, 16);
+        state
+            .enqueue(packet(4, 100, 2, &[1, 0, 2, 0, 3, 0, 4, 0]))
+            .unwrap();
+        let mut first = [99_i16; 8];
+        state.write_output(&mut first, StreamInstant::ZERO, 0);
+
+        assert_eq!(first, [1, 2, 3, 4, 0, 0, 0, 0]);
+        assert_eq!(state.next_output_sample, Some(104));
+        assert_eq!(state.released_frames, 2);
+        assert_eq!(state.underruns, 1);
+
+        state
+            .enqueue(packet(
+                4,
+                102,
+                4,
+                &[10, 0, 11, 0, 12, 0, 13, 0, 14, 0, 15, 0, 16, 0, 17, 0],
+            ))
+            .unwrap();
+        let mut second = [99_i16; 4];
+        state.write_output(
+            &mut second,
+            StreamInstant::ZERO
+                .checked_add(Duration::from_millis(1))
+                .unwrap(),
+            0,
+        );
+
+        assert_eq!(second, [14, 15, 16, 17]);
+        assert_eq!(state.next_output_sample, Some(106));
+        assert_eq!(state.released_frames, 6);
+        assert_eq!(state.underruns, 1);
+        assert!(state.samples.is_empty());
     }
 }

@@ -32,6 +32,12 @@ pub struct PsramBuffer {
 // tasks does not invalidate the allocation or create aliasing.
 unsafe impl Send for PsramBuffer {}
 
+// SAFETY: shared access is exposed only as an immutable `&[u8]` over a stable
+// allocation, so concurrent reads from multiple tasks cannot race; mutation
+// requires `&mut`, which the borrow checker keeps unique. This lets a frozen
+// frame buffer travel through an `Arc` to the transmit task.
+unsafe impl Sync for PsramBuffer {}
+
 impl PsramBuffer {
     pub fn try_allocate(len: usize) -> Result<Self, PsramAllocationError> {
         // SAFETY: the capability allocator returns either null or an allocation

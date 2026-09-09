@@ -8,7 +8,7 @@ use std::io::{self, Read};
 #[cfg(not(any(feature = "mmc-proxy", feature = "playback-proxy")))]
 use dvd_p4_mpeg2::DecodeLimits;
 
-#[cfg(feature = "usb-test")]
+#[cfg(any(feature = "usb-test", feature = "playback-profile"))]
 mod cycles;
 #[cfg(not(feature = "mmc-proxy"))]
 mod idct_pie;

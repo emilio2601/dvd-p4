@@ -5,7 +5,14 @@
 CONFIG_ESP_MAIN_TASK_STACK_SIZE=32768
 CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE=4096
 CONFIG_FREERTOS_IDLE_TASK_STACKSIZE=4096
+CONFIG_FREERTOS_HZ=1000
 CONFIG_PTHREAD_TASK_STACK_SIZE_DEFAULT=4096
+
+# Keep the decode (main) task on core 0. It runs at a higher priority than the
+# floating link task, so the link task is scheduled onto core 1 and the two
+# overlap without the decode task ever migrating onto core 1 and disturbing the
+# USB device task there, which corrupted the link stream when it did.
+CONFIG_ESP_MAIN_TASK_AFFINITY_CPU0=y
 
 # Hardware discovered on 2026-09-02 with espflash 4.5.0 and espefuse 4.12.0.
 # The attached rev-3.1 ESP32-P4 has 16 MiB SPI flash and a 32 MiB in-package
@@ -29,11 +36,15 @@ CONFIG_CACHE_L2_CACHE_LINE_128B=y
 # not subscribe IDLE0 and emit repeated register dumps during valid decoding.
 # CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU0 is not set
 
-# Keep the USB-OTG TinyUSB CDC interface exclusively available to the USB test
-# data protocol. Firmware logs and the interactive console remain on UART0 so
-# they can never be inserted into a compressed byte stream.
+# Keep the USB-OTG TinyUSB CDC interface exclusively available to the data
+# protocol. Firmware logs and the interactive console remain on UART0 so they
+# can never be inserted into the framed byte stream.
 CONFIG_ESP_CONSOLE_SECONDARY_NONE=y
 CONFIG_TINYUSB_CDC_ENABLED=y
 CONFIG_TINYUSB_CDC_RX_BUFSIZE=10000
-CONFIG_TINYUSB_CDC_TX_BUFSIZE=4096
+# Keep one complete protocol frame plus endpoint headroom in the FIFO without
+# using TinyUSB's maximum 32768-byte ring depth.
+CONFIG_TINYUSB_CDC_TX_BUFSIZE=24576
+# esp_tinyusb requires RX_BUFSIZE >= EP_BUFSIZE; violating that relation can
+# drop the tail of an OUT transfer and destroy protocol framing.
 CONFIG_TINYUSB_CDC_EP_BUFSIZE=8192

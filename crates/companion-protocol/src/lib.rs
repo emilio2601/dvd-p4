@@ -316,8 +316,8 @@ impl Capabilities {
         max_frame_payload: MAX_FRAME_PAYLOAD,
         max_mmc_transfer: MAX_MMC_TRANSFER,
         features: features::M3,
-        audio_credit_frames: 24_000,
-        video_credit_frames: 3,
+        audio_credit_frames: 96_000,
+        video_credit_frames: 35,
         max_video_width: 720,
         max_video_height: 576,
     };
@@ -927,8 +927,8 @@ mod tests {
     #[test]
     fn complete_m3_capabilities_have_stable_layout() {
         let literal = [
-            0x00, 0x40, 0, 0, 0x00, 0x00, 0x02, 0, 0x0f, 0, 0, 0, 0xc0, 0x5d, 0, 0, 3, 0, 0xd0, 2,
-            0x40, 2, 0, 0,
+            0x00, 0x40, 0, 0, 0x00, 0x00, 0x02, 0, 0x0f, 0, 0, 0, 0x00, 0x77, 0x01, 0, 35, 0, 0xd0,
+            2, 0x40, 2, 0, 0,
         ];
         assert_eq!(Capabilities::decode(&literal), Ok(Capabilities::M3));
         assert_eq!(Capabilities::M3.encode(), literal);

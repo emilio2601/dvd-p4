@@ -210,12 +210,14 @@ fn serve(_link_path: &Path, _drive_path: &Path) -> Result<(), Box<dyn Error>> {
 fn play(link_path: &Path, drive_path: &Path) -> Result<(), Box<dyn Error>> {
     use std::{path::PathBuf, sync::mpsc, thread};
 
+    use dvd_p4_companion_protocol::Capabilities;
     use dvd_p4_host::video::{VideoCommand, VideoFeedback};
 
     let link_path = PathBuf::from(link_path);
     let drive_path = PathBuf::from(drive_path);
-    let (video_sender, video_receiver) = mpsc::sync_channel::<VideoCommand>(4);
-    let (feedback_sender, feedback_receiver) = mpsc::sync_channel::<VideoFeedback>(8);
+    let video_capacity = usize::from(Capabilities::M3.video_credit_frames);
+    let (video_sender, video_receiver) = mpsc::sync_channel::<VideoCommand>(video_capacity);
+    let (feedback_sender, feedback_receiver) = mpsc::sync_channel::<VideoFeedback>(video_capacity);
     let session = thread::spawn(move || {
         dvd_p4_host::playback::run_linux_session(
             &link_path,

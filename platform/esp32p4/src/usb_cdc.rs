@@ -27,6 +27,11 @@ unsafe extern "C" {
 }
 
 /// Installed CDC interface exposed as a blocking ordered byte stream.
+///
+/// Zero-sized handle to the single installed CDC interface, so it is `Copy`:
+/// the playback pipeline keeps the handle after moving it into the transport,
+/// and never performs link I/O through two handles at once.
+#[derive(Clone, Copy)]
 pub(crate) struct UsbCdc;
 
 impl UsbCdc {
