@@ -65,7 +65,7 @@ pub enum ParseError {
     /// End of input arrived in the middle of a unit.
     Truncated,
     /// Parser was called again after a fatal error.
-    Poisoned,
+    Faulted,
 }
 
 /// Status after consuming a prefix of one input chunk.
@@ -287,7 +287,7 @@ pub struct ProgramStreamParser<'a> {
     scratch: &'a mut [u8],
     used: usize,
     required: Option<usize>,
-    poisoned: bool,
+    faulted: bool,
 }
 
 impl<'a> ProgramStreamParser<'a> {
@@ -299,16 +299,16 @@ impl<'a> ProgramStreamParser<'a> {
             scratch,
             used: 0,
             required: None,
-            poisoned: false,
+            faulted: false,
         }
     }
 
     /// Consumes bytes up to one complete Program Stream event.
     pub fn push<'parser>(&'parser mut self, input: &[u8]) -> Progress<'parser> {
-        if self.poisoned {
+        if self.faulted {
             return Progress {
                 consumed: 0,
-                status: Status::Error(ParseError::Poisoned),
+                status: Status::Error(ParseError::Faulted),
             };
         }
 
@@ -412,10 +412,10 @@ impl<'a> ProgramStreamParser<'a> {
     /// # Errors
     ///
     /// Returns [`ParseError::Truncated`] for a partial unit or the prior fatal
-    /// error state when poisoned.
+    /// error state when faulted.
     pub const fn finish(&self) -> Result<(), ParseError> {
-        if self.poisoned {
-            Err(ParseError::Poisoned)
+        if self.faulted {
+            Err(ParseError::Faulted)
         } else if self.used == 0 {
             Ok(())
         } else {
@@ -424,7 +424,7 @@ impl<'a> ProgramStreamParser<'a> {
     }
 
     fn fail(&mut self, consumed: usize, error: ParseError) -> Progress<'_> {
-        self.poisoned = true;
+        self.faulted = true;
         Progress {
             consumed,
             status: Status::Error(error),
@@ -757,7 +757,7 @@ mod tests {
     }
 
     #[test]
-    fn reports_truncation_and_poisoning() {
+    fn reports_truncation_and_faulting() {
         let mut scratch = [0; 32];
         let mut parser = ProgramStreamParser::new(&mut scratch);
         assert_eq!(parser.push(&VIDEO_PES[..10]).status, Status::NeedInput);
@@ -769,7 +769,7 @@ mod tests {
             parser.push(&[1, 2, 3, 4]).status,
             Status::Error(ParseError::StartCodePrefix)
         );
-        assert_eq!(parser.push(&[]).status, Status::Error(ParseError::Poisoned));
+        assert_eq!(parser.push(&[]).status, Status::Error(ParseError::Faulted));
     }
 
     #[test]

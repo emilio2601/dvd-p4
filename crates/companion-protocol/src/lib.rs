@@ -124,7 +124,7 @@ pub struct FrameDecoder<'a> {
     header_used: usize,
     payload_used: usize,
     pending: Option<FrameHeader>,
-    poisoned: bool,
+    faulted: bool,
 }
 
 impl<'a> FrameDecoder<'a> {
@@ -137,16 +137,16 @@ impl<'a> FrameDecoder<'a> {
             header_used: 0,
             payload_used: 0,
             pending: None,
-            poisoned: false,
+            faulted: false,
         }
     }
 
     /// Consumes bytes through at most one complete frame.
     pub fn push<'decoder>(&'decoder mut self, input: &[u8]) -> DecodeProgress<'decoder> {
-        if self.poisoned {
+        if self.faulted {
             return DecodeProgress {
                 consumed: 0,
-                status: DecodeStatus::Error(ProtocolError::Poisoned),
+                status: DecodeStatus::Error(ProtocolError::Faulted),
             };
         }
 
@@ -183,7 +183,7 @@ impl<'a> FrameDecoder<'a> {
         }
 
         let Some(header) = self.pending else {
-            return self.fail(consumed, ProtocolError::Poisoned);
+            return self.fail(consumed, ProtocolError::Faulted);
         };
         let Ok(payload_len) = usize::try_from(header.payload_len) else {
             return self.fail(consumed, ProtocolError::LengthOverflow);
@@ -213,7 +213,7 @@ impl<'a> FrameDecoder<'a> {
     }
 
     fn fail(&mut self, consumed: usize, error: ProtocolError) -> DecodeProgress<'_> {
-        self.poisoned = true;
+        self.faulted = true;
         DecodeProgress {
             consumed,
             status: DecodeStatus::Error(error),
@@ -294,7 +294,7 @@ pub enum ProtocolError {
     InvalidValue(&'static str),
     LengthOverflow,
     ScratchTooSmall { required: usize, available: usize },
-    Poisoned,
+    Faulted,
 }
 
 /// Handshake limits and feature set.

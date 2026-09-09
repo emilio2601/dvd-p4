@@ -241,7 +241,7 @@ pub enum WireError {
         available: usize,
     },
     /// Parser was used after an error without a session reset.
-    Poisoned,
+    Faulted,
     /// Payload length does not match its message kind.
     InvalidPayloadLength {
         /// Expected length when fixed, or minimum length otherwise.
@@ -294,7 +294,7 @@ pub struct FrameDecoder<'a> {
     header_used: usize,
     payload_used: usize,
     pending: Option<FrameHeader>,
-    poisoned: bool,
+    faulted: bool,
 }
 
 impl<'a> FrameDecoder<'a> {
@@ -307,16 +307,16 @@ impl<'a> FrameDecoder<'a> {
             header_used: 0,
             payload_used: 0,
             pending: None,
-            poisoned: false,
+            faulted: false,
         }
     }
 
     /// Consumes bytes up to one frame, retaining partial headers and payloads.
     pub fn push<'decoder>(&'decoder mut self, input: &[u8]) -> DecodeProgress<'decoder> {
-        if self.poisoned {
+        if self.faulted {
             return DecodeProgress {
                 consumed: 0,
-                status: DecodeStatus::Error(WireError::Poisoned),
+                status: DecodeStatus::Error(WireError::Faulted),
             };
         }
 
@@ -356,7 +356,7 @@ impl<'a> FrameDecoder<'a> {
         }
 
         let Some(header) = self.pending else {
-            return self.fail(consumed, WireError::Poisoned);
+            return self.fail(consumed, WireError::Faulted);
         };
         let payload_len = match u16::try_from(header.payload_len) {
             Ok(length) => usize::from(length),
@@ -387,7 +387,7 @@ impl<'a> FrameDecoder<'a> {
     }
 
     fn fail(&mut self, consumed: usize, error: WireError) -> DecodeProgress<'_> {
-        self.poisoned = true;
+        self.faulted = true;
         DecodeProgress {
             consumed,
             status: DecodeStatus::Error(error),
@@ -677,7 +677,7 @@ mod tests {
     }
 
     #[test]
-    fn decoder_stops_at_one_frame_and_poisoning_requires_reset() {
+    fn decoder_stops_at_one_frame_and_faulting_requires_reset() {
         let header = FrameHeader {
             kind: FrameKind::MmcComplete,
             flags: 0,
@@ -701,7 +701,7 @@ mod tests {
         );
         assert_eq!(
             decoder.push(&[]).status,
-            DecodeStatus::Error(WireError::Poisoned)
+            DecodeStatus::Error(WireError::Faulted)
         );
     }
 
