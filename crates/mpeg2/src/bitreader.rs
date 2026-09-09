@@ -122,6 +122,41 @@ impl<'a> BitReader<'a> {
         }
     }
 
+    /// Returns the next sixteen bits using one unaligned halfword prefix.
+    ///
+    /// The ESP32-P4 coefficient loop uses its supported unaligned scalar load
+    /// and one following byte instead of assembling and byte-swapping a full
+    /// four-byte word for every run-level symbol.
+    #[cfg_attr(target_os = "espidf", allow(unsafe_code))]
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(crate) fn peek_u16_wide_validated(&self) -> u16 {
+        debug_assert!(self.remaining() >= 16);
+        #[cfg(target_os = "espidf")]
+        {
+            let byte_index = self.bit_position / 8;
+            let bit_offset = self.bit_position % 8;
+            // SAFETY: sixteen remaining bits cover the two-byte prefix. At a
+            // nonzero bit offset they also cover at least one bit of the next
+            // byte, which proves that byte exists.
+            let prefix = unsafe {
+                core::ptr::read_unaligned(self.bytes.as_ptr().add(byte_index).cast::<u16>())
+            };
+            let prefix = prefix.rotate_left(8);
+            if bit_offset == 0 {
+                prefix
+            } else {
+                // SAFETY: the argument above establishes the third byte.
+                let next = unsafe { *self.bytes.get_unchecked(byte_index + 2) };
+                extract_u16_from_be_prefix(prefix, next, bit_offset)
+            }
+        }
+        #[cfg(not(target_os = "espidf"))]
+        {
+            self.peek_u16_validated()
+        }
+    }
+
     /// Returns whether the next 23 bits are zero after the caller has
     /// established that they are available.
     ///
@@ -287,9 +322,21 @@ impl<'a> BitReader<'a> {
     }
 }
 
+#[cfg(any(target_os = "espidf", test))]
+// This three-operation helper is part of every wide VLC peek. Keeping it in
+// the caller produced the measured P4 coefficient-decode improvement.
+#[allow(clippy::inline_always)]
+#[inline(always)]
+fn extract_u16_from_be_prefix(prefix: u16, next: u8, bit_offset: usize) -> u16 {
+    debug_assert!((1..8).contains(&bit_offset));
+    let word = (u32::from(prefix) << 8) | u32::from(next);
+    u16::try_from((word >> (8 - bit_offset)) & u32::from(u16::MAX))
+        .expect("the fixed window is masked to sixteen bits")
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{BitReader, BitReaderError};
+    use super::{BitReader, BitReaderError, extract_u16_from_be_prefix};
 
     fn reference_read(bytes: &[u8], position: usize, count: u8) -> Result<u32, BitReaderError> {
         if count > 32 {
@@ -443,6 +490,20 @@ mod tests {
                 assert_eq!(reader.peek_u16_validated(), expected);
                 assert_eq!(reader.position(), usize::from(position));
             }
+        }
+    }
+
+    #[test]
+    fn wide_word_peek_formula_matches_every_alignment() {
+        let bytes = [0x93, 0x5a, 0xc7, 0x2e];
+        let prefix = u16::from_be_bytes([bytes[0], bytes[1]]);
+        assert_eq!(u32::from(prefix), reference_read(&bytes, 0, 16).unwrap());
+        for bit_offset in 1..8 {
+            let expected = reference_read(&bytes, bit_offset, 16).unwrap();
+            assert_eq!(
+                u32::from(extract_u16_from_be_prefix(prefix, bytes[2], bit_offset)),
+                expected
+            );
         }
     }
 

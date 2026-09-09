@@ -173,38 +173,36 @@ impl<const CAPACITY: usize> VideoPtsAssociator<CAPACITY> {
             self.pending_pts = Some(pts);
         }
 
-        for (index, &byte) in payload.iter().enumerate() {
+        // The first three bytes complete windows that began in an earlier
+        // packet, so they take the byte-serial path. From index 3 on, every
+        // window lies inside `payload` and only positions preceded by the
+        // `00 00 01` prefix need to be examined.
+        let serial = payload.len().min(3);
+        for (index, &byte) in payload[..serial].iter().enumerate() {
             self.start_code_window = (self.start_code_window << 8) | u32::from(byte);
             self.window_bytes = self.window_bytes.saturating_add(1).min(4);
-            if self.window_bytes < 4 {
-                continue;
+            if self.window_bytes == 4 {
+                self.observe_window(self.start_code_window, index)?;
             }
-            match self.start_code_window {
-                0x0000_01b3 | 0x0000_01b8 => {
-                    if self.opened_pts.is_none() {
-                        self.opened_pts = self.pending_pts.take();
+        }
+        let mut index = 3;
+        while index < payload.len() {
+            match payload[index - 1] {
+                0x01 => {
+                    if payload[index - 3] == 0 && payload[index - 2] == 0 {
+                        self.observe_window(0x0000_0100 | u32::from(payload[index]), index)?;
                     }
+                    index += 1;
                 }
-                0x0000_0100 => {
-                    if let Some(pts_90khz) =
-                        self.opened_pts.take().or_else(|| self.pending_pts.take())
-                    {
-                        let picture_start = self
-                            .elementary_offset
-                            .checked_add(
-                                u64::try_from(index)
-                                    .map_err(|_| TimestampAssociationError::OffsetOverflow)?,
-                            )
-                            .and_then(|end| end.checked_sub(3))
-                            .ok_or(TimestampAssociationError::OffsetOverflow)?;
-                        self.record(PictureTimestamp {
-                            picture_start,
-                            pts_90khz,
-                        });
-                    }
-                }
-                _ => {}
+                0x00 => index += 1,
+                // A byte that is neither zero nor one cannot belong to a prefix
+                // ending here or at either of the next two positions.
+                _ => index += 3,
             }
+        }
+        if let Some(tail) = payload.last_chunk::<4>() {
+            self.start_code_window = u32::from_be_bytes(*tail);
+            self.window_bytes = 4;
         }
         self.elementary_offset = self
             .elementary_offset
@@ -213,6 +211,41 @@ impl<const CAPACITY: usize> VideoPtsAssociator<CAPACITY> {
                     .map_err(|_| TimestampAssociationError::OffsetOverflow)?,
             )
             .ok_or(TimestampAssociationError::OffsetOverflow)?;
+        Ok(())
+    }
+
+    /// Applies the access-unit rules to the four-byte window whose last byte
+    /// sits at `index` within the current packet.
+    fn observe_window(
+        &mut self,
+        window: u32,
+        index: usize,
+    ) -> Result<(), TimestampAssociationError> {
+        match window {
+            0x0000_01b3 | 0x0000_01b8 => {
+                if self.opened_pts.is_none() {
+                    self.opened_pts = self.pending_pts.take();
+                }
+            }
+            0x0000_0100 => {
+                if let Some(pts_90khz) = self.opened_pts.take().or_else(|| self.pending_pts.take())
+                {
+                    let picture_start = self
+                        .elementary_offset
+                        .checked_add(
+                            u64::try_from(index)
+                                .map_err(|_| TimestampAssociationError::OffsetOverflow)?,
+                        )
+                        .and_then(|end| end.checked_sub(3))
+                        .ok_or(TimestampAssociationError::OffsetOverflow)?;
+                    self.record(PictureTimestamp {
+                        picture_start,
+                        pts_90khz,
+                    });
+                }
+            }
+            _ => {}
+        }
         Ok(())
     }
 
@@ -812,6 +845,102 @@ mod tests {
         assert_eq!(full.take(0), None);
         assert_eq!(full.take(4), Some(2));
         assert_eq!(full.take(8), Some(3));
+    }
+
+    /// Byte-serial reference for the prefix-skipping scanner.
+    struct SerialAssociator {
+        offset: u64,
+        window: u32,
+        window_bytes: u8,
+        pending: Option<u64>,
+        opened: Option<u64>,
+        found: [(u64, u64); 64],
+        count: usize,
+    }
+
+    impl SerialAssociator {
+        fn push(&mut self, pts: Option<u64>, payload: &[u8]) {
+            if let Some(pts) = pts {
+                self.pending = Some(pts);
+            }
+            for (index, &byte) in payload.iter().enumerate() {
+                self.window = (self.window << 8) | u32::from(byte);
+                self.window_bytes = self.window_bytes.saturating_add(1).min(4);
+                if self.window_bytes < 4 {
+                    continue;
+                }
+                match self.window {
+                    0x0000_01b3 | 0x0000_01b8 => {
+                        if self.opened.is_none() {
+                            self.opened = self.pending.take();
+                        }
+                    }
+                    0x0000_0100 => {
+                        if let Some(pts) = self.opened.take().or_else(|| self.pending.take()) {
+                            self.found[self.count] = (self.offset + index as u64 - 3, pts);
+                            self.count += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            self.offset += payload.len() as u64;
+        }
+    }
+
+    #[test]
+    fn prefix_skipping_scan_matches_the_byte_serial_reference() {
+        // Sparse alphabet so start-code prefixes, lone zeros, and ones are
+        // frequent, with packet splits landing inside prefixes.
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut stream = [0_u8; 4_096];
+        for byte in &mut stream {
+            *byte = match next() % 16 {
+                0..=5 => 0x00,
+                6..=8 => 0x01,
+                9 => 0xb3,
+                10 => 0xb8,
+                _ => u8::try_from(next() % 256).unwrap_or(0xff),
+            };
+        }
+        let mut reference = SerialAssociator {
+            offset: 0,
+            window: 0,
+            window_bytes: 0,
+            pending: None,
+            opened: None,
+            found: [(0, 0); 64],
+            count: 0,
+        };
+        let mut scanner = VideoPtsAssociator::<64>::new();
+        let mut cursor = 0;
+        let mut packet = 0_u64;
+        while cursor < stream.len() {
+            let len = usize::try_from(1 + next() % 23).unwrap_or(1);
+            let end = (cursor + len).min(stream.len());
+            let pts =
+                (packet.is_multiple_of(3) && reference.pending.is_none()).then_some(packet * 3_003);
+            let payload = &stream[cursor..end];
+            reference.push(pts, payload);
+            scanner
+                .push_packet(pts, payload)
+                .expect("a scanner PTS may never wait for more than one picture here");
+            // Drain both after each packet so a full table never evicts.
+            for (picture_start, pts) in &reference.found[..reference.count] {
+                assert_eq!(scanner.take(*picture_start), Some(*pts));
+            }
+            reference.count = 0;
+            cursor = end;
+            packet += 1;
+        }
+        assert_eq!(scanner.elementary_offset(), stream.len() as u64);
+        assert_eq!(scanner.take(0), None);
     }
 
     fn assert_video(event: Event<'_>) {

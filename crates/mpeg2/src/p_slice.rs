@@ -529,6 +529,7 @@ pub(crate) fn decode_prepared_progressive_p_slice_profiled<
                                 );
                                 profiler.end(DecodeProfileStage::NonIntraCoefficientDecode);
                                 decoded?;
+                                profiler.non_intra_block_density(block.non_zero_count);
                                 profiler.begin(DecodeProfileStage::NonIntraInverseQuantization);
                                 #[cfg(not(target_os = "espidf"))]
                                 let quantization = quantizer.inverse_quantize_non_intra_in_place(

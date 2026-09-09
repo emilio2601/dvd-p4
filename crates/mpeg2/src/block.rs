@@ -378,7 +378,7 @@ static ALTERNATE_AC_PACKED: PackedAcLookup = build_packed_ac_lookup(ALTERNATE_AC
 
 #[cfg_attr(target_os = "espidf", allow(unsafe_code))]
 #[cfg_attr(target_os = "espidf", unsafe(link_section = ".dram1"))]
-static ZIGZAG_TO_RASTER: [usize; 64] = [
+static ZIGZAG_TO_RASTER: [u8; 64] = [
     0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20,
     13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59,
     52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
@@ -386,7 +386,7 @@ static ZIGZAG_TO_RASTER: [usize; 64] = [
 
 #[cfg_attr(target_os = "espidf", allow(unsafe_code))]
 #[cfg_attr(target_os = "espidf", unsafe(link_section = ".dram1"))]
-static ALTERNATE_TO_RASTER: [usize; 64] = [
+static ALTERNATE_TO_RASTER: [u8; 64] = [
     0, 8, 16, 24, 1, 9, 2, 10, 17, 25, 32, 40, 48, 56, 57, 49, 41, 33, 26, 18, 3, 11, 4, 12, 19,
     27, 34, 42, 50, 58, 35, 43, 51, 59, 20, 28, 5, 13, 6, 14, 21, 29, 36, 44, 52, 60, 37, 45, 53,
     61, 22, 30, 7, 15, 23, 31, 38, 46, 54, 62, 39, 47, 55, 63,
@@ -697,6 +697,7 @@ struct FusedNonIntraQuantization<'a> {
 
 #[cfg_attr(target_os = "espidf", allow(unsafe_code))]
 #[cfg_attr(target_os = "espidf", unsafe(link_section = ".iram1"))]
+#[allow(clippy::too_many_lines)]
 fn decode_non_intra_block_into_from_reader_impl<
     const QUANTIZED: bool,
     const LINEAR_DEFAULT: bool,
@@ -716,10 +717,15 @@ fn decode_non_intra_block_into_from_reader_impl<
     );
     let mut scan_index = 0_usize;
     let mut non_zero_count = 0_u8;
+    let scan_to_raster = scan_to_raster(scan);
 
     let code_position = reader.position();
     let first_coefficient_sign = if FAST_WINDOW || reader.remaining() >= 16 {
-        let window = reader.peek_u16_validated();
+        let window = if FAST_WINDOW {
+            reader.peek_u16_wide_validated()
+        } else {
+            reader.peek_u16_validated()
+        };
         if window & 0x8000 != 0 {
             reader.advance_validated(2);
             Some(window & 0x4000 != 0)
@@ -737,8 +743,14 @@ fn decode_non_intra_block_into_from_reader_impl<
     };
     if let Some(negative) = first_coefficient_sign {
         let level = if negative { -1 } else { 1 };
-        let raster_index =
-            coefficient_raster_index(&mut scan_index, 0, scan, 0, base_offset, code_position)?;
+        let raster_index = coefficient_raster_index_from_map(
+            &mut scan_index,
+            0,
+            scan_to_raster,
+            0,
+            base_offset,
+            code_position,
+        )?;
         if !QUANTIZED {
             block.coefficients[raster_index] = level;
         }
@@ -762,7 +774,7 @@ fn decode_non_intra_block_into_from_reader_impl<
             &mut scan_index,
             &mut non_zero_count,
             &mut block.non_zero_mask,
-            scan,
+            scan_to_raster,
             base_offset,
             code_position,
         )?;
@@ -794,7 +806,7 @@ fn decode_non_intra_block_into_from_reader_impl<
             &mut scan_index,
             &mut non_zero_count,
             &mut block.non_zero_mask,
-            scan,
+            scan_to_raster,
             base_offset,
             code_position,
         )?;
@@ -857,7 +869,7 @@ fn decode_non_intra_ac_code<const QUANTIZED: bool>(
     scan_index: &mut usize,
     non_zero_count: &mut u8,
     non_zero_mask: &mut u64,
-    scan: CoefficientScan,
+    scan_to_raster: &[u8; 64],
     base_offset: u64,
     code_position: usize,
 ) -> Result<(usize, i16), DecodeError> {
@@ -876,8 +888,14 @@ fn decode_non_intra_ac_code<const QUANTIZED: bool>(
         }
         DecodedAcCode::RunLevel { run, level } => (run, level),
     };
-    let raster_index =
-        coefficient_raster_index(scan_index, run, scan, 0, base_offset, code_position)?;
+    let raster_index = coefficient_raster_index_from_map(
+        scan_index,
+        run,
+        scan_to_raster,
+        0,
+        base_offset,
+        code_position,
+    )?;
     if !QUANTIZED {
         coefficients[raster_index] = level;
     }
@@ -1121,7 +1139,11 @@ fn peek_packed_ac_match_impl<const FAST_WINDOW: bool>(
         IntraVlcFormat::Default => &DEFAULT_AC_PACKED,
         IntraVlcFormat::Alternate => &ALTERNATE_AC_PACKED,
     };
-    let window = reader.peek_u16_validated();
+    let window = if FAST_WINDOW {
+        reader.peek_u16_wide_validated()
+    } else {
+        reader.peek_u16_validated()
+    };
     let primary = usize::from(window >> 6);
     let mut packed = lookup.primary[primary];
     if packed == 0 {
@@ -1329,7 +1351,33 @@ fn coefficient_raster_index(
     base_offset: u64,
     code_position: usize,
 ) -> Result<usize, DecodeError> {
-    let coefficient_index = scan_index.saturating_add(usize::from(run));
+    coefficient_raster_index_from_map(
+        scan_index,
+        run,
+        scan_to_raster(scan),
+        minimum_index,
+        base_offset,
+        code_position,
+    )
+}
+
+const fn scan_to_raster(scan: CoefficientScan) -> &'static [u8; 64] {
+    match scan {
+        CoefficientScan::ZigZag => &ZIGZAG_TO_RASTER,
+        CoefficientScan::Alternate => &ALTERNATE_TO_RASTER,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn coefficient_raster_index_from_map(
+    scan_index: &mut usize,
+    run: u8,
+    scan_to_raster: &[u8; 64],
+    minimum_index: u32,
+    base_offset: u64,
+    code_position: usize,
+) -> Result<usize, DecodeError> {
+    let coefficient_index = *scan_index + usize::from(run);
     if coefficient_index >= 64 {
         return Err(coefficient_index_error(
             base_offset,
@@ -1338,10 +1386,7 @@ fn coefficient_raster_index(
             coefficient_index,
         ));
     }
-    let raster_index = match scan {
-        CoefficientScan::ZigZag => ZIGZAG_TO_RASTER[coefficient_index],
-        CoefficientScan::Alternate => ALTERNATE_TO_RASTER[coefficient_index],
-    };
+    let raster_index = usize::from(scan_to_raster[coefficient_index]);
     *scan_index = coefficient_index + 1;
     Ok(raster_index)
 }

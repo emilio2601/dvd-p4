@@ -122,6 +122,10 @@ pub trait DecodeProfiler {
 
     /// Records the number of nonzero coefficients in one decoded intra block.
     fn intra_block_density(&mut self, _non_zero_count: u8) {}
+
+    /// Records the number of coded coefficients in one non-intra block before
+    /// mismatch control possibly toggles coefficient 63.
+    fn non_intra_block_density(&mut self, _non_zero_count: u8) {}
 }
 
 /// Zero-sized profiler used by the normal decoder constructor.

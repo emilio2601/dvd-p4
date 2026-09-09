@@ -772,6 +772,8 @@ where
     }
 
     #[allow(clippy::too_many_lines)]
+    #[cfg_attr(target_os = "espidf", allow(unsafe_code))]
+    #[cfg_attr(target_os = "espidf", unsafe(link_section = ".iram1"))]
     fn decode_slice<
         Profiler: DecodeProfiler,
         Quantizer: InverseQuantizationKernel,
