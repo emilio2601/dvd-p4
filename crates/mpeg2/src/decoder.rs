@@ -13,7 +13,7 @@ use crate::{
     PresentationInfo, QuantizerScaleType, ScalarInverseDct, ScalarInverseQuantization,
     ScalarMotionCompensation, SequenceParameters, StartCode, StartCodeUnit, StartCodeUnitAssembler,
     StreamPosition, SyntaxContext, VideoFormat,
-    anchor_reorder::{AnchorReorder, CadenceError, CompleteFrameError, ReferenceError},
+    anchor_reorder::{AnchorReorder, ReferenceError},
     b_slice::{
         BidirectionalReferences, BidirectionalSliceContext,
         decode_prepared_progressive_b_slice_profiled,
@@ -468,14 +468,11 @@ where
                         self.events.push(event);
                     })?;
             }
-            self.state
-                .anchors
-                .end(
-                    StreamPosition::byte(position),
-                    StreamEndReason::CleanEof,
-                    &mut |event| self.events.push(event),
-                )
-                .map_err(cadence_error)?;
+            self.state.anchors.end(
+                StreamPosition::byte(position),
+                StreamEndReason::CleanEof,
+                &mut |event| self.events.push(event),
+            );
         }
         self.eof_processed = true;
         Ok(self
@@ -565,7 +562,7 @@ where
                 | HeaderTraceEvent::SequenceDisplayExtension(_)
                 | HeaderTraceEvent::UserData { .. }
         ) {
-            self.activate_pending_format(emit)?;
+            self.activate_pending_format(emit);
         }
         match event {
             HeaderTraceEvent::SequenceExtension { parameters, .. } => {
@@ -612,14 +609,11 @@ where
                     )?;
                 }
             }
-            HeaderTraceEvent::SequenceEnd(start_code) => self
-                .anchors
-                .end(
-                    StreamPosition::byte(start_code.prefix_offset),
-                    StreamEndReason::SequenceEndCode,
-                    emit,
-                )
-                .map_err(cadence_error)?,
+            HeaderTraceEvent::SequenceEnd(start_code) => self.anchors.end(
+                StreamPosition::byte(start_code.prefix_offset),
+                StreamEndReason::SequenceEndCode,
+                emit,
+            ),
             HeaderTraceEvent::Group(group) => self.anchors.group(group),
             HeaderTraceEvent::SequenceHeader(_)
             | HeaderTraceEvent::Picture(_)
@@ -631,17 +625,11 @@ where
         Ok(())
     }
 
-    fn activate_pending_format(
-        &mut self,
-        emit: &mut impl FnMut(VideoEvent<Store::SharedFrame>),
-    ) -> Result<(), StreamingDecodeError<Store::Error>> {
-        let Some(pending) = self.pending_format.take() else {
-            return Ok(());
-        };
-        self.anchors
-            .sequence(pending.format, pending.low_delay, emit)
-            .map_err(cadence_error)?;
-        Ok(())
+    fn activate_pending_format(&mut self, emit: &mut impl FnMut(VideoEvent<Store::SharedFrame>)) {
+        if let Some(pending) = self.pending_format.take() {
+            self.anchors
+                .sequence(pending.format, pending.low_delay, emit);
+        }
     }
 
     fn begin_picture(
@@ -1064,7 +1052,7 @@ where
         );
         self.anchors
             .preflight_complete_frame(&candidate)
-            .map_err(|error| complete_frame_error(error, position))?;
+            .map_err(|error| reference_error(error, position))?;
         let DecodedFrame {
             syntax,
             layout,
@@ -1219,36 +1207,4 @@ fn reference_error<AllocationError>(
     position: StreamPosition,
 ) -> StreamingDecodeError<AllocationError> {
     StreamingDecodeError::ReferenceUnavailable { position }
-}
-
-fn complete_frame_error<AllocationError>(
-    error: CompleteFrameError,
-    reference_position: StreamPosition,
-) -> StreamingDecodeError<AllocationError> {
-    match error {
-        CompleteFrameError::Reference(error) => reference_error(error, reference_position),
-        CompleteFrameError::Cadence(error) => cadence_error(error),
-    }
-}
-
-fn cadence_error<AllocationError>(error: CadenceError) -> StreamingDecodeError<AllocationError> {
-    StreamingDecodeError::Stream(
-        MalformedError {
-            position: error.position,
-            context: SyntaxContext::PictureSubset,
-            kind: MalformedKind::ExpectedValue {
-                field: crate::SyntaxField::TopFieldFirst,
-                expected: parity_value(error.expected),
-                actual: parity_value(error.actual),
-            },
-        }
-        .into(),
-    )
-}
-
-const fn parity_value(parity: crate::FieldParity) -> u32 {
-    match parity {
-        crate::FieldParity::Top => 1,
-        crate::FieldParity::Bottom => 0,
-    }
 }

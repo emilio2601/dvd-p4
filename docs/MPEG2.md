@@ -265,16 +265,16 @@ to the decoder, and the decoder performs none.
 
 A field pair has exactly two field periods. Its first output parity comes from
 the first coded field's `picture_structure`. Per 7.1 and 6.1.1.11 complete
-frames are reordered, then 7.12 requires global top/bottom alternation, so
-cadence validation runs in presentation order with one parity tracker for frame
-pictures and field pairs.
+frames are reordered. 7.12 requires global top/bottom alternation, but the
+decoder does not enforce it: authored DVD streams break the alternation at
+edits and cell boundaries, and a player presents the fields it is given. Each
+frame carries its own first parity and field count, so a break passes through
+as a one-field cadence change.
 
-Every cadence or reference condition decidable in presentation order runs
-before `freeze`. Only then may the decoder emit a B frame, install or rotate an
-anchor, flush a delayed anchor, or advance cadence. A non-low-delay I/P anchor
-is frozen before later B frames use it, so its cadence is checked when the
-preceding reordered frames become known. The next writable candidate is not
-frozen when that deferred check fails.
+Every reference condition decidable in presentation order runs before
+`freeze`. Only then may the decoder emit a B frame, install or rotate an
+anchor, or flush a delayed anchor. The next writable candidate is not frozen
+when that deferred check fails.
 
 ## Output and ownership
 

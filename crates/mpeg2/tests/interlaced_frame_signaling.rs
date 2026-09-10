@@ -374,22 +374,10 @@ fn interlaced_picture_controls_fail_at_the_exact_signalled_bits() {
 }
 
 #[test]
-fn output_field_parity_conflict_fails_in_presentation_order() {
-    let (bytes, (byte_offset, bit_offset)) = mismatched_output_field_parity_stream();
-    let expected = DecodeError::Malformed(MalformedError {
-        position: StreamPosition {
-            byte_offset,
-            bit_offset,
-        },
-        context: SyntaxContext::PictureSubset,
-        kind: MalformedKind::ExpectedValue {
-            field: SyntaxField::TopFieldFirst,
-            expected: 1,
-            actual: 0,
-        },
-    });
+fn output_field_parity_break_passes_through_in_presentation_order() {
+    let (bytes, _) = mismatched_output_field_parity_stream();
 
-    let assert_error = |chunks: &[&[u8]]| {
+    let assert_both_published = |chunks: &[&[u8]]| {
         let mut decoder = Mpeg2Decoder::new(DecodeLimits::default(), VecStore);
         let mut pictures = 0;
         let mut observe = |event: VideoEvent<Vec<u8>>| {
@@ -397,25 +385,22 @@ fn output_field_parity_conflict_fails_in_presentation_order() {
                 pictures += 1;
             }
         };
-        let error = 'decode: {
-            for chunk in chunks {
-                if let Err(error) = decoder.push(chunk, &mut observe) {
-                    break 'decode error;
-                }
-            }
-            break 'decode decoder
-                .finish(&mut observe)
-                .expect_err("conflicting output parity must fail");
-        };
-        assert_eq!(pictures, 1, "the valid first picture remains published");
-        assert!(matches!(error, StreamingDecodeError::Stream(value) if value == expected));
+        for chunk in chunks {
+            decoder
+                .push(chunk, &mut observe)
+                .expect("a cadence break is not a stream error");
+        }
+        decoder
+            .finish(&mut observe)
+            .expect("the delayed picture flushes at the end of the stream");
+        assert_eq!(pictures, 2, "both pictures are published across the break");
     };
 
-    assert_error(&[&bytes]);
+    assert_both_published(&[&bytes]);
     let one_byte: Vec<&[u8]> = bytes.chunks(1).collect();
-    assert_error(&one_byte);
+    assert_both_published(&one_byte);
     for split in 0..=bytes.len() {
-        assert_error(&[&bytes[..split], &bytes[split..]]);
+        assert_both_published(&[&bytes[..split], &bytes[split..]]);
     }
 }
 
