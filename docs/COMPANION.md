@@ -96,6 +96,12 @@ big-endian order. 16-byte header:
 - PTS must match the sample index within 90 ticks. A larger discontinuity
   starts a new epoch. CLOCK queued frames include the software queue and a
   future callback buffer.
+- CREDIT and CLOCK frames for an epoch the P4 has already left are ignored:
+  they were in flight when the discontinuity crossed the link. An epoch the
+  P4 has not announced is a protocol violation.
+- CREDIT and CLOCK frames for an epoch the P4 has already left are ignored:
+  they were in flight when the discontinuity crossed the link. An epoch the
+  P4 has not announced is a protocol violation.
 - Every A/V message carries an epoch. A discontinuity increments it, resets
   sample indices, and flushes old A/V state atomically. An unrelated MMC
   command continues.

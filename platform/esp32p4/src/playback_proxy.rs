@@ -1824,8 +1824,12 @@ impl<L: Read + Write> RemoteMmcTransportV2<L> {
                 let credit = Credit::decode(&frame.payload)?;
                 match credit.stream {
                     CreditStream::Audio => {
-                        if self.audio_epoch != Some(credit.epoch) {
-                            return Err(RemoteError::InvalidState("audio credit epoch mismatch"));
+                        if !is_current_epoch(
+                            self.audio_epoch,
+                            credit.epoch,
+                            "audio credit epoch mismatch",
+                        )? {
+                            return Ok(true);
                         }
                         self.audio_credit = self
                             .audio_credit
@@ -1833,8 +1837,12 @@ impl<L: Read + Write> RemoteMmcTransportV2<L> {
                             .ok_or(RemoteError::InvalidState("audio credit overflow"))?;
                     }
                     CreditStream::Video => {
-                        if self.video_epoch != Some(credit.epoch) {
-                            return Err(RemoteError::InvalidState("video credit epoch mismatch"));
+                        if !is_current_epoch(
+                            self.video_epoch,
+                            credit.epoch,
+                            "video credit epoch mismatch",
+                        )? {
+                            return Ok(true);
                         }
                         self.video_credit = self
                             .video_credit
@@ -1846,8 +1854,8 @@ impl<L: Read + Write> RemoteMmcTransportV2<L> {
             }
             FrameKind::Clock if frame.header.flags == FLAG_END && frame.header.id == 0 => {
                 let clock = Clock::decode(&frame.payload)?;
-                if self.audio_epoch != Some(clock.epoch) {
-                    return Err(RemoteError::InvalidState("clock epoch mismatch"));
+                if !is_current_epoch(self.audio_epoch, clock.epoch, "clock epoch mismatch")? {
+                    return Ok(true);
                 }
                 if self.last_clock.is_none_or(|previous| {
                     let interval = u64::from(clock.sample_rate).saturating_mul(5);
@@ -2086,6 +2094,21 @@ fn read_frame(link: &mut impl Read) -> Result<IncomingFrame, RemoteError> {
     let mut payload = vec![0; payload_len];
     link.read_exact(&mut payload)?;
     Ok(IncomingFrame { header, payload })
+}
+
+/// Whether a host message for `epoch` belongs to the current epoch (`true`),
+/// was already in flight when the P4 advanced past it (`false`), or names an
+/// epoch the host cannot know yet.
+fn is_current_epoch(
+    current: Option<u32>,
+    epoch: u32,
+    mismatch: &'static str,
+) -> Result<bool, RemoteError> {
+    match current {
+        Some(current) if epoch == current => Ok(true),
+        Some(current) if epoch < current => Ok(false),
+        _ => Err(RemoteError::InvalidState(mismatch)),
+    }
 }
 
 fn write_frame(
