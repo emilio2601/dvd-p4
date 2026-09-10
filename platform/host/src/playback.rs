@@ -427,6 +427,13 @@ impl PlaybackSession {
         })
     }
 
+    /// Reports whether the peer owes this session a frame: the session is
+    /// live and the P4 is not waiting on a local SCSI job.
+    #[must_use]
+    pub fn expects_peer_frames(&self) -> bool {
+        self.phase != Phase::Ended && !matches!(self.mmc, Some(MmcState::Executing { .. }))
+    }
+
     /// Active video discontinuity epoch, if configured.
     #[must_use]
     pub fn video_epoch(&self) -> Option<u32> {
@@ -859,6 +866,8 @@ mod runtime {
     const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
     const LINK_READ_CHUNK_BYTES: usize = 64 * 1024;
     const LINK_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+    /// Longest the P4 may send nothing while it owes the session a frame.
+    const PEER_SILENCE_LIMIT: Duration = Duration::from_secs(10);
     const LINK_DIAGNOSTICS_INTERVAL: Duration = Duration::from_secs(5);
 
     #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -1168,6 +1177,7 @@ mod runtime {
         let mut total_bytes_skipped: u64 = 0;
         let mut total_frames: u64 = 0;
         let mut resync_carry: Vec<u8> = Vec::new();
+        let mut last_peer_frame = Instant::now();
 
         loop {
             poll_scsi(writer, &mut session, &scsi_results)?;
@@ -1187,8 +1197,15 @@ mod runtime {
             }
 
             let Some(mut input) = reader.receive()? else {
+                if !session.expects_peer_frames() {
+                    last_peer_frame = Instant::now();
+                } else if last_peer_frame.elapsed() >= PEER_SILENCE_LIMIT {
+                    send_error_frame(writer, 0, ErrorCode::Timeout, "peer silent")?;
+                    return Err(PlaybackRunError::Timeout("P4 link frames"));
+                }
                 continue;
             };
+            last_peer_frame = Instant::now();
             let mut count = input.len();
             let mut offset = 0;
             if let Some(pending) = preamble.as_mut() {
@@ -2277,6 +2294,37 @@ mod tests {
     fn recover_after_drop_without_a_pending_picture_returns_no_credit() {
         let mut session = configured_video_session(2);
         assert_eq!(session.recover_after_drop(), None);
+    }
+
+    #[test]
+    fn peer_frames_are_expected_unless_ended_or_executing_scsi() {
+        use dvd_p4_mmc::{Cdb, MmcRequest};
+        let session = PlaybackSession::new();
+        assert!(session.expects_peer_frames());
+        let mut session = active_session();
+        assert!(session.expects_peer_frames());
+        let request = WireMmcRequest {
+            lun: 0,
+            request: MmcRequest::new(
+                Cdb::new(&[0x12, 0, 0, 0, 36, 0]).unwrap(),
+                DataDirection::FromDrive,
+                36,
+                10_000,
+            ),
+        };
+        assert!(matches!(
+            session.accept(frame(FrameKind::MmcRequest, FLAG_END, 3, &request.encode())),
+            Ok(SessionAction::MmcReady { .. })
+        ));
+        assert!(!session.expects_peer_frames());
+        let mut payload = [0_u8; 16];
+        let length =
+            dvd_p4_companion_protocol::encode_error(ErrorCode::LocalIo, "drive", &mut payload)
+                .unwrap();
+        session
+            .accept(frame(FrameKind::Error, FLAG_END, 0, &payload[..length]))
+            .unwrap();
+        assert!(!session.expects_peer_frames());
     }
 
     #[test]

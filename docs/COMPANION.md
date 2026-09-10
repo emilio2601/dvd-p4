@@ -217,6 +217,8 @@ Platform notes:
   the session generation.
 - The P4 sends an ERROR frame before it abandons a session, when the link
   still works.
+- The host ends a session when the P4 owes it a frame and sends nothing for
+  10 s.
 - After a transport failure the P4 snapshots the CDC DTR generation, drains
   both FIFOs, and sends the next HELLO only after that generation ends.
 
