@@ -9,21 +9,28 @@ use std::{
 
 mod io_retry;
 mod ps_probe;
-#[cfg(target_os = "linux")]
 mod scsi_probe;
 mod udf_probe;
 
 use io_retry::read_retrying_interrupted;
 
 use dvd_p4_host::{
-    DEFAULT_CHUNK_BYTES, PlaneMetrics, benchmark_m2v, compare_m2v, decode_m2v, write_visible_frame,
+    DEFAULT_CHUNK_BYTES, PlaneMetrics, benchmark_m2v, compare_m2v, decode_m2v, drive::DriveSpec,
+    link::LinkSpec, write_visible_frame,
 };
 use dvd_p4_mpeg2::{
     AspectRatio, ChromaFormat, DecodeError, DecodeLimits, FrameRate, HeaderTraceEvent,
     Mpeg2HeaderParser, PictureCodingType, PictureStructure, StreamPosition,
 };
 
-fn main() -> Result<(), Box<dyn Error>> {
+fn main() {
+    if let Err(error) = run() {
+        eprintln!("error: {error}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<(), Box<dyn Error>> {
     let mut args = env::args_os();
     let program = args.next().unwrap_or_default();
     let command = args.next();
@@ -38,11 +45,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         }),
         Some("benchmark-m2v") => benchmark_arguments(&mut args)
             .and_then(|(input, iterations)| benchmark_path(Path::new(&input), iterations)),
-        Some("probe-drive") => {
-            exactly_one_path(&mut args).and_then(|device| probe_drive(Path::new(&device)))
-        }
-        Some("trace-drive") => {
-            exactly_one_path(&mut args).and_then(|device| trace_drive(Path::new(&device)))
+        Some("probe-drive") => exactly_one_path(&mut args)
+            .and_then(|device| scsi_probe::probe_drive(&DriveSpec::parse(&device)?)),
+        Some("trace-drive") => exactly_one_path(&mut args)
+            .and_then(|device| scsi_probe::trace_drive(&DriveSpec::parse(&device)?)),
+        Some("probe-link") => {
+            exactly_one_path(&mut args).and_then(|link| probe_link(&LinkSpec::parse(&link)?))
         }
         Some("inspect-udf") => {
             exactly_one_path(&mut args).and_then(|image| udf_probe::inspect(Path::new(&image)))
@@ -53,9 +61,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         Some("probe-audio") => no_more_arguments(&mut args).and_then(|()| probe_audio()),
         Some("probe-video") => no_more_arguments(&mut args).and_then(|()| probe_video()),
         Some("serve") => exactly_two_paths(&mut args)
-            .and_then(|(link, drive)| serve(Path::new(&link), Path::new(&drive))),
+            .and_then(|(link, drive)| serve(&LinkSpec::parse(&link)?, &DriveSpec::parse(&drive)?)),
         Some("play") => exactly_two_paths(&mut args)
-            .and_then(|(link, drive)| play(Path::new(&link), Path::new(&drive))),
+            .and_then(|(link, drive)| play(&LinkSpec::parse(&link)?, &DriveSpec::parse(&drive)?)),
         _ => {
             print_usage(Path::new(&program));
             Err("invalid arguments".into())
@@ -113,7 +121,7 @@ fn benchmark_arguments(
 fn print_usage(program: &Path) {
     let program = program.file_name().unwrap_or_default().to_string_lossy();
     eprintln!(
-        "usage:\n  {program} inspect-m2v INPUT.m2v\n  {program} decode-m2v INPUT.m2v OUTPUT.yuv\n  {program} compare-m2v INPUT.m2v REFERENCE.yuv\n  {program} benchmark-m2v INPUT.m2v [ITERATIONS]\n  {program} inspect-ps INPUT.mpg\n  {program} inspect-udf IMAGE.iso\n  {program} probe-audio\n  {program} probe-video\n  {program} probe-drive DEVICE\n  {program} trace-drive DEVICE\n  {program} serve LINK_DEVICE DRIVE_DEVICE\n  {program} play LINK_DEVICE DRIVE_DEVICE"
+        "usage:\n  {program} inspect-m2v INPUT.m2v\n  {program} decode-m2v INPUT.m2v OUTPUT.yuv\n  {program} compare-m2v INPUT.m2v REFERENCE.yuv\n  {program} benchmark-m2v INPUT.m2v [ITERATIONS]\n  {program} inspect-ps INPUT.mpg\n  {program} inspect-udf IMAGE.iso\n  {program} probe-audio\n  {program} probe-video\n  {program} probe-link LINK\n  {program} probe-drive DRIVE\n  {program} trace-drive DRIVE\n  {program} serve LINK DRIVE\n  {program} play LINK DRIVE\n\nLINK is a CDC ACM tty path, or usb[:VVVV:PPPP[:SERIAL]] for the raw USB CDC interface (default 303a:4001).\nDRIVE is a Linux SCSI node (/dev/bsg/*, /dev/sg*, /dev/sr*), or usb[:VVVV:PPPP[:SERIAL]] for USB Bulk-Only Transport."
     );
 }
 
@@ -161,67 +169,97 @@ fn probe_audio() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
-fn probe_drive(path: &Path) -> Result<(), Box<dyn Error>> {
-    scsi_probe::probe_drive(path)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn probe_drive(_path: &Path) -> Result<(), Box<dyn Error>> {
-    Err("probe-drive currently requires Linux".into())
-}
-
-#[cfg(target_os = "linux")]
-fn trace_drive(path: &Path) -> Result<(), Box<dyn Error>> {
-    scsi_probe::trace_drive(path)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn trace_drive(_path: &Path) -> Result<(), Box<dyn Error>> {
-    Err("trace-drive currently requires Linux".into())
-}
-
-#[cfg(target_os = "linux")]
-fn serve(link_path: &Path, drive_path: &Path) -> Result<(), Box<dyn Error>> {
+fn probe_link(spec: &LinkSpec) -> Result<(), Box<dyn Error>> {
     use std::time::Duration;
 
-    use dvd_p4_linux_scsi::LinuxScsiTransport;
+    use dvd_p4_companion_protocol::{
+        Capabilities, DecodeStatus, FrameDecoder, FrameKind, MAGIC, MAX_FRAME_PAYLOAD,
+    };
+    use dvd_p4_host::link::Link;
 
-    let mut link = serial2::SerialPort::open(link_path, 115_200)?;
-    link.set_read_timeout(Duration::from_secs(130))?;
-    link.set_write_timeout(Duration::from_secs(10))?;
-    let mut drive = LinuxScsiTransport::open(drive_path)?;
+    let mut link = Link::open(spec, Duration::from_secs(10), Duration::from_secs(10))?;
+    println!("link={}", link.description());
+    let mut scratch = vec![0_u8; MAX_FRAME_PAYLOAD as usize];
+    let mut decoder = FrameDecoder::new(&mut scratch);
+    let mut chunk = vec![0_u8; 64 * 1_024];
+    let mut total_bytes = 0_usize;
+    let mut stale_bytes = 0_usize;
+    loop {
+        let count = read_retrying_interrupted(&mut link, &mut chunk)?;
+        if count == 0 {
+            return Err("link closed before the P4 sent HELLO".into());
+        }
+        total_bytes += count;
+        let mut offset = 0;
+        while offset < count {
+            let start = offset;
+            let progress = decoder.push(&chunk[offset..count]);
+            offset += progress.consumed;
+            match progress.status {
+                DecodeStatus::NeedInput => {}
+                DecodeStatus::Error(_) => {
+                    // The tail of an abandoned session may precede the HELLO;
+                    // realign on the next magic like the session preamble scan.
+                    decoder.reset();
+                    let resume = chunk[start + 1..count]
+                        .windows(MAGIC.len())
+                        .position(|window| window == MAGIC)
+                        .map_or(count, |found| start + 1 + found);
+                    stale_bytes += resume - start;
+                    offset = resume;
+                }
+                DecodeStatus::Frame(frame) => {
+                    println!(
+                        "frame kind={:?} id={} flags={:#06x} payload_len={} after_bytes={total_bytes} stale_bytes={stale_bytes}",
+                        frame.header.kind,
+                        frame.header.id,
+                        frame.header.flags,
+                        frame.header.payload_len
+                    );
+                    if frame.header.kind == FrameKind::Hello {
+                        let capabilities = Capabilities::decode(frame.payload)
+                            .map_err(|error| format!("invalid HELLO capabilities: {error:?}"))?;
+                        println!("hello capabilities={capabilities:?}");
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn serve(link_spec: &LinkSpec, drive_spec: &DriveSpec) -> Result<(), Box<dyn Error>> {
+    use std::time::Duration;
+
+    use dvd_p4_host::link::Link;
+
+    let mut link = Link::open(link_spec, Duration::from_secs(130), Duration::from_secs(10))?;
+    let mut drive = drive_spec.open()?;
     eprintln!(
         "serving M0 link={} drive={}",
-        link_path.display(),
-        drive_path.display()
+        link.description(),
+        drive.description()
     );
     let ended = dvd_p4_host::companion::serve_m0(&mut link, &mut drive)?;
     eprintln!("M0 session ended: {ended:?}");
     Ok(())
 }
 
-#[cfg(not(target_os = "linux"))]
-fn serve(_link_path: &Path, _drive_path: &Path) -> Result<(), Box<dyn Error>> {
-    Err("serve currently requires a Linux SCSI passthrough backend".into())
-}
-
-#[cfg(target_os = "linux")]
-fn play(link_path: &Path, drive_path: &Path) -> Result<(), Box<dyn Error>> {
-    use std::{path::PathBuf, sync::mpsc, thread};
+fn play(link_spec: &LinkSpec, drive_spec: &DriveSpec) -> Result<(), Box<dyn Error>> {
+    use std::{sync::mpsc, thread};
 
     use dvd_p4_companion_protocol::Capabilities;
     use dvd_p4_host::video::{VideoCommand, VideoFeedback};
 
-    let link_path = PathBuf::from(link_path);
-    let drive_path = PathBuf::from(drive_path);
+    let link_spec = link_spec.clone();
+    let drive_spec = drive_spec.clone();
     let video_capacity = usize::from(Capabilities::M3.video_credit_frames);
     let (video_sender, video_receiver) = mpsc::sync_channel::<VideoCommand>(video_capacity);
     let (feedback_sender, feedback_receiver) = mpsc::sync_channel::<VideoFeedback>(video_capacity);
     let session = thread::spawn(move || {
-        dvd_p4_host::playback::run_linux_session(
-            &link_path,
-            &drive_path,
+        dvd_p4_host::playback::run_session(
+            &link_spec,
+            &drive_spec,
             &video_sender,
             &feedback_receiver,
         )
@@ -233,11 +271,6 @@ fn play(link_path: &Path, drive_path: &Path) -> Result<(), Box<dyn Error>> {
     video_result?;
     session_result?;
     Ok(())
-}
-
-#[cfg(not(target_os = "linux"))]
-fn play(_link_path: &Path, _drive_path: &Path) -> Result<(), Box<dyn Error>> {
-    Err("play currently requires the Linux BSG backend".into())
 }
 
 fn decode_to_raw(input_path: &Path, output_path: &Path) -> Result<(), Box<dyn Error>> {

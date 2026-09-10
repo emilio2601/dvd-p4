@@ -72,10 +72,12 @@ cargo run --release -p dvd-p4-host -- benchmark-m2v input.m2v 5
 # Cross-platform default audio and window/EGL deployment probes:
 cargo run --release -p dvd-p4-host -- probe-audio
 cargo run --release -p dvd-p4-host -- probe-video
-# Linux optical-drive identification (BSG v4, SG v3, or sr block device):
+# Optical-drive identification (Linux BSG v4, SG v3, or sr node; or USB Bulk-Only):
 cargo run --release -p dvd-p4-host -- probe-drive /dev/bsg/1:0:0:0
-# Unified version-2 drive and A/V companion:
-cargo run --release -p dvd-p4-host -- play LINK_DEVICE /dev/bsg/1:0:0:0
+cargo run --release -p dvd-p4-host -- probe-drive usb
+# Unified version-2 drive and A/V companion (LINK: tty path or usb[:VVVV:PPPP]):
+cargo run --release -p dvd-p4-host -- play LINK /dev/bsg/1:0:0:0
+cargo run --release -p dvd-p4-host -- play usb usb
 ```
 
 ## Documents

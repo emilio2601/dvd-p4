@@ -1,17 +1,16 @@
 //! Validated state machine for the multiplexed version-2 companion session.
 
-use std::{error::Error, fmt};
-
-#[cfg(any(target_os = "linux", test))]
-use std::time::{Duration, Instant};
+use std::{
+    error::Error,
+    fmt,
+    time::{Duration, Instant},
+};
 
 use dvd_p4_companion_protocol::{
     AudioConfig, AudioData, Capabilities, Clock, Credit, CreditStream, EndStream, ErrorCode,
-    FLAG_END, Frame, FrameKind, MmcWireError, ProtocolError, VideoConfig, VideoFrame,
-    WireMmcRequest, decode_audio_data, decode_error, decode_mmc_data,
+    FLAG_END, Frame, FrameHeader, FrameKind, HEADER_LEN, MAGIC, MmcWireError, ProtocolError,
+    VideoConfig, VideoFrame, WireMmcRequest, decode_audio_data, decode_error, decode_mmc_data,
 };
-#[cfg(any(target_os = "linux", test))]
-use dvd_p4_companion_protocol::{FrameHeader, HEADER_LEN, MAGIC};
 use dvd_p4_mmc::DataDirection;
 use dvd_p4_player_core::{
     AudioTimeline, CreditError, CreditWindow, PresentationClock, PresentationError,
@@ -68,7 +67,6 @@ impl From<PresentationError> for PlaybackProtocolError {
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
 impl PlaybackProtocolError {
     /// Reports whether this failure is the signature of an isolated link byte
     /// drop rather than a genuine fault. Framing (`Wire`) and continuity
@@ -79,7 +77,6 @@ impl PlaybackProtocolError {
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
 /// Mid-session frame kinds that begin a new logical unit, so realigning onto
 /// one lets the session resume. Continuation chunks (`MmcData`, `VideoData`)
 /// and handshake or host-originated kinds are skipped.
@@ -96,7 +93,6 @@ const fn is_resync_target(kind: FrameKind) -> bool {
     )
 }
 
-#[cfg(any(target_os = "linux", test))]
 /// Scans `bytes` from `from` for the first offset whose 16 header bytes decode
 /// and satisfy `accept`. A magic sequence embedded in payload bytes fails the
 /// header decode and is skipped; a magic without a whole header yet returns
@@ -122,7 +118,6 @@ fn scan_frame_header(
     None
 }
 
-#[cfg(any(target_os = "linux", test))]
 /// Locates the next mid-session frame boundary at or after `from`.
 fn scan_next_frame(bytes: &[u8], from: usize) -> Option<usize> {
     scan_frame_header(bytes, from, |header| is_resync_target(header.kind))
@@ -130,14 +125,11 @@ fn scan_next_frame(bytes: &[u8], from: usize) -> Option<usize> {
 
 /// A handful of isolated drops are tolerated; more than this many resyncs
 /// inside `RESYNC_STORM_WINDOW` is a real link fault, not a rare drop.
-#[cfg(any(target_os = "linux", test))]
 const RESYNC_STORM_LIMIT: u32 = 8;
-#[cfg(any(target_os = "linux", test))]
 const RESYNC_STORM_WINDOW: Duration = Duration::from_secs(2);
 
 /// Sliding-window guard that distinguishes rare isolated resyncs from a drop
 /// storm that indicates a real link fault.
-#[cfg(any(target_os = "linux", test))]
 #[derive(Clone, Copy, Debug)]
 struct ResyncBudget {
     limit: u32,
@@ -146,7 +138,6 @@ struct ResyncBudget {
     window_start: Option<Instant>,
 }
 
-#[cfg(any(target_os = "linux", test))]
 impl ResyncBudget {
     const fn new(limit: u32, window: Duration) -> Self {
         Self {
@@ -828,11 +819,9 @@ fn require_next_id(previous: u32, next: u32) -> Result<(), PlaybackProtocolError
     }
 }
 
-#[cfg(target_os = "linux")]
-mod linux_runtime {
+mod runtime {
     use std::{
-        io::{self, Write},
-        path::Path,
+        io::{self, Read, Write},
         sync::{Arc, Mutex, PoisonError, mpsc},
         thread,
         time::{Duration, Instant},
@@ -842,10 +831,8 @@ mod linux_runtime {
         DecodeStatus, FrameDecoder, FrameHeader, HEADER_LEN, MAX_FRAME_PAYLOAD, MAX_MMC_DATA_BYTES,
         encode_error, encode_mmc_completion, encode_mmc_data,
     };
-    use dvd_p4_linux_scsi::LinuxScsiTransport;
     use dvd_p4_mmc::{MAX_SENSE_LEN, MmcCompletion, MmcRequest, MmcTransport};
     use dvd_p4_player_core::{PresentationPolicy, VideoDecision};
-    use serial2::SerialPort;
 
     use super::{
         Capabilities, Credit, DataDirection, Error, ErrorCode, FLAG_END, FrameKind,
@@ -854,6 +841,8 @@ mod linux_runtime {
     };
     use crate::{
         audio::{AudioSink, AudioSinkError, CpalAudioSink},
+        drive::{DriveSpec, DriveTransport},
+        link::{Link, LinkSpec},
         video::{VideoCommand, VideoFeedback},
     };
 
@@ -870,6 +859,7 @@ mod linux_runtime {
     const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
     const LINK_READ_CHUNK_BYTES: usize = 64 * 1024;
     const LINK_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+    const LINK_DIAGNOSTICS_INTERVAL: Duration = Duration::from_secs(5);
 
     #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
     struct VideoClockFallback {
@@ -1006,38 +996,6 @@ mod linux_runtime {
 
     type ScsiResult = Result<ScsiDone, String>;
 
-    /// One CDC ACM port shared by the sole reader and sole writer.
-    struct CdcLink {
-        port: SerialPort,
-    }
-
-    impl CdcLink {
-        fn open(path: &Path) -> io::Result<Self> {
-            let mut port = SerialPort::open(path, 115_200)?;
-            port.set_read_timeout(LINK_READ_TIMEOUT)?;
-            port.set_write_timeout(LINK_WRITE_TIMEOUT)?;
-            port.discard_buffers()?;
-            port.set_dtr(true)?;
-            Ok(Self { port })
-        }
-    }
-
-    impl Drop for CdcLink {
-        fn drop(&mut self) {
-            let _ = self.port.set_dtr(false);
-        }
-    }
-
-    impl Write for &CdcLink {
-        fn write(&mut self, source: &[u8]) -> io::Result<usize> {
-            self.port.write(source)
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            self.port.flush()
-        }
-    }
-
     /// Sole serializer of outgoing link frames.
     ///
     /// Frames are handed to a dedicated thread so the session loop never
@@ -1051,12 +1009,12 @@ mod linux_runtime {
     }
 
     impl LinkWriter {
-        fn spawn(link: Arc<CdcLink>) -> Self {
+        fn spawn(link: Arc<Link>) -> Self {
             let (frames, queue) = mpsc::channel::<Vec<u8>>();
             let failure = Arc::new(Mutex::new(None));
             let worker_failure = Arc::clone(&failure);
             let worker = thread::spawn(move || {
-                let mut sink: &CdcLink = &link;
+                let mut sink: &Link = &link;
                 for frame in queue {
                     if let Err(error) = sink.write_all(&frame).and_then(|()| sink.flush()) {
                         *worker_failure
@@ -1106,19 +1064,20 @@ mod linux_runtime {
         }
     }
 
-    /// Sole reader for the CDC ACM byte stream.
+    /// Sole reader for the link byte stream.
     struct LinkReader {
-        link: Arc<CdcLink>,
+        link: Arc<Link>,
     }
 
     impl LinkReader {
-        fn spawn(link: Arc<CdcLink>) -> Self {
+        fn spawn(link: Arc<Link>) -> Self {
             Self { link }
         }
 
         fn receive(&self) -> Result<Option<Vec<u8>>, PlaybackRunError> {
             let mut bytes = vec![0_u8; LINK_READ_CHUNK_BYTES];
-            match self.link.port.read(&mut bytes) {
+            let mut source: &Link = &self.link;
+            match source.read(&mut bytes) {
                 Ok(0) => Ok(None),
                 Ok(count) => {
                     bytes.truncate(count);
@@ -1135,12 +1094,10 @@ mod linux_runtime {
                 Err(error) => Err(PlaybackRunError::Io(error)),
             }
         }
-
-        fn finish(self) {}
     }
 
-    /// Runs a complete Linux v2 link session while the caller owns the
-    /// main-thread Winit presentation loop.
+    /// Runs a complete v2 link session while the caller owns the main-thread
+    /// Winit presentation loop.
     ///
     /// Dedicated reader and writer threads drain both link directions while
     /// the calling worker owns protocol and playback state.
@@ -1149,46 +1106,47 @@ mod linux_runtime {
     ///
     /// Returns on link, protocol, SCSI, audio, video, worker, or timeout
     /// failure. A best-effort ERROR is sent before protocol teardown.
-    pub fn run_linux_session(
-        link_path: &Path,
-        drive_path: &Path,
+    pub fn run_session(
+        link: &LinkSpec,
+        drive: &DriveSpec,
         video_commands: &mpsc::SyncSender<VideoCommand>,
         video_feedback: &mpsc::Receiver<VideoFeedback>,
     ) -> Result<(), PlaybackRunError> {
-        let result =
-            run_linux_session_on_link(link_path, drive_path, video_commands, video_feedback);
+        let result = run_session_on_link(link, drive, video_commands, video_feedback);
         if result.is_err() {
             let _ = video_commands.send(VideoCommand::End { drain: false });
         }
         result
     }
 
-    fn run_linux_session_on_link(
-        link_path: &Path,
-        drive_path: &Path,
+    fn run_session_on_link(
+        link: &LinkSpec,
+        drive: &DriveSpec,
         video_commands: &mpsc::SyncSender<VideoCommand>,
         video_feedback: &mpsc::Receiver<VideoFeedback>,
     ) -> Result<(), PlaybackRunError> {
-        let link = Arc::new(CdcLink::open(link_path)?);
+        let link = Arc::new(Link::open(link, LINK_READ_TIMEOUT, LINK_WRITE_TIMEOUT)?);
+        eprintln!("link {}", link.description());
         let reader = LinkReader::spawn(Arc::clone(&link));
         let writer = LinkWriter::spawn(Arc::clone(&link));
-        let result =
-            run_linux_session_inner(&reader, &writer, drive_path, video_commands, video_feedback);
-        reader.finish();
+        let result = run_session_inner(&reader, &writer, drive, video_commands, video_feedback);
+        drop(reader);
         let flushed = writer.finish();
         result.and(flushed)
     }
 
     #[allow(clippy::too_many_lines)]
-    fn run_linux_session_inner(
+    fn run_session_inner(
         reader: &LinkReader,
         writer: &LinkWriter,
-        drive_path: &Path,
+        drive: &DriveSpec,
         video_commands: &mpsc::SyncSender<VideoCommand>,
         video_feedback: &mpsc::Receiver<VideoFeedback>,
     ) -> Result<(), PlaybackRunError> {
-        let drive = LinuxScsiTransport::open(drive_path)
+        let drive = drive
+            .open()
             .map_err(|error| PlaybackRunError::Scsi(error.to_string()))?;
+        eprintln!("drive {}", drive.description());
         let (scsi_jobs, job_receiver) = mpsc::sync_channel::<ScsiJob>(1);
         let (result_sender, scsi_results) = mpsc::sync_channel::<ScsiResult>(1);
         thread::spawn(move || scsi_worker(drive, job_receiver, result_sender));
@@ -1202,11 +1160,13 @@ mod linux_runtime {
         let mut last_link_frame = None;
         let mut next_clock = Instant::now() + CLOCK_INTERVAL;
         let mut next_audio_diagnostics = Instant::now() + Duration::from_secs(5);
+        let mut next_link_diagnostics = Instant::now() + LINK_DIAGNOSTICS_INTERVAL;
         let mut preamble = Some(Vec::new());
         let mut resync_budget =
             super::ResyncBudget::new(super::RESYNC_STORM_LIMIT, super::RESYNC_STORM_WINDOW);
         let mut total_resyncs: u64 = 0;
         let mut total_bytes_skipped: u64 = 0;
+        let mut total_frames: u64 = 0;
         let mut resync_carry: Vec<u8> = Vec::new();
 
         loop {
@@ -1219,6 +1179,12 @@ mod linux_runtime {
                 &mut next_audio_diagnostics,
             )?;
             poll_video(writer, &mut session, video_feedback)?;
+            if Instant::now() >= next_link_diagnostics {
+                eprintln!(
+                    "link frames={total_frames} resyncs={total_resyncs} bytes_skipped={total_bytes_skipped}"
+                );
+                next_link_diagnostics = Instant::now() + LINK_DIAGNOSTICS_INTERVAL;
+            }
 
             let Some(mut input) = reader.receive()? else {
                 continue;
@@ -1280,6 +1246,7 @@ mod linux_runtime {
                         drop_at = Some((chunk_start, DropReason::Framing(error)));
                     }
                     DecodeStatus::Frame(frame) => {
+                        total_frames += 1;
                         let prefix_len = frame.payload.len().min(8);
                         let mut payload_prefix = [0; 8];
                         payload_prefix[..prefix_len].copy_from_slice(&frame.payload[..prefix_len]);
@@ -1304,6 +1271,9 @@ mod linux_runtime {
                                         video_commands,
                                         video_feedback,
                                     )?;
+                                    eprintln!(
+                                        "link session ended frames={total_frames} resyncs={total_resyncs} bytes_skipped={total_bytes_skipped}"
+                                    );
                                     return Ok(());
                                 }
                             }
@@ -1518,7 +1488,7 @@ mod linux_runtime {
 
     #[allow(clippy::needless_pass_by_value)]
     fn scsi_worker(
-        mut drive: LinuxScsiTransport,
+        mut drive: DriveTransport,
         jobs: mpsc::Receiver<ScsiJob>,
         results: mpsc::SyncSender<ScsiResult>,
     ) {
@@ -1534,11 +1504,22 @@ mod linux_runtime {
             }
             let result = drive
                 .execute(job.request, &mut data)
-                .map(|completion| ScsiDone {
-                    id: job.id,
-                    request: job.request,
-                    data,
-                    completion,
+                .map(|completion| {
+                    if completion.host_status != 0 {
+                        eprintln!(
+                            "drive transport fault id={} cdb={:02x?} host_status={:#x} fault={:?}",
+                            job.id,
+                            job.request.cdb.as_bytes(),
+                            completion.host_status,
+                            drive.last_fault()
+                        );
+                    }
+                    ScsiDone {
+                        id: job.id,
+                        request: job.request,
+                        data,
+                        completion,
+                    }
                 })
                 .map_err(|error| error.to_string());
             if results.send(result).is_err() {
@@ -1992,8 +1973,7 @@ mod linux_runtime {
     }
 }
 
-#[cfg(target_os = "linux")]
-pub use linux_runtime::{PlaybackRunError, run_linux_session};
+pub use runtime::{PlaybackRunError, run_session};
 
 #[cfg(test)]
 mod tests {

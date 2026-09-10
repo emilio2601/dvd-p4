@@ -1,0 +1,230 @@
+//! Optical-drive transports: Linux SCSI passthrough and USB Bulk-Only.
+//!
+//! A device path selects the kernel passthrough (`/dev/bsg/*`, `/dev/sg*`,
+//! `/dev/sr*`), which stays the Linux default. A `usb` selector claims the
+//! drive's mass-storage interface directly and works on Linux and, where the
+//! operating system does not bind its own driver, on macOS.
+
+use std::{error::Error, ffi::OsStr, fmt, path::PathBuf};
+
+#[cfg(target_os = "linux")]
+use dvd_p4_linux_scsi::{LinuxScsiError, LinuxScsiTransport};
+use dvd_p4_mmc::{MmcCompletion, MmcRequest, MmcTransport};
+use dvd_p4_usb_bot::{TransportFault, UsbBotError, UsbBotOpenError, UsbBotTransport};
+
+use crate::usb::{self, UsbFindError, UsbSelector, UsbSelectorError};
+
+/// How to reach the drive, as given on the command line.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DriveSpec {
+    /// A Linux SCSI device node.
+    Path(PathBuf),
+    /// A USB selector; without identifiers, the first Bulk-Only device.
+    Usb(UsbSelector),
+}
+
+impl DriveSpec {
+    /// Interprets `usb`, `usb:VVVV:PPPP[:SERIAL]` as a USB selector and any
+    /// other argument as a device path.
+    ///
+    /// # Errors
+    ///
+    /// Returns the selector error for a malformed `usb:` argument.
+    pub fn parse(argument: &OsStr) -> Result<Self, UsbSelectorError> {
+        match argument.to_str() {
+            Some(text) if UsbSelector::is_selector(text) => UsbSelector::parse(text).map(Self::Usb),
+            _ => Ok(Self::Path(PathBuf::from(argument))),
+        }
+    }
+
+    /// Opens the selected transport.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DriveOpenError`]: a path on a platform without SCSI
+    /// passthrough, an absent USB device, or a mass-storage interface that
+    /// cannot be claimed.
+    pub fn open(&self) -> Result<DriveTransport, DriveOpenError> {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Path(path) => LinuxScsiTransport::open(path)
+                .map(DriveTransport::LinuxScsi)
+                .map_err(DriveOpenError::LinuxScsi),
+            #[cfg(not(target_os = "linux"))]
+            Self::Path(path) => Err(DriveOpenError::UnsupportedPath(path.clone())),
+            Self::Usb(selector) => {
+                let info = usb::find_device(selector, "drive", |info| {
+                    selector.vendor_id.is_some()
+                        || UsbBotTransport::bulk_only_interface(info).is_some()
+                })
+                .map_err(DriveOpenError::Find)?;
+                UsbBotTransport::open(&info)
+                    .map(DriveTransport::UsbBot)
+                    .map_err(DriveOpenError::UsbBot)
+            }
+        }
+    }
+}
+
+impl fmt::Display for DriveSpec {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Path(path) => write!(formatter, "{}", path.display()),
+            Self::Usb(selector) => write!(formatter, "{selector}"),
+        }
+    }
+}
+
+/// Failure to open the selected drive transport.
+#[derive(Debug)]
+pub enum DriveOpenError {
+    /// The Linux passthrough node could not be opened.
+    #[cfg(target_os = "linux")]
+    LinuxScsi(LinuxScsiError),
+    /// A device path was given on a platform without SCSI passthrough.
+    #[cfg(not(target_os = "linux"))]
+    UnsupportedPath(PathBuf),
+    /// No connected USB device matched.
+    Find(UsbFindError),
+    /// The Bulk-Only interface could not be claimed or opened.
+    UsbBot(UsbBotOpenError),
+}
+
+impl fmt::Display for DriveOpenError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::LinuxScsi(error) => write!(formatter, "{error}"),
+            #[cfg(not(target_os = "linux"))]
+            Self::UnsupportedPath(path) => write!(
+                formatter,
+                "{} is a device path but SCSI passthrough exists only on Linux; select the \
+                 drive with usb or usb:VVVV:PPPP",
+                path.display()
+            ),
+            Self::Find(error) => write!(formatter, "{error}"),
+            Self::UsbBot(error) => write!(formatter, "USB Bulk-Only drive: {error}"),
+        }
+    }
+}
+
+impl Error for DriveOpenError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::LinuxScsi(error) => Some(error),
+            #[cfg(not(target_os = "linux"))]
+            Self::UnsupportedPath(_) => None,
+            Self::Find(error) => Some(error),
+            Self::UsbBot(error) => Some(error),
+        }
+    }
+}
+
+/// One open drive transport.
+#[derive(Debug)]
+pub enum DriveTransport {
+    /// Kernel SG v3 or BSG v4 passthrough.
+    #[cfg(target_os = "linux")]
+    LinuxScsi(LinuxScsiTransport),
+    /// Bulk-Only Transport on the claimed USB interface.
+    UsbBot(UsbBotTransport),
+}
+
+impl DriveTransport {
+    /// Describes the transport in use.
+    #[must_use]
+    pub fn description(&self) -> String {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::LinuxScsi(transport) => format!("linux {:?}", transport.abi()),
+            Self::UsbBot(transport) => transport.description().to_owned(),
+        }
+    }
+
+    /// Returns the transport fault behind the last nonzero host status, when
+    /// the backend records one.
+    #[must_use]
+    pub fn last_fault(&self) -> Option<TransportFault> {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::LinuxScsi(_) => None,
+            Self::UsbBot(transport) => transport.last_fault(),
+        }
+    }
+}
+
+/// Backend failure of whichever transport is open.
+#[derive(Debug)]
+pub enum DriveError {
+    /// Linux passthrough failure.
+    #[cfg(target_os = "linux")]
+    LinuxScsi(LinuxScsiError),
+    /// USB Bulk-Only failure.
+    UsbBot(UsbBotError),
+}
+
+impl fmt::Display for DriveError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::LinuxScsi(error) => write!(formatter, "{error}"),
+            Self::UsbBot(error) => write!(formatter, "{error}"),
+        }
+    }
+}
+
+impl Error for DriveError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::LinuxScsi(error) => Some(error),
+            Self::UsbBot(error) => Some(error),
+        }
+    }
+}
+
+impl MmcTransport for DriveTransport {
+    type Error = DriveError;
+
+    fn execute(
+        &mut self,
+        request: MmcRequest,
+        data: &mut [u8],
+    ) -> Result<MmcCompletion, Self::Error> {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::LinuxScsi(transport) => transport
+                .execute(request, data)
+                .map_err(DriveError::LinuxScsi),
+            Self::UsbBot(transport) => transport.execute(request, data).map_err(DriveError::UsbBot),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{ffi::OsStr, path::PathBuf};
+
+    use super::DriveSpec;
+    use crate::usb::UsbSelector;
+
+    #[test]
+    fn drive_spec_parses_paths_and_selectors_without_default_ids() {
+        assert_eq!(
+            DriveSpec::parse(OsStr::new("/dev/bsg/1:0:0:0")),
+            Ok(DriveSpec::Path(PathBuf::from("/dev/bsg/1:0:0:0")))
+        );
+        assert_eq!(
+            DriveSpec::parse(OsStr::new("usb")),
+            Ok(DriveSpec::Usb(UsbSelector::default()))
+        );
+        assert_eq!(
+            DriveSpec::parse(OsStr::new("usb:0e8d:1887"))
+                .unwrap()
+                .to_string(),
+            "usb:0e8d:1887"
+        );
+        assert!(DriveSpec::parse(OsStr::new("usb:x")).is_err());
+    }
+}

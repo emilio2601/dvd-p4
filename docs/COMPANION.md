@@ -156,19 +156,43 @@ Tests transcribe subset fields by hand, assert exact big-endian bytes and
 literal header bytes, script fake transports, and feed every frame split
 through the incremental decoder. Fixtures do not call production encoders.
 
-## Linux backends
+## Host backends
 
 | Boundary | Backend |
 |---|---|
-| `P4Link` | USB CDC ACM |
-| `AudioSink` | CPAL. Selects the 48 kHz stereo output through ALSA or PipeWire |
+| `P4Link` | A tty path selects the kernel CDC ACM driver. A `usb[:VVVV:PPPP[:SERIAL]]` selector (default `303a:4001`) claims the CDC communications and data interfaces through `nusb`, keeps 64 bulk IN transfers of 2 KiB queued, writes from a pool of 16 bulk OUT buffers that block only when all are in flight, and pulses DTR low then high with the CDC PSTN `SET_CONTROL_LINE_STATE` request, so the P4 starts a session generation even when the previous holder never lowered DTR |
+| `AudioSink` | CPAL. Selects the 48 kHz stereo output through ALSA, PipeWire, or CoreAudio |
 | `VideoSink` | Winit/Glium EGL on the Wayland compositor. The compositor keeps DRM master, modesetting, hotplug, and input |
-| `MmcTransport` | SG v3 `struct sg_io_hdr` for `/dev/sg*` and `/dev/sr*`. BSG v4 `struct sg_io_v4` for `/dev/bsg/*` |
+| `MmcTransport` | A device path selects the Linux passthrough: SG v3 `struct sg_io_hdr` for `/dev/sg*` and `/dev/sr*`, BSG v4 `struct sg_io_v4` for `/dev/bsg/*`. A `usb[:VVVV:PPPP[:SERIAL]]` selector claims the mass-storage interface (class `08h`, protocol `50h`) through `nusb` and runs USB Bulk-Only Transport in `platform/usb-bot` |
 
 Layouts: Linux 6.18 UAPI `include/uapi/scsi/sg.h`, `include/uapi/linux/bsg.h`,
 `drivers/scsi/Kconfig` at <https://github.com/torvalds/linux/blob/v6.18/>. The
 backend resolves symlinks, selects the ABI from the device class, and
 validates sense lengths, status widths, and residual ranges.
+
+The Bulk-Only backend follows USB Mass Storage Class Bulk-Only Transport 1.0:
+31-byte CBW (clause 5.1), data phase, 13-byte CSW with signature, tag, and
+residue checks (clauses 5.2 and 6.3), one cleared bulk IN stall before a
+second CSW read (clause 5.3.3), and reset recovery with Bulk-Only Mass Storage
+Reset plus both `CLEAR_FEATURE` halts (clause 5.3.4) after a stalled CBW, a
+phase error, an invalid CSW, or a timeout. A failed CSW is followed by an
+18-byte REQUEST SENSE and completes as `CHECK CONDITION` with the raw sense. A
+recovered transport failure completes with the Linux `host_byte` value
+`DID_ERROR` (`07h`) or `DID_TIME_OUT` (`03h`) so the session continues; the
+host prints the fault. The state machine is unit-tested against a scripted
+device.
+
+Platform notes:
+
+- Linux. Both `usb` backends detach `cdc_acm` or `usb-storage` from the
+  claimed interfaces and the kernel re-attaches the driver on release. The
+  user needs write access to `/dev/bus/usb/BBB/DDD` (udev rule or ACL). The
+  device path backends remain the default and need no USB permissions.
+- macOS. The `usb` backends compile and enumerate, but macOS binds its own
+  CDC and mass-storage drivers to class interfaces and user space cannot
+  detach them; the claim fails with a "held by a kernel driver" error. The
+  tty link (`/dev/cu.usbmodem*`) works. The drive has no macOS path until it
+  is exposed on an interface without an Apple driver.
 
 ## Runtime policy
 
@@ -193,28 +217,41 @@ validates sense lengths, status widths, and residual ranges.
 ```sh
 cargo run --release -p dvd-p4-host -- probe-audio
 cargo run --release -p dvd-p4-host -- probe-video
+# Link: tty path or usb[:VVVV:PPPP[:SERIAL]]; prints the P4 HELLO
+cargo run --release -p dvd-p4-host -- probe-link usb
+# Drive: Linux device path or usb[:VVVV:PPPP[:SERIAL]]
 cargo run --release -p dvd-p4-host -- probe-drive /dev/bsg/1:0:0:0
+cargo run --release -p dvd-p4-host -- probe-drive usb
+cargo run --release -p dvd-p4-host -- trace-drive usb:0e8d:1887
 # SCSI-only protocol v1
 cargo run --release -p dvd-p4-host -- \
-  serve LINK_DEVICE /dev/bsg/1:0:0:0
+  serve LINK /dev/bsg/1:0:0:0
 # SCSI and A/V protocol v2
 XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=wayland-kiosk \
   cargo run --release -p dvd-p4-host -- \
-  play LINK_DEVICE /dev/bsg/1:0:0:0
+  play LINK /dev/bsg/1:0:0:0
+XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=wayland-kiosk \
+  cargo run --release -p dvd-p4-host -- \
+  play usb usb
 ```
+
+At a normal end `play` prints `link session ended frames=N resyncs=N
+bytes_skipped=N`; a sustained run with `resyncs=0` is the link continuity
+check.
 
 ## Future transports
 
 `UsbBotMmcTransport` (P4 USB-host drive backend, same media traces and
 digests), a DRM/KMS `VideoSink`, and a vendor-specific bulk interface for the
-diagnostic protocol. A USB bulk-only backend follows a failed CSW with REQUEST
-SENSE and does transport reset recovery inside the backend.
+diagnostic protocol and for a macOS link without an Apple class driver.
 
 ## Provenance
 
 No existing DVD, player, or codec source was inspected. CDC transport:
 ESP-IDF v5.5.3 `tusb_serial_device` example and `esp_tinyusb` 2.2.1
-(`components_esp32p4.lock`). UDF (ECMA TR/112 Part 7, UDF 1.02, clauses 6.9
+(`components_esp32p4.lock`); host DTR from USB CDC PSTN 1.2 clause 6.3.12.
+Host drive transport from USB Mass Storage Class Bulk-Only Transport 1.0
+clauses 3.1, 5.1 to 5.3, and 6.3 to 6.7. UDF (ECMA TR/112 Part 7, UDF 1.02, clauses 6.9
 to 6.9.2, ECMA-167), Program Stream (ITU-T H.222.0, 10/2014), and DVD LPCM
 clause maps are in `docs/DVD_FORMATS.md`. MPEG-2 is in `docs/MPEG2.md`. IFO
 navigation requires its own authorized clause map before implementation.

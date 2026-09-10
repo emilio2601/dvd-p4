@@ -7,8 +7,11 @@ mod benchmark;
 pub mod companion;
 mod compare;
 mod decode;
+pub mod drive;
 mod io_retry;
+pub mod link;
 pub mod playback;
+pub mod usb;
 pub mod video;
 
 pub use benchmark::{BenchmarkReport, BenchmarkRun, benchmark_m2v};

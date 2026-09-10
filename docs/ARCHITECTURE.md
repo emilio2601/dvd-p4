@@ -17,9 +17,10 @@ platform/esp32p4 ─┬─ companion-protocol, mmc, media-io
                   └─ frame-pool ── mpeg2
 ```
 
-The Linux host uses USB CDC ACM for the companion link, BSG v4 for
-`/dev/bsg/*`, SG v3 for `/dev/sg*` and `/dev/sr*`, CPAL for audio, and a
-Winit/Glium EGL renderer. The SCSI worker, audio callback, and video loop run
+The host uses USB CDC for the companion link (the kernel ACM tty, or the raw
+CDC interfaces through `nusb`), BSG v4 for `/dev/bsg/*`, SG v3 for `/dev/sg*`
+and `/dev/sr*`, USB Bulk-Only Transport through `nusb` for a drive selected
+as `usb`, CPAL for audio, and a Winit/Glium EGL renderer. The SCSI worker, audio callback, and video loop run
 independently. All disc interpretation runs on the ESP32-P4. The host SCSI
 service and a P4 USB-host driver are interchangeable `MmcTransport` backends.
 See `docs/COMPANION.md`.

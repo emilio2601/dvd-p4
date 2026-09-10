@@ -11,6 +11,7 @@ members = [
     "crates/udf",
     "platform/host",
     "platform/linux-scsi",
+    "platform/usb-bot",
 ]
 exclude = ["platform/esp32p4"]
 resolver = "3"

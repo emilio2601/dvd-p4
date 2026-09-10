@@ -1,0 +1,13 @@
+[package]
+name = "dvd-p4-usb-bot"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+dvd-p4-mmc = { path = "../../crates/mmc" }
+nusb = "0.2.7"
+
+[lints]
+workspace = true
