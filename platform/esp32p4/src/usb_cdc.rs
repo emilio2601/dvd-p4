@@ -21,6 +21,7 @@ unsafe extern "C" {
     fn dvd_p4_tinyusb_write(buffer: *const u8, length: usize) -> usize;
     fn dvd_p4_tinyusb_kick();
     fn dvd_p4_tinyusb_wait_writable(timeout_us: u32) -> i32;
+    fn dvd_p4_tinyusb_flush(timeout_ticks: u32) -> i32;
     fn dvd_p4_tinyusb_discard_output();
     fn dvd_p4_tinyusb_connected() -> bool;
     fn dvd_p4_tinyusb_connection_generation() -> u32;
@@ -75,6 +76,13 @@ impl UsbCdc {
             }
             total += count;
         }
+    }
+
+    /// Waits up to `timeout_ticks` for queued output to reach the host.
+    pub(crate) fn drain_output(&self, timeout_ticks: u32) -> bool {
+        // SAFETY: The installed interface owns the TX FIFO; this only starts
+        // pending transfers and waits, bounded by the tick budget.
+        unsafe { dvd_p4_tinyusb_flush(timeout_ticks) == ESP_OK }
     }
 
     /// Drops bytes still queued for a host that stopped reading, so the next

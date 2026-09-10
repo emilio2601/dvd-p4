@@ -215,6 +215,8 @@ Platform notes:
   that clock when queued and at presentation. Late frames are dropped.
 - A normal end drains both sinks. A fatal backend or framing error tears down
   the session generation.
+- The P4 sends an ERROR frame before it abandons a session, when the link
+  still works.
 - After a transport failure the P4 snapshots the CDC DTR generation, drains
   both FIFOs, and sends the next HELLO only after that generation ends.
 

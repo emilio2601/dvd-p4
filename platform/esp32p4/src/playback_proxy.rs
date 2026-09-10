@@ -12,11 +12,11 @@ use std::{
 };
 
 use dvd_p4_companion_protocol::{
-    AudioConfig, AudioData, Capabilities, Clock, ColourMatrix, Credit, CreditStream, EndReason,
-    EndStream, ErrorCode, FLAG_END, FrameHeader, FrameKind, HEADER_LEN, MAX_FRAME_PAYLOAD,
-    MAX_MMC_DATA_BYTES, MAX_MMC_TRANSFER, MmcWireError, PixelFormat, ProtocolError, SampleFormat,
-    VideoConfig, VideoFrame, VideoRange, WireMmcRequest, decode_error, decode_mmc_completion,
-    decode_mmc_data, encode_audio_data, encode_mmc_data,
+    AudioConfig, AudioData, Capabilities, Clock, ColourMatrix, Credit, CreditStream,
+    ERROR_PREFIX_LEN, EndReason, EndStream, ErrorCode, FLAG_END, FrameHeader, FrameKind,
+    HEADER_LEN, MAX_FRAME_PAYLOAD, MAX_MMC_DATA_BYTES, MAX_MMC_TRANSFER, MmcWireError, PixelFormat,
+    ProtocolError, SampleFormat, VideoConfig, VideoFrame, VideoRange, WireMmcRequest, decode_error,
+    decode_mmc_completion, decode_mmc_data, encode_audio_data, encode_error, encode_mmc_data,
 };
 use dvd_p4_dvd_lpcm::{
     BYTES_PER_SAMPLE_FRAME, Decoder as LpcmDecoder, PacketHeader as LpcmPacketHeader,
@@ -137,6 +137,7 @@ pub(crate) fn run() -> ! {
             Ok(report) => break report,
             Err(error) => {
                 log::warn!("playback_proxy session_lost error={error}");
+                report_failure(link, &error);
                 link.discard_output();
                 link.wait_session_end();
             }
@@ -2094,6 +2095,47 @@ fn read_frame(link: &mut impl Read) -> Result<IncomingFrame, RemoteError> {
     let mut payload = vec![0; payload_len];
     link.read_exact(&mut payload)?;
     Ok(IncomingFrame { header, payload })
+}
+
+/// FreeRTOS ticks (100 Hz) allowed for a failure report to reach the host
+/// before the TX FIFO is cleared.
+const FAILURE_REPORT_DRAIN_TICKS: u32 = 50;
+/// Longest diagnostic sent with a failure report.
+const FAILURE_REPORT_DIAGNOSTIC_BYTES: usize = 200;
+
+/// Tells the host why the session ended so it exits at once instead of
+/// waiting for frames that never come. Best effort: the link itself may be
+/// what failed, and a host that already reported an error is not answered.
+fn report_failure(mut link: UsbCdc, failure: &SessionFailure) {
+    let code = match failure {
+        SessionFailure::Link(RemoteError::Io(_) | RemoteError::Host { .. }) => return,
+        SessionFailure::Link(RemoteError::Protocol(_) | RemoteError::MmcWire(_)) => {
+            ErrorCode::Malformed
+        }
+        SessionFailure::Link(RemoteError::InvalidState(_)) => ErrorCode::InvalidState,
+        SessionFailure::Media(_) => ErrorCode::LocalIo,
+    };
+    let diagnostic = failure.to_string();
+    let mut end = diagnostic.len().min(FAILURE_REPORT_DIAGNOSTIC_BYTES);
+    while !diagnostic.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut payload = [0_u8; ERROR_PREFIX_LEN + FAILURE_REPORT_DIAGNOSTIC_BYTES];
+    let Ok(length) = encode_error(code, &diagnostic[..end], &mut payload) else {
+        return;
+    };
+    let Ok(payload_len) = u32::try_from(length) else {
+        return;
+    };
+    let header = FrameHeader {
+        kind: FrameKind::Error,
+        flags: FLAG_END,
+        id: 0,
+        payload_len,
+    };
+    if write_frame(&mut link, header, &payload[..length]).is_ok() {
+        link.drain_output(FAILURE_REPORT_DRAIN_TICKS);
+    }
 }
 
 /// Whether a host message for `epoch` belongs to the current epoch (`true`),
