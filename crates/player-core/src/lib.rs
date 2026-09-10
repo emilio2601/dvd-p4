@@ -19,7 +19,7 @@ pub const AUDIO_PTS_TOLERANCE_90KHZ: u64 = 90;
 pub enum PresentationError {
     /// A payload belongs to a different discontinuity epoch.
     StaleEpoch { expected: u32, actual: u32 },
-    /// An audio packet did not begin at the next expected sample.
+    /// An audio packet began before the next expected sample.
     NonContiguousAudio { expected: u64, actual: u64 },
     /// Packet PTS did not agree with its absolute sample position.
     InconsistentAudioPts { expected: u64, actual: u64 },
@@ -269,24 +269,29 @@ impl AudioTimeline {
     /// Accepts packet metadata after receiver credit has been consumed.
     ///
     /// The first packet establishes the PTS/sample correlation. Later packets
-    /// must be contiguous and their timestamps must agree with the
+    /// must not regress, and their timestamps must agree with the
     /// sample-derived PTS to within [`AUDIO_PTS_TOLERANCE_90KHZ`], which
     /// absorbs multiplexer rounding while still exposing a discontinuity that
     /// should have started a new epoch.
     ///
+    /// Returns the sample frames missing between the previous packet and this
+    /// one. A gap whose PTS still agrees with the sample index is a packet the
+    /// link lost, not a discontinuity; the sink plays it as silence.
+    ///
     /// # Errors
     ///
-    /// Returns an error for a stale epoch, discontinuous sample index,
+    /// Returns an error for a stale epoch, regressing sample index,
     /// inconsistent timestamp, or arithmetic overflow.
-    pub fn accept_audio(&mut self, packet: &AudioData<'_>) -> Result<(), PresentationError> {
+    pub fn accept_audio(&mut self, packet: &AudioData<'_>) -> Result<u64, PresentationError> {
         self.check_epoch(packet.epoch)?;
+        let mut missing = 0;
         if let Some(anchor) = self.anchor {
-            if packet.first_sample != self.next_sample {
-                return Err(PresentationError::NonContiguousAudio {
+            missing = packet.first_sample.checked_sub(self.next_sample).ok_or(
+                PresentationError::NonContiguousAudio {
                     expected: self.next_sample,
                     actual: packet.first_sample,
-                });
-            }
+                },
+            )?;
             let expected = pts_for_sample(anchor, packet.first_sample, self.config.sample_rate)?;
             if expected.abs_diff(packet.pts_90khz) > AUDIO_PTS_TOLERANCE_90KHZ {
                 return Err(PresentationError::InconsistentAudioPts {
@@ -304,7 +309,7 @@ impl AudioTimeline {
             .first_sample
             .checked_add(u64::from(packet.frames))
             .ok_or(PresentationError::TimelineOverflow)?;
-        Ok(())
+        Ok(missing)
     }
 
     /// Converts a rendered-sample observation into the master presentation
@@ -540,23 +545,30 @@ mod tests {
     }
 
     #[test]
-    fn audio_timeline_requires_contiguous_samples_and_consistent_pts() {
+    fn audio_timeline_reports_lost_samples_but_rejects_regression_and_pts_drift() {
         let mut timeline = AudioTimeline::new(AUDIO);
-        assert_eq!(timeline.accept_audio(&packet(0, 480, 90_000)), Ok(()));
-        assert_eq!(timeline.accept_audio(&packet(480, 480, 90_900)), Ok(()));
+        assert_eq!(timeline.accept_audio(&packet(0, 480, 90_000)), Ok(0));
+        assert_eq!(timeline.accept_audio(&packet(480, 480, 90_900)), Ok(0));
+        assert_eq!(timeline.accept_audio(&packet(1_440, 480, 92_700)), Ok(480));
         assert_eq!(
-            timeline.accept_audio(&packet(961, 480, 91_801)),
+            timeline.accept_audio(&packet(1_919, 480, 93_598)),
             Err(PresentationError::NonContiguousAudio {
-                expected: 960,
-                actual: 961
+                expected: 1_920,
+                actual: 1_919
             })
         );
-        assert_eq!(timeline.accept_audio(&packet(960, 480, 91_890)), Ok(()));
         assert_eq!(
-            timeline.accept_audio(&packet(1_440, 480, 92_791)),
+            timeline.accept_audio(&packet(1_920, 480, 93_691)),
             Err(PresentationError::InconsistentAudioPts {
-                expected: 92_700,
-                actual: 92_791
+                expected: 93_600,
+                actual: 93_691
+            })
+        );
+        assert_eq!(
+            timeline.accept_audio(&packet(2_880, 480, 95_500)),
+            Err(PresentationError::InconsistentAudioPts {
+                expected: 95_400,
+                actual: 95_500
             })
         );
     }

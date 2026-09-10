@@ -2,11 +2,16 @@
 
 use std::{error::Error, fmt};
 
+#[cfg(any(target_os = "linux", test))]
+use std::time::{Duration, Instant};
+
 use dvd_p4_companion_protocol::{
     AudioConfig, AudioData, Capabilities, Clock, Credit, CreditStream, EndStream, ErrorCode,
     FLAG_END, Frame, FrameKind, MmcWireError, ProtocolError, VideoConfig, VideoFrame,
     WireMmcRequest, decode_audio_data, decode_error, decode_mmc_data,
 };
+#[cfg(any(target_os = "linux", test))]
+use dvd_p4_companion_protocol::{FrameHeader, HEADER_LEN, MAGIC};
 use dvd_p4_mmc::DataDirection;
 use dvd_p4_player_core::{
     AudioTimeline, CreditError, CreditWindow, PresentationClock, PresentationError,
@@ -63,6 +68,109 @@ impl From<PresentationError> for PlaybackProtocolError {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+impl PlaybackProtocolError {
+    /// Reports whether this failure is the signature of an isolated link byte
+    /// drop rather than a genuine fault. Framing (`Wire`) and continuity
+    /// (`InvalidState`) failures are realignable; a peer error, capability
+    /// mismatch, allocation failure, or clock/credit fault is not.
+    const fn is_recoverable_drop(&self) -> bool {
+        matches!(self, Self::Wire(_) | Self::InvalidState(_))
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+/// Mid-session frame kinds that begin a new logical unit, so realigning onto
+/// one lets the session resume. Continuation chunks (`MmcData`, `VideoData`)
+/// and handshake or host-originated kinds are skipped.
+const fn is_resync_target(kind: FrameKind) -> bool {
+    matches!(
+        kind,
+        FrameKind::MmcRequest
+            | FrameKind::AudioConfig
+            | FrameKind::AudioData
+            | FrameKind::VideoConfig
+            | FrameKind::VideoFrame
+            | FrameKind::EndStream
+            | FrameKind::Error
+    )
+}
+
+#[cfg(any(target_os = "linux", test))]
+/// Scans `bytes` from `from` for the first offset whose 16 header bytes decode
+/// and satisfy `accept`. A magic sequence embedded in payload bytes fails the
+/// header decode and is skipped; a magic without a whole header yet returns
+/// `None` so the caller can carry the tail to the next read.
+fn scan_frame_header(
+    bytes: &[u8],
+    from: usize,
+    accept: impl Fn(&FrameHeader) -> bool,
+) -> Option<usize> {
+    let mut cursor = from;
+    while let Some(found) = bytes
+        .get(cursor..)?
+        .windows(MAGIC.len())
+        .position(|window| window == MAGIC)
+    {
+        let start = cursor + found;
+        let header: [u8; HEADER_LEN] = bytes.get(start..start + HEADER_LEN)?.try_into().ok()?;
+        match FrameHeader::decode(&header) {
+            Ok(header) if accept(&header) => return Some(start),
+            _ => cursor = start + 1,
+        }
+    }
+    None
+}
+
+#[cfg(any(target_os = "linux", test))]
+/// Locates the next mid-session frame boundary at or after `from`.
+fn scan_next_frame(bytes: &[u8], from: usize) -> Option<usize> {
+    scan_frame_header(bytes, from, |header| is_resync_target(header.kind))
+}
+
+/// A handful of isolated drops are tolerated; more than this many resyncs
+/// inside `RESYNC_STORM_WINDOW` is a real link fault, not a rare drop.
+#[cfg(any(target_os = "linux", test))]
+const RESYNC_STORM_LIMIT: u32 = 8;
+#[cfg(any(target_os = "linux", test))]
+const RESYNC_STORM_WINDOW: Duration = Duration::from_secs(2);
+
+/// Sliding-window guard that distinguishes rare isolated resyncs from a drop
+/// storm that indicates a real link fault.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Debug)]
+struct ResyncBudget {
+    limit: u32,
+    window: Duration,
+    count: u32,
+    window_start: Option<Instant>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl ResyncBudget {
+    const fn new(limit: u32, window: Duration) -> Self {
+        Self {
+            limit,
+            window,
+            count: 0,
+            window_start: None,
+        }
+    }
+
+    /// Records one resync and reports whether the count within the trailing
+    /// window now exceeds the limit.
+    fn record(&mut self, now: Instant) -> bool {
+        match self.window_start {
+            Some(start) if now.duration_since(start) <= self.window => self.count += 1,
+            _ => {
+                self.window_start = Some(now);
+                self.count = 1;
+            }
+        }
+        self.count > self.limit
+    }
+}
+
 /// Complete semantic action yielded by one accepted wire frame.
 #[derive(Debug, Eq, PartialEq)]
 pub enum SessionAction<'a> {
@@ -87,6 +195,9 @@ pub enum SessionAction<'a> {
     VideoConfig(VideoConfig),
     /// Submit one completely assembled visible YUV420 frame.
     VideoReady { frame: VideoFrame, pixels: Vec<u8> },
+    /// Return the credit of pictures the peer sent but a link drop destroyed
+    /// before this frame, so the peer's window matches the receiver's.
+    LostCredit(Credit),
     /// Clean or error stream termination requested by the peer.
     End(EndStream),
     /// Structured peer error.
@@ -115,6 +226,9 @@ struct VideoState {
     config: VideoConfig,
     credit: CreditWindow,
     last_id: u32,
+    /// Highest picture identifier whose peer credit spend the receiver has
+    /// matched, by consuming it or by refunding it after a drop.
+    accounted_id: u32,
     pending: Option<PendingVideo>,
 }
 
@@ -258,6 +372,27 @@ impl PlaybackSession {
             stream: CreditStream::Video,
             epoch: video.config.epoch,
             units: frames,
+        })
+    }
+
+    /// Abandons the picture and MMC transfer left half-received by a link byte
+    /// drop, keeping the audio timeline and every stream epoch intact.
+    ///
+    /// Returns the one-frame video credit to hand back when a picture was in
+    /// flight, so the receiver window and the peer both regain that slot. The
+    /// abandoned picture never advanced `last_id`, so the next `VideoFrame`
+    /// identifier is still strictly greater and will be accepted.
+    pub fn recover_after_drop(&mut self) -> Option<Credit> {
+        if matches!(self.mmc, Some(MmcState::Receiving { .. })) {
+            self.mmc = None;
+        }
+        let video = self.video.as_mut()?;
+        video.pending.take()?;
+        video.credit.release(1).ok()?;
+        Some(Credit {
+            stream: CreditStream::Video,
+            epoch: video.config.epoch,
+            units: 1,
         })
     }
 
@@ -434,11 +569,15 @@ impl PlaybackSession {
                 "audio data before configuration",
             ))?;
         require_next_id(audio.last_id, frame.header.id)?;
-        audio.credit.consume(packet.frames)?;
-        if let Err(error) = audio.timeline.accept_audio(&packet) {
-            audio.credit.release(packet.frames)?;
-            return Err(error.into());
-        }
+        let missing = audio.timeline.accept_audio(&packet)?;
+        let requested = u32::try_from(missing)
+            .ok()
+            .and_then(|missing| missing.checked_add(packet.frames))
+            .ok_or(CreditError::Exceeded {
+                requested: u32::MAX,
+                available: audio.credit.available(),
+            })?;
+        audio.credit.consume(requested)?;
         audio.last_id = frame.header.id;
         Ok(SessionAction::AudioData(packet))
     }
@@ -457,6 +596,7 @@ impl PlaybackSession {
             config,
             credit: CreditWindow::new(u32::from(Capabilities::M3.video_credit_frames)),
             last_id: 0,
+            accounted_id: 0,
             pending: None,
         });
         Ok(SessionAction::VideoConfig(config))
@@ -493,6 +633,21 @@ impl PlaybackSession {
                 "video frame length does not match configuration",
             ));
         }
+        let lost = frame
+            .header
+            .id
+            .checked_sub(video.accounted_id)
+            .and_then(|gap| gap.checked_sub(1))
+            .ok_or(PlaybackProtocolError::InvalidState(
+                "video frame identifier was already accounted",
+            ))?;
+        if lost >= video.credit.available() {
+            return Err(CreditError::Exceeded {
+                requested: lost.saturating_add(1),
+                available: video.credit.available(),
+            }
+            .into());
+        }
         video.credit.consume(1)?;
         let length =
             usize::try_from(metadata.data_len).map_err(|_| PlaybackProtocolError::Allocation)?;
@@ -506,7 +661,15 @@ impl PlaybackSession {
             frame: metadata,
             pixels,
         });
-        Ok(SessionAction::None)
+        video.accounted_id = frame.header.id;
+        if lost == 0 {
+            return Ok(SessionAction::None);
+        }
+        Ok(SessionAction::LostCredit(Credit {
+            stream: CreditStream::Video,
+            epoch: video.config.epoch,
+            units: lost,
+        }))
     }
 
     fn accept_video_data<'a>(
@@ -676,8 +839,8 @@ mod linux_runtime {
     };
 
     use dvd_p4_companion_protocol::{
-        DecodeStatus, FrameDecoder, FrameHeader, HEADER_LEN, MAGIC, MAX_FRAME_PAYLOAD,
-        MAX_MMC_DATA_BYTES, encode_error, encode_mmc_completion, encode_mmc_data,
+        DecodeStatus, FrameDecoder, FrameHeader, HEADER_LEN, MAX_FRAME_PAYLOAD, MAX_MMC_DATA_BYTES,
+        encode_error, encode_mmc_completion, encode_mmc_data,
     };
     use dvd_p4_linux_scsi::LinuxScsiTransport;
     use dvd_p4_mmc::{MAX_SENSE_LEN, MmcCompletion, MmcRequest, MmcTransport};
@@ -686,7 +849,8 @@ mod linux_runtime {
 
     use super::{
         Capabilities, Credit, DataDirection, Error, ErrorCode, FLAG_END, FrameKind,
-        PlaybackProtocolError, PlaybackSession, PresentationError, SessionAction, fmt,
+        PlaybackProtocolError, PlaybackSession, PresentationError, ProtocolError, SessionAction,
+        fmt,
     };
     use crate::{
         audio::{AudioSink, AudioSinkError, CpalAudioSink},
@@ -697,6 +861,10 @@ mod linux_runtime {
     /// Stale bytes tolerated before the first frame of a session; an abandoned
     /// session leaves at most the P4's in-flight endpoint buffer behind.
     const MAX_PREAMBLE_BYTES: usize = 64 * 1024;
+    /// Bytes walked while realigning after a drop. The scan cannot stop on a
+    /// `VideoData` chunk, so it must span the rest of one picture (608 KiB at
+    /// 720x576 4:2:0) plus a read chunk before the next `VideoFrame` header.
+    const MAX_RESYNC_BYTES: usize = 1024 * 1024;
     const CLOCK_INTERVAL: Duration = Duration::from_millis(50);
     const CONFIGURE_TIMEOUT: Duration = Duration::from_secs(5);
     const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1035,6 +1203,11 @@ mod linux_runtime {
         let mut next_clock = Instant::now() + CLOCK_INTERVAL;
         let mut next_audio_diagnostics = Instant::now() + Duration::from_secs(5);
         let mut preamble = Some(Vec::new());
+        let mut resync_budget =
+            super::ResyncBudget::new(super::RESYNC_STORM_LIMIT, super::RESYNC_STORM_WINDOW);
+        let mut total_resyncs: u64 = 0;
+        let mut total_bytes_skipped: u64 = 0;
+        let mut resync_carry: Vec<u8> = Vec::new();
 
         loop {
             poll_scsi(writer, &mut session, &scsi_results)?;
@@ -1073,64 +1246,125 @@ mod linux_runtime {
                 count = input.len();
                 preamble = None;
             }
+            if !resync_carry.is_empty() {
+                let mut combined = std::mem::take(&mut resync_carry);
+                combined.extend_from_slice(&input[..count]);
+                input = combined;
+                count = input.len();
+                let Some(start) = super::scan_next_frame(&input, 0) else {
+                    if input.len() > MAX_RESYNC_BYTES {
+                        send_error_frame(writer, 0, ErrorCode::Malformed, "resync overflow")?;
+                        return Err(PlaybackProtocolError::InvalidState(
+                            "no frame within the resync window",
+                        )
+                        .into());
+                    }
+                    resync_carry = input;
+                    continue;
+                };
+                total_bytes_skipped += start as u64;
+                offset = start;
+            }
             while offset < count {
                 let chunk_start = offset;
                 let progress = decoder.push(&input[offset..count]);
                 offset += progress.consumed;
                 recent_link_bytes.observe(&input[chunk_start..offset]);
-                let frame = match progress.status {
+                // A drop is realigned after this match ends, so the borrow of
+                // `decoder` held by the `DecodeStatus` scrutinee is released
+                // before `perform_resync` needs `&mut decoder`.
+                let mut drop_at: Option<(usize, DropReason)> = None;
+                match progress.status {
                     DecodeStatus::NeedInput => continue,
                     DecodeStatus::Error(error) => {
-                        let unread_end = count.min(offset.saturating_add(32));
-                        eprintln!(
-                            "invalid link frame error={error:?} last={last_link_frame:?} recent={:02x?} unread={:02x?}",
-                            recent_link_bytes.as_slice(),
-                            &input[offset..unread_end],
-                        );
-                        send_error_frame(writer, 0, ErrorCode::Malformed, "invalid v2 frame")?;
-                        return Err(PlaybackProtocolError::Wire(error).into());
+                        drop_at = Some((chunk_start, DropReason::Framing(error)));
                     }
-                    DecodeStatus::Frame(frame) => frame,
-                };
-                let prefix_len = frame.payload.len().min(8);
-                let mut payload_prefix = [0; 8];
-                payload_prefix[..prefix_len].copy_from_slice(&frame.payload[..prefix_len]);
-                last_link_frame = Some((frame.header, payload_prefix, prefix_len));
-                let action = match session.accept(frame) {
-                    Ok(action) => action,
-                    Err(error) => {
-                        eprintln!(
-                            "rejected frame kind={:?} id={} flags=0x{:04x} payload_len={} error={error}",
-                            frame.header.kind,
-                            frame.header.id,
-                            frame.header.flags,
-                            frame.header.payload_len,
-                        );
-                        let code = protocol_error_code(&error);
-                        send_error_frame(writer, frame.header.id, code, "invalid v2 session")?;
-                        return Err(error.into());
+                    DecodeStatus::Frame(frame) => {
+                        let prefix_len = frame.payload.len().min(8);
+                        let mut payload_prefix = [0; 8];
+                        payload_prefix[..prefix_len].copy_from_slice(&frame.payload[..prefix_len]);
+                        last_link_frame = Some((frame.header, payload_prefix, prefix_len));
+                        match session.accept(frame) {
+                            Ok(action) => {
+                                let ended = handle_action(
+                                    writer,
+                                    &mut session,
+                                    action,
+                                    &mut audio,
+                                    &scsi_jobs,
+                                    video_commands,
+                                    video_feedback,
+                                    &mut fallback_video_clock,
+                                )?;
+                                if ended {
+                                    drain_session(
+                                        writer,
+                                        &mut session,
+                                        audio.as_deref(),
+                                        video_commands,
+                                        video_feedback,
+                                    )?;
+                                    return Ok(());
+                                }
+                            }
+                            Err(error) if error.is_recoverable_drop() => {
+                                drop_at = Some((offset, DropReason::Continuity(error)));
+                            }
+                            Err(error) => {
+                                eprintln!(
+                                    "rejected frame kind={:?} id={} flags=0x{:04x} payload_len={} error={error}",
+                                    frame.header.kind,
+                                    frame.header.id,
+                                    frame.header.flags,
+                                    frame.header.payload_len,
+                                );
+                                let code = protocol_error_code(&error);
+                                send_error_frame(
+                                    writer,
+                                    frame.header.id,
+                                    code,
+                                    "invalid v2 session",
+                                )?;
+                                return Err(error.into());
+                            }
+                        }
                     }
-                };
-                let ended = handle_action(
-                    writer,
-                    &mut session,
-                    action,
-                    &mut audio,
-                    &scsi_jobs,
-                    video_commands,
-                    video_feedback,
-                    &mut fallback_video_clock,
-                )?;
-                if ended {
-                    drain_session(
-                        writer,
-                        &mut session,
-                        audio.as_deref(),
-                        video_commands,
-                        video_feedback,
-                    )?;
-                    return Ok(());
                 }
+                if let Some((scan_from, reason)) = drop_at {
+                    match perform_resync(
+                        &mut decoder,
+                        &mut session,
+                        writer,
+                        &input[..count],
+                        scan_from,
+                        &mut resync_budget,
+                        &mut total_resyncs,
+                        &mut total_bytes_skipped,
+                        &mut resync_carry,
+                        &recent_link_bytes,
+                        reason.as_debug(),
+                        last_link_frame,
+                    )? {
+                        Some(start) => offset = start,
+                        None => break,
+                    }
+                }
+            }
+        }
+    }
+
+    /// The two shapes of an isolated link byte drop, carried out of the decode
+    /// match so realignment can borrow the decoder mutably.
+    enum DropReason {
+        Framing(ProtocolError),
+        Continuity(PlaybackProtocolError),
+    }
+
+    impl DropReason {
+        fn as_debug(&self) -> &dyn fmt::Debug {
+            match self {
+                Self::Framing(error) => error,
+                Self::Continuity(error) => error,
             }
         }
     }
@@ -1192,6 +1426,7 @@ mod linux_runtime {
                 ))?;
                 sink.enqueue(packet)?;
             }
+            SessionAction::LostCredit(credit) => send_credit(writer, credit)?,
             SessionAction::VideoConfig(config) => {
                 fallback_video_clock.reset();
                 video_commands
@@ -1633,21 +1868,59 @@ mod linux_runtime {
     /// abandoned frame is skipped; a magic without a whole header yet is left
     /// for the next read.
     fn find_session_start(bytes: &[u8]) -> Option<usize> {
-        let mut from = 0;
-        while let Some(found) = bytes[from..]
-            .windows(MAGIC.len())
-            .position(|window| window == MAGIC)
-        {
-            let start = from + found;
-            let header: [u8; HEADER_LEN] = bytes.get(start..start + HEADER_LEN)?.try_into().ok()?;
-            match FrameHeader::decode(&header) {
-                Ok(header) if header.kind == FrameKind::Hello && header.id == 0 => {
-                    return Some(start);
-                }
-                _ => from = start + 1,
-            }
+        super::scan_frame_header(bytes, 0, |header| {
+            header.kind == FrameKind::Hello && header.id == 0
+        })
+    }
+
+    /// Recovers from one isolated link byte drop: abandons the half-received
+    /// picture (returning its credit to the peer), realigns the faulted
+    /// decoder, and scans for the next frame boundary at or after `scan_from`.
+    ///
+    /// Returns the offset to resume decoding from, `None` when no whole header
+    /// is present yet (the tail is carried to the next read), or a fatal error
+    /// when resyncs exceed the storm budget.
+    #[allow(clippy::too_many_arguments)]
+    fn perform_resync(
+        decoder: &mut FrameDecoder<'_>,
+        session: &mut PlaybackSession,
+        writer: &LinkWriter,
+        input: &[u8],
+        scan_from: usize,
+        budget: &mut super::ResyncBudget,
+        total_resyncs: &mut u64,
+        total_bytes_skipped: &mut u64,
+        resync_carry: &mut Vec<u8>,
+        recent: &RecentLinkBytes,
+        error: &dyn fmt::Debug,
+        last_link_frame: Option<(FrameHeader, [u8; 8], usize)>,
+    ) -> Result<Option<usize>, PlaybackRunError> {
+        let unread_end = input.len().min(scan_from.saturating_add(32));
+        eprintln!(
+            "link resync error={error:?} last={last_link_frame:?} recent={:02x?} unread={:02x?}",
+            recent.as_slice(),
+            &input[scan_from..unread_end],
+        );
+        if let Some(credit) = session.recover_after_drop() {
+            send_credit(writer, credit)?;
         }
-        None
+        decoder.reset();
+        *total_resyncs += 1;
+        if budget.record(Instant::now()) {
+            send_error_frame(writer, 0, ErrorCode::Malformed, "link resync storm")?;
+            return Err(PlaybackProtocolError::InvalidState("link resync storm").into());
+        }
+        let resume = super::scan_next_frame(input, scan_from);
+        let skipped = resume.unwrap_or(input.len()) - scan_from;
+        *total_bytes_skipped += skipped as u64;
+        eprintln!(
+            "link resync recovered resyncs={total_resyncs} bytes_skipped={total_bytes_skipped} skipped_now={skipped}"
+        );
+        if resume.is_none() {
+            resync_carry.clear();
+            resync_carry.extend_from_slice(&input[scan_from..]);
+        }
+        Ok(resume)
     }
 
     const fn protocol_error_code(error: &PlaybackProtocolError) -> ErrorCode {
@@ -1726,8 +1999,8 @@ pub use linux_runtime::{PlaybackRunError, run_linux_session};
 mod tests {
     use super::*;
     use dvd_p4_companion_protocol::{
-        ColourMatrix, FrameHeader, PixelFormat, SampleFormat, VideoRange, encode_audio_data,
-        encode_mmc_data,
+        ColourMatrix, DecodeStatus, FrameDecoder, MAX_FRAME_PAYLOAD, PixelFormat, SampleFormat,
+        VideoRange, encode_audio_data, encode_mmc_data,
     };
 
     fn frame(kind: FrameKind, flags: u16, id: u32, payload: &[u8]) -> Frame<'_> {
@@ -1862,5 +2135,486 @@ mod tests {
             session.accept(frame(FrameKind::AudioConfig, FLAG_END, 0, &config.encode())),
             Err(PlaybackProtocolError::InvalidState(_))
         ));
+    }
+
+    fn video_config(epoch: u32) -> VideoConfig {
+        VideoConfig {
+            epoch,
+            width: 2,
+            height: 2,
+            pixel_format: PixelFormat::Yuv420Planar,
+            range: VideoRange::Limited,
+            matrix: ColourMatrix::Bt601,
+            frame_rate_num: 25,
+            frame_rate_den: 1,
+            display_aspect_num: 4,
+            display_aspect_den: 3,
+        }
+    }
+
+    fn video_meta(epoch: u32, pts_90khz: u64) -> VideoFrame {
+        VideoFrame {
+            epoch,
+            pts_90khz,
+            duration_90khz: 3_600,
+            data_len: 6,
+            picture_flags: 0,
+        }
+    }
+
+    fn configured_video_session(epoch: u32) -> PlaybackSession {
+        let mut session = active_session();
+        session
+            .accept(frame(
+                FrameKind::VideoConfig,
+                FLAG_END,
+                0,
+                &video_config(epoch).encode(),
+            ))
+            .unwrap();
+        session
+    }
+
+    fn push_frame(buffer: &mut Vec<u8>, kind: FrameKind, flags: u16, id: u32, payload: &[u8]) {
+        let header = FrameHeader {
+            kind,
+            flags,
+            id,
+            payload_len: u32::try_from(payload.len()).unwrap(),
+        };
+        buffer.extend_from_slice(&header.encode());
+        buffer.extend_from_slice(payload);
+    }
+
+    fn push_picture(buffer: &mut Vec<u8>, epoch: u32, id: u32, pts_90khz: u64) {
+        push_frame(
+            buffer,
+            FrameKind::VideoFrame,
+            0,
+            id,
+            &video_meta(epoch, pts_90khz).encode(),
+        );
+        let mut data = [0_u8; 10];
+        let length = encode_mmc_data(0, &[10, 20, 30, 40, 50, 60], &mut data).unwrap();
+        push_frame(buffer, FrameKind::VideoData, FLAG_END, id, &data[..length]);
+    }
+
+    #[derive(Debug, Default)]
+    struct Driven {
+        resyncs: u64,
+        released_video: u32,
+        refunded: u32,
+        pictures: u32,
+        storm: bool,
+        fatal: Option<PlaybackProtocolError>,
+    }
+
+    /// Mirrors the runtime decode loop's framing and realignment path over an
+    /// in-memory stream, driving the same production helpers the loop uses.
+    fn drive(session: &mut PlaybackSession, bytes: &[u8]) -> Driven {
+        let mut scratch = vec![0_u8; MAX_FRAME_PAYLOAD as usize];
+        let mut decoder = FrameDecoder::new(&mut scratch);
+        let mut budget = ResyncBudget::new(RESYNC_STORM_LIMIT, RESYNC_STORM_WINDOW);
+        let mut result = Driven::default();
+        let count = bytes.len();
+        let mut offset = 0;
+        while offset < count {
+            let chunk_start = offset;
+            let progress = decoder.push(&bytes[offset..count]);
+            offset += progress.consumed;
+            let mut drop_from = None;
+            match progress.status {
+                DecodeStatus::NeedInput => break,
+                DecodeStatus::Error(_) => drop_from = Some(chunk_start),
+                DecodeStatus::Frame(frame) => match session.accept(frame) {
+                    Ok(SessionAction::VideoReady { .. }) => result.pictures += 1,
+                    Ok(SessionAction::LostCredit(credit)) => result.refunded += credit.units,
+                    Ok(_) => {}
+                    Err(error) if error.is_recoverable_drop() => drop_from = Some(offset),
+                    Err(error) => {
+                        result.fatal = Some(error);
+                        return result;
+                    }
+                },
+            }
+            if let Some(scan_from) = drop_from {
+                if let Some(credit) = session.recover_after_drop() {
+                    result.released_video += credit.units;
+                }
+                decoder.reset();
+                result.resyncs += 1;
+                if budget.record(Instant::now()) {
+                    result.storm = true;
+                    return result;
+                }
+                match scan_next_frame(&bytes[..count], scan_from) {
+                    Some(start) => offset = start,
+                    None => break,
+                }
+            }
+        }
+        result
+    }
+
+    #[test]
+    fn recover_after_drop_returns_pending_credit_and_admits_the_next_picture() {
+        let mut session = configured_video_session(2);
+        assert_eq!(
+            session.accept(frame(
+                FrameKind::VideoFrame,
+                0,
+                1,
+                &video_meta(2, 9_000).encode()
+            )),
+            Ok(SessionAction::None)
+        );
+        assert_eq!(
+            session.recover_after_drop(),
+            Some(Credit {
+                stream: CreditStream::Video,
+                epoch: 2,
+                units: 1,
+            })
+        );
+        assert_eq!(
+            session.accept(frame(
+                FrameKind::VideoFrame,
+                0,
+                2,
+                &video_meta(2, 12_000).encode()
+            )),
+            Ok(SessionAction::None)
+        );
+        let mut data = [0_u8; 10];
+        let length = encode_mmc_data(0, &[10, 20, 30, 40, 50, 60], &mut data).unwrap();
+        assert!(matches!(
+            session.accept(frame(FrameKind::VideoData, FLAG_END, 2, &data[..length])),
+            Ok(SessionAction::VideoReady { .. })
+        ));
+    }
+
+    #[test]
+    fn recover_after_drop_without_a_pending_picture_returns_no_credit() {
+        let mut session = configured_video_session(2);
+        assert_eq!(session.recover_after_drop(), None);
+    }
+
+    #[test]
+    fn recover_after_drop_discards_a_partial_mmc_transfer() {
+        use dvd_p4_mmc::{Cdb, MmcRequest};
+        let mut session = active_session();
+        let request = WireMmcRequest {
+            lun: 0,
+            request: MmcRequest::new(
+                Cdb::new(&[0x2a, 0, 0, 0, 0, 0, 0, 0, 1, 0]).unwrap(),
+                DataDirection::ToDrive,
+                4,
+                10_000,
+            ),
+        };
+        assert_eq!(
+            session.accept(frame(FrameKind::MmcRequest, FLAG_END, 3, &request.encode())),
+            Ok(SessionAction::None)
+        );
+        assert_eq!(session.recover_after_drop(), None);
+        let mut chunk = [0_u8; 8];
+        let length = encode_mmc_data(0, &[1, 2, 3, 4], &mut chunk).unwrap();
+        assert!(matches!(
+            session.accept(frame(FrameKind::MmcData, FLAG_END, 3, &chunk[..length])),
+            Err(PlaybackProtocolError::InvalidState(_))
+        ));
+    }
+
+    #[test]
+    fn recoverable_drops_are_only_framing_and_continuity() {
+        assert!(PlaybackProtocolError::Wire(ProtocolError::BadMagic).is_recoverable_drop());
+        assert!(PlaybackProtocolError::InvalidState("x").is_recoverable_drop());
+        assert!(!PlaybackProtocolError::UnsupportedCapabilities.is_recoverable_drop());
+        assert!(!PlaybackProtocolError::Allocation.is_recoverable_drop());
+        assert!(
+            !PlaybackProtocolError::Presentation(PresentationError::MissingAudioAnchor)
+                .is_recoverable_drop()
+        );
+    }
+
+    #[test]
+    fn scan_next_frame_realigns_past_a_corrupt_header_and_skips_embedded_magic() {
+        let mut buffer = vec![0xde, 0xad, 0xbe, 0xef];
+        buffer.extend_from_slice(&MAGIC);
+        buffer.extend_from_slice(&[0xaa; 12]);
+        let target_at = buffer.len();
+        push_frame(
+            &mut buffer,
+            FrameKind::VideoFrame,
+            0,
+            7,
+            &video_meta(2, 9_000).encode(),
+        );
+        assert_eq!(scan_next_frame(&buffer, 0), Some(target_at));
+        assert_eq!(scan_next_frame(&buffer, target_at + 1), None);
+    }
+
+    #[test]
+    fn resync_budget_flags_only_a_sustained_storm() {
+        let mut budget = ResyncBudget::new(2, Duration::from_secs(2));
+        let base = Instant::now();
+        assert!(!budget.record(base));
+        assert!(!budget.record(base + Duration::from_millis(100)));
+        assert!(budget.record(base + Duration::from_millis(200)));
+        assert!(!budget.record(base + Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn a_header_boundary_byte_drop_costs_one_picture_and_resumes() {
+        let mut stream = Vec::new();
+        push_frame(
+            &mut stream,
+            FrameKind::Hello,
+            FLAG_END,
+            0,
+            &Capabilities::M3.encode(),
+        );
+        push_frame(
+            &mut stream,
+            FrameKind::VideoConfig,
+            FLAG_END,
+            0,
+            &video_config(2).encode(),
+        );
+        push_picture(&mut stream, 2, 1, 9_000);
+        let picture_two = stream.len();
+        push_picture(&mut stream, 2, 2, 12_000);
+        push_picture(&mut stream, 2, 3, 15_000);
+        stream.drain(picture_two..picture_two + 4);
+
+        let mut session = PlaybackSession::new();
+        let driven = drive(&mut session, &stream);
+        assert_eq!(driven.fatal, None);
+        assert!(!driven.storm);
+        assert_eq!(driven.resyncs, 1);
+        assert_eq!(driven.released_video, 0);
+        assert_eq!(driven.refunded, 1);
+        assert_eq!(driven.pictures, 2);
+    }
+
+    #[test]
+    fn a_mid_picture_byte_drop_releases_credit_and_resumes() {
+        let mut stream = Vec::new();
+        push_frame(
+            &mut stream,
+            FrameKind::Hello,
+            FLAG_END,
+            0,
+            &Capabilities::M3.encode(),
+        );
+        push_frame(
+            &mut stream,
+            FrameKind::VideoConfig,
+            FLAG_END,
+            0,
+            &video_config(2).encode(),
+        );
+        push_frame(
+            &mut stream,
+            FrameKind::VideoFrame,
+            0,
+            1,
+            &video_meta(2, 9_000).encode(),
+        );
+        let mut first = [0_u8; 7];
+        let first_len = encode_mmc_data(0, &[1, 2, 3], &mut first).unwrap();
+        push_frame(&mut stream, FrameKind::VideoData, 0, 1, &first[..first_len]);
+        let mut jumped = [0_u8; 7];
+        let jumped_len = encode_mmc_data(5, &[4, 5, 6], &mut jumped).unwrap();
+        push_frame(
+            &mut stream,
+            FrameKind::VideoData,
+            FLAG_END,
+            1,
+            &jumped[..jumped_len],
+        );
+        push_picture(&mut stream, 2, 2, 12_000);
+
+        let mut session = PlaybackSession::new();
+        let driven = drive(&mut session, &stream);
+        assert_eq!(driven.fatal, None);
+        assert!(!driven.storm);
+        assert_eq!(driven.resyncs, 1);
+        assert_eq!(driven.released_video, 1);
+        assert_eq!(driven.refunded, 0);
+        assert_eq!(driven.pictures, 1);
+    }
+
+    fn audio_config() -> AudioConfig {
+        AudioConfig {
+            epoch: 1,
+            sample_rate: 48_000,
+            channels: 2,
+            format: SampleFormat::Signed16LittleEndian,
+        }
+    }
+
+    fn audio_packet(pts_90khz: u64, first_sample: u64) -> [u8; 32] {
+        let mut payload = [0_u8; 32];
+        encode_audio_data(1, pts_90khz, first_sample, 2, &[0; 8], &mut payload).unwrap();
+        payload
+    }
+
+    #[test]
+    fn a_video_identifier_gap_refunds_the_pictures_the_link_lost() {
+        let mut session = configured_video_session(2);
+        assert_eq!(
+            session.accept(frame(
+                FrameKind::VideoFrame,
+                0,
+                3,
+                &video_meta(2, 9_000).encode()
+            )),
+            Ok(SessionAction::LostCredit(Credit {
+                stream: CreditStream::Video,
+                epoch: 2,
+                units: 2,
+            }))
+        );
+        assert_eq!(session.release_video(1).map(|credit| credit.units), Ok(1));
+        assert!(matches!(
+            session.release_video(1),
+            Err(PlaybackProtocolError::Credit(
+                CreditError::OverReleased { .. }
+            ))
+        ));
+    }
+
+    #[test]
+    fn a_lost_audio_packet_is_charged_to_the_window_as_silence() {
+        let mut session = active_session();
+        session
+            .accept(frame(
+                FrameKind::AudioConfig,
+                FLAG_END,
+                0,
+                &audio_config().encode(),
+            ))
+            .unwrap();
+        assert!(matches!(
+            session.accept(frame(
+                FrameKind::AudioData,
+                FLAG_END,
+                1,
+                &audio_packet(0, 0)
+            )),
+            Ok(SessionAction::AudioData(AudioData { frames: 2, .. }))
+        ));
+        assert!(matches!(
+            session.accept(frame(
+                FrameKind::AudioData,
+                FLAG_END,
+                3,
+                &audio_packet(11, 6)
+            )),
+            Ok(SessionAction::AudioData(AudioData {
+                frames: 2,
+                first_sample: 6,
+                ..
+            }))
+        ));
+        assert_eq!(session.release_audio(8).map(|credit| credit.units), Ok(8));
+        assert!(matches!(
+            session.release_audio(1),
+            Err(PlaybackProtocolError::Credit(
+                CreditError::OverReleased { .. }
+            ))
+        ));
+    }
+
+    #[test]
+    fn an_audio_header_byte_drop_resumes_and_charges_the_lost_samples() {
+        let mut stream = Vec::new();
+        push_frame(
+            &mut stream,
+            FrameKind::Hello,
+            FLAG_END,
+            0,
+            &Capabilities::M3.encode(),
+        );
+        push_frame(
+            &mut stream,
+            FrameKind::AudioConfig,
+            FLAG_END,
+            0,
+            &audio_config().encode(),
+        );
+        push_frame(
+            &mut stream,
+            FrameKind::AudioData,
+            FLAG_END,
+            1,
+            &audio_packet(0, 0),
+        );
+        let packet_two = stream.len();
+        push_frame(
+            &mut stream,
+            FrameKind::AudioData,
+            FLAG_END,
+            2,
+            &audio_packet(4, 2),
+        );
+        push_frame(
+            &mut stream,
+            FrameKind::AudioData,
+            FLAG_END,
+            3,
+            &audio_packet(8, 4),
+        );
+        push_frame(
+            &mut stream,
+            FrameKind::AudioData,
+            FLAG_END,
+            4,
+            &audio_packet(11, 6),
+        );
+        stream.drain(packet_two..packet_two + 4);
+
+        let mut session = PlaybackSession::new();
+        let driven = drive(&mut session, &stream);
+        assert_eq!(driven.fatal, None);
+        assert!(!driven.storm);
+        assert_eq!(driven.resyncs, 1);
+        assert_eq!(session.release_audio(8).map(|credit| credit.units), Ok(8));
+        assert!(matches!(
+            session.release_audio(1),
+            Err(PlaybackProtocolError::Credit(
+                CreditError::OverReleased { .. }
+            ))
+        ));
+    }
+
+    #[test]
+    fn a_sustained_drop_storm_is_reported_as_fatal() {
+        let mut stream = Vec::new();
+        push_frame(
+            &mut stream,
+            FrameKind::Hello,
+            FLAG_END,
+            0,
+            &Capabilities::M3.encode(),
+        );
+        let mut samples = [0_u8; 32];
+        for id in 1..=12 {
+            let length = encode_audio_data(1, 0, 0, 2, &[0; 8], &mut samples).unwrap();
+            push_frame(
+                &mut stream,
+                FrameKind::AudioData,
+                FLAG_END,
+                id,
+                &samples[..length],
+            );
+        }
+
+        let mut session = PlaybackSession::new();
+        let driven = drive(&mut session, &stream);
+        assert!(driven.storm);
+        assert_eq!(driven.resyncs, u64::from(RESYNC_STORM_LIMIT) + 1);
+        assert_eq!(driven.pictures, 0);
     }
 }

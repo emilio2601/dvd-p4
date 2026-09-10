@@ -141,6 +141,15 @@ impl<'a> FrameDecoder<'a> {
         }
     }
 
+    /// Clears all partial-frame state and lifts the fault so the decoder can
+    /// realign after a host-side resync.
+    pub fn reset(&mut self) {
+        self.header_used = 0;
+        self.payload_used = 0;
+        self.pending = None;
+        self.faulted = false;
+    }
+
     /// Consumes bytes through at most one complete frame.
     pub fn push<'decoder>(&'decoder mut self, input: &[u8]) -> DecodeProgress<'decoder> {
         if self.faulted {
@@ -922,6 +931,39 @@ mod tests {
                 assert_eq!(progress.status, DecodeStatus::NeedInput);
             }
         }
+    }
+
+    #[test]
+    fn reset_lifts_the_fault_and_realigns_to_the_next_header() {
+        let mut scratch = [0_u8; MAX_FRAME_PAYLOAD as usize];
+        let mut decoder = FrameDecoder::new(&mut scratch);
+        let mut garbage = MAGIC.to_vec();
+        garbage.extend_from_slice(&[0xff; HEADER_LEN - MAGIC.len()]);
+        let progress = decoder.push(&garbage);
+        assert!(matches!(progress.status, DecodeStatus::Error(_)));
+        assert_eq!(
+            decoder.push(&[0]).status,
+            DecodeStatus::Error(ProtocolError::Faulted)
+        );
+        decoder.reset();
+
+        let payload = Capabilities::M3.encode();
+        let header = FrameHeader {
+            kind: FrameKind::Hello,
+            flags: FLAG_END,
+            id: 0,
+            payload_len: u32::try_from(payload.len()).unwrap(),
+        }
+        .encode();
+        let mut wire = header.to_vec();
+        wire.extend_from_slice(&payload);
+        assert_eq!(
+            decoder.push(&wire).status,
+            DecodeStatus::Frame(Frame {
+                header: FrameHeader::decode(&header).unwrap(),
+                payload: &payload,
+            })
+        );
     }
 
     #[test]

@@ -88,6 +88,11 @@ big-endian order. 16-byte header:
   complete frames. Initial credit follows an accepted configuration and
   returns after storage is reusable. All audio is played. Video drops only
   after a complete frame reaches presentation.
+- A link byte drop is not fatal. The host discards the partial picture or MMC
+  transfer, realigns on the next frame header, and returns the credit of each
+  unit the peer sent that did not arrive: one per skipped video identifier,
+  and the audio sample frames skipped between packets, which the sink plays
+  as silence. More than 8 realignments in 2 s end the session.
 - PTS must match the sample index within 90 ticks. A larger discontinuity
   starts a new epoch. CLOCK queued frames include the software queue and a
   future callback buffer.

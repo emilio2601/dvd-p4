@@ -58,7 +58,8 @@ pub trait AudioSink {
     type Error: Error + Send + Sync + 'static;
 
     /// Adds a complete, already validated canonical PCM packet to the bounded
-    /// callback queue.
+    /// callback queue. Sample positions skipped since the previous packet are
+    /// queued as silence so the packet keeps its device position.
     ///
     /// # Errors
     ///
@@ -372,22 +373,30 @@ impl CallbackState {
         if packet.frames == 0 || packet.samples_le.len() != expected_bytes {
             return Err(AudioSinkError::InvalidSamples);
         }
-        if let Some(expected) = self.next_enqueue_sample
-            && packet.first_sample != expected
-        {
-            return Err(AudioSinkError::NonContiguous {
-                expected,
-                actual: packet.first_sample,
-            });
+        let mut missing_frames = 0;
+        if let Some(expected) = self.next_enqueue_sample {
+            missing_frames = packet
+                .first_sample
+                .checked_sub(expected)
+                .and_then(|missing| u32::try_from(missing).ok())
+                .ok_or(AudioSinkError::NonContiguous {
+                    expected,
+                    actual: packet.first_sample,
+                })?;
         }
         let queued_frames = u32::try_from(self.samples.len() / CHANNELS).unwrap_or(u32::MAX);
         let available = self.capacity_frames.saturating_sub(queued_frames);
-        if packet.frames > available {
+        let requested = packet.frames.saturating_add(missing_frames);
+        if requested > available {
             return Err(AudioSinkError::QueueFull {
                 available,
-                requested: packet.frames,
+                requested,
             });
         }
+        let silence = usize::try_from(missing_frames)
+            .ok()
+            .and_then(|frames| frames.checked_mul(CHANNELS))
+            .ok_or(AudioSinkError::InvalidSamples)?;
         let next_enqueue_sample = packet
             .first_sample
             .checked_add(u64::from(packet.frames))
@@ -396,6 +405,7 @@ impl CallbackState {
         if !remainder.is_empty() {
             return Err(AudioSinkError::InvalidSamples);
         }
+        self.samples.extend(std::iter::repeat_n(0, silence));
         self.samples
             .extend(samples.iter().copied().map(i16::from_le_bytes));
         self.next_enqueue_sample = Some(next_enqueue_sample);
@@ -573,9 +583,9 @@ mod tests {
         );
         assert_eq!(
             state.enqueue(packet(4, 13, 1, &[0; 4])),
-            Err(AudioSinkError::NonContiguous {
-                expected: 12,
-                actual: 13
+            Err(AudioSinkError::QueueFull {
+                available: 1,
+                requested: 2
             })
         );
         assert_eq!(
@@ -587,6 +597,32 @@ mod tests {
         );
         assert_eq!(state.enqueue(packet(4, 12, 1, &[0; 4])), Ok(()));
         assert!(state.ready_to_start());
+    }
+
+    #[test]
+    fn callback_state_fills_a_skipped_sample_range_with_silence() {
+        let mut state = CallbackState::new(4, 3, 6);
+        assert_eq!(state.enqueue(packet(4, 10, 1, &[1, 0, 2, 0])), Ok(()));
+        assert_eq!(
+            state.enqueue(packet(4, 14, 1, &[3, 0, 4, 0])),
+            Err(AudioSinkError::QueueFull {
+                available: 2,
+                requested: 4
+            })
+        );
+        assert_eq!(state.enqueue(packet(4, 12, 1, &[3, 0, 4, 0])), Ok(()));
+        assert_eq!(
+            state.samples.iter().copied().collect::<Vec<_>>(),
+            [1, 2, 0, 0, 3, 4]
+        );
+        assert_eq!(state.next_enqueue_sample, Some(13));
+        assert_eq!(
+            state.enqueue(packet(4, 12, 1, &[0; 4])),
+            Err(AudioSinkError::NonContiguous {
+                expected: 13,
+                actual: 12
+            })
+        );
     }
 
     #[test]
