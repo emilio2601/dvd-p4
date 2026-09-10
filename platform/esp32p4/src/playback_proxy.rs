@@ -8,7 +8,7 @@ use std::{
     io::{self, Read, Write},
     sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use dvd_p4_companion_protocol::{
@@ -272,7 +272,11 @@ struct LinkReport {
     frames: u64,
     dropped_frames: u64,
     audio_frames: u64,
+    video_credit_wait_ms: u64,
 }
+
+/// A single video-credit wait this long is reported.
+const VIDEO_CREDIT_WAIT_REPORT: Duration = Duration::from_secs(1);
 
 /// Decode-task tallies folded into the combined report.
 #[derive(Clone, Copy, Debug, Default)]
@@ -676,6 +680,7 @@ fn send_frame_without_starving_audio(
     report: &mut LinkReport,
     audio_return_tx: &Sender<PsramBuffer>,
 ) -> Result<(), SessionFailure> {
+    let wait_started = Instant::now();
     while transport.video_credit == 0 {
         while deferred.len() < COMMAND_CHANNEL_DEPTH {
             let Ok(command) = command_rx.try_recv() else {
@@ -700,6 +705,13 @@ fn send_frame_without_starving_audio(
             transport.receive_async()?;
         }
     }
+    let waited = wait_started.elapsed();
+    if waited >= VIDEO_CREDIT_WAIT_REPORT {
+        log::warn!("playback_proxy video_credit_wait_ms={}", waited.as_millis());
+    }
+    report.video_credit_wait_ms = report
+        .video_credit_wait_ms
+        .saturating_add(u64::try_from(waited.as_millis()).unwrap_or(u64::MAX));
     handle_command(
         transport,
         LinkCommand::Frame(frame),
@@ -973,10 +985,13 @@ fn handle_command(
             let processed_frames = report.frames.saturating_add(report.dropped_frames);
             if processed_frames.is_multiple_of(300) {
                 log::info!(
-                    "playback_proxy progress frames={} dropped_frames={} audio_frames={}",
+                    "playback_proxy progress frames={} dropped_frames={} audio_frames={} \
+                     credit_wait_ms={} usb_stall_ms={}",
                     report.frames,
                     report.dropped_frames,
-                    report.audio_frames
+                    report.audio_frames,
+                    report.video_credit_wait_ms,
+                    UsbCdc::stall_millis()
                 );
             }
         }
@@ -1175,6 +1190,10 @@ fn emit_frame(
                 match timeline.resolve(explicit_pts, duration.numerator, duration.denominator) {
                     Ok(timestamp) => timestamp,
                     Err(PresentationError::InvalidVideoPts) if explicit_pts.is_some() => {
+                        log::info!(
+                            "playback_proxy video_pts_discontinuity pts_90khz={:?}",
+                            explicit_pts
+                        );
                         *timeline = VideoTimeline::new();
                         send_command(command_tx, LinkCommand::NewFormat(format))?;
                         timeline

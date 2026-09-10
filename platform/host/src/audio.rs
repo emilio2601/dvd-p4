@@ -342,6 +342,7 @@ struct CallbackState {
     released_frames: u32,
     underruns: u32,
     diagnostics: AudioDiagnostics,
+    late_streak: bool,
 }
 
 impl CallbackState {
@@ -356,6 +357,7 @@ impl CallbackState {
             released_frames: 0,
             underruns: 0,
             diagnostics: AudioDiagnostics::default(),
+            late_streak: false,
         }
     }
 
@@ -438,6 +440,14 @@ impl CallbackState {
         let late_frames = usize::try_from(first_sample.saturating_sub(queue_first))
             .unwrap_or(usize::MAX)
             .min(queued_frames);
+        if late_frames != 0 && !self.late_streak {
+            self.late_streak = true;
+            eprintln!(
+                "audio late begins epoch={} clock_sample={first_sample} queue_head={queue_first} \
+                 behind={late_frames} queued={queued_frames}",
+                self.epoch
+            );
+        }
         for _ in 0..late_frames * CHANNELS {
             self.samples.pop_front();
         }
@@ -448,6 +458,13 @@ impl CallbackState {
             .unwrap_or(usize::MAX)
             .min(output_frames);
         let media_frames = (output_frames - silence_frames).min(queued_frames);
+        if self.late_streak && late_frames == 0 && media_frames != 0 {
+            self.late_streak = false;
+            eprintln!(
+                "audio late ends epoch={} clock_sample={first_sample}",
+                self.epoch
+            );
+        }
         let media_start = silence_frames * CHANNELS;
         let media_end = media_start + media_frames * CHANNELS;
         for sample in &mut output[media_start..media_end] {

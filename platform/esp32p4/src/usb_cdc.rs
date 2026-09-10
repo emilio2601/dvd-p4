@@ -4,6 +4,7 @@
 
 use std::{
     io::{self, Read, Write},
+    sync::atomic::{AtomicU32, Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -15,6 +16,10 @@ use esp_idf_svc::sys::ESP_OK;
 const WRITE_STALL_LIMIT: Duration = Duration::from_secs(10);
 /// Slice of a stalled write between DTR checks.
 const WRITE_WAIT_SLICE_US: u32 = 100_000;
+/// A single write that waits this long for FIFO space is reported.
+const WRITE_STALL_REPORT: Duration = Duration::from_secs(1);
+/// Milliseconds spent waiting for TX FIFO space over the process lifetime.
+static STALL_MILLIS: AtomicU32 = AtomicU32::new(0);
 unsafe extern "C" {
     fn dvd_p4_tinyusb_install() -> i32;
     fn dvd_p4_tinyusb_read(buffer: *mut u8, capacity: usize, received: *mut usize) -> i32;
@@ -47,6 +52,11 @@ impl UsbCdc {
                 "TinyUSB CDC install failed with ESP-IDF error {result}"
             )))
         }
+    }
+
+    /// Total milliseconds writes have spent waiting for TX FIFO space.
+    pub(crate) fn stall_millis() -> u32 {
+        STALL_MILLIS.load(Ordering::Relaxed)
     }
 
     pub(crate) fn wait_connected(&self) {
@@ -175,7 +185,9 @@ impl Write for UsbCdc {
         if source.is_empty() {
             return Ok(0);
         }
-        let deadline = Instant::now() + WRITE_STALL_LIMIT;
+        let started = Instant::now();
+        let deadline = started + WRITE_STALL_LIMIT;
+        let mut waited = false;
         loop {
             // SAFETY: `source` is readable for its reported length and TinyUSB
             // copies accepted bytes into its owned TX FIFO.
@@ -184,8 +196,19 @@ impl Write for UsbCdc {
                 return Err(io::Error::other("invalid USB write count"));
             }
             if count != 0 {
+                if waited {
+                    let stalled = started.elapsed();
+                    STALL_MILLIS.fetch_add(
+                        u32::try_from(stalled.as_millis()).unwrap_or(u32::MAX),
+                        Ordering::Relaxed,
+                    );
+                    if stalled >= WRITE_STALL_REPORT {
+                        log::warn!("usb_cdc write_stalled_ms={}", stalled.as_millis());
+                    }
+                }
                 return Ok(count);
             }
+            waited = true;
             if !Self::connected() {
                 return Err(io::Error::new(
                     io::ErrorKind::NotConnected,

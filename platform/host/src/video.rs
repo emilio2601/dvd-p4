@@ -362,6 +362,7 @@ pub fn run_video_session(
     let mut ending = false;
     let mut presented_frames = 0_u64;
     let mut dropped_frames = 0_u64;
+    let mut late_streak = false;
 
     #[allow(deprecated)]
     event_loop
@@ -476,6 +477,15 @@ pub fn run_video_session(
                             .is_zero()
                         {
                             dropped_frames = dropped_frames.saturating_add(1);
+                            if !late_streak {
+                                late_streak = true;
+                                eprintln!(
+                                    "video late streak begins epoch={} pts_90khz={} queued={}",
+                                    scheduled.frame.epoch,
+                                    scheduled.frame.pts_90khz,
+                                    queued.len()
+                                );
+                            }
                             log_video_outcomes(presented_frames, dropped_frames);
                             send_feedback(&feedback, released);
                             continue;
@@ -483,10 +493,23 @@ pub fn run_video_session(
                         let result = sink.as_mut().ok_or_else(|| {
                             VideoSinkError::Backend("video frame before configuration".into())
                         });
-                        match result.and_then(|renderer| {
+                        let started = std::time::Instant::now();
+                        let outcome = result.and_then(|renderer| {
                             renderer.present(scheduled.frame, &scheduled.pixels)
-                        }) {
+                        });
+                        let took = started.elapsed();
+                        if took >= Duration::from_millis(100) {
+                            eprintln!("video present took {}ms", took.as_millis());
+                        }
+                        match outcome {
                             Ok(()) => {
+                                if late_streak {
+                                    late_streak = false;
+                                    eprintln!(
+                                        "video late streak ends epoch={} pts_90khz={}",
+                                        scheduled.frame.epoch, scheduled.frame.pts_90khz
+                                    );
+                                }
                                 presented_frames = presented_frames.saturating_add(1);
                                 log_video_outcomes(presented_frames, dropped_frames);
                                 send_feedback(&feedback, released);

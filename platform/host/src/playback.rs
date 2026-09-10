@@ -1144,6 +1144,28 @@ mod runtime {
         result.and(flushed)
     }
 
+    /// Length of the longest block, up to one bulk transfer, that the bytes
+    /// before a framing failure repeat verbatim. A duplicated inbound
+    /// transfer shows here as its own length.
+    fn duplicate_period(before: &[u8]) -> Option<usize> {
+        (64..=2048)
+            .rev()
+            .filter(|&period| before.len() >= 2 * period)
+            .find(|&period| {
+                let end = before.len();
+                before[end - period..] == before[end - 2 * period..end - period]
+            })
+    }
+
+    /// Backpressure and throughput seen over one diagnostics interval.
+    #[derive(Debug, Default)]
+    struct StageTiming {
+        rx_bytes: u64,
+        loop_max: Duration,
+        video_send_max: Duration,
+        late_on_arrival: u64,
+    }
+
     #[allow(clippy::too_many_lines)]
     fn run_session_inner(
         reader: &LinkReader,
@@ -1178,8 +1200,13 @@ mod runtime {
         let mut total_frames: u64 = 0;
         let mut resync_carry: Vec<u8> = Vec::new();
         let mut last_peer_frame = Instant::now();
+        let mut timing = StageTiming::default();
+        let mut total_link_bytes: u64 = 0;
+        let mut loop_started = Instant::now();
 
         loop {
+            timing.loop_max = timing.loop_max.max(loop_started.elapsed());
+            loop_started = Instant::now();
             poll_scsi(writer, &mut session, &scsi_results)?;
             poll_audio(
                 writer,
@@ -1191,8 +1218,14 @@ mod runtime {
             poll_video(writer, &mut session, video_feedback)?;
             if Instant::now() >= next_link_diagnostics {
                 eprintln!(
-                    "link frames={total_frames} resyncs={total_resyncs} bytes_skipped={total_bytes_skipped}"
+                    "link frames={total_frames} resyncs={total_resyncs} bytes_skipped={total_bytes_skipped} \
+                     rx_kb={} loop_max_ms={} video_send_max_ms={} late_on_arrival={}",
+                    timing.rx_bytes / 1024,
+                    timing.loop_max.as_millis(),
+                    timing.video_send_max.as_millis(),
+                    timing.late_on_arrival,
                 );
+                timing = StageTiming::default();
                 next_link_diagnostics = Instant::now() + LINK_DIAGNOSTICS_INTERVAL;
             }
 
@@ -1206,6 +1239,8 @@ mod runtime {
                 continue;
             };
             last_peer_frame = Instant::now();
+            timing.rx_bytes += input.len() as u64;
+            total_link_bytes += input.len() as u64;
             let mut count = input.len();
             let mut offset = 0;
             if let Some(pending) = preamble.as_mut() {
@@ -1279,6 +1314,7 @@ mod runtime {
                                     video_commands,
                                     video_feedback,
                                     &mut fallback_video_clock,
+                                    &mut timing,
                                 )?;
                                 if ended {
                                     drain_session(
@@ -1331,6 +1367,7 @@ mod runtime {
                         &recent_link_bytes,
                         reason.as_debug(),
                         last_link_frame,
+                        total_link_bytes.saturating_sub(count as u64),
                     )? {
                         Some(start) => offset = start,
                         None => break,
@@ -1366,6 +1403,7 @@ mod runtime {
         video_commands: &mpsc::SyncSender<VideoCommand>,
         video_feedback: &mpsc::Receiver<VideoFeedback>,
         fallback_video_clock: &mut VideoClockFallback,
+        timing: &mut StageTiming,
     ) -> Result<bool, PlaybackRunError> {
         match action {
             SessionAction::None => {}
@@ -1440,7 +1478,7 @@ mod runtime {
                     frame.pts_90khz,
                     clock.monotonic_ns,
                 )?;
-                dispatch_video(video_commands, sink, frame, pixels, observation)?;
+                dispatch_video(video_commands, sink, frame, pixels, observation, timing)?;
             }
             SessionAction::End(_) => return Ok(true),
             SessionAction::PeerError { code, diagnostic } => {
@@ -1478,6 +1516,7 @@ mod runtime {
         frame: dvd_p4_companion_protocol::VideoFrame,
         pixels: Vec<u8>,
         observation: dvd_p4_player_core::PresentationClock,
+        timing: &mut StageTiming,
     ) -> Result<(), PlaybackRunError> {
         let (deadline_ns, drop_after_ns) = match PresentationPolicy::default()
             .decide(frame.epoch, frame.pts_90khz, observation)
@@ -1485,22 +1524,26 @@ mod runtime {
         {
             // Route even an already-late frame through the presentation loop
             // so one place owns and reports every presented/dropped outcome.
-            VideoDecision::DropLate { .. } => (None, 0),
+            VideoDecision::DropLate { .. } => {
+                timing.late_on_arrival += 1;
+                (None, 0)
+            }
             VideoDecision::Present { drop_after_ns } => (None, drop_after_ns),
             VideoDecision::WaitUntil {
                 deadline_ns,
                 drop_after_ns,
             } => (Some(deadline_ns), drop_after_ns),
         };
-        video_commands
-            .send(VideoCommand::Frame {
-                frame,
-                pixels,
-                deadline_ns,
-                drop_after_ns,
-                audio,
-            })
-            .map_err(|_| PlaybackRunError::WorkerStopped)
+        let started = Instant::now();
+        let sent = video_commands.send(VideoCommand::Frame {
+            frame,
+            pixels,
+            deadline_ns,
+            drop_after_ns,
+            audio,
+        });
+        timing.video_send_max = timing.video_send_max.max(started.elapsed());
+        sent.map_err(|_| PlaybackRunError::WorkerStopped)
     }
 
     #[allow(clippy::needless_pass_by_value)]
@@ -1892,10 +1935,14 @@ mod runtime {
         recent: &RecentLinkBytes,
         error: &dyn fmt::Debug,
         last_link_frame: Option<(FrameHeader, [u8; 8], usize)>,
+        input_rx_offset: u64,
     ) -> Result<Option<usize>, PlaybackRunError> {
         let unread_end = input.len().min(scan_from.saturating_add(32));
+        let rx_offset = input_rx_offset.saturating_add(scan_from as u64);
         eprintln!(
-            "link resync error={error:?} last={last_link_frame:?} recent={:02x?} unread={:02x?}",
+            "link resync error={error:?} rx_offset={rx_offset} dup_period={:?} \
+             last={last_link_frame:?} recent={:02x?} unread={:02x?}",
+            duplicate_period(&input[..scan_from]),
             recent.as_slice(),
             &input[scan_from..unread_end],
         );
