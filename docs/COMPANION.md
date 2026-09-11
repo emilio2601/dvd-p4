@@ -223,6 +223,9 @@ Platform notes:
   still works.
 - The host ends a session when the P4 owes it a frame and sends nothing for
   10 s.
+- The host's CAPABILITIES may name a start position. The P4 begins reading
+  there and, as after any resync, drops video until the next sequence header
+  so the decoder starts on a sequence rather than mid-GOP.
 - A read the drive fails, or a unit the demuxer or a decoder rejects, is
   skipped: the P4 discards it, resets its parser and decoders, and opens a
   new epoch at the next sequence header. More than 8 such resyncs in 10 s

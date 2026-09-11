@@ -15,8 +15,9 @@ use dvd_p4_companion_protocol::{
     AudioConfig, AudioData, Capabilities, Clock, ColourMatrix, Credit, CreditStream,
     ERROR_PREFIX_LEN, EndReason, EndStream, ErrorCode, FLAG_END, FrameHeader, FrameKind,
     HEADER_LEN, MAX_FRAME_PAYLOAD, MAX_MMC_DATA_BYTES, MAX_MMC_TRANSFER, MmcWireError, PixelFormat,
-    ProtocolError, SampleFormat, VideoConfig, VideoFrame, VideoRange, WireMmcRequest, decode_error,
-    decode_mmc_completion, decode_mmc_data, encode_audio_data, encode_error, encode_mmc_data,
+    ProtocolError, SampleFormat, StartPosition, StartUnit, VideoConfig, VideoFrame, VideoRange,
+    WireMmcRequest, decode_error, decode_mmc_completion, decode_mmc_data, encode_audio_data,
+    encode_error, encode_mmc_data,
 };
 use dvd_p4_dvd_lpcm::{
     BYTES_PER_SAMPLE_FRAME, Decoder as LpcmDecoder, PacketHeader as LpcmPacketHeader,
@@ -515,11 +516,37 @@ struct VobReader<'a> {
 }
 
 impl<'a> VobReader<'a> {
-    const fn new(vobs: &'a [Option<UdfFile>; 9]) -> Self {
+    /// Positions the reader `start` into the set. A position at or past the
+    /// end leaves nothing to read.
+    fn starting_at(vobs: &'a [Option<UdfFile>; 9], start: StartPosition) -> Self {
+        let extents: Vec<u64> = vobs
+            .iter()
+            .flatten()
+            .map(|vob| u64::from(vob.extent_blocks()))
+            .collect();
+        let total: u64 = extents.iter().sum();
+        let mut sectors = match start.unit {
+            StartUnit::Sectors => u64::from(start.position),
+            StartUnit::PerMille => total * u64::from(start.position) / 1_000,
+        };
+        let mut vob_index = 0;
+        while extents
+            .get(vob_index)
+            .is_some_and(|extent| sectors >= *extent)
+        {
+            sectors -= extents[vob_index];
+            vob_index += 1;
+        }
+        if start != StartPosition::BEGINNING {
+            log::info!(
+                "playback_proxy start_position vob={} block={sectors} total_sectors={total}",
+                vob_index + 1
+            );
+        }
         Self {
             vobs,
-            vob_index: 0,
-            block: 0,
+            vob_index,
+            block: u32::try_from(sectors).unwrap_or(u32::MAX),
         }
     }
 
@@ -553,6 +580,7 @@ fn run_pipeline(
     RemoteMmcTransportV2<UsbCdc>,
     Result<VideoPlaybackReport, SessionFailure>,
 ) {
+    let seek_at_start = transport.start != StartPosition::BEGINNING;
     let (sector_tx, sector_rx) = mpsc::sync_channel::<SectorBatch>(SECTOR_CHANNEL_DEPTH);
     let (return_tx, return_rx) = mpsc::channel::<PsramBuffer>();
     let (audio_return_tx, audio_return_rx) = mpsc::channel::<PsramBuffer>();
@@ -573,7 +601,13 @@ fn run_pipeline(
         })
         .expect("spawn link thread");
 
-    let decode_result = decode_run(&sector_rx, &command_tx, &return_tx, &audio_return_rx);
+    let decode_result = decode_run(
+        &sector_rx,
+        &command_tx,
+        &return_tx,
+        &audio_return_rx,
+        seek_at_start,
+    );
     drop(command_tx);
     drop(return_tx);
     drop(sector_rx);
@@ -610,6 +644,7 @@ fn link_run(
         })?);
     }
 
+    let start = transport.start;
     let drive = DvdMmcDevice::probe(&mut *transport)
         .map_err(|error| device_failure("drive probe", error))?;
     let mut udf = UdfReader::mount(drive).map_err(|error| udf_failure("UDF mount", error))?;
@@ -627,7 +662,7 @@ fn link_run(
         vob_files: u8::try_from(vobs.iter().flatten().count()).unwrap_or(u8::MAX),
         ..LinkReport::default()
     };
-    let mut reader = VobReader::new(&vobs);
+    let mut reader = VobReader::starting_at(&vobs, start);
     let mut av = AvState::default();
     let mut sector_tx = Some(sector_tx);
     let mut pending: Option<SectorBatch> = None;
@@ -1083,11 +1118,19 @@ where
     Ok(())
 }
 
+/// Offset of the first sequence header start code in `payload`.
+fn sequence_header_offset(payload: &[u8]) -> Option<usize> {
+    payload
+        .windows(4)
+        .position(|window| window == [0x00, 0x00, 0x01, 0xb3])
+}
+
 fn decode_run(
     sector_rx: &Receiver<SectorBatch>,
     command_tx: &SyncSender<LinkCommand>,
     return_tx: &Sender<PsramBuffer>,
     audio_return_rx: &Receiver<PsramBuffer>,
+    seek_at_start: bool,
 ) -> Result<DecodeReport, SessionFailure> {
     let store = FramePool::new(PsramFrameFactory, FRAME_POOL_CAPACITY);
     let mut decoder = Mpeg2Decoder::new_profiled_with_all_kernels(
@@ -1108,6 +1151,10 @@ fn decode_run(
     let mut lpcm = LpcmDecodeState::new(audio_return_rx);
     let mut decoded_frames = 0_u64;
     let mut faults = VecDeque::<Instant>::new();
+    // Video bytes before the next sequence header are dropped after a seek
+    // or a resync: the decoder must start on a sequence, not mid-GOP.
+    let mut seek_sequence_header = seek_at_start;
+    let mut skipped_video_bytes = 0_u64;
 
     loop {
         let Ok(batch) = sector_rx.recv() else {
@@ -1134,6 +1181,20 @@ fn decode_run(
                             let selected = *selected_video_stream.get_or_insert(stream_id);
                             if stream_id != selected {
                                 continue;
+                            }
+                            let mut payload = payload;
+                            if seek_sequence_header {
+                                let Some(offset) = sequence_header_offset(payload) else {
+                                    skipped_video_bytes += payload.len() as u64;
+                                    continue;
+                                };
+                                skipped_video_bytes += offset as u64;
+                                log::info!(
+                                    "playback_proxy sequence_header_found skipped_video_bytes={skipped_video_bytes}"
+                                );
+                                seek_sequence_header = false;
+                                skipped_video_bytes = 0;
+                                payload = &payload[offset..];
                             }
                             timestamps
                                 .push_packet(pts_90khz, payload)
@@ -1225,7 +1286,8 @@ fn decode_run(
                 &mut current_format,
                 &mut selected_video_stream,
                 &mut lpcm,
-            )?,
+            )
+            .map(|()| seek_sequence_header = true)?,
             Err(error) => return Err(error),
         }
     }
@@ -1630,6 +1692,8 @@ struct RemoteMmcTransportV2<L> {
     video_credit: u32,
     audio_epoch: Option<u32>,
     video_epoch: Option<u32>,
+    /// Where the host asked playback to start.
+    start: StartPosition,
 }
 
 impl<L: Read + Write> RemoteMmcTransportV2<L> {
@@ -1644,6 +1708,7 @@ impl<L: Read + Write> RemoteMmcTransportV2<L> {
             video_credit: 0,
             audio_epoch: None,
             video_epoch: None,
+            start: StartPosition::BEGINNING,
         }
     }
 
@@ -1677,6 +1742,7 @@ impl<L: Read + Write> RemoteMmcTransportV2<L> {
         {
             return Err(RemoteError::InvalidState("host limits do not support M3"));
         }
+        self.start = capabilities.start;
         Ok(())
     }
 
