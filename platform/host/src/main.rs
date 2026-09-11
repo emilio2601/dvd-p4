@@ -62,8 +62,9 @@ fn run() -> Result<(), Box<dyn Error>> {
         Some("probe-video") => no_more_arguments(&mut args).and_then(|()| probe_video()),
         Some("serve") => exactly_two_paths(&mut args)
             .and_then(|(link, drive)| serve(&LinkSpec::parse(&link)?, &DriveSpec::parse(&drive)?)),
-        Some("play") => exactly_two_paths(&mut args)
-            .and_then(|(link, drive)| play(&LinkSpec::parse(&link)?, &DriveSpec::parse(&drive)?)),
+        Some("play") => play_arguments(&mut args).and_then(|(link, drive, start)| {
+            play(&LinkSpec::parse(&link)?, &DriveSpec::parse(&drive)?, start)
+        }),
         _ => {
             print_usage(Path::new(&program));
             Err("invalid arguments".into())
@@ -101,6 +102,60 @@ fn exactly_two_paths(
     Ok((first, second))
 }
 
+/// `LINK DRIVE [--start POSITION]`, where POSITION is a sector count into the
+/// first-title VOB set or a percentage of it such as `46.5%`.
+fn play_arguments(
+    args: &mut impl Iterator<Item = std::ffi::OsString>,
+) -> Result<
+    (
+        std::ffi::OsString,
+        std::ffi::OsString,
+        dvd_p4_companion_protocol::StartPosition,
+    ),
+    Box<dyn Error>,
+> {
+    let link = args.next().ok_or("missing link")?;
+    let drive = args.next().ok_or("missing drive")?;
+    let mut start = dvd_p4_companion_protocol::StartPosition::BEGINNING;
+    match args.next() {
+        None => {}
+        Some(flag) if flag == "--start" => {
+            let value = args.next().ok_or("--start needs a position")?;
+            start = parse_start_position(value.to_str().ok_or("--start is not UTF-8")?)?;
+        }
+        Some(other) => {
+            return Err(format!("unexpected argument {}", other.to_string_lossy()).into());
+        }
+    }
+    if args.next().is_some() {
+        return Err("play accepts LINK DRIVE [--start POSITION]".into());
+    }
+    Ok((link, drive, start))
+}
+
+fn parse_start_position(
+    text: &str,
+) -> Result<dvd_p4_companion_protocol::StartPosition, Box<dyn Error>> {
+    use dvd_p4_companion_protocol::{StartPosition, StartUnit};
+
+    if let Some(percent) = text.strip_suffix('%') {
+        let percent: f64 = percent.parse()?;
+        if !(0.0..=100.0).contains(&percent) {
+            return Err("--start percentage must be within 0% to 100%".into());
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let per_mille = (percent * 10.0).round() as u32;
+        return Ok(StartPosition {
+            position: per_mille,
+            unit: StartUnit::PerMille,
+        });
+    }
+    Ok(StartPosition {
+        position: text.parse()?,
+        unit: StartUnit::Sectors,
+    })
+}
+
 fn benchmark_arguments(
     args: &mut impl Iterator<Item = std::ffi::OsString>,
 ) -> Result<(std::ffi::OsString, u32), Box<dyn Error>> {
@@ -121,7 +176,7 @@ fn benchmark_arguments(
 fn print_usage(program: &Path) {
     let program = program.file_name().unwrap_or_default().to_string_lossy();
     eprintln!(
-        "usage:\n  {program} inspect-m2v INPUT.m2v\n  {program} decode-m2v INPUT.m2v OUTPUT.yuv\n  {program} compare-m2v INPUT.m2v REFERENCE.yuv\n  {program} benchmark-m2v INPUT.m2v [ITERATIONS]\n  {program} inspect-ps INPUT.mpg\n  {program} inspect-udf IMAGE.iso\n  {program} probe-audio\n  {program} probe-video\n  {program} probe-link LINK\n  {program} probe-drive DRIVE\n  {program} trace-drive DRIVE\n  {program} serve LINK DRIVE\n  {program} play LINK DRIVE\n\nLINK is a CDC ACM tty path, or usb[:VVVV:PPPP[:SERIAL]] for the raw USB CDC interface (default 303a:4001).\nDRIVE is a Linux SCSI node (/dev/bsg/*, /dev/sg*, /dev/sr*), or usb[:VVVV:PPPP[:SERIAL]] for USB Bulk-Only Transport."
+        "usage:\n  {program} inspect-m2v INPUT.m2v\n  {program} decode-m2v INPUT.m2v OUTPUT.yuv\n  {program} compare-m2v INPUT.m2v REFERENCE.yuv\n  {program} benchmark-m2v INPUT.m2v [ITERATIONS]\n  {program} inspect-ps INPUT.mpg\n  {program} inspect-udf IMAGE.iso\n  {program} probe-audio\n  {program} probe-video\n  {program} probe-link LINK\n  {program} probe-drive DRIVE\n  {program} trace-drive DRIVE\n  {program} serve LINK DRIVE\n  {program} play LINK DRIVE [--start SECTORS|PERCENT%]\n\nLINK is a CDC ACM tty path, or usb[:VVVV:PPPP[:SERIAL]] for the raw USB CDC interface (default 303a:4001).\nDRIVE is a Linux SCSI node (/dev/bsg/*, /dev/sg*, /dev/sr*), or usb[:VVVV:PPPP[:SERIAL]] for USB Bulk-Only Transport."
     );
 }
 
@@ -245,7 +300,11 @@ fn serve(link_spec: &LinkSpec, drive_spec: &DriveSpec) -> Result<(), Box<dyn Err
     Ok(())
 }
 
-fn play(link_spec: &LinkSpec, drive_spec: &DriveSpec) -> Result<(), Box<dyn Error>> {
+fn play(
+    link_spec: &LinkSpec,
+    drive_spec: &DriveSpec,
+    start: dvd_p4_companion_protocol::StartPosition,
+) -> Result<(), Box<dyn Error>> {
     use std::{sync::mpsc, thread};
 
     use dvd_p4_companion_protocol::Capabilities;
@@ -260,6 +319,7 @@ fn play(link_spec: &LinkSpec, drive_spec: &DriveSpec) -> Result<(), Box<dyn Erro
         dvd_p4_host::playback::run_session(
             &link_spec,
             &drive_spec,
+            start,
             &video_sender,
             &feedback_receiver,
         )

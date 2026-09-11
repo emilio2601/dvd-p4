@@ -9,7 +9,8 @@ use std::{
 use dvd_p4_companion_protocol::{
     AudioConfig, AudioData, Capabilities, Clock, Credit, CreditStream, EndStream, ErrorCode,
     FLAG_END, Frame, FrameHeader, FrameKind, HEADER_LEN, MAGIC, MmcWireError, ProtocolError,
-    VideoConfig, VideoFrame, WireMmcRequest, decode_audio_data, decode_error, decode_mmc_data,
+    StartPosition, VideoConfig, VideoFrame, WireMmcRequest, decode_audio_data, decode_error,
+    decode_mmc_data,
 };
 use dvd_p4_mmc::DataDirection;
 use dvd_p4_player_core::{
@@ -249,6 +250,7 @@ pub struct PlaybackSession {
     audio: Option<AudioState>,
     video: Option<VideoState>,
     mmc: Option<MmcState>,
+    host_capabilities: Capabilities,
 }
 
 impl Default for PlaybackSession {
@@ -258,15 +260,29 @@ impl Default for PlaybackSession {
 }
 
 impl PlaybackSession {
-    /// Creates a session awaiting a version-2 HELLO.
+    /// Creates a session awaiting a version-2 HELLO that answers with the
+    /// complete M3 capabilities.
     #[must_use]
     pub const fn new() -> Self {
+        Self::announcing(Capabilities::M3)
+    }
+
+    /// Creates a session that answers HELLO with `capabilities`.
+    #[must_use]
+    pub const fn announcing(capabilities: Capabilities) -> Self {
         Self {
             phase: Phase::AwaitHello,
             audio: None,
             video: None,
             mmc: None,
+            host_capabilities: capabilities,
         }
+    }
+
+    /// The capabilities this session answers HELLO with.
+    #[must_use]
+    pub const fn host_capabilities(&self) -> Capabilities {
+        self.host_capabilities
     }
 
     /// Validates and applies one complete wire frame.
@@ -844,7 +860,7 @@ mod runtime {
     use super::{
         Capabilities, Credit, DataDirection, Error, ErrorCode, FLAG_END, FrameKind,
         PlaybackProtocolError, PlaybackSession, PresentationError, ProtocolError, SessionAction,
-        fmt,
+        StartPosition, fmt,
     };
     use crate::{
         audio::{AudioSink, AudioSinkError, CpalAudioSink},
@@ -1120,10 +1136,11 @@ mod runtime {
     pub fn run_session(
         link: &LinkSpec,
         drive: &DriveSpec,
+        start: StartPosition,
         video_commands: &mpsc::SyncSender<VideoCommand>,
         video_feedback: &mpsc::Receiver<VideoFeedback>,
     ) -> Result<(), PlaybackRunError> {
-        let result = run_session_on_link(link, drive, video_commands, video_feedback);
+        let result = run_session_on_link(link, drive, start, video_commands, video_feedback);
         if result.is_err() {
             let _ = video_commands.send(VideoCommand::End { drain: false });
         }
@@ -1133,6 +1150,7 @@ mod runtime {
     fn run_session_on_link(
         link: &LinkSpec,
         drive: &DriveSpec,
+        start: StartPosition,
         video_commands: &mpsc::SyncSender<VideoCommand>,
         video_feedback: &mpsc::Receiver<VideoFeedback>,
     ) -> Result<(), PlaybackRunError> {
@@ -1140,7 +1158,14 @@ mod runtime {
         eprintln!("link {}", link.description());
         let reader = LinkReader::spawn(Arc::clone(&link));
         let writer = LinkWriter::spawn(Arc::clone(&link));
-        let result = run_session_inner(&reader, &writer, drive, video_commands, video_feedback);
+        let result = run_session_inner(
+            &reader,
+            &writer,
+            drive,
+            start,
+            video_commands,
+            video_feedback,
+        );
         drop(reader);
         let flushed = writer.finish();
         result.and(flushed)
@@ -1173,6 +1198,7 @@ mod runtime {
         reader: &LinkReader,
         writer: &LinkWriter,
         drive: &DriveSpec,
+        start: StartPosition,
         video_commands: &mpsc::SyncSender<VideoCommand>,
         video_feedback: &mpsc::Receiver<VideoFeedback>,
     ) -> Result<(), PlaybackRunError> {
@@ -1184,7 +1210,10 @@ mod runtime {
         let (result_sender, scsi_results) = mpsc::sync_channel::<ScsiResult>(1);
         thread::spawn(move || scsi_worker(drive, job_receiver, result_sender));
 
-        let mut session = PlaybackSession::new();
+        let mut session = PlaybackSession::announcing(Capabilities {
+            start,
+            ..Capabilities::M3
+        });
         let mut audio: Option<Arc<CpalAudioSink>> = None;
         let mut scratch = vec![0_u8; MAX_FRAME_PAYLOAD as usize];
         let mut decoder = FrameDecoder::new(&mut scratch);
@@ -1414,7 +1443,7 @@ mod runtime {
                 FrameKind::Capabilities,
                 FLAG_END,
                 0,
-                &Capabilities::M3.encode(),
+                &session.host_capabilities().encode(),
             )?,
             SessionAction::MmcReady { id, request, data } => scsi_jobs
                 .send(ScsiJob {

@@ -78,6 +78,8 @@ cargo run --release -p dvd-p4-host -- probe-drive usb
 # Unified version-2 drive and A/V companion (LINK: tty path or usb[:VVVV:PPPP]):
 cargo run --release -p dvd-p4-host -- play LINK /dev/bsg/1:0:0:0
 cargo run --release -p dvd-p4-host -- play usb usb
+# Start part way in: sectors into the first-title VOB set, or a percentage:
+cargo run --release -p dvd-p4-host -- play usb usb --start 46.5%
 ```
 
 ## Documents

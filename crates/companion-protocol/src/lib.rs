@@ -316,10 +316,37 @@ pub struct Capabilities {
     pub video_credit_frames: u16,
     pub max_video_width: u16,
     pub max_video_height: u16,
+    /// Where the P4 starts reading the title. Meaningful host to P4 only.
+    pub start: StartPosition,
+}
+
+/// How a [`StartPosition`] is measured.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum StartUnit {
+    /// 2048-byte sectors from the start of the first-title VOB set.
+    Sectors = 0,
+    /// Thousandths of the first-title VOB set.
+    PerMille = 1,
+}
+
+/// Position in the first-title VOB set at which playback starts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StartPosition {
+    pub position: u32,
+    pub unit: StartUnit,
+}
+
+impl StartPosition {
+    /// The start of the title.
+    pub const BEGINNING: Self = Self {
+        position: 0,
+        unit: StartUnit::Sectors,
+    };
 }
 
 impl Capabilities {
-    pub const LEN: usize = 24;
+    pub const LEN: usize = 32;
     /// Minimum complete M3 capability set.
     pub const M3: Self = Self {
         max_frame_payload: MAX_FRAME_PAYLOAD,
@@ -329,6 +356,7 @@ impl Capabilities {
         video_credit_frames: 35,
         max_video_width: 720,
         max_video_height: 576,
+        start: StartPosition::BEGINNING,
     };
 
     #[must_use]
@@ -341,6 +369,8 @@ impl Capabilities {
         put_u16(&mut bytes, 16, self.video_credit_frames);
         put_u16(&mut bytes, 18, self.max_video_width);
         put_u16(&mut bytes, 20, self.max_video_height);
+        put_u32(&mut bytes, 24, self.start.position);
+        bytes[28] = self.start.unit as u8;
         bytes
     }
 
@@ -352,8 +382,20 @@ impl Capabilities {
     /// transport limits are invalid.
     pub fn decode(bytes: &[u8]) -> Result<Self, ProtocolError> {
         exact_len(bytes, Self::LEN)?;
-        if bytes[22..24] != [0, 0] {
+        if bytes[22..24] != [0, 0] || bytes[29..32] != [0, 0, 0] {
             return Err(ProtocolError::ReservedPayload);
+        }
+        let unit = match bytes[28] {
+            0 => StartUnit::Sectors,
+            1 => StartUnit::PerMille,
+            _ => return Err(ProtocolError::InvalidValue("start unit")),
+        };
+        let start = StartPosition {
+            position: get_u32(bytes, 24),
+            unit,
+        };
+        if unit == StartUnit::PerMille && start.position > 1_000 {
+            return Err(ProtocolError::InvalidValue("start position"));
         }
         let result = Self {
             max_frame_payload: get_u32(bytes, 0),
@@ -363,6 +405,7 @@ impl Capabilities {
             video_credit_frames: get_u16(bytes, 16),
             max_video_width: get_u16(bytes, 18),
             max_video_height: get_u16(bytes, 20),
+            start,
         };
         if result.max_frame_payload == 0
             || result.max_frame_payload > MAX_FRAME_PAYLOAD
@@ -970,10 +1013,42 @@ mod tests {
     fn complete_m3_capabilities_have_stable_layout() {
         let literal = [
             0x00, 0x40, 0, 0, 0x00, 0x00, 0x02, 0, 0x0f, 0, 0, 0, 0x00, 0x77, 0x01, 0, 35, 0, 0xd0,
-            2, 0x40, 2, 0, 0,
+            2, 0x40, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
         ];
         assert_eq!(Capabilities::decode(&literal), Ok(Capabilities::M3));
         assert_eq!(Capabilities::M3.encode(), literal);
+    }
+
+    #[test]
+    fn start_position_round_trips_and_is_bounded() {
+        let halfway = Capabilities {
+            start: StartPosition {
+                position: 500,
+                unit: StartUnit::PerMille,
+            },
+            ..Capabilities::M3
+        };
+        let mut encoded = halfway.encode();
+        assert_eq!(&encoded[24..32], &[0xf4, 0x01, 0, 0, 1, 0, 0, 0]);
+        assert_eq!(Capabilities::decode(&encoded), Ok(halfway));
+
+        encoded[24] = 0xe9;
+        encoded[25] = 0x03;
+        assert_eq!(
+            Capabilities::decode(&encoded),
+            Err(ProtocolError::InvalidValue("start position"))
+        );
+        encoded[28] = 2;
+        assert_eq!(
+            Capabilities::decode(&encoded),
+            Err(ProtocolError::InvalidValue("start unit"))
+        );
+        encoded[28] = 0;
+        encoded[30] = 1;
+        assert_eq!(
+            Capabilities::decode(&encoded),
+            Err(ProtocolError::ReservedPayload)
+        );
     }
 
     #[test]

@@ -60,7 +60,7 @@ big-endian order. 16-byte header:
 | Kind | Name | Payload, fields in order |
 |---|---|---|
 | `01h` | HELLO | From the P4. Id and flags zero. Version 1: `max_frame_payload` u32, `max_mmc_transfer` u32 |
-| `02h` | CAPABILITIES | Same layout. Required: 16 KiB frame payload, 128 KiB MMC transfer, and in version 2 the MMC, audio, video, and clock feature bits, 720x576 dimensions, nonzero bounded credits |
+| `02h` | CAPABILITIES | Same layout, plus at 24 a start position u32 and at 28 its unit u8 (0 sectors into the first-title VOB set, 1 thousandths of it), reserved to 32. Required: 16 KiB frame payload, 128 KiB MMC transfer, and in version 2 the MMC, audio, video, and clock feature bits, 720x576 dimensions, nonzero bounded credits |
 | `10h` | MMC_REQUEST | END set. 28 bytes: LUN u8 (only 0), CDB length u8 (1 to 16), direction u8 (0 none, 1 from drive, 2 to drive), reserved u8, transfer length u32 (at most 128 KiB, 0 for none, else nonzero), timeout u32 ms (nonzero), CDB 16 bytes zero-padded |
 | `11h` | MMC_DATA | offset u32, then at most 16,380 bytes |
 | `12h` | MMC_COMPLETE | END set. 16-byte prefix: SCSI status u8, sense length u8, host status u16, driver status u16, reserved u16, residual u32, duration u32 ms. Then at most 252 sense bytes |
