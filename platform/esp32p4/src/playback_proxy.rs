@@ -29,8 +29,9 @@ use dvd_p4_mpeg_ps::{
     Event as PsEvent, MAX_UNIT_BYTES, ProgramStreamParser, Status as PsStatus, VideoPtsAssociator,
 };
 use dvd_p4_mpeg2::{
-    AspectRatio, DecodeLimits, DecodeStatus, DecodedFrame, FinishProgress, FrameLayout,
-    MatrixCoefficients, Mpeg2Decoder, VideoEvent, VideoFormat,
+    AspectRatio, DecodeLimits, DecodeProfiler, DecodeStatus, DecodedFrame, FinishProgress,
+    FrameLayout, FrameStore, InverseDctKernel, InverseQuantizationKernel, MatrixCoefficients,
+    MotionCompensationKernel, Mpeg2Decoder, VideoEvent, VideoFormat,
 };
 use dvd_p4_player_core::{PresentationError, VideoTimeline};
 use dvd_p4_udf::{UdfError, UdfFile, UdfReader};
@@ -163,12 +164,16 @@ enum SessionFailure {
     Link(RemoteError),
     /// The disc or its contents could not be played over an intact link.
     Media(String),
+    /// One unit of the stream was unreadable or corrupt; the pipeline can
+    /// resume at the next sequence header.
+    Stream(String),
 }
 
 impl fmt::Display for SessionFailure {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Link(error) => write!(formatter, "link: {error}"),
+            Self::Stream(error) => write!(formatter, "stream: {error}"),
             Self::Media(error) => write!(formatter, "media: {error}"),
         }
     }
@@ -211,7 +216,7 @@ fn run_session(
                 transport.finish()?;
                 return Ok(report);
             }
-            Err(SessionFailure::Media(error)) => {
+            Err(SessionFailure::Media(error) | SessionFailure::Stream(error)) => {
                 log::warn!("playback_proxy waiting_for_media error={error}");
                 thread::sleep(MEDIA_RETRY_INTERVAL);
             }
@@ -263,7 +268,14 @@ enum LinkCommand {
 struct SectorBatch {
     buffer: PsramBuffer,
     len: usize,
+    /// The drive could not read this unit; the decoders must resync.
+    gap: bool,
 }
+
+/// Stream resyncs tolerated inside `STREAM_FAULT_WINDOW` before the media is
+/// declared unplayable.
+const STREAM_FAULT_LIMIT: usize = 8;
+const STREAM_FAULT_WINDOW: Duration = Duration::from_secs(10);
 
 /// Link-task tallies folded into the combined report.
 #[derive(Clone, Copy, Debug, Default)]
@@ -355,6 +367,15 @@ impl<'a> LpcmDecodeState<'a> {
         }
     }
 
+    /// Forgets the selected substream and any audio held back for a video
+    /// configuration that never came, returning its buffers to the pool.
+    fn discard(&mut self) {
+        self.decoder = None;
+        for audio in self.pending.drain(..) {
+            self.buffers.put(audio.buffer);
+        }
+    }
+
     fn push_packet(
         &mut self,
         payload: &[u8],
@@ -369,8 +390,9 @@ impl<'a> LpcmDecodeState<'a> {
             if !(0xa0..=0xa7).contains(&substream_id) {
                 return Ok(());
             }
-            LpcmPacketHeader::parse(payload)
-                .map_err(|error| format!("DVD LPCM header failed: {error:?}"))?;
+            LpcmPacketHeader::parse(payload).map_err(|error| {
+                SessionFailure::Stream(format!("DVD LPCM header failed: {error:?}"))
+            })?;
             self.decoder = Some(
                 LpcmDecoder::new(substream_id - 0xa0)
                     .map_err(|error| format!("DVD LPCM selection failed: {error:?}"))?,
@@ -389,7 +411,9 @@ impl<'a> LpcmDecodeState<'a> {
             Ok(output) => output,
             Err(error) => {
                 self.buffers.put(buffer);
-                return Err(format!("DVD LPCM decode failed: {error:?}").into());
+                return Err(SessionFailure::Stream(format!(
+                    "DVD LPCM decode failed: {error:?}"
+                )));
             }
         };
         if output.header_disagreement.is_some() {
@@ -897,26 +921,34 @@ fn read_batch(
             MmcDeviceError::Transport(error),
         )
     })?;
-    if !completion.is_good() {
-        return Err(device_failure(
-            &format!("VTS_01_{}.VOB read at block {block}", vob_index + 1),
-            MmcDeviceError::Command(completion.into()),
-        ));
-    }
-    if completion.residual != 0 {
-        return Err(device_failure(
-            &format!("VTS_01_{}.VOB read at block {block}", vob_index + 1),
-            MmcDeviceError::ShortTransfer {
-                expected: transfer_len,
-                residual: completion.residual,
-            },
-        ));
+    let failure = if completion.is_good() {
+        (completion.residual != 0).then(|| MmcDeviceError::<RemoteError>::ShortTransfer {
+            expected: transfer_len,
+            residual: completion.residual,
+        })
+    } else {
+        Some(MmcDeviceError::Command(completion.into()))
+    };
+    if let Some(error) = failure {
+        log::warn!(
+            "playback_proxy read_skipped vob={} block={block} blocks={blocks} error={error:?}",
+            vob_index + 1
+        );
+        return Ok(SectorBatch {
+            buffer,
+            len: 0,
+            gap: true,
+        });
     }
     let file_offset = u64::from(block) * 2_048;
     let len = usize::try_from(vob.information_length.saturating_sub(file_offset))
         .unwrap_or(usize::MAX)
         .min(read.len());
-    Ok(SectorBatch { buffer, len })
+    Ok(SectorBatch {
+        buffer,
+        len,
+        gap: false,
+    })
 }
 
 fn command_can_run_without_input(
@@ -1001,6 +1033,56 @@ fn handle_command(
 
 /// Decode task: parses the read-ahead sector batches, decodes MPEG-2 into
 /// pooled presentation-ordered frames, and hands them to the link task.
+/// Drops every decoder state and resumes as if the stream began at the next
+/// input, opening a new epoch at its first sequence header. More than
+/// `STREAM_FAULT_LIMIT` resyncs inside `STREAM_FAULT_WINDOW` is a media
+/// failure rather than a skippable fault.
+#[allow(clippy::too_many_arguments)]
+fn resync_pipeline<Store, Profiler, Idct, Quantizer, Motion>(
+    reason: &str,
+    faults: &mut VecDeque<Instant>,
+    decoder: &mut Mpeg2Decoder<Store, Profiler, Idct, Quantizer, Motion>,
+    parser: &mut ProgramStreamParser<'_>,
+    timestamps: &mut VideoPtsAssociator<PTS_ASSOCIATION_CAPACITY>,
+    timeline: &mut VideoTimeline,
+    current_format: &mut Option<VideoFormat>,
+    selected_video_stream: &mut Option<u8>,
+    lpcm: &mut LpcmDecodeState<'_>,
+) -> Result<(), SessionFailure>
+where
+    Store: FrameStore,
+    Profiler: DecodeProfiler,
+    Idct: InverseDctKernel,
+    Quantizer: InverseQuantizationKernel,
+    Motion: MotionCompensationKernel,
+{
+    let now = Instant::now();
+    while faults
+        .front()
+        .is_some_and(|first| now.duration_since(*first) > STREAM_FAULT_WINDOW)
+    {
+        faults.pop_front();
+    }
+    faults.push_back(now);
+    if faults.len() > STREAM_FAULT_LIMIT {
+        return Err(SessionFailure::Media(format!(
+            "stream fault storm: {reason}"
+        )));
+    }
+    log::warn!(
+        "playback_proxy stream_resync reason={reason} recent_faults={}",
+        faults.len()
+    );
+    decoder.reset();
+    parser.reset();
+    *timestamps = VideoPtsAssociator::new();
+    *timeline = VideoTimeline::new();
+    *current_format = None;
+    *selected_video_stream = None;
+    lpcm.discard();
+    Ok(())
+}
+
 fn decode_run(
     sector_rx: &Receiver<SectorBatch>,
     command_tx: &SyncSender<LinkCommand>,
@@ -1025,90 +1107,127 @@ fn decode_run(
     let mut selected_video_stream = None;
     let mut lpcm = LpcmDecodeState::new(audio_return_rx);
     let mut decoded_frames = 0_u64;
+    let mut faults = VecDeque::<Instant>::new();
 
     loop {
         let Ok(batch) = sector_rx.recv() else {
             break;
         };
         let significant = batch.len.min(batch.buffer.as_ref().len());
-        {
-            let bytes = &batch.buffer.as_ref()[..significant];
-            let mut offset = 0_usize;
-            while offset < significant {
-                let progress = parser.push(&bytes[offset..significant]);
-                offset += progress.consumed;
-                match progress.status {
-                    PsStatus::NeedInput => break,
-                    PsStatus::Event(PsEvent::Video {
-                        stream_id,
-                        pts_90khz,
-                        payload,
-                        ..
-                    }) => {
-                        let selected = *selected_video_stream.get_or_insert(stream_id);
-                        if stream_id != selected {
-                            continue;
-                        }
-                        timestamps
-                            .push_packet(pts_90khz, payload)
-                            .map_err(|error| format!("video PTS association failed: {error:?}"))?;
-                        let mut remaining = payload;
-                        let mut waits = 0;
-                        loop {
-                            let decoded = decoder
-                                .step(remaining)
-                                .map_err(|error| format!("video decode failed: {error:?}"))?;
-                            remaining = &remaining[decoded.consumed..];
-                            match decoded.status {
-                                DecodeStatus::Event(event) => {
-                                    let is_frame = matches!(&event, VideoEvent::Frame(_));
-                                    emit_frame(
-                                        event,
-                                        command_tx,
-                                        &mut timeline,
-                                        &mut timestamps,
-                                        &mut current_format,
-                                        &mut lpcm,
-                                    )?;
-                                    if is_frame {
-                                        decoded_frames = decoded_frames.saturating_add(1);
-                                        if decoded_frames.is_multiple_of(300) {
-                                            log::info!(
-                                                "playback_proxy decode_progress frames={} private_packets={}",
-                                                decoded_frames,
-                                                report.private_packets
-                                            );
+        let outcome: Result<(), SessionFailure> = if batch.gap {
+            Err(SessionFailure::Stream("read gap".into()))
+        } else {
+            (|| {
+                let bytes = &batch.buffer.as_ref()[..significant];
+                let mut offset = 0_usize;
+                while offset < significant {
+                    let progress = parser.push(&bytes[offset..significant]);
+                    offset += progress.consumed;
+                    match progress.status {
+                        PsStatus::NeedInput => break,
+                        PsStatus::Event(PsEvent::Video {
+                            stream_id,
+                            pts_90khz,
+                            payload,
+                            ..
+                        }) => {
+                            let selected = *selected_video_stream.get_or_insert(stream_id);
+                            if stream_id != selected {
+                                continue;
+                            }
+                            timestamps
+                                .push_packet(pts_90khz, payload)
+                                .map_err(|error| {
+                                    SessionFailure::Stream(format!(
+                                        "video PTS association failed: {error:?}"
+                                    ))
+                                })?;
+                            let mut remaining = payload;
+                            let mut waits = 0;
+                            loop {
+                                let decoded = decoder.step(remaining).map_err(|error| {
+                                    SessionFailure::Stream(format!(
+                                        "video decode failed: {error:?}"
+                                    ))
+                                })?;
+                                remaining = &remaining[decoded.consumed..];
+                                match decoded.status {
+                                    DecodeStatus::Event(event) => {
+                                        let is_frame = matches!(&event, VideoEvent::Frame(_));
+                                        emit_frame(
+                                            event,
+                                            command_tx,
+                                            &mut timeline,
+                                            &mut timestamps,
+                                            &mut current_format,
+                                            &mut lpcm,
+                                        )?;
+                                        if is_frame {
+                                            decoded_frames = decoded_frames.saturating_add(1);
+                                            if decoded_frames.is_multiple_of(300) {
+                                                log::info!(
+                                                    "playback_proxy decode_progress frames={} private_packets={}",
+                                                    decoded_frames,
+                                                    report.private_packets
+                                                );
+                                            }
+                                            #[cfg(feature = "playback-profile")]
+                                            if decoded_frames.is_multiple_of(30) {
+                                                log_decode_profile(
+                                                    decoder.profiler(),
+                                                    decoded_frames,
+                                                );
+                                            }
                                         }
-                                        #[cfg(feature = "playback-profile")]
-                                        if decoded_frames.is_multiple_of(30) {
-                                            log_decode_profile(decoder.profiler(), decoded_frames);
-                                        }
+                                        waits = 0;
                                     }
-                                    waits = 0;
+                                    DecodeStatus::NeedFrame(layout) => {
+                                        wait_for_frame(&mut waits, layout)?;
+                                    }
+                                    DecodeStatus::NeedInput => break,
                                 }
-                                DecodeStatus::NeedFrame(layout) => {
-                                    wait_for_frame(&mut waits, layout)?;
-                                }
-                                DecodeStatus::NeedInput => break,
                             }
                         }
-                    }
-                    PsStatus::Event(PsEvent::PrivateStream1 {
-                        pts_90khz, payload, ..
-                    }) => {
-                        report.private_packets = report.private_packets.saturating_add(1);
-                        lpcm.push_packet(payload, pts_90khz, current_format.is_some(), command_tx)?;
-                    }
-                    PsStatus::Event(
-                        PsEvent::Pack { .. } | PsEvent::Skipped { .. } | PsEvent::End,
-                    ) => {}
-                    PsStatus::Error(error) => {
-                        return Err(format!("program stream failed: {error:?}").into());
+                        PsStatus::Event(PsEvent::PrivateStream1 {
+                            pts_90khz, payload, ..
+                        }) => {
+                            report.private_packets = report.private_packets.saturating_add(1);
+                            lpcm.push_packet(
+                                payload,
+                                pts_90khz,
+                                current_format.is_some(),
+                                command_tx,
+                            )?;
+                        }
+                        PsStatus::Event(
+                            PsEvent::Pack { .. } | PsEvent::Skipped { .. } | PsEvent::End,
+                        ) => {}
+                        PsStatus::Error(error) => {
+                            return Err(SessionFailure::Stream(format!(
+                                "program stream failed: {error:?}"
+                            )));
+                        }
                     }
                 }
-            }
-        }
+                Ok(())
+            })()
+        };
         let _ = return_tx.send(batch.buffer);
+        match outcome {
+            Ok(()) => {}
+            Err(SessionFailure::Stream(reason)) => resync_pipeline(
+                &reason,
+                &mut faults,
+                &mut decoder,
+                &mut parser,
+                &mut timestamps,
+                &mut timeline,
+                &mut current_format,
+                &mut selected_video_stream,
+                &mut lpcm,
+            )?,
+            Err(error) => return Err(error),
+        }
     }
 
     parser
@@ -1181,7 +1300,7 @@ fn emit_frame(
         }
         VideoEvent::Frame(frame) => {
             let format = current_format.ok_or_else(|| {
-                SessionFailure::Media("decoded frame preceded video format".into())
+                SessionFailure::Stream("decoded frame preceded video format".into())
             })?;
             let picture_start = frame.syntax.first_picture().source_range.start;
             let explicit_pts = timestamps.take(picture_start);
@@ -1199,7 +1318,9 @@ fn emit_frame(
                         timeline
                             .resolve(explicit_pts, duration.numerator, duration.denominator)
                             .map_err(|error| {
-                                format!("video timeline failed after discontinuity: {error:?}")
+                                SessionFailure::Stream(format!(
+                                    "video timeline failed after discontinuity: {error:?}"
+                                ))
                             })?
                     }
                     Err(error) => return Err(format!("video timeline failed: {error:?}").into()),
@@ -2132,7 +2253,7 @@ fn report_failure(mut link: UsbCdc, failure: &SessionFailure) {
             ErrorCode::Malformed
         }
         SessionFailure::Link(RemoteError::InvalidState(_)) => ErrorCode::InvalidState,
-        SessionFailure::Media(_) => ErrorCode::LocalIo,
+        SessionFailure::Media(_) | SessionFailure::Stream(_) => ErrorCode::LocalIo,
     };
     let diagnostic = failure.to_string();
     let mut end = diagnostic.len().min(FAILURE_REPORT_DIAGNOSTIC_BYTES);

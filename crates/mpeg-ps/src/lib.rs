@@ -304,6 +304,14 @@ impl<'a> ProgramStreamParser<'a> {
     }
 
     /// Consumes bytes up to one complete Program Stream event.
+    /// Discards buffered input and clears a fault so parsing can resume on a
+    /// pack boundary, as after a skipped read.
+    pub fn reset(&mut self) {
+        self.used = 0;
+        self.required = None;
+        self.faulted = false;
+    }
+
     pub fn push<'parser>(&'parser mut self, input: &[u8]) -> Progress<'parser> {
         if self.faulted {
             return Progress {
@@ -770,6 +778,27 @@ mod tests {
             Status::Error(ParseError::StartCodePrefix)
         );
         assert_eq!(parser.push(&[]).status, Status::Error(ParseError::Faulted));
+    }
+
+    #[test]
+    fn reset_clears_a_fault_and_buffered_input() {
+        let mut scratch = [0; 8];
+        let mut parser = ProgramStreamParser::new(&mut scratch);
+        assert_eq!(
+            parser.push(&[1, 2, 3, 4]).status,
+            Status::Error(ParseError::StartCodePrefix)
+        );
+        parser.reset();
+        assert_eq!(parser.push(&[]).status, Status::NeedInput);
+
+        let mut scratch = [0; 64];
+        let mut parser = ProgramStreamParser::new(&mut scratch);
+        assert_eq!(parser.push(&VIDEO_PES[..10]).status, Status::NeedInput);
+        parser.reset();
+        assert!(matches!(
+            parser.push(&VIDEO_PES).status,
+            Status::Event(Event::Video { .. })
+        ));
     }
 
     #[test]

@@ -302,6 +302,22 @@ where
         }
     }
 
+    /// Forgets every parsed header, half-assembled picture, anchor, and
+    /// pending event so the next input is treated as the start of a stream,
+    /// keeping the frame store and kernels. Used to resume after a skipped
+    /// read or a corrupt unit.
+    pub fn reset(&mut self) {
+        let limits = self.state.limits;
+        self.assembler = Some(StartCodeUnitAssembler::new(limits.max_unit_bytes));
+        self.state.header = HeaderState::new(limits);
+        self.state.pending_format = None;
+        self.state.assembly = FrameAssembly::Idle;
+        self.state.anchors = AnchorReorder::new();
+        self.events = EventSpill::new();
+        self.finished_position = 0;
+        self.eof_processed = false;
+    }
+
     /// Returns the decoder's stage observer.
     #[must_use]
     pub const fn profiler(&self) -> &Profiler {

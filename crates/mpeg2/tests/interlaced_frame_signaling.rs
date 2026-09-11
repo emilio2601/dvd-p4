@@ -405,6 +405,30 @@ fn output_field_parity_break_passes_through_in_presentation_order() {
 }
 
 #[test]
+fn reset_resumes_decoding_from_the_next_sequence_header() {
+    let bytes = patterned_i_frame_stream(FramePictureFixture::INTERLACED_EXPLICIT_FRAME_DCT);
+    let mut decoder = Mpeg2Decoder::new(DecodeLimits::default(), VecStore);
+    let mut pictures = 0;
+    let mut observe = |event: VideoEvent<Vec<u8>>| {
+        if matches!(event, VideoEvent::Frame(_)) {
+            pictures += 1;
+        }
+    };
+    decoder
+        .push(&bytes[..bytes.len() / 2], &mut observe)
+        .expect("a picture cut short is not yet an error");
+    decoder.reset();
+    decoder
+        .push(&bytes, &mut observe)
+        .expect("decoding restarts at the sequence header");
+    decoder.finish(&mut observe).expect("clean end of stream");
+    assert_eq!(
+        pictures, 1,
+        "only the complete picture after the reset is published"
+    );
+}
+
+#[test]
 fn explicit_frame_dct_places_luma_blocks_in_quadrants() {
     let bytes = patterned_i_frame_stream(FramePictureFixture::INTERLACED_EXPLICIT_FRAME_DCT);
     let observation = assert_stream_chunk_invariant(&bytes);

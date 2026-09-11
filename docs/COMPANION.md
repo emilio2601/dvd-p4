@@ -223,6 +223,10 @@ Platform notes:
   still works.
 - The host ends a session when the P4 owes it a frame and sends nothing for
   10 s.
+- A read the drive fails, or a unit the demuxer or a decoder rejects, is
+  skipped: the P4 discards it, resets its parser and decoders, and opens a
+  new epoch at the next sequence header. More than 8 such resyncs in 10 s
+  end the session as a media failure.
 - After a transport failure the P4 snapshots the CDC DTR generation, drains
   both FIFOs, and sends the next HELLO only after that generation ends.
 
