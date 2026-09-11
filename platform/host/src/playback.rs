@@ -868,6 +868,8 @@ mod runtime {
     const LINK_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
     /// Longest the P4 may send nothing while it owes the session a frame.
     const PEER_SILENCE_LIMIT: Duration = Duration::from_secs(10);
+    /// Longest the presentation clock may stay paused on an empty audio queue.
+    const AUDIO_STALL_LIMIT: Duration = Duration::from_secs(15);
     const LINK_DIAGNOSTICS_INTERVAL: Duration = Duration::from_secs(5);
 
     #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -1642,6 +1644,13 @@ mod runtime {
         if released != 0 {
             send_credit(writer, session.release_audio(released)?)?;
         }
+        if audio
+            .stalled_for()
+            .is_some_and(|stalled| stalled >= AUDIO_STALL_LIMIT)
+        {
+            send_error_frame(writer, 0, ErrorCode::Timeout, "audio starved")?;
+            return Err(PlaybackRunError::Timeout("audio media"));
+        }
         if Instant::now() >= *next_clock {
             let clock = audio.clock();
             match session.observe_audio_clock(clock) {
@@ -1655,8 +1664,12 @@ mod runtime {
         if Instant::now() >= *next_diagnostics {
             let diagnostics = audio.diagnostics();
             eprintln!(
-                "audio outcomes media={} late={} silence={}",
-                diagnostics.media_frames, diagnostics.late_frames, diagnostics.silence_frames
+                "audio outcomes media={} late={} silence={} stalls={} stalled_ms={}",
+                diagnostics.media_frames,
+                diagnostics.late_frames,
+                diagnostics.silence_frames,
+                diagnostics.stalls,
+                diagnostics.stalled.as_millis()
             );
             *next_diagnostics = Instant::now() + Duration::from_secs(5);
         }

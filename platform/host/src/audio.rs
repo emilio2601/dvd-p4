@@ -22,6 +22,8 @@ const CHANNELS: usize = 2;
 const SAMPLE_RATE: u32 = 48_000;
 const MAX_CLOCK_SEGMENTS: usize = 64;
 const START_BUFFER_FRAMES: usize = 24_000;
+/// A stall shorter than this is only counted, not reported.
+const STALL_REPORT: Duration = Duration::from_millis(100);
 
 /// Failure to configure or feed the platform audio sink.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -86,6 +88,10 @@ pub struct AudioDiagnostics {
     pub late_frames: u64,
     /// Device sample frames filled with silence.
     pub silence_frames: u64,
+    /// Times the queue ran empty and paused the presentation clock.
+    pub stalls: u64,
+    /// Time the presentation clock has spent paused on an empty queue.
+    pub stalled: Duration,
 }
 
 /// CPAL-backed 48 kHz stereo audio sink.
@@ -184,10 +190,19 @@ impl CpalAudioSink {
         Duration::from_nanos(monotonic_ns.saturating_sub(now))
     }
 
-    /// Returns cumulative media, late-discard, and silence frame counts.
+    /// Returns cumulative media, late-discard, silence, and stall counts.
     #[must_use]
     pub fn diagnostics(&self) -> AudioDiagnostics {
         lock_recover(&self.shared).diagnostics
+    }
+
+    /// How long the presentation clock has been paused on an empty queue, if
+    /// it is paused now.
+    #[must_use]
+    pub fn stalled_for(&self) -> Option<Duration> {
+        lock_recover(&self.shared)
+            .stalled_since
+            .map(|since| since.elapsed())
     }
 }
 
@@ -343,6 +358,7 @@ struct CallbackState {
     underruns: u32,
     diagnostics: AudioDiagnostics,
     late_streak: bool,
+    stalled_since: Option<Instant>,
 }
 
 impl CallbackState {
@@ -358,6 +374,7 @@ impl CallbackState {
             underruns: 0,
             diagnostics: AudioDiagnostics::default(),
             late_streak: false,
+            stalled_since: None,
         }
     }
 
@@ -421,6 +438,10 @@ impl CallbackState {
         queued_frames >= threshold
     }
 
+    /// Fills one device buffer. Silence played because the queue ran empty
+    /// owns no sample positions: the presentation clock pauses there and
+    /// media resumes at the position where it stopped, so a starved source
+    /// slows playback instead of losing it.
     fn write_output<T>(&mut self, output: &mut [T], starts_at: StreamInstant, silence: T)
     where
         T: Sample + FromSample<i16>,
@@ -471,6 +492,23 @@ impl CallbackState {
             *sample = T::from_sample(self.samples.pop_front().unwrap_or(0));
         }
 
+        let covered_frames = silence_frames.saturating_add(media_frames);
+        if media_frames == 0 && queued_frames == 0 {
+            if self.stalled_since.is_none() {
+                self.stalled_since = Some(Instant::now());
+                self.diagnostics.stalls = self.diagnostics.stalls.saturating_add(1);
+            }
+        } else if let Some(since) = self.stalled_since.take() {
+            let stalled = since.elapsed();
+            self.diagnostics.stalled = self.diagnostics.stalled.saturating_add(stalled);
+            if stalled >= STALL_REPORT {
+                eprintln!(
+                    "audio stalled {}ms epoch={} clock_sample={first_sample}",
+                    stalled.as_millis(),
+                    self.epoch
+                );
+            }
+        }
         let released_frames = late_frames.saturating_add(media_frames);
         self.released_frames = self
             .released_frames
@@ -487,13 +525,13 @@ impl CallbackState {
             u64::try_from(output_frames.saturating_sub(media_frames)).unwrap_or(u64::MAX),
         );
         self.next_output_sample =
-            Some(first_sample.saturating_add(u64::try_from(output_frames).unwrap_or(u64::MAX)));
+            Some(first_sample.saturating_add(u64::try_from(covered_frames).unwrap_or(u64::MAX)));
         self.push_segment(PlaybackSegment {
             first_sample,
-            frames: u32::try_from(output_frames).unwrap_or(u32::MAX),
+            frames: u32::try_from(covered_frames).unwrap_or(u32::MAX),
             starts_at,
         });
-        if silence_frames.saturating_add(media_frames) < output_frames {
+        if covered_frames < output_frames {
             self.underruns = self.underruns.saturating_add(1);
         }
     }
@@ -542,6 +580,8 @@ impl CallbackState {
         self.released_frames = 0;
         self.underruns = 0;
         self.diagnostics = AudioDiagnostics::default();
+        self.late_streak = false;
+        self.stalled_since = None;
     }
 
     fn start_epoch(&mut self, epoch: u32) {
@@ -704,7 +744,7 @@ mod tests {
     }
 
     #[test]
-    fn callback_advances_through_silence_and_discards_late_media() {
+    fn callback_pauses_the_clock_on_an_empty_queue_and_resumes_in_place() {
         let mut state = CallbackState::new(4, 8, 16);
         state
             .enqueue(packet(4, 100, 2, &[1, 0, 2, 0, 3, 0, 4, 0]))
@@ -713,9 +753,31 @@ mod tests {
         state.write_output(&mut first, StreamInstant::ZERO, 0);
 
         assert_eq!(first, [1, 2, 3, 4, 0, 0, 0, 0]);
-        assert_eq!(state.next_output_sample, Some(104));
+        assert_eq!(state.next_output_sample, Some(102));
         assert_eq!(state.released_frames, 2);
         assert_eq!(state.underruns, 1);
+        assert!(
+            state.stalled_since.is_none(),
+            "media was output this callback"
+        );
+
+        let mut empty = [99_i16; 4];
+        state.write_output(
+            &mut empty,
+            StreamInstant::ZERO
+                .checked_add(Duration::from_millis(1))
+                .unwrap(),
+            0,
+        );
+        assert_eq!(empty, [0, 0, 0, 0]);
+        assert_eq!(
+            state.next_output_sample,
+            Some(102),
+            "silence owns no positions"
+        );
+        assert_eq!(state.underruns, 2);
+        assert!(state.stalled_since.is_some());
+        assert_eq!(state.diagnostics.stalls, 1);
 
         state
             .enqueue(packet(
@@ -729,15 +791,20 @@ mod tests {
         state.write_output(
             &mut second,
             StreamInstant::ZERO
-                .checked_add(Duration::from_millis(1))
+                .checked_add(Duration::from_millis(2))
                 .unwrap(),
             0,
         );
 
-        assert_eq!(second, [14, 15, 16, 17]);
-        assert_eq!(state.next_output_sample, Some(106));
-        assert_eq!(state.released_frames, 6);
-        assert_eq!(state.underruns, 1);
-        assert!(state.samples.is_empty());
+        assert_eq!(
+            second,
+            [10, 11, 12, 13],
+            "media resumes where the clock paused"
+        );
+        assert_eq!(state.next_output_sample, Some(104));
+        assert_eq!(state.released_frames, 4);
+        assert_eq!(state.diagnostics.late_frames, 0);
+        assert!(state.stalled_since.is_none());
+        assert_eq!(state.samples.len(), 4);
     }
 }

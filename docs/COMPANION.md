@@ -209,6 +209,10 @@ Platform notes:
   and queued PCM do not cross. The callback returns credit after it consumes
   samples. Callback starvation, lock contention, and backend errors count as
   underruns.
+- An empty audio queue pauses the presentation clock: silence played during
+  an underrun owns no sample positions, and media resumes at the position
+  where it stopped, so a starved source slows playback instead of losing it.
+  The host ends the session after 15 s without media.
 - The host letterboxes or pillarboxes to the display aspect. It does not
   assume square pixels.
 - Rendered audio samples are the presentation master. Video is checked against
