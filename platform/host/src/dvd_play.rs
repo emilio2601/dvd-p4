@@ -35,7 +35,7 @@ use glium::{
     },
 };
 
-use crate::dvd_decode::{self, Observer, Options};
+use crate::dvd_decode::{self, AudioTrack, Observer, Options};
 
 const VIDEO_QUEUE: usize = 32;
 const CHANNEL_CAPACITY: usize = 16;
@@ -46,6 +46,8 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 struct Request {
     epoch: u32,
     chapter: u16,
+    audio: u16,
+    resume_tick: Option<u64>,
 }
 
 struct Control {
@@ -59,7 +61,12 @@ impl Control {
         Self {
             epoch: AtomicU32::new(1),
             stopped: AtomicBool::new(false),
-            request: Mutex::new(Some(Request { epoch: 1, chapter })),
+            request: Mutex::new(Some(Request {
+                epoch: 1,
+                chapter,
+                audio: 0,
+                resume_tick: None,
+            })),
             wake: Condvar::new(),
         }
     }
@@ -112,6 +119,7 @@ struct Picture {
 
 enum Media {
     Opened(u16),
+    Tracks(Vec<AudioTrack>),
     Video(Picture),
     Audio {
         output: AudioOutput,
@@ -155,6 +163,8 @@ struct Output<'a> {
     control: &'a Control,
     channel: &'a mpsc::SyncSender<Envelope>,
     format: Option<VideoFormat>,
+    resume_tick: Option<u64>,
+    audio_sample: u64,
 }
 impl Output<'_> {
     fn emit(&self, media: Media) -> io::Result<()> {
@@ -169,6 +179,9 @@ impl Output<'_> {
     }
 }
 impl Observer for Output<'_> {
+    fn tracks(&mut self, tracks: Vec<AudioTrack>) -> io::Result<()> {
+        self.emit(Media::Tracks(tracks))
+    }
     fn poll(&mut self) -> io::Result<()> {
         if self.control.current(self.epoch) {
             Ok(())
@@ -189,6 +202,12 @@ impl Observer for Output<'_> {
         pts: VideoTimestamp,
         chapter: u16,
     ) -> io::Result<()> {
+        if self
+            .resume_tick
+            .is_some_and(|tick| pts.pts_90khz.saturating_mul(8) < tick)
+        {
+            return Ok(());
+        }
         let format = self.format.ok_or_else(|| invalid("frame before format"))?;
         let config = video_config(self.epoch, format)?;
         let mut pixels = Vec::with_capacity(
@@ -218,22 +237,47 @@ impl Observer for Output<'_> {
             chapter,
         }))
     }
-    fn audio(&mut self, output: AudioOutput, samples: &[u8]) -> io::Result<()> {
+    fn audio(&mut self, mut output: AudioOutput, samples: &[u8]) -> io::Result<()> {
+        let skip = resume_skip(output, self.resume_tick);
+        if skip == output.sample_frames {
+            return Ok(());
+        }
+        output.first_tick_720khz += skip as u64 * 15;
+        output.sample_frames -= skip;
+        output.first_sample = self.audio_sample;
+        self.audio_sample += output.sample_frames as u64;
         self.emit(Media::Audio {
             output,
-            samples: samples.to_vec(),
+            samples: samples[skip * 4..].to_vec(),
         })
     }
+}
+
+// Stereo output uses 15 ticks per sample at 720 kHz. Round up so no
+// old samples enter the new epoch, including a cut inside an AC-3 frame.
+fn resume_skip(output: AudioOutput, tick: Option<u64>) -> usize {
+    let count = tick
+        .unwrap_or(0)
+        .saturating_sub(output.first_tick_720khz)
+        .div_ceil(15);
+    usize::try_from(count)
+        .unwrap_or(usize::MAX)
+        .min(output.sample_frames)
 }
 
 fn worker(mut options: Options, control: &Control, channel: &mpsc::SyncSender<Envelope>) {
     while let Some(request) = control.next() {
         options.chapter = request.chapter;
+        if request.audio != 0 {
+            options.audio = request.audio;
+        }
         let mut output = Output {
             epoch: request.epoch,
             control,
             channel,
             format: None,
+            resume_tick: request.resume_tick,
+            audio_sample: 0,
         };
         let result = dvd_decode::decode(&options, &mut output, false);
         if control.current(request.epoch) {
@@ -340,6 +384,10 @@ struct Player {
     audio: CpalAudioSink,
     timeline: AudioTimeline,
     anchored: bool,
+    tracks: Vec<AudioTrack>,
+    selected_audio: u16,
+    position_tick: Option<u64>,
+    notice_until: Option<Instant>,
     renderer: Option<GliumVideoSink>,
     display: Option<glium::Display<WindowSurface>>,
     config: Option<VideoConfig>,
@@ -360,7 +408,7 @@ struct Player {
 impl Player {
     fn caption(&self) -> String {
         format!(
-            "dvd-p4 · Title {} · Chapter {}/{}{} · ←/→ chapters · Home first · R restart · Esc quit",
+            "dvd-p4 · Title {} · Chapter {}/{}{} · ←/→ chapters · Home first · R restart · A audio · Esc quit",
             self.title,
             self.chapter,
             self.chapters,
@@ -368,7 +416,55 @@ impl Player {
         )
     }
 
+    fn cycle_audio(&mut self) -> Result<()> {
+        if self.tracks.is_empty() {
+            return Ok(());
+        }
+        let current = self
+            .tracks
+            .iter()
+            .position(|t| t.number == self.selected_audio)
+            .unwrap_or(0);
+        let next = &self.tracks[(current + 1) % self.tracks.len()];
+        let number = next.number;
+        let language = next.language.map_or_else(
+            || "UND".into(),
+            |code| String::from_utf8_lossy(&code).to_uppercase(),
+        );
+        let label = format!(
+            "AUDIO {}  {}  {:?}  {} CH",
+            number, language, next.stream.codec, next.stream.channels
+        )
+        .to_uppercase();
+        if number != self.selected_audio {
+            self.selected_audio = number;
+            if !(self.finished || self.buffers.ended && self.audio.clock().queued_frames == 0) {
+                if self.anchored {
+                    let position = self
+                        .timeline
+                        .observe_clock(self.audio.clock())
+                        .map_err(|e| invalid(format!("{e:?}")))?;
+                    self.position_tick = Some(position.pts_90khz.saturating_mul(8));
+                }
+                self.restart(self.chapter, self.position_tick)?;
+            }
+        }
+        self.notice_until = Some(Instant::now() + Duration::from_secs(3));
+        if let Some(renderer) = &mut self.renderer {
+            renderer.set_overlay(&label)?;
+        }
+        eprintln!(
+            "local audio track={number} resume_tick={:?}",
+            self.position_tick
+        );
+        Ok(())
+    }
+
     fn seek(&mut self, chapter: u16) -> Result<()> {
+        self.restart(chapter, None)
+    }
+
+    fn restart(&mut self, chapter: u16, resume_tick: Option<u64>) -> Result<()> {
         if chapter == 0 || chapter > self.chapters {
             return Ok(());
         }
@@ -378,22 +474,32 @@ impl Player {
             .checked_add(1)
             .ok_or("playback epoch overflow")?;
         // Invalidate the worker before flushing either output queue.
-        self.control.seek(Request { epoch, chapter });
+        self.control.seek(Request {
+            epoch,
+            chapter,
+            audio: self.selected_audio,
+            resume_tick,
+        });
         self.buffers.reset(epoch);
         self.audio.start_epoch(audio_config(epoch))?;
         self.timeline = AudioTimeline::new(audio_config(epoch));
+        self.position_tick = resume_tick;
         self.anchored = false;
         self.tail = None;
         self.last_end_pts = 0;
         self.finished = false;
-        self.has_picture = false;
+        if resume_tick.is_none() {
+            self.has_picture = false;
+        }
         self.chapter = chapter;
         self.last_motion = Instant::now();
         self.last_rendered = 0;
         self.presented = 0;
         self.dropped = 0;
         self.last_progress = Instant::now();
-        if let Some(renderer) = &self.renderer {
+        if resume_tick.is_none()
+            && let Some(renderer) = &self.renderer
+        {
             renderer.clear()?;
         }
         eprintln!("local seek epoch={epoch} chapter={chapter}");
@@ -408,6 +514,9 @@ impl Player {
             };
             match media {
                 Media::Opened(chapters) => self.chapters = chapters,
+                Media::Tracks(tracks) => {
+                    self.tracks = tracks;
+                }
                 Media::Failed(error) => return Err(error.into()),
                 Media::Finished => {
                     self.buffers.ended = true;
@@ -451,6 +560,15 @@ impl Player {
     }
 
     fn pump(&mut self) -> Result<()> {
+        if self
+            .notice_until
+            .is_some_and(|until| Instant::now() >= until)
+        {
+            self.notice_until = None;
+            if let Some(renderer) = &mut self.renderer {
+                renderer.set_overlay("")?;
+            }
+        }
         self.receive_media()?;
         self.audio.take_released_frames();
         let clock = self.audio.clock();
@@ -458,7 +576,8 @@ impl Player {
             self.last_motion = Instant::now();
             self.last_rendered = clock.rendered_frames;
         }
-        if !self.finished && self.last_motion.elapsed() > Duration::from_secs(10) {
+        let progress_limit = if self.anchored { 10 } else { 120 };
+        if !self.finished && self.last_motion.elapsed() > Duration::from_secs(progress_limit) {
             return Err("local playback exceeded the audio progress timeout".into());
         }
         if !self.anchored {
@@ -468,6 +587,7 @@ impl Player {
             .timeline
             .observe_clock(clock)
             .map_err(|e| invalid(format!("{e:?}")))?;
+        self.position_tick = Some(presentation.pts_90khz.saturating_mul(8));
         if self.buffers.ended && clock.queued_frames == 0 {
             let (start, pts) = *self
                 .tail
@@ -578,6 +698,10 @@ pub(crate) fn run(options: &Options) -> Result<()> {
         audio,
         timeline: AudioTimeline::new(audio_config(1)),
         anchored: false,
+        tracks: Vec::new(),
+        selected_audio: options.audio,
+        position_tick: None,
+        notice_until: None,
         renderer: None,
         display: Some(display),
         config: None,
@@ -633,6 +757,10 @@ pub(crate) fn run(options: &Options) -> Result<()> {
                             Some(player.chapter.saturating_sub(1).max(1))
                         }
                         Key::Named(NamedKey::Home) => Some(1),
+                        Key::Character(ref text) if text.eq_ignore_ascii_case("a") => {
+                            player.cycle_audio()?;
+                            None
+                        }
                         Key::Character(ref text) if text.eq_ignore_ascii_case("r") => {
                             Some(player.chapter)
                         }
@@ -700,18 +828,132 @@ mod tests {
     use super::*;
 
     #[test]
+    fn resume_trims_pcm_at_a_sample_boundary_and_rebases_the_new_epoch() {
+        let control = Control::new(1);
+        let (sender, receiver) = mpsc::sync_channel(2);
+        let mut output = Output {
+            epoch: 1,
+            control: &control,
+            channel: &sender,
+            format: None,
+            resume_tick: Some(720_016),
+            audio_sample: 0,
+        };
+        let packet = AudioOutput {
+            first_sample: 9000,
+            first_tick_720khz: 720_000,
+            sample_frames: 4,
+        };
+        assert_eq!(resume_skip(packet, Some(720_060)), 4);
+        assert_eq!(resume_skip(packet, Some(719_999)), 0);
+        output.audio(packet, &(0..16).collect::<Vec<_>>()).unwrap();
+        let Media::Audio {
+            output: first,
+            samples,
+        } = receiver.recv().unwrap().media
+        else {
+            panic!()
+        };
+        assert_eq!(first.first_tick_720khz, 720_030);
+        assert_eq!(first.first_sample, 0);
+        assert_eq!(first.sample_frames, 2);
+        assert_eq!(samples, (8..16).collect::<Vec<_>>());
+        output
+            .audio(
+                AudioOutput {
+                    first_tick_720khz: 720_060,
+                    ..packet
+                },
+                &[0; 16],
+            )
+            .unwrap();
+        let Media::Audio { output: next, .. } = receiver.recv().unwrap().media else {
+            panic!()
+        };
+        assert_eq!(next.first_sample, 2);
+    }
+
+    #[test]
+    #[ignore = "requires the project-generated work/ac3-dvd/ac3.iso"]
+    fn generated_dvd_switch_resumes_both_tracks_at_the_same_position() {
+        let options = Options {
+            path: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../work/ac3-dvd/ac3.iso"),
+            title: 1,
+            chapter: 1,
+            end_chapter: None,
+            audio: 1,
+        };
+        let control = Arc::new(Control::new(1));
+        let (sender, receiver) = mpsc::sync_channel(16);
+        let worker_control = Arc::clone(&control);
+        let worker = thread::spawn(move || super::worker(options, &worker_control, &sender));
+        for (epoch, audio, tick) in [(1, 1, None), (2, 2, Some(800_003)), (3, 1, Some(800_003))] {
+            if epoch != 1 {
+                control.seek(Request {
+                    epoch,
+                    chapter: 1,
+                    audio,
+                    resume_tick: tick,
+                });
+            }
+            let mut first_audio = None;
+            let mut videos = 0;
+            loop {
+                let envelope = receiver.recv_timeout(Duration::from_secs(10)).unwrap();
+                assert_eq!(envelope.epoch, epoch);
+                match envelope.media {
+                    Media::Tracks(tracks) => {
+                        assert_eq!(tracks.len(), 2);
+                        assert_eq!(tracks[0].language, Some(*b"en"));
+                        assert_eq!(tracks[1].language, Some(*b"fr"));
+                    }
+                    Media::Audio { output, .. } => {
+                        if first_audio.is_none() {
+                            assert_eq!(output.first_sample, 0);
+                            if let Some(tick) = tick {
+                                assert!((tick..tick + 15).contains(&output.first_tick_720khz));
+                            }
+                            first_audio = Some(output.first_tick_720khz);
+                        }
+                    }
+                    Media::Video(picture) => {
+                        if let Some(tick) = tick {
+                            assert!(picture.frame.pts_90khz * 8 >= tick);
+                        }
+                        videos += 1;
+                    }
+                    Media::Finished => break,
+                    Media::Failed(error) => panic!("{error}"),
+                    Media::Opened(_) => (),
+                }
+            }
+            assert!(first_audio.is_some());
+            assert!(videos > 0);
+        }
+        control.stop();
+        worker.join().unwrap();
+    }
+
+    #[test]
     fn latest_seek_replaces_pending_selection() {
         let control = Control::new(1);
         control.seek(Request {
             epoch: 2,
             chapter: 9,
+            audio: 1,
+            resume_tick: None,
         });
         control.seek(Request {
             epoch: 3,
             chapter: 12,
+            audio: 2,
+            resume_tick: Some(900_001),
         });
         let request = control.next().unwrap();
         assert_eq!((request.epoch, request.chapter), (3, 12));
+        assert_eq!(request.audio, 2);
+        assert_eq!(request.resume_tick, Some(900_001));
         assert!(!control.current(1));
         assert!(!control.current(2));
         assert!(control.current(3));
@@ -746,6 +988,8 @@ mod tests {
         control.seek(Request {
             epoch: 2,
             chapter: 12,
+            audio: 1,
+            resume_tick: None,
         });
         assert_eq!(
             completion.recv_timeout(Duration::from_secs(2)).unwrap(),

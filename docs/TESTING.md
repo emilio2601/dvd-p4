@@ -184,7 +184,8 @@ cargo run --release --locked -p dvd-p4-host -- play-dvd path/to/disc.iso \
 
 `play-dvd` opens the default audio device and a video window. It uses the same
 selection rules and decoders as `decode-dvd`. Left and Right select the previous
-and next chapter. Home selects chapter 1. R restarts the current chapter. Escape
+and next chapter. Home selects chapter 1. R restarts the current chapter. A
+cycles supported audio tracks. Escape
 or the window close button stops playback. The last frame stays visible at the
 selected end. The controls remain active. `--chapter` sets the initial chapter;
 `--end-chapter` sets the inclusive upper limit for playback and chapter controls.
@@ -250,3 +251,49 @@ The native window could not be inspected with the UI tool in this run.
 Unit tests cover selected substream routing, one-byte PES splits, frame counts,
 access-unit pointers, CRC errors, timestamp discontinuity and wrap, truncated
 chapter tails, channel mismatch, dialogue gains, and stereo downmix.
+
+
+## Audio track controls
+
+`A` cycles the supported IFO tracks in number order and wraps to the first.
+Unavailable tracks and unsupported formats are skipped. The three-second
+notice shows the logical track number, ISO 639 language code (`UND` if absent),
+codec, and source channel count. One track shows its notice without a restart.
+At EOF, the choice applies to the next chapter or restart.
+
+A change flushes the audio queue and cancels the old worker epoch. The current
+picture stays visible. One new audio decoder and one video decoder read from
+the current chapter, discard output before the saved audio timestamp, and
+resume. PCM is cut at the next 48 kHz sample boundary. Queued old-epoch media
+cannot enter the new output. Repeated changes replace the pending request.
+The selected track persists across chapter controls.
+
+This path needs no parallel audio decoders or track PCM histories. The pause
+can grow with the distance from the chapter entry. A future cell or GOP seek
+index can reduce that work. Catch-up has a 120-second progress timeout;
+anchored playback retains the 10-second audio-progress timeout. The overlay
+is a small host GPU bitmap. This change does not add an ESP32-P4 UI.
+
+After `python3 tools/ac3/generate-dvd.py`, run the local resume check:
+
+```sh
+cargo test -p dvd-p4-host --locked generated_dvd_switch -- --ignored --nocapture
+```
+
+It switches stereo to 5.1 and back at a timestamp inside an AC-3 frame. It
+checks language metadata, sample-boundary rounding, new-epoch sample indices,
+and rejection of pre-target video output. It uses the generated-disc digest
+and authoring manifest recorded above.
+
+
+Local UI check, 2026-09-18: a 12-second variant of the same synthetic source
+used chapters 0 and 6 seconds. Its authoring manifest and commands are in
+`work/ac3-switch-dvd/manifest.json`. ISO SHA-256:
+`920e515470a6e2ac3ab0e0295abd47a737b3aa168b6d8a49ce30b4a5a72e221b`.
+`target/release/dvd-p4-host play-dvd work/ac3-switch-dvd/ac3.iso --audio 1`
+ran through a temporary macOS app wrapper for UI access. A switched to French
+5.1 during chapter 1. Three rapid A presses during chapter 2 returned to
+English stereo. The notices showed the correct track, language, codec, and
+channel count. The final resumed epoch presented 15 pictures with no drops.
+A at EOF selected track 2; R retained it and presented all 180 chapter pictures
+with no drops. `work/ac3-switch-dvd/validation.json` has the playback log.

@@ -78,6 +78,7 @@ pub struct GliumVideoSink {
     y: Texture2d,
     cb: Texture2d,
     cr: Texture2d,
+    overlay: Option<crate::overlay::Overlay>,
 }
 
 impl GliumVideoSink {
@@ -134,6 +135,7 @@ impl GliumVideoSink {
             y,
             cb,
             cr,
+            overlay: None,
         })
     }
 
@@ -241,7 +243,23 @@ impl GliumVideoSink {
                 &DrawParameters::default(),
             )
             .map_err(backend)?;
+        if let Some(overlay) = &self.overlay {
+            overlay.draw(&mut target, dimensions)?;
+        }
         target.finish().map_err(backend)
+    }
+
+    /// Sets a short ASCII playback notice. Empty text removes the notice.
+    ///
+    /// # Errors
+    /// Returns a graphics backend error.
+    pub fn set_overlay(&mut self, text: &str) -> Result<(), VideoSinkError> {
+        self.overlay = if text.is_empty() {
+            None
+        } else {
+            Some(crate::overlay::Overlay::new(&self.display, text)?)
+        };
+        self.redraw()
     }
 
     /// Clears the surface while a new local selection is loading.

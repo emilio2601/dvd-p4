@@ -78,7 +78,17 @@ pub(crate) fn arguments(args: &mut impl Iterator<Item = OsString>) -> Result<Opt
     })
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct AudioTrack {
+    pub(crate) number: u16,
+    pub(crate) stream: AudioStream,
+    pub(crate) language: Option<[u8; 2]>,
+}
+
 pub(crate) trait Observer {
+    fn tracks(&mut self, _tracks: Vec<AudioTrack>) -> io::Result<()> {
+        Ok(())
+    }
     fn poll(&mut self) -> io::Result<()> {
         Ok(())
     }
@@ -104,6 +114,29 @@ impl Observer for () {}
 
 pub(crate) fn run(options: &Options) -> Result<()> {
     decode(options, &mut (), true)
+}
+
+fn audio_tracks<'a>(route: LinearTitle<'a>, set: TitleSet<'a>, selected: u16) -> Vec<AudioTrack> {
+    println!(
+        "audio_track={} codec={:?} substream=0x{:02x} source_channels={}",
+        selected,
+        route.audio().codec,
+        route.audio().substream_id(),
+        route.audio().channels
+    );
+
+    (1..=8)
+        .filter_map(|number| {
+            route
+                .audio_track(set, number)
+                .ok()
+                .map(|(stream, language)| AudioTrack {
+                    number,
+                    stream,
+                    language,
+                })
+        })
+        .collect()
 }
 
 pub(crate) fn decode(options: &Options, observer: &mut dyn Observer, hash: bool) -> Result<()> {
@@ -150,13 +183,7 @@ pub(crate) fn decode(options: &Options, observer: &mut dyn Observer, hash: bool)
     let mut parser = ProgramStreamParser::new(&mut scratch);
     let cut_selection = options.end_chapter.is_some_and(|end| end < title.chapters);
     let mut streams = Streams::with_audio(route.audio(), cut_selection)?;
-    println!(
-        "audio_track={} codec={:?} substream=0x{:02x} source_channels={}",
-        options.audio,
-        route.audio().codec,
-        route.audio().substream_id(),
-        route.audio().channels
-    );
+    observer.tracks(audio_tracks(route, set, options.audio))?;
     streams.output.hash = hash;
     let mut input = vec![0; 32 * 2048];
     let mut ps_digest = Sha256::new();

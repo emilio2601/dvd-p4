@@ -243,3 +243,9 @@ normalization, and rounded S16LE output. LFE is omitted. The source is ETSI
 TS 102 366 V1.4.1 (2017-09), 4.4.2.4, 4.4.2.5, 4.4.2.8, 6.6, and 6.8.1.
 Compression and Annex D alternate mix preferences are not applied. The output
 continues to use the player's 48 kHz stereo audio clock and seek epochs.
+
+
+The host audio-track notice reads the IFO audio language type and two language
+bytes from the same "Audio Attributes" section of `ifo.html`. Only declared
+two-letter lowercase codes are shown; other values use `UND`. Track cycling
+uses the validated PGC mapping and the same format limits as initial selection.

@@ -91,7 +91,8 @@ cargo run --release -p dvd-p4-host -- play usb usb --start 46.5%
 ```
 
 `play-dvd` uses Left/Right for chapters, Home for chapter 1, R to restart the
-current chapter, and Escape to quit.
+current chapter, A to cycle supported audio tracks, and Escape to quit.
+A track change holds the picture briefly and resumes at the same timestamp.
 `--audio N` selects an IFO audio track
 (default 1). Both DVD commands accept 48 kHz AC-3 with up to six channels,
 converted to stereo, or 16-bit stereo LPCM. See `docs/TESTING.md` for limits.
