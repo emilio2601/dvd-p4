@@ -1,0 +1,84 @@
+//! Native DVD presentation in physical framebuffer pixels.
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Viewport {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    source_width: u16,
+    source_height: u16,
+}
+impl Viewport {
+    /// Fits the display aspect into the framebuffer. Source samples need not be square.
+    #[must_use]
+    pub fn fit(source: (u16, u16), aspect: (u16, u16), framebuffer: (u32, u32)) -> Option<Self> {
+        if source.0 == 0
+            || source.1 == 0
+            || aspect.0 == 0
+            || aspect.1 == 0
+            || framebuffer.0 == 0
+            || framebuffer.1 == 0
+        {
+            return None;
+        }
+        let fw = f64::from(framebuffer.0);
+        let fh = f64::from(framebuffer.1);
+        let ratio = f64::from(aspect.0) / f64::from(aspect.1);
+        let width = fw.min(fh * ratio);
+        let height = width / ratio;
+        Some(Self {
+            x: (fw - width) / 2.0,
+            y: (fh - height) / 2.0,
+            width,
+            height,
+            source_width: source.0,
+            source_height: source.1,
+        })
+    }
+    /// Maps physical mouse coordinates into DVD sample coordinates. Bars are excluded.
+    #[must_use]
+    pub fn source_point(self, x: f64, y: f64) -> Option<(f64, f64)> {
+        if !x.is_finite()
+            || !y.is_finite()
+            || x < self.x
+            || y < self.y
+            || x >= self.x + self.width
+            || y >= self.y + self.height
+        {
+            return None;
+        }
+        Some((
+            (x - self.x) * f64::from(self.source_width) / self.width,
+            (y - self.y) * f64::from(self.source_height) / self.height,
+        ))
+    }
+    #[must_use]
+    pub fn window_point(self, x: f64, y: f64) -> (f64, f64) {
+        (
+            self.x + x * self.width / f64::from(self.source_width),
+            self.y + y * self.height / f64::from(self.source_height),
+        )
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn anamorphic_edges_and_inverse_agree_after_resize() {
+        for frame in [(1920, 1080), (800, 600), (600, 800), (3840, 2160)] {
+            let v = Viewport::fit((720, 480), (16, 9), frame).unwrap();
+            for (x, y) in [(0.0, 0.0), (360.0, 240.0), (719.0, 479.0)] {
+                let (wx, wy) = v.window_point(x, y);
+                let (sx, sy) = v.source_point(wx, wy).unwrap();
+                assert!((sx - x).abs() < 1e-8 && (sy - y).abs() < 1e-8);
+            }
+            assert!(v.source_point(v.x + v.width, v.y).is_none());
+            assert!(v.source_point(f64::NAN, 0.0).is_none());
+        }
+        let v = Viewport::fit((720, 480), (16, 9), (800, 600)).unwrap();
+        assert_eq!((v.x, v.y, v.width, v.height), (0.0, 75.0, 800.0, 450.0));
+        assert!(v.source_point(400.0, 74.0).is_none());
+        assert!(Viewport::fit((720, 480), (16, 9), (0, 0)).is_none());
+    }
+}

@@ -1,6 +1,8 @@
 #![no_std]
 #![doc = "Portable audio-master presentation timing and bounded credit policy."]
 
+pub mod geometry;
+
 #[cfg(test)]
 extern crate std;
 
