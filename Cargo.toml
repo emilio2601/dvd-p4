@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "crates/ac3",
     "crates/companion-protocol",
     "crates/dvd-lpcm",
     "crates/frame-pool",

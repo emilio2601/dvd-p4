@@ -1,0 +1,28 @@
+{
+  "source": "manual synthetic bitstream",
+  "generator": "tools/ac3/manual-fixture.py",
+  "specification": "ETSI TS 102 366 V1.4.1 (2017-09), 4.3, 6.1, 6.2, 6.3, 6.9.4, 6.10.1",
+  "input_sha256": "9d0b143995d908a119c6eada03ac011298a0c0150549e90a34ffd8d463c93866",
+  "reference_sha256": "f72645b2ca82c150573006e3307c7194a553e85f07a745b56ac71c666b027277",
+  "oracle": "ffmpeg version 8.1.1 Copyright (c) 2000-2026 the FFmpeg developers",
+  "command": [
+    "ffmpeg",
+    "-nostdin",
+    "-y",
+    "-v",
+    "error",
+    "-drc_scale",
+    "0",
+    "-i",
+    "testdata/ac3/switching.ac3",
+    "-f",
+    "f32le",
+    "-c:a",
+    "pcm_f32le",
+    "testdata/ac3/switching.f32"
+  ],
+  "outcome": "exit 0; no decoder diagnostics",
+  "samples_per_channel": 3072,
+  "channels": 1,
+  "sample_rate": 48000
+}

@@ -27,7 +27,7 @@ See `docs/COMPANION.md`.
 
 ## `no_std` policy
 
-`companion-protocol`, `dvd-lpcm`, `media-io`, `mmc`, `mpeg-ps`, `mpeg2`,
+`ac3`, `companion-protocol`, `dvd-lpcm`, `media-io`, `mmc`, `mpeg-ps`, `mpeg2`,
 `player-core`, and `udf` compile without `std`. `mpeg2` uses `alloc` for
 bounded data. `frame-pool` and platform crates use `std`. ESP32-P4 runs `std`
 on ESP-IDF.
@@ -36,6 +36,7 @@ on ESP-IDF.
 
 | Crate | Owns |
 | --- | --- |
+| `ac3` | AC-3 CRC and syntax checks, scalar native-channel PCM decoding; see `AC3.md` |
 | `companion-protocol` | version-2 MMC and A/V framing and payload codecs |
 | `media-io` | sequential, random-access, and block-device traits |
 | `mmc` | `MmcTransport`, M0 proxy framing, read-only probe, bounded DVD-sector reads |
