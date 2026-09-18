@@ -451,3 +451,29 @@ audio hashes. The log is `/private/tmp/cc-regression.log`.
 | --- | --- |
 | wide | `27f436fa088004f0828af6926fcbe22a72792fc2ee0b2ee522874c7038067974` |
 | standard | `1941c3256e0f562ecc1176915b9e1fc0315e7b8ee981ebb78064c957739b8185` |
+
+
+## Local ISO compatibility pass
+
+The optional local-media checks accept an ISO outside the repository:
+
+```sh
+DVDP4_COMPAT_ISO=/path/to/disc.iso cargo test -p dvd-p4-host \
+  --bin dvd-p4-host --locked local_iso_ -- --ignored --nocapture
+```
+
+`local_iso_first_play_and_chapter_entries` executes first-play and samples
+each title/chapter entry. Each sample stops at the next input poll after 120
+pictures, or at route end. It checks increasing picture timestamps, NAV/IFO
+identity, selected audio decoding, and selected subpicture rendering. It does
+not traverse every button or prove that an entire title decodes. A chapter
+entry uses the selected PGC pre-commands, which can redirect navigation.
+
+`local_iso_menu_return_is_optional` checks title 1 menu return and resume.
+A title with no menu domain must keep its playback and resume state. This
+behavior also has a media-free test with independent IFO bytes.
+
+Use the generated menu/subtitle/caption tests above for complete authored
+button and track paths. Use `decode-dvd` without chapter limits for a full
+title decode. `docs/COMPATIBILITY.md` records the 2026-09-18 local pass and
+its coverage limits. These checks do not use a third-party player as an oracle.

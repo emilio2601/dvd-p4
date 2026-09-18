@@ -117,5 +117,6 @@ for the supported command and presentation subset.
 - `docs/COMPANION.md`: companion boundary, wire format, backends
 - `docs/PROVENANCE.md`: allowed and prohibited implementation inputs
 - `docs/TESTING.md`: fixtures, differential tests, hardware checks
+- `docs/COMPATIBILITY.md`: local ISO coverage and recorded results
 - `platform/esp32p4/README.md`: firmware build, flash, and self-test
 - `AGENTS.md`: rules for coding agents
