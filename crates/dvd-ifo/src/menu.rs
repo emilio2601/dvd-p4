@@ -185,7 +185,43 @@ impl<'a> VideoManager<'a> {
         audio(self.file, 0x102, pgc, number)
     }
 }
+/// One title subtitle stream. Numbers are zero-based logical PGC indices.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Subtitle {
+    pub number: u8,
+    pub language: Option<[u8; 2]>,
+    pub extension: u8,
+}
 impl<'a> TitleSet<'a> {
+    /// # Errors
+    /// Rejects stream counts above the DVD limit and truncated attributes.
+    pub fn subtitle_count(self) -> Result<u8> {
+        let count = self.file.word(0x254)?;
+        if count > 32 {
+            return Err(self.file.error(0x254, ErrorKind::Reference));
+        }
+        self.file.slice(0x256, usize::from(count) * 6)?;
+        self.file.byte(0x255)
+    }
+    /// # Errors
+    /// Rejects missing streams and coding modes other than two-bit RLE.
+    pub fn subtitle(self, number: u8) -> Result<Subtitle> {
+        if number >= self.subtitle_count()? {
+            return Err(self.file.error(0x254, ErrorKind::Reference));
+        }
+        let at = 0x256 + usize::from(number) * 6;
+        let flags = self.file.byte(at)?;
+        if flags >> 5 != 0 {
+            return Err(self.file.error(at, ErrorKind::Reference));
+        }
+        let code = [self.file.byte(at + 2)?, self.file.byte(at + 3)?];
+        Ok(Subtitle {
+            number,
+            language: (flags & 3 == 1 && code.iter().all(u8::is_ascii_lowercase)).then_some(code),
+            extension: self.file.byte(at + 5)?,
+        })
+    }
+
     /// # Errors
     /// Rejects malformed menu tables.
     pub fn menus(self) -> Result<Option<Menus<'a>>> {

@@ -504,3 +504,35 @@ fn audio_track_language_requires_a_declared_lowercase_code() {
         assert!(route.audio_track(set, 2).is_err());
     }
 }
+
+#[test]
+fn subtitle_attributes_and_native_stream_mapping() {
+    let mut b = title_set();
+    word(&mut b, 0x254, 2);
+    b[0x256..0x25c].copy_from_slice(&[1, 0, b'e', b'n', 0, 1]);
+    b[0x25c..0x262].copy_from_slice(&[1, 0, b'f', b'r', 0, 5]);
+    b[4128 + 0x1c..4128 + 0x20].copy_from_slice(&[0x83, 7, 9, 11]);
+    let vts = TitleSet::parse(&b).unwrap();
+    assert_eq!(vts.subtitle_count().unwrap(), 2);
+    assert_eq!(vts.subtitle(0).unwrap().language, Some(*b"en"));
+    assert_eq!(vts.subtitle(1).unwrap().extension, 5);
+    assert!(vts.subtitle(2).is_err());
+    let pgc = vts.pgc(1).unwrap();
+    assert_eq!(
+        pgc.subpicture(0, dvd_p4_dvd_ifo::Aspect::Standard).unwrap(),
+        Some(3)
+    );
+    assert_eq!(
+        pgc.subpicture(0, dvd_p4_dvd_ifo::Aspect::Wide).unwrap(),
+        Some(7)
+    );
+    assert_eq!(
+        pgc.subpicture(1, dvd_p4_dvd_ifo::Aspect::Wide).unwrap(),
+        None
+    );
+    word(&mut b, 0x254, 33);
+    assert!(TitleSet::parse(&b).unwrap().subtitle_count().is_err());
+    word(&mut b, 0x254, 2);
+    b[0x256] = 0x20;
+    assert!(TitleSet::parse(&b).unwrap().subtitle(0).is_err());
+}

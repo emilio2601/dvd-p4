@@ -20,7 +20,7 @@ pub enum ErrorKind {
 }
 
 mod menu;
-pub use menu::{Aspect, Commands, MenuLanguage, Menus, VideoAttributes};
+pub use menu::{Aspect, Commands, MenuLanguage, Menus, Subtitle, VideoAttributes};
 
 mod linear;
 pub use linear::{AudioCodec, AudioStream, LinearTitle, SelectionError};
