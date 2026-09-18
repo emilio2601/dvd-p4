@@ -16,7 +16,9 @@ def run(cmd,stdin=None,stdout=None):
             with open(stdout,'wb') as out:r=subprocess.run(record['command'],stdin=inp,stdout=out,stderr=subprocess.PIPE,env={**os.environ,'VIDEO_FORMAT':'NTSC'})
         else:r=subprocess.run(record['command'],stdin=inp,capture_output=True,env={**os.environ,'VIDEO_FORMAT':'NTSC'})
     record.update(exit_code=r.returncode,stderr=r.stderr.decode(errors='replace'));records.append(record)
-    if r.returncode:raise RuntimeError(record['stderr'])
+    if r.returncode:
+        (root/'failed-manifest.json').write_text(json.dumps({'tools':versions,'commands':records,'sha256':{str(p.relative_to(root)):digest(p) for p in root.rglob('*') if p.is_file()}},indent=2)+'\n')
+        raise RuntimeError(record['stderr'])
 versions={}
 for name,flag in [('ffmpeg','-version'),('dvdauthor','--help'),('spumux','--help'),('mkisofs','--version')]:
     path=Path(shutil.which(name));r=subprocess.run([str(path),flag],capture_output=True)
@@ -53,6 +55,23 @@ for name,labels in menus:
     run(['spumux',xml],stdin=base,stdout=root/f'{name}.mpg')
 program=root/'title.mpg'
 run(['ffmpeg','-nostdin','-y','-v','error','-f','lavfi','-i','testsrc2=size=720x480:rate=30000/1001:duration=6','-f','lavfi','-i','sine=frequency=440:sample_rate=48000:duration=6','-f','lavfi','-i','sine=frequency=660:sample_rate=48000:duration=6','-map','0:v','-map','1:a','-map','2:a','-target','ntsc-dvd','-aspect',args.aspect,'-g','15','-bf','0','-flags','+cgop','-sc_threshold','1000000000','-c:a','ac3','-ac','2','-b:a','192k','-f','dvd',program])
+# Two independently authored subtitle streams, with a forced caption in each.
+subtitle_tags=[]
+for stream,language in enumerate(['en','fr']):
+    entries=[]
+    for caption,(start,end,forced) in enumerate([(0.5,2.0,False),(2.2,2.8,True),(3.2,5.5,False)]):
+        bitmap=Image.new('RGBA',(720,480));d=ImageDraw.Draw(bitmap);d.fontmode='1'
+        d.rectangle((100,400,620,450),fill=(0,0,0,255))
+        d.text((120,410),f'{language.upper()} CAPTION {caption+1}'+(' FORCED' if forced else ''),font=font,fill=(255,255,255,255))
+        picture=root/f'subtitle-{language}-{caption}.png';bitmap.save(picture)
+        entries.append(f'<spu start="00:00:{start:05.2f}" end="00:00:{end:05.2f}" image="{picture}"'+(' force="yes"' if forced else '')+'/>')
+    subtitle_xml=root/f'subtitle-{language}.xml'
+    subtitle_xml.write_text('<subpictures><stream>'+''.join(entries)+'</stream></subpictures>')
+    output=root/f'title-subtitle-{language}.mpg'
+    run(['spumux','-s',str(stream),subtitle_xml],stdin=program,stdout=output)
+    program=output
+    mode='widescreen' if args.aspect=='16:9' else 'normal'
+    subtitle_tags.append(f'<subpicture lang="{language}"><stream mode="{mode}" id="{stream}"/></subpicture>')
 def pgc(name,entry,commands,still=True):
     buttons=''.join(f'<button name="b{i+1}">{c}</button>' for i,c in enumerate(commands))
     return f'<pgc entry="{entry}"'+(' pause="inf"' if still else '')+f'><pre>button=1024;</pre><vob file="{root/f"{name}.mpg"}"/>{buttons}<post>jump menu {2 if name=="chapters" else 1};</post></pgc>'
@@ -61,7 +80,7 @@ xml.write_text(f'''<dvdauthor dest="{root/'dvd'}"><vmgm><fpc>jump titleset 1 men
 {pgc('root','root',['jump title 1;','jump menu 2;','jump menu 3;','resume;'])}
 {pgc('chapters','ptt',['jump title 1 chapter 1;','jump title 1 chapter 2;','jump menu 1;','jump menu 1;'],False)}
 {pgc('audio','audio',['audio=0; jump menu 1;','audio=1; jump menu 1;','jump menu 1;','jump menu 1;'])}
-</menus><titles><video format="ntsc" aspect="{args.aspect}"/><audio format="ac3" channels="2" lang="en"/><audio format="ac3" channels="2" lang="fr"/><pgc><vob file="{program}" chapters="0,3"/><post>call menu;</post></pgc></titles></titleset></dvdauthor>''')
+</menus><titles><video format="ntsc" aspect="{args.aspect}"/><audio format="ac3" channels="2" lang="en"/><audio format="ac3" channels="2" lang="fr"/>{"".join(subtitle_tags)}<pgc><pre>subtitle=64;</pre><vob file="{program}" chapters="0,3"/><post>call menu;</post></pgc></titles></titleset></dvdauthor>''')
 run(['dvdauthor','-x',xml]);run(['mkisofs','-dvd-video','-udf','-o',root/'menus.iso',root/'dvd'])
 (root/'manifest.json').write_text(json.dumps({'source':'Project-owned generated grid, circle, labelled buttons, test pattern and sine tones','aspect':args.aspect,'tools':versions,'commands':records,'sha256':{str(p.relative_to(root)):digest(p) for p in root.rglob('*') if p.is_file()}},indent=2)+'\n')
 print(root/'menus.iso')
