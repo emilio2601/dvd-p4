@@ -9,7 +9,7 @@ The decoder consumes byte chunks. It does not open files or read sectors.
 ```text
 platform/host ─┬─ companion-protocol ── mmc ── media-io
                ├─ player-core ── companion-protocol
-               ├─ mpeg-ps, mpeg2, udf, media-io
+               ├─ ac3, dvd-ifo, dvd-lpcm, mpeg-ps, mpeg2, udf, media-io
                ├─ linux-scsi ── mmc   (Linux only)
                └─ CPAL, Glium/Winit, serial2
 platform/esp32p4 ─┬─ companion-protocol, mmc, media-io
@@ -21,8 +21,11 @@ The host uses USB CDC for the companion link (the kernel ACM tty, or the raw
 CDC interfaces through `nusb`), BSG v4 for `/dev/bsg/*`, SG v3 for `/dev/sg*`
 and `/dev/sr*`, USB Bulk-Only Transport through `nusb` for a drive selected
 as `usb`, CPAL for audio, and a Winit/Glium EGL renderer. The SCSI worker, audio callback, and video loop run
-independently. All disc interpretation runs on the ESP32-P4. The host SCSI
-service and a P4 USB-host driver are interchangeable `MmcTransport` backends.
+independently. Companion playback disc interpretation runs on the ESP32-P4. The host
+also has ISO metadata inspection, chapter-range decode, and local A/V playback
+commands. Local playback uses a bounded decode worker, an audio device clock,
+and fresh decoder state for each chapter jump. The host SCSI service and a
+P4 USB-host driver are interchangeable `MmcTransport` backends.
 See `docs/COMPANION.md`.
 
 ## `no_std` policy

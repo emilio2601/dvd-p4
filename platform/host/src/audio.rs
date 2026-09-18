@@ -164,6 +164,22 @@ impl CpalAudioSink {
         &self.device_description
     }
 
+    /// Starts pending audio below the normal prefill threshold.
+    ///
+    /// # Errors
+    /// Returns a backend error if the device cannot start.
+    pub fn play_pending(&self) -> Result<(), AudioSinkError> {
+        let pending = !lock_recover(&self.shared).samples.is_empty();
+        if pending
+            && !self.started.swap(true, Ordering::AcqRel)
+            && let Err(error) = self.stream.play()
+        {
+            self.started.store(false, Ordering::Release);
+            return Err(AudioSinkError::Backend(error.to_string()));
+        }
+        Ok(())
+    }
+
     /// Clears queued media and starts a later discontinuity epoch without
     /// reopening the platform device.
     ///

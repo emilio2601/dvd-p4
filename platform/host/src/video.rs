@@ -212,6 +212,16 @@ impl VideoSink for GliumVideoSink {
             u32::from(self.config.height / 2),
         );
 
+        self.redraw()
+    }
+}
+
+impl GliumVideoSink {
+    /// Redraws the retained textures after a resize or exposure event.
+    ///
+    /// # Errors
+    /// Returns a graphics backend error.
+    pub fn redraw(&self) -> Result<(), VideoSinkError> {
         let dimensions = self.display.get_framebuffer_dimensions();
         let scale = aspect_scale(self.config, dimensions);
         let uniforms = uniform! {
@@ -231,6 +241,16 @@ impl VideoSink for GliumVideoSink {
                 &DrawParameters::default(),
             )
             .map_err(backend)?;
+        target.finish().map_err(backend)
+    }
+
+    /// Clears the surface while a new local selection is loading.
+    ///
+    /// # Errors
+    /// Returns a graphics backend error.
+    pub fn clear(&self) -> Result<(), VideoSinkError> {
+        let mut target = self.display.draw();
+        target.clear_color(0.0, 0.0, 0.0, 1.0);
         target.finish().map_err(backend)
     }
 }

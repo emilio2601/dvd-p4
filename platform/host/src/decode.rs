@@ -27,6 +27,51 @@ pub struct DecodeReport {
     pub visible_samples: u64,
 }
 
+/// Host video decoder driven by elementary-stream payloads from a demuxer.
+pub struct IncrementalVideoDecoder {
+    decoder: Mpeg2Decoder<HostFrameStore>,
+    report: DecodeReport,
+}
+
+impl Default for IncrementalVideoDecoder {
+    fn default() -> Self {
+        Self {
+            decoder: Mpeg2Decoder::new(DecodeLimits::default(), HostFrameStore),
+            report: DecodeReport::default(),
+        }
+    }
+}
+
+impl IncrementalVideoDecoder {
+    /// Feeds one payload without resetting state at a PES or cell boundary.
+    ///
+    /// # Errors
+    /// Returns a decoder, allocation, or consumer error.
+    pub fn push(
+        &mut self,
+        bytes: &[u8],
+        mut emit: impl FnMut(HostVideoEvent) -> io::Result<()>,
+    ) -> Result<(), HostDecodeError> {
+        push_and_emit(&mut self.decoder, bytes, &mut self.report, &mut emit)
+    }
+
+    /// Drains reordered frames at the selected range's end.
+    ///
+    /// # Errors
+    /// Returns an error for incomplete input or a failed consumer.
+    pub fn finish(
+        &mut self,
+        mut emit: impl FnMut(HostVideoEvent) -> io::Result<()>,
+    ) -> Result<(), HostDecodeError> {
+        finish_and_emit(&mut self.decoder, &mut self.report, &mut emit)
+    }
+
+    #[must_use]
+    pub const fn report(&self) -> DecodeReport {
+        self.report
+    }
+}
+
 /// Failure at a host I/O or portable decoder boundary.
 #[derive(Debug)]
 pub enum HostDecodeError {

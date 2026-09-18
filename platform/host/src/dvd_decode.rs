@@ -1,0 +1,736 @@
+//! Local headless decoding of an IFO-selected chapter range.
+use std::{
+    collections::VecDeque,
+    error::Error,
+    ffi::OsString,
+    io::{self, Write},
+    path::PathBuf,
+    time::Instant,
+};
+
+use crate::dvd_audio::{Audio, AudioOutput};
+use dvd_p4_dvd_ifo::AudioStream;
+use dvd_p4_dvd_ifo::{LinearTitle, TitleSet, VideoManager};
+use dvd_p4_host::{HostDecodedFrame, HostVideoEvent, IncrementalVideoDecoder, write_visible_frame};
+use dvd_p4_mpeg_ps::{Event, MAX_UNIT_BYTES, ProgramStreamParser, Status, VideoPtsAssociator};
+use dvd_p4_mpeg2::{VideoEvent, VideoFormat};
+use dvd_p4_player_core::{VideoTimeline, VideoTimestamp};
+use dvd_p4_udf::{UdfFile, UdfReader};
+use sha2::{Digest, Sha256};
+
+use crate::{
+    dvd_probe::{read_ifo, vob_files},
+    udf_probe::FileBlockDevice,
+};
+
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+#[derive(Clone)]
+pub(crate) struct Options {
+    pub(crate) path: PathBuf,
+    pub(crate) title: u16,
+    pub(crate) audio: u16,
+    pub(crate) chapter: u16,
+    pub(crate) end_chapter: Option<u16>,
+}
+
+pub(crate) fn arguments(args: &mut impl Iterator<Item = OsString>) -> Result<Options> {
+    let path = args.next().ok_or("missing ISO path")?.into();
+    let mut title = None;
+    let mut audio = None;
+    let mut chapter = None;
+    let mut end_chapter = None;
+    while let Some(flag) = args.next() {
+        let slot = match flag.to_str() {
+            Some("--title") => &mut title,
+            Some("--audio") => &mut audio,
+            Some("--chapter") => &mut chapter,
+            Some("--end-chapter") => &mut end_chapter,
+            _ => return Err(format!("unexpected argument {}", flag.to_string_lossy()).into()),
+        };
+        if slot.is_some() {
+            return Err("duplicate selection option".into());
+        }
+        let value = args.next().ok_or("selection option needs a number")?;
+        let number = value
+            .to_str()
+            .ok_or("selection is not UTF-8")?
+            .parse::<u16>()?;
+        if number == 0 {
+            return Err("title, chapter, and audio numbers start at 1".into());
+        }
+        *slot = Some(number);
+    }
+    let audio = audio.unwrap_or(1);
+    if audio > 8 {
+        return Err("audio selection must be in 1..=8".into());
+    }
+    let chapter = chapter.unwrap_or(1);
+    if end_chapter.is_some_and(|last| last < chapter) {
+        return Err("end chapter precedes start chapter".into());
+    }
+    Ok(Options {
+        path,
+        title: title.unwrap_or(1),
+        audio,
+        chapter,
+        end_chapter,
+    })
+}
+
+pub(crate) trait Observer {
+    fn poll(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+    fn opened(&mut self, _chapters: u16) -> io::Result<()> {
+        Ok(())
+    }
+    fn format(&mut self, _format: VideoFormat) -> io::Result<()> {
+        Ok(())
+    }
+    fn video(
+        &mut self,
+        _frame: HostDecodedFrame,
+        _pts: VideoTimestamp,
+        _chapter: u16,
+    ) -> io::Result<()> {
+        Ok(())
+    }
+    fn audio(&mut self, _output: AudioOutput, _samples: &[u8]) -> io::Result<()> {
+        Ok(())
+    }
+}
+impl Observer for () {}
+
+pub(crate) fn run(options: &Options) -> Result<()> {
+    decode(options, &mut (), true)
+}
+
+pub(crate) fn decode(options: &Options, observer: &mut dyn Observer, hash: bool) -> Result<()> {
+    observer.poll()?;
+    let started = Instant::now();
+    let mut udf = UdfReader::mount(FileBlockDevice::open(&options.path)?).map_err(invalid)?;
+    let manager_bytes = read_ifo(&mut udf, "VIDEO_TS.IFO")?;
+    let title = VideoManager::parse(&manager_bytes)
+        .map_err(invalid)?
+        .title(options.title)
+        .map_err(invalid)?;
+    let set_bytes = read_ifo(&mut udf, &format!("VTS_{:02}_0.IFO", title.title_set))?;
+    let set = TitleSet::parse(&set_bytes).map_err(invalid)?;
+    let route = LinearTitle::select_audio(
+        title,
+        set,
+        options.chapter,
+        options.end_chapter,
+        options.audio,
+    )
+    .map_err(invalid)?;
+    let files = vob_files(&mut udf, title.title_set)?;
+    let total_sectors: u64 = files
+        .iter()
+        .map(|file| file.information_length / 2048)
+        .sum();
+    for n in route.first_cell()..=route.last_cell() {
+        if u64::from(route.cell(n).map_err(invalid)?.last_sector.0) >= total_sectors {
+            return Err(format!("cell {n} exceeds the title VOB set").into());
+        }
+    }
+    observer.opened(options.end_chapter.unwrap_or(title.chapters))?;
+    println!(
+        "title={} vts={} chapter={} end_chapter={} pgc={} first_cell={} last_cell={}",
+        options.title,
+        title.title_set,
+        options.chapter,
+        options.end_chapter.unwrap_or(title.chapters),
+        route.pgc_number(),
+        route.first_cell(),
+        route.last_cell()
+    );
+    let mut scratch = vec![0; MAX_UNIT_BYTES];
+    let mut parser = ProgramStreamParser::new(&mut scratch);
+    let cut_selection = options.end_chapter.is_some_and(|end| end < title.chapters);
+    let mut streams = Streams::with_audio(route.audio(), cut_selection)?;
+    println!(
+        "audio_track={} codec={:?} substream=0x{:02x} source_channels={}",
+        options.audio,
+        route.audio().codec,
+        route.audio().substream_id(),
+        route.audio().channels
+    );
+    streams.output.hash = hash;
+    let mut input = vec![0; 32 * 2048];
+    let mut ps_digest = Sha256::new();
+    let mut sectors = 0_u64;
+    for n in route.first_cell()..=route.last_cell() {
+        let cell = route.cell(n).map_err(invalid)?;
+        let mut chapter_number = options.chapter;
+        for chapter in options.chapter..=options.end_chapter.unwrap_or(title.chapters) {
+            let entry = set
+                .chapter(u16::from(title.title_in_set), chapter)
+                .map_err(invalid)?;
+            if set
+                .pgc(entry.pgc)
+                .map_err(invalid)?
+                .program_cell(entry.program)
+                .map_err(invalid)?
+                <= n
+            {
+                chapter_number = chapter;
+            }
+        }
+        streams
+            .output
+            .chapter_boundary(streams.video_bytes, chapter_number);
+        let mut sector = u64::from(cell.first_sector.0);
+        let end = u64::from(cell.last_sector.0) + 1;
+        eprintln!("cell={n} first_sector={sector} last_sector={}", end - 1);
+        while sector < end {
+            observer.poll()?;
+            let requested = (end - sector).min(32);
+            let (file, offset, count) = locate(&files, sector, requested)?;
+            let bytes = usize::try_from(count)? * 2048;
+            udf.read_file_blocks(files[file], offset, &mut input[..bytes])
+                .map_err(invalid)?;
+            if hash {
+                ps_digest.update(&input[..bytes]);
+            }
+            streams.push_to(&mut parser, &input[..bytes], observer)?;
+            sector += u64::from(count);
+            sectors += u64::from(count);
+        }
+        // A cell must not cut a PS packet. Keep A/V and timestamp state across cells.
+        parser.finish().map_err(invalid)?;
+    }
+    streams.finish_to(observer)?;
+    if hash {
+        println!("sectors={sectors} ps_sha256={}", hash_hex(ps_digest));
+        streams.print();
+    }
+    println!("elapsed_seconds={:.6}", started.elapsed().as_secs_f64());
+    Ok(())
+}
+
+/// Limits each read to one physical file, one selected cell, and the input buffer.
+fn locate(files: &[UdfFile], mut sector: u64, requested: u64) -> io::Result<(usize, u32, u32)> {
+    if requested == 0 {
+        return Err(invalid("empty read"));
+    }
+    for (index, file) in files.iter().enumerate() {
+        let blocks = file.information_length / 2048;
+        if sector < blocks {
+            return Ok((
+                index,
+                u32::try_from(sector).map_err(invalid)?,
+                u32::try_from(requested.min(blocks - sector)).map_err(invalid)?,
+            ));
+        }
+        sector -= blocks;
+    }
+    Err(invalid("sector outside VOB set"))
+}
+
+fn invalid(error: impl std::fmt::Debug) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, format!("{error:?}"))
+}
+
+#[derive(Default)]
+struct HashWriter(Sha256);
+impl Write for HashWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.update(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct VideoOutput {
+    digest: HashWriter,
+    timestamps: VideoPtsAssociator<256>,
+    timeline: VideoTimeline,
+    first_pts: Option<u64>,
+    end_pts: Option<u64>,
+    hash: bool,
+    chapters: VecDeque<(u64, u16)>,
+}
+impl VideoOutput {
+    fn chapter_boundary(&mut self, offset: u64, chapter: u16) {
+        if self.chapters.back().is_none_or(|entry| entry.1 != chapter) {
+            self.chapters.push_back((offset, chapter));
+        }
+    }
+
+    fn event(&mut self, event: HostVideoEvent, observer: &mut dyn Observer) -> io::Result<()> {
+        if let VideoEvent::FormatChanged(format) = event {
+            observer.format(format)?;
+        }
+        if let VideoEvent::Frame(frame) = event {
+            let raw = self
+                .timestamps
+                .take(frame.syntax.first_picture().source_range.start);
+            let duration = frame.presentation.duration;
+            let pts = self
+                .timeline
+                .resolve(raw, duration.numerator, duration.denominator)
+                .map_err(invalid)?;
+            self.first_pts.get_or_insert(pts.pts_90khz);
+            self.end_pts = Some(pts.pts_90khz + u64::from(pts.duration_90khz));
+            if self.hash {
+                write_visible_frame(&mut self.digest, frame.layout, frame.frame.as_ref())?;
+            }
+            let source = frame.syntax.first_picture().source_range.start;
+            while self.chapters.len() > 1 && self.chapters[1].0 <= source {
+                self.chapters.pop_front();
+            }
+            let chapter = self.chapters.front().map_or(0, |entry| entry.1);
+            observer.video(frame, pts, chapter)?;
+        }
+        Ok(())
+    }
+}
+
+struct Streams {
+    video: IncrementalVideoDecoder,
+    output: VideoOutput,
+    audio: Audio,
+    cut_selection: bool,
+    discarded_audio_bytes: usize,
+    audio_digest: Sha256,
+    sample_frames: u64,
+    first_audio_tick: Option<u64>,
+    end_audio_tick: Option<u64>,
+    header_disagreements: u64,
+    video_bytes: u64,
+}
+impl Streams {
+    #[cfg(test)]
+    fn new() -> Result<Self> {
+        Self::with_audio(
+            AudioStream {
+                codec: dvd_p4_dvd_ifo::AudioCodec::Lpcm,
+                stream_number: 0,
+                channels: 2,
+            },
+            false,
+        )
+    }
+    fn with_audio(selected: AudioStream, cut_selection: bool) -> Result<Self> {
+        Ok(Self {
+            video: IncrementalVideoDecoder::default(),
+            output: VideoOutput {
+                hash: true,
+                ..VideoOutput::default()
+            },
+            audio: Audio::new(selected)?,
+            cut_selection,
+            discarded_audio_bytes: 0,
+            audio_digest: Sha256::new(),
+            sample_frames: 0,
+            first_audio_tick: None,
+            end_audio_tick: None,
+            header_disagreements: 0,
+            video_bytes: 0,
+        })
+    }
+
+    #[cfg(test)]
+    fn push(&mut self, parser: &mut ProgramStreamParser<'_>, bytes: &[u8]) -> Result<()> {
+        self.push_to(parser, bytes, &mut ())
+    }
+
+    fn push_to(
+        &mut self,
+        parser: &mut ProgramStreamParser<'_>,
+        bytes: &[u8],
+        observer: &mut dyn Observer,
+    ) -> Result<()> {
+        let mut offset = 0;
+        while offset < bytes.len() {
+            observer.poll()?;
+            let progress = parser.push(&bytes[offset..]);
+            offset += progress.consumed;
+            match progress.status {
+                Status::NeedInput => break,
+                Status::Error(error) => return Err(invalid(error).into()),
+                Status::Event(Event::Video {
+                    stream_id,
+                    pts_90khz,
+                    payload,
+                    ..
+                }) => {
+                    if stream_id != 0xe0 {
+                        return Err("only video stream 0 is supported".into());
+                    }
+                    self.output
+                        .timestamps
+                        .push_packet(pts_90khz, payload)
+                        .map_err(invalid)?;
+                    self.video
+                        .push(payload, |event| self.output.event(event, observer))?;
+                    self.video_bytes += u64::try_from(payload.len())?;
+                }
+                Status::Event(Event::PrivateStream1 {
+                    pts_90khz, payload, ..
+                }) => {
+                    self.header_disagreements +=
+                        self.audio.push(payload, pts_90khz, |output, samples| {
+                            let time = output.first_tick_720khz;
+                            self.first_audio_tick.get_or_insert(time);
+                            self.end_audio_tick = Some(
+                                time + u64::try_from(output.sample_frames).map_err(invalid)? * 15,
+                            );
+                            if self.output.hash {
+                                self.audio_digest.update(samples);
+                            }
+                            observer.audio(output, samples)?;
+                            self.sample_frames +=
+                                u64::try_from(output.sample_frames).map_err(invalid)?;
+                            Ok(())
+                        })?;
+                }
+                Status::Event(Event::Pack { .. } | Event::Skipped { .. } | Event::End) => {}
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn finish(&mut self) -> Result<()> {
+        self.finish_to(&mut ())
+    }
+
+    fn finish_to(&mut self, observer: &mut dyn Observer) -> Result<()> {
+        self.discarded_audio_bytes = self.audio.finish(self.cut_selection)?;
+        self.video
+            .finish(|event| self.output.event(event, observer))?;
+        if self.video.report().frames == 0 || self.sample_frames == 0 {
+            return Err(
+                "selected range contains no decoded video or selected audio samples".into(),
+            );
+        }
+        Ok(())
+    }
+
+    fn print(self) {
+        println!(
+            "video_frames={} video_bytes={} video_sha256={}",
+            self.video.report().frames,
+            self.video_bytes,
+            hash_hex(self.output.digest.0)
+        );
+        println!(
+            "video_first_pts_90khz={:?} video_end_pts_90khz={:?}",
+            self.output.first_pts, self.output.end_pts
+        );
+        println!("discarded_audio_tail_bytes={}", self.discarded_audio_bytes);
+        println!(
+            "audio_sample_frames={} audio_sha256={} header_disagreements={}",
+            self.sample_frames,
+            hash_hex(self.audio_digest),
+            self.header_disagreements
+        );
+        println!(
+            "audio_first_tick_720khz={:?} audio_end_tick_720khz={:?}",
+            self.first_audio_tick, self.end_audio_tick
+        );
+    }
+}
+
+fn hash_hex(hash: Sha256) -> String {
+    use std::fmt::Write as _;
+    let mut text = String::with_capacity(64);
+    for byte in hash.finalize() {
+        write!(text, "{byte:02x}").expect("String writes cannot fail");
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Options, arguments, locate};
+    use dvd_p4_udf::{DiscLba, UdfFile};
+
+    fn options(args: &[&str]) -> super::Result<Options> {
+        arguments(&mut args.iter().map(std::ffi::OsString::from))
+    }
+
+    #[test]
+    fn selection_arguments_are_one_based_and_unambiguous() {
+        let default = options(&["disc.iso"]).unwrap();
+        assert_eq!(
+            (default.title, default.chapter, default.end_chapter),
+            (1, 1, None)
+        );
+        let selected = options(&[
+            "disc.iso",
+            "--chapter",
+            "9",
+            "--title",
+            "2",
+            "--end-chapter",
+            "10",
+        ])
+        .unwrap();
+        assert_eq!(
+            (selected.title, selected.chapter, selected.end_chapter),
+            (2, 9, Some(10))
+        );
+        for args in [
+            vec![],
+            vec!["disc.iso", "--chapter"],
+            vec!["disc.iso", "--title", "0"],
+            vec!["disc.iso", "--chapter", "-1"],
+            vec!["disc.iso", "--title", "65536"],
+            vec!["disc.iso", "--title", "1", "--title", "2"],
+            vec!["disc.iso", "--wat", "1"],
+            vec!["disc.iso", "--chapter", "9", "--end-chapter", "8"],
+        ] {
+            assert!(options(&args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn reads_stop_at_file_cell_and_buffer_boundaries() {
+        let files = [
+            UdfFile {
+                first_lba: DiscLba(100),
+                information_length: 3 * 2048,
+                extent_length: 3 * 2048,
+                file_type: 5,
+            },
+            UdfFile {
+                first_lba: DiscLba(900),
+                information_length: 5 * 2048,
+                extent_length: 5 * 2048,
+                file_type: 5,
+            },
+        ];
+        assert_eq!(locate(&files, 2, 4).unwrap(), (0, 2, 1));
+        assert_eq!(locate(&files, 3, 4).unwrap(), (1, 0, 4));
+        assert_eq!(locate(&files, 3, 1).unwrap(), (1, 0, 1));
+        assert_eq!(locate(&files, 7, 32).unwrap(), (1, 4, 1));
+        assert!(locate(&files, 8, 1).is_err());
+        assert!(locate(&files, u64::MAX, 1).is_err());
+        assert!(locate(&files, 0, 0).is_err());
+        // A cell spanning both VOB files must produce exactly these physical LBAs.
+        let mut sector = 1;
+        let mut physical = Vec::new();
+        while sector < 6 {
+            let (file, offset, count) = locate(&files, sector, 6 - sector).unwrap();
+            physical.extend((0..count).map(|n| files[file].first_lba.0 + offset + n));
+            sector += u64::from(count);
+        }
+        assert_eq!(physical, [101, 102, 900, 901, 902]);
+    }
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::{Observer, Streams, hash_hex};
+    use crate::dvd_audio::AudioOutput;
+    use dvd_p4_host::{HostDecodedFrame, write_visible_frame};
+    use dvd_p4_mpeg_ps::{MAX_UNIT_BYTES, ProgramStreamParser};
+    use dvd_p4_mpeg2::VideoFormat;
+    use dvd_p4_player_core::VideoTimestamp;
+    use sha2::{Digest, Sha256};
+    use std::io;
+
+    // Independent PES bytes from H.222.0 (10/2014), 2.4.3.6 and 2.4.3.7.
+    fn pes(id: u8, pts: u32, payload: &[u8]) -> Vec<u8> {
+        let length = u16::try_from(payload.len() + 8).unwrap().to_be_bytes();
+        let mut bytes = vec![0, 0, 1, id, length[0], length[1], 0x80, 0x80, 5];
+        bytes.extend([
+            0x21 | u8::try_from((pts >> 29) & 0x0e).unwrap(),
+            u8::try_from((pts >> 22) & 255).unwrap(),
+            u8::try_from((pts >> 14) & 0xfe).unwrap() | 1,
+            u8::try_from((pts >> 7) & 255).unwrap(),
+            u8::try_from((pts << 1) & 0xfe).unwrap() | 1,
+        ]);
+        bytes.extend(payload);
+        bytes
+    }
+
+    fn cell() -> (Vec<u8>, Vec<u8>) {
+        let video: Vec<u8> =
+            include_str!("../../../testdata/generated/streams/intra-16x16-gray.hex")
+                .split_ascii_whitespace()
+                .map(|v| u8::from_str_radix(v, 16).unwrap())
+                .collect();
+        let mut audio = vec![0xa0, 1, 0, 4, 0, 1, 0x80];
+        let mut expected_pcm = Vec::new();
+        for _ in 0..80 {
+            audio.extend([0x12, 0x34, 0xfe, 0xdc]);
+            expected_pcm.extend([0x34, 0x12, 0xdc, 0xfe]);
+        }
+        let mut bytes = pes(0xe0, 90_000, &video);
+        bytes.extend(pes(0xbd, 90_000, &audio));
+        (bytes, expected_pcm)
+    }
+
+    #[test]
+    fn demux_decode_and_hash_do_not_depend_on_read_partition() {
+        let (bytes, pcm) = cell();
+        let mut expected_video_hash = None;
+        for chunk in [1, 2, 13, 2048] {
+            let mut scratch = vec![0; MAX_UNIT_BYTES];
+            let mut parser = ProgramStreamParser::new(&mut scratch);
+            let mut streams = Streams::new().unwrap();
+            for part in bytes.chunks(chunk) {
+                streams.push(&mut parser, part).unwrap();
+            }
+            parser.finish().unwrap();
+            streams.finish().unwrap();
+            assert_eq!(streams.video.report().frames, 1);
+            assert_eq!(streams.sample_frames, 80);
+            assert_eq!(streams.output.first_pts, Some(90_000));
+            assert_eq!(streams.first_audio_tick, Some(720_000));
+            assert_eq!(streams.end_audio_tick, Some(721_200));
+            assert_eq!(
+                hash_hex(streams.audio_digest),
+                hash_hex(Sha256::new_with_prefix(&pcm))
+            );
+            let digest = hash_hex(streams.output.digest.0);
+            if let Some(expected) = &expected_video_hash {
+                assert_eq!(&digest, expected);
+            } else {
+                expected_video_hash = Some(digest);
+            }
+        }
+    }
+
+    #[test]
+    fn presentation_observer_receives_decoded_media_and_chapter() {
+        #[derive(Default)]
+        struct Capture {
+            formats: usize,
+            pictures: Vec<(VideoTimestamp, u16, Vec<u8>)>,
+            pcm: Vec<u8>,
+        }
+        impl Observer for Capture {
+            fn format(&mut self, _: VideoFormat) -> io::Result<()> {
+                self.formats += 1;
+                Ok(())
+            }
+            fn video(
+                &mut self,
+                frame: HostDecodedFrame,
+                pts: VideoTimestamp,
+                chapter: u16,
+            ) -> io::Result<()> {
+                let mut pixels = Vec::new();
+                write_visible_frame(&mut pixels, frame.layout, frame.frame.as_ref())?;
+                self.pictures.push((pts, chapter, pixels));
+                Ok(())
+            }
+            fn audio(&mut self, _: AudioOutput, samples: &[u8]) -> io::Result<()> {
+                self.pcm.extend_from_slice(samples);
+                Ok(())
+            }
+        }
+        let (bytes, pcm) = cell();
+        let mut storage = vec![0; MAX_UNIT_BYTES];
+        let mut parser = ProgramStreamParser::new(&mut storage);
+        let mut streams = Streams::new().unwrap();
+        streams.output.hash = false;
+        streams.output.chapter_boundary(0, 9);
+        let mut capture = Capture::default();
+        for part in bytes.chunks(13) {
+            streams.push_to(&mut parser, part, &mut capture).unwrap();
+        }
+        parser.finish().unwrap();
+        streams.finish_to(&mut capture).unwrap();
+        assert_eq!(capture.formats, 1);
+        assert_eq!(capture.pcm, pcm);
+        assert_eq!(capture.pictures.len(), 1);
+        assert_eq!(capture.pictures[0].0.pts_90khz, 90_000);
+        assert_eq!(capture.pictures[0].1, 9);
+        assert_eq!(capture.pictures[0].2, vec![128; 16 * 16 * 3 / 2]);
+    }
+
+    #[test]
+    fn each_selection_starts_with_fresh_decoder_and_timestamp_state() {
+        let (bytes, _) = cell();
+        let mut prior_digest = None;
+        for _ in 0..2 {
+            let mut storage = vec![0; MAX_UNIT_BYTES];
+            let mut parser = ProgramStreamParser::new(&mut storage);
+            let mut streams = Streams::new().unwrap();
+            streams.push(&mut parser, &bytes).unwrap();
+            streams.finish().unwrap();
+            assert_eq!(streams.sample_frames, 80);
+            assert_eq!(streams.video.report().frames, 1);
+            assert_eq!(streams.output.first_pts, Some(90_000));
+            let digest = hash_hex(streams.audio_digest);
+            if let Some(prior) = &prior_digest {
+                assert_eq!(&digest, prior);
+            } else {
+                prior_digest = Some(digest);
+            }
+        }
+    }
+
+    #[test]
+    fn cell_transition_preserves_partial_pcm_and_timestamp_state() {
+        let video: Vec<u8> =
+            include_str!("../../../testdata/generated/streams/intra-16x16-gray.hex")
+                .split_ascii_whitespace()
+                .map(|v| u8::from_str_radix(v, 16).unwrap())
+                .collect();
+        let source: Vec<u8> = [0x12, 0x34, 0xfe, 0xdc]
+            .into_iter()
+            .cycle()
+            .take(960)
+            .collect();
+        let mut first_audio = vec![0xa0, 2, 0, 4, 0, 1, 0x80];
+        first_audio.extend_from_slice(&source[..321]);
+        let mut second_audio = vec![0xa0, 1, 1, 67, 0, 1, 0x80]; // pointer=323: 319 continuation bytes.
+        second_audio.extend_from_slice(&source[321..]);
+        let mut storage = vec![0; MAX_UNIT_BYTES];
+        let mut parser = ProgramStreamParser::new(&mut storage);
+        let mut streams = Streams::new().unwrap();
+        streams
+            .push(&mut parser, &pes(0xe0, 90_000, &video))
+            .unwrap();
+        streams
+            .push(&mut parser, &pes(0xbd, 90_000, &first_audio))
+            .unwrap();
+        parser.finish().unwrap(); // Cell 1 ends; elementary stream decoders stay alive.
+        streams
+            .push(&mut parser, &pes(0xbd, 90_300, &second_audio))
+            .unwrap();
+        parser.finish().unwrap();
+        streams.finish().unwrap();
+        assert_eq!(streams.sample_frames, 240);
+        assert_eq!(streams.first_audio_tick, Some(720_000));
+        assert_eq!(streams.end_audio_tick, Some(723_600));
+        assert_eq!(streams.header_disagreements, 0);
+        let expected: Vec<u8> = [0x34, 0x12, 0xdc, 0xfe]
+            .into_iter()
+            .cycle()
+            .take(960)
+            .collect();
+        assert_eq!(
+            hash_hex(streams.audio_digest),
+            hash_hex(Sha256::new_with_prefix(expected))
+        );
+    }
+
+    #[test]
+    fn refuses_wrong_audio_and_truncated_packets() {
+        let bad = pes(0xbd, 90_000, &[0xa0, 1, 0, 4, 0, 1, 0x80]);
+        let mut storage = vec![0; MAX_UNIT_BYTES];
+        let mut parser = ProgramStreamParser::new(&mut storage);
+        assert!(Streams::new().unwrap().push(&mut parser, &bad).is_err());
+        let (bytes, _) = cell();
+        let mut storage = vec![0; MAX_UNIT_BYTES];
+        let mut parser = ProgramStreamParser::new(&mut storage);
+        let mut streams = Streams::new().unwrap();
+        streams
+            .push(&mut parser, &bytes[..bytes.len() - 1])
+            .unwrap();
+        assert!(parser.finish().is_err());
+        assert!(streams.finish().is_err()); // No complete LPCM packet was emitted.
+    }
+}

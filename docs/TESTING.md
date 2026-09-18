@@ -121,3 +121,132 @@ The final cell ends at sector 1,861,138 in a 1,861,139-sector VOB set.
 The source manifest reports the same title and chapter counts. Commands and
 input files are local; media is not a CI fixture. This is metadata evidence,
 not a navigation or A/V test.
+
+## Local chapter-range decode
+
+```sh
+cargo run --release --locked -p dvd-p4-host -- decode-dvd path/to/disc.iso \
+  --title 1 --chapter 9 --end-chapter 10
+```
+
+Title and chapter numbers start at 1. Defaults are title 1, chapter 1, and the
+last chapter of that title. `--end-chapter` is inclusive. The command performs
+headless decoding. It does not open a window or an audio device. It does not
+change the P4 companion protocol or add an interactive seek command.
+
+The route uses `LinearTitle` in `docs/DVD_FORMATS.md`. UDF resolves each VOB
+file. Each read stops at the file boundary, cell boundary, or 32-sector input
+limit. No bytes in gaps between selected cells are read. Each selection has
+fresh PS, video, audio, and timestamp state. Continuous cells keep decoder state,
+including partial PCM sample groups and video reference frames. At the selected
+end, the command checks PS/audio completion and drains reordered video frames.
+A chapter entry that cannot decode without earlier video references fails.
+
+Output includes selected-sector SHA-256, packed visible YUV420 SHA-256,
+S16LE stereo PCM SHA-256, frame/sample counts, and first/end timestamps.
+Hashes are regression evidence. They are not a conformance tolerance.
+A missing initial audio or video PTS is an error. Timestamps stay in the source
+timeline. No wall-clock playback or A/V synchronization claim is made.
+
+Local checks on `DVDP4_TEST_V1.iso` (digest above), 2026-09-18:
+
+| Selection | Video frames | LPCM sample frames | Entry continuation bytes |
+| --- | ---: | ---: | ---: |
+| Chapters 9-10 | 3,596 | 5,760,940 | 48 |
+| Chapter 12 | 5,395 | 8,639,854 | 272 |
+| Chapter 21 | 1,798 | 2,883,200 | 280 |
+
+Chapter 12 crosses a VOB file boundary. Chapter 21 reaches the title end.
+FFmpeg 8.1.1, used as a black box, reports the same video frame counts with
+`-map 0:v:0 -fps_mode passthrough -f null -`. Its audio output from
+`-map 0:a:0 -c:a pcm_s16le -f s16le -` has extra leading continuation bytes.
+The first LPCM header's access-unit pointer gives the exact discard count in
+the last column. After that discard, all PCM bytes match by SHA-256.
+The independently extracted sector ranges match the command's selected-sector
+hashes. No full-video pixel comparison is claimed by this check.
+
+Manual command records, tool/input digests, and results are outside the
+repository in the local test directory. Media is not committed. Unit tests
+cover selection failures, inclusive endpoints, VOB mapping, split PES input,
+and PCM/timestamp state across a cell boundary.
+
+A further run from chapter 9 through title end decoded 86,313 video frames and
+138,243,040 stereo PCM sample frames. It read 1,456,565 sectors, exited with
+status 0, and reported no LPCM header disagreements. Its elapsed time was
+129.2 seconds with hashes enabled; this is not an isolated benchmark.
+
+## Local ISO playback
+
+```sh
+cargo run --release --locked -p dvd-p4-host -- play-dvd path/to/disc.iso \
+  --title 1 --chapter 9 --end-chapter 10
+```
+
+`play-dvd` opens the default audio device and a video window. It uses the same
+selection rules and decoders as `decode-dvd`. Left and Right select the previous
+and next chapter. Home selects chapter 1. R restarts the current chapter. Escape
+or the window close button stops playback. The last frame stays visible at the
+selected end. The controls remain active. `--chapter` sets the initial chapter;
+`--end-chapter` sets the inclusive upper limit for playback and chapter controls.
+
+The audio device clock controls video presentation. Video more than 100 ms late
+is discarded. The decode worker uses a bounded channel. The window holds at
+most 32 decoded pictures. When this queue is full, pending audio can start below
+the usual prefill threshold. This prevents a startup wait with sparse audio
+packets. A short final audio buffer also starts below that threshold.
+
+Each chapter jump cancels the old decode, clears pending pictures and audio,
+and creates fresh parser, decoder, and timestamp state. A new epoch rejects old
+media that was in flight. A playback interval with no audio progress for 10
+seconds returns an error. At EOF, after audio drains, a host clock completes
+the final picture duration. This command does not add P4 integration, menus,
+DVD VM execution, angle selection, arbitrary time seeking, or deinterlacing.
+The selected audio track can use 48 kHz AC-3 (up to six channels) or 16-bit
+stereo LPCM. `--audio N` selects the one-based IFO track; the default is 1.
+AC-3 output uses stereo downmix and dialogue normalization.
+
+Local check, 2026-09-18: the ISO digest in the metadata section above. On macOS,
+the selected device was `MacBook Pro Speakers`. The sandbox blocked CoreAudio;
+the device check ran outside the sandbox. Window checks covered a displayed
+picture, resize, chapter 21 completion, R restart after EOF, a jump to chapter
+20, consecutive Right/Left/Right input, Home to chapter 1, and Escape shutdown.
+The completed chapter had 1,789 presented pictures, 9 late pictures discarded,
+and 2,883,200 audio sample frames consumed. The audio callback recorded two
+stalls, with 74.7 ms total completed stall time. The resize and concurrent test
+load were not isolated. This is output and control evidence, not a measured
+speaker/display synchronization result.
+
+The headless chapters 9-10 regression retained the earlier sector, video, and
+audio digests after the observer refactor. Unit tests cover cancellation with a
+full channel, latest-request selection, stale media rejection, idle worker
+shutdown, and decoded PCM/picture delivery to the presentation observer.
+
+
+## Generated AC-3 DVD check
+
+Run `python3 tools/ac3/generate-dvd.py` from the root with FFmpeg, dvdauthor,
+and mkisofs installed. The output directory `work/ac3-dvd` must not exist.
+The script makes two seconds of synthetic video and tones, with stereo and
+5.1 AC-3 tracks and two chapters. Its manifest records binary versions,
+commands, filter inputs, output digests, and authoring results. Generated ISO
+and decoded media stay under ignored `work/`.
+
+Local check, 2026-09-18: ISO SHA-256
+`5d379346895e45ffb25dc5a2c3f23267629725002f6afd3851ba3d0eee6758cc`.
+Commands used `target/release/dvd-p4-host decode-dvd work/ac3-dvd/ac3.iso
+--audio N` for N=1 and N=2, then each command with `--chapter C --end-chapter C`
+for C=1 and C=2. All six selections completed. Each full title produced
+60 pictures and 96768 stereo sample frames. Chapter 1 discarded an incomplete
+AC-3 tail of 88 bytes on track 1 and 435 bytes on track 2. Chapter 2 skipped
+the initial frame continuation and reached the same final audio timestamp.
+Full commands and output are in local `work/ac3-dvd/validation.json`.
+
+`target/release/dvd-p4-host play-dvd work/ac3-dvd/ac3.iso --audio 2` used
+MacBook Pro Speakers. CoreAudio required a run outside the sandbox. The player
+reported 60 pictures presented, no late pictures, and 96768 audio media frames
+consumed. This checks device delivery; it does not measure acoustic A/V sync.
+The native window could not be inspected with the UI tool in this run.
+
+Unit tests cover selected substream routing, one-byte PES splits, frame counts,
+access-unit pointers, CRC errors, timestamp discontinuity and wrap, truncated
+chapter tails, channel mismatch, dialogue gains, and stereo downmix.

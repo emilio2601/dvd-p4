@@ -119,7 +119,8 @@ DVD Book ambiguities: the zero-frame pointer value and whether a discontinuous P
 
 `dvd-p4-dvd-ifo` borrows complete IFO byte slices. It has no allocation or I/O.
 It reads VMG titles, VTS chapter references, PGC program maps, and cell ranges.
-The host `inspect-dvd IMAGE.iso` resolves IFO names through UDF.
+The host `inspect-dvd IMAGE.iso` and `decode-dvd IMAGE.iso` resolve IFO names
+through UDF.
 It limits each IFO to 8 MiB. It does not execute navigation commands.
 
 ### Sources and limits
@@ -196,3 +197,49 @@ Angle, interleave, seamless-angle, still, and command cells are rejected.
 An STC discontinuity is accepted only at the first cell of the selection.
 Selected cell sector ranges must increase and must not overlap. Gaps are
 allowed; sectors in a gap are not read. No NAV-pack branch is followed.
+
+## DVD AC-3 integration
+
+The unavailable source is DVD Specifications for Read-Only Disc, Part 3:
+Video Specifications. The packet boundary uses these public substitutes:
+
+- James Courtier-Dutton, DVD SourceForge, "Audio pack for LPCM", header
+  fields `sub_stream_id`, `number_of_frame_headers`, and
+  `first_access_unit_pointer`, <https://dvd.sourceforge.net/dvdinfo/lpcm.html>.
+- US6278838B1, "Peak-ahead FIFO for DVD system stream parsing", Figure 2
+  and its AC-3 private-stream description, published 2001-08-21,
+  <https://patents.google.com/patent/US6278838B1/en>.
+- DVD SourceForge, "IFO file", "Audio Attributes", and "Program Chain",
+  "PGC header", <https://dvd.sourceforge.net/dvdinfo/ifo.html> and
+  <https://dvd.sourceforge.net/dvdinfo/pgc.html>.
+
+Web access date: 2026-09-18. The SourceForge pages state no revision.
+The patent corroborates the AC-3 substream IDs and four-byte header fields.
+The pointer origin is a project inference from the shared audio header:
+`payload_offset = 3 + pointer`, so pointer 1 starts AC-3 data at offset 4.
+Generated mux output is used to check that inference. No player source is used.
+
+`--audio N` selects a one-based logical IFO track. The PGC audio control maps
+it to a physical substream. The selected track must be ordinary 48 kHz AC-3
+(up to six channels) or 16-bit stereo LPCM. Other audio tracks are skipped.
+Menus, karaoke, subpictures, and navigation limits are unchanged.
+
+AC-3 data is assembled in a 3840-byte buffer. The first packet can contain a
+continuation from a frame before the selected chapter; those bytes are skipped
+up to the declared first frame. Subsequent pointers and counts must agree with
+frame boundaries. A PTS applies to the first declared frame start. The initial
+frame needs a PTS. Later timestamps must agree with 1536-sample frame increments
+within one 90 kHz tick, including 33-bit wrap. A packet with no frame start must
+not carry a PTS. Missing timestamps are inferred after the initial anchor.
+
+Full frames pass both CRC checks before PCM delivery. A selected chapter range
+can cut its last frame; only that bounded incomplete tail is discarded and
+reported. A full-title selection rejects an incomplete tail. Decoder and clock
+state persist across cells, and are recreated on a seek. A packet error is
+fatal for the selection; preceding complete frames may already be delivered.
+
+Playback uses ordinary Lo/Ro stereo coefficients, constant headroom, dialogue
+normalization, and rounded S16LE output. LFE is omitted. The source is ETSI
+TS 102 366 V1.4.1 (2017-09), 4.4.2.4, 4.4.2.5, 4.4.2.8, 6.6, and 6.8.1.
+Compression and Annex D alternate mix preferences are not applied. The output
+continues to use the player's 48 kHz stereo audio clock and seek epochs.

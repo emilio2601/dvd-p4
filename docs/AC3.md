@@ -145,6 +145,15 @@ polynomial division to test syntax and DSP paths. A local sanitizer run
 completed 25028 executions in 31 seconds without a failure. This is a smoke
 test, not proof of full conformance.
 
+## DVD playback
+
+The host `play-dvd` and `decode-dvd` commands accept `--audio N` (default 1).
+The selected IFO track can use 48 kHz AC-3 with up to six channels and up to
+448 kbit/s. The host assembles private-stream frames and applies dialogue
+normalization and a Lo/Ro stereo downmix. See `docs/DVD_FORMATS.md` for packet,
+clock, chapter-cut, and gain policies. The native decoder reports mix metadata;
+it does not apply playback gains to its native-channel output.
+
 ## Remaining work
 
 Expand independent conformance coverage for rare metadata and delta

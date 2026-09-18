@@ -65,12 +65,16 @@ espflash --version; clang --version; cmake --version; python3 --version
 ```sh
 cargo test --workspace --all-targets --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
+# Read titles, chapters, program chains, and cell ranges from an ISO:
+cargo run --release -p dvd-p4-host -- inspect-dvd path/to/disc.iso
+# Decode a chapter range locally; report hashes and timestamps, without A/V output:
+cargo run --release -p dvd-p4-host -- decode-dvd path/to/disc.iso --title 1 --chapter 9 --end-chapter 10
+# Play an ISO locally with audio and chapter controls:
+cargo run --release -p dvd-p4-host -- play-dvd path/to/disc.iso --chapter 1
 cargo run -p dvd-p4-host -- inspect-m2v path/to/stream.m2v
 cargo run --release -p dvd-p4-host -- decode-m2v input.m2v output.yuv
 cargo run --release -p dvd-p4-host -- compare-m2v input.m2v reference.yuv
 cargo run --release -p dvd-p4-host -- benchmark-m2v input.m2v 5
-# Read titles, chapters, program chains, and cell ranges from an ISO:
-cargo run --release -p dvd-p4-host -- inspect-dvd path/to/disc.iso
 # Decode an AC-3 elementary stream to native-channel interleaved f32le:
 cargo run --release -p dvd-p4-host --bin decode-ac3 -- input.ac3 output.f32
 # Cross-platform default audio and window/EGL deployment probes:
@@ -85,6 +89,12 @@ cargo run --release -p dvd-p4-host -- play usb usb
 # Start part way in: sectors into the first-title VOB set, or a percentage:
 cargo run --release -p dvd-p4-host -- play usb usb --start 46.5%
 ```
+
+`play-dvd` uses Left/Right for chapters, Home for chapter 1, R to restart the
+current chapter, and Escape to quit.
+`--audio N` selects an IFO audio track
+(default 1). Both DVD commands accept 48 kHz AC-3 with up to six channels,
+converted to stereo, or 16-bit stereo LPCM. See `docs/TESTING.md` for limits.
 
 ## Documents
 

@@ -7,9 +7,10 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
-dvd-p4-dvd-ifo = { path = "../../crates/dvd-ifo" }
 dvd-p4-ac3 = { path = "../../crates/ac3" }
 cpal = "0.18.2"
+dvd-p4-dvd-ifo = { path = "../../crates/dvd-ifo" }
+dvd-p4-dvd-lpcm = { path = "../../crates/dvd-lpcm" }
 dvd-p4-companion-protocol = { path = "../../crates/companion-protocol" }
 dvd-p4-media-io = { path = "../../crates/media-io" }
 dvd-p4-mmc = { path = "../../crates/mmc" }
@@ -21,12 +22,10 @@ dvd-p4-usb-bot = { path = "../usb-bot" }
 glium = "0.36.0"
 nusb = "0.2.7"
 serial2 = "0.2.38"
+sha2 = { version = "0.11.0", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 dvd-p4-linux-scsi = { path = "../linux-scsi" }
-
-[dev-dependencies]
-sha2 = { version = "0.11.0", default-features = false }
 
 [lints]
 workspace = true
