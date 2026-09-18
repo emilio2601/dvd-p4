@@ -482,8 +482,8 @@ impl Player {
     fn caption(&self) -> String {
         if let Some(route) = &self.route {
             return format!(
-                "dvd-p4 · {:?} · PGC {} · arrows select · Enter activate · M menu · Esc quit",
-                route.position.domain, route.position.pgc
+                "dvd-p4 · {:?} · PGC {} · {} · S subtitles · T on/off · arrows select · Enter activate · M menu · Esc quit",
+                route.position.domain, route.position.pgc, route.subtitle_label
             );
         }
         format!(
@@ -670,6 +670,13 @@ impl Player {
             }
         }
         self.receive_media()?;
+        // Drain pre-roll overlays while audio/video before the resume point is skipped.
+        // Otherwise a long seek can fill the bounded NAV/SPU queues before anchoring.
+        if !self.anchored
+            && let Some(tick) = self.position_tick
+        {
+            self.menu_tick(tick / 8)?;
+        }
         self.audio.take_released_frames();
         let clock = self.audio.clock();
         if clock.rendered_frames != self.last_rendered {
@@ -1152,6 +1159,110 @@ mod tests {
             control.stop();
             worker.join().unwrap();
         }
+    }
+
+    #[test]
+    #[ignore = "requires generated subtitle disc: DVDP4_SUBTITLE_ISO"]
+    fn generated_subtitle_worker_resumes_with_active_caption() {
+        let options = Options {
+            path: std::env::var_os("DVDP4_SUBTITLE_ISO")
+                .expect("set DVDP4_SUBTITLE_ISO")
+                .into(),
+            title: 1,
+            chapter: 1,
+            end_chapter: None,
+            audio: 1,
+            output: dvd_p4_host::audio::OutputPreference::Stereo,
+        };
+        let mut nav = crate::dvd_navigation::Navigator::open(&options.path).unwrap();
+        nav.start().unwrap();
+        let title = nav.activate([0x30, 2, 0, 0, 0, 1, 0, 0]).unwrap().unwrap();
+        let control = Arc::new(Control::new(1));
+        control.seek(Request {
+            epoch: 1,
+            route: Some(Arc::new(title)),
+            chapter: 1,
+            audio: 1,
+            resume_tick: None,
+        });
+        let (sender, receiver) = mpsc::sync_channel(16);
+        let worker_control = Arc::clone(&control);
+        let worker = thread::spawn(move || super::worker(options, &worker_control, &sender, 2));
+        let mut tick = None;
+        for epoch in 1..=3 {
+            let mut overlays = Overlays::default();
+            let mut first_audio = None;
+            let mut pictures = 0;
+            let mut last_caption = None;
+            loop {
+                let envelope = receiver.recv_timeout(Duration::from_secs(10)).unwrap();
+                assert_eq!(envelope.epoch, epoch);
+                match envelope.media {
+                    Media::Audio { output, .. } => {
+                        if first_audio.is_none() {
+                            assert_eq!(output.first_sample, 0);
+                            if let Some(tick) = tick {
+                                assert!((tick..tick + 15).contains(&output.first_tick_720khz));
+                            }
+                            first_audio = Some(output.first_tick_720khz);
+                        }
+                    }
+                    Media::Video(picture) => {
+                        if let Some(tick) = tick {
+                            assert!(picture.frame.pts_90khz * 8 >= tick);
+                        }
+                        pictures += 1;
+                    }
+                    Media::Spu(pts, bytes) => {
+                        last_caption = Some(pts);
+                        overlays.spu.push_back((pts, bytes));
+                    }
+                    Media::Nav(n) => {
+                        overlays.nav.push_back(*n);
+                    }
+                    Media::Finished => break,
+                    Media::Failed(e) => panic!("{e}"),
+                    _ => (),
+                }
+                // Same pre-roll drain as the window: do not wait for audio to anchor.
+                if let Some(tick) = tick {
+                    overlays.update(tick / 8, 1);
+                }
+            }
+            assert!(pictures > 0 && first_audio.is_some());
+            if epoch == 1 {
+                tick = Some((last_caption.unwrap() + 90_000) * 8);
+            }
+            if epoch < 3 {
+                let route = nav.subtitles(epoch == 2, tick.unwrap()).unwrap().unwrap();
+                assert_eq!(route.subpicture, Some(1));
+                control.seek(Request {
+                    epoch: epoch + 1,
+                    route: Some(Arc::new(route)),
+                    chapter: 1,
+                    audio: 1,
+                    resume_tick: tick,
+                });
+            }
+            if epoch > 1 {
+                let pixels = overlays
+                    .render(
+                        tick.unwrap() / 8,
+                        (720, 480),
+                        &[0x00ff_ffff; 16],
+                        false,
+                        epoch == 2,
+                    )
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    pixels.as_chunks::<4>().0.iter().any(|p| p[3] != 0),
+                    epoch == 2
+                );
+            }
+        }
+        control.stop();
+        worker.join().unwrap();
     }
 
     #[test]

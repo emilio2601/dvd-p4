@@ -103,7 +103,8 @@ Use `--speaker-map FL,FR,FC,LFE,SL,SR` for an explicit device channel order,
 or `--stereo` to force downmix. See `docs/TESTING.md` for limits.
 
 `play-disc` uses arrows and Enter for DVD buttons, the mouse for selection,
-M for the root menu, and Escape to quit. See [menu support](docs/DVD_MENUS.md)
+M for the root menu, S to cycle title subtitles, T to toggle them, and Escape
+to quit. Subtitle off still permits forced captions on the selected track. See [menu support](docs/DVD_MENUS.md)
 for the supported command and presentation subset.
 
 ## Documents

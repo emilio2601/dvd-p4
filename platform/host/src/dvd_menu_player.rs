@@ -62,6 +62,7 @@ impl Player {
             (config.width, config.height),
             &route.palette,
             self.action_pending.is_some(),
+            route.subtitles_enabled,
         )? && let Some(renderer) = &mut self.renderer
         {
             renderer.set_dvd_overlay(&pixels)?;
@@ -159,6 +160,25 @@ impl Player {
     }
     pub(super) fn menu_key(&mut self, key: &Key) -> Result<()> {
         if self.action_pending.is_some() {
+            return Ok(());
+        }
+        if let Key::Character(text) = key
+            && (text.eq_ignore_ascii_case("s") || text.eq_ignore_ascii_case("t"))
+        {
+            let prohibited = self.route.as_ref().map_or(0, |r| r.prohibited)
+                | self
+                    .overlays
+                    .highlights
+                    .as_ref()
+                    .map_or(0, |h| h.prohibited);
+            if prohibited & (1 << 21) == 0 {
+                let tick = self.menu_pts().saturating_mul(8);
+                if let Some(nav) = &mut self.navigation
+                    && let Some(route) = nav.subtitles(text.eq_ignore_ascii_case("t"), tick)?
+                {
+                    self.transition(route)?;
+                }
+            }
             return Ok(());
         }
         if let Key::Character(text) = key

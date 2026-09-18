@@ -101,5 +101,41 @@ Motion menus execute their post commands after the final picture duration.
 The metadata cache is limited to 32 MiB. The decode channel holds 16 events;
 the window holds at most 32 pictures and 64 queued NAV/SPU events of each kind.
 This route does not implement multi-angle playback, seamless branching,
-copy protection, general subtitle controls, or P4 menu integration. It is a
+copy protection, or P4 menu integration. It is a
 bounded menu subset, not a claim of compatibility with every authored disc.
+
+## Title subtitles
+
+`play-disc` uses S to cycle the available title subtitle tracks, then off.
+T toggles normal display for the selected track. The window title shows the
+logical track number, IFO language code, and display state. The controls obey
+PGC and NAV user-operation bit 21. Menu subpictures remain enabled.
+
+The IFO reader uses the title subpicture count and six-byte attributes at
+0x254 and 0x256. It retains language and code extension. PGC controls map the
+logical track to the physical native 4:3 or widescreen stream. The sources are
+`ifo.html`, Subpicture Attributes and VTS header; `pgc.html`, PGC header;
+`sprm.html`, SPRM 2; and `uops.html`, operation 21, accessed 2026-09-18.
+The unavailable DVD Book exception above applies.
+
+Normal captions require SPRM 2 bit 6. A forced-display SPU can display with
+that bit clear. Off retains the selected stream for forced captions; it does
+not select a separate forced track. The SPU source above defines display
+start, forced start, stop, and control-sequence time. Authoring corroboration
+uses the spumux 0.7.2 command manual, `force` and `start`/`end` attributes:
+https://dvdauthor.sourceforge.net/doc/spumux.html (accessed 2026-09-18).
+
+SPRM 2 value 62 selects no stream. Special selection 63 is rejected; it is not
+silently mapped to logical stream 31. Initial selection follows disc commands.
+A disc can change the selection with SetSTN at a navigation boundary.
+
+A track change resets the media epoch and decodes from the current route entry.
+Audio and video before the current timestamp are discarded. Subpicture data
+before that timestamp is retained so an active caption can be reconstructed.
+The window drains these pre-roll events before the audio clock starts. This
+keeps queues bounded. Large routes can make switching slow. Menu calls and
+resume retain the selected track unless a disc command changes it.
+
+This is DVD bitmap subtitle support in `play-disc`. It does not add external
+text subtitles or subtitle controls to the direct `play-dvd` route. The native
+resolution, regional colour-change, and presentation limits above still apply.

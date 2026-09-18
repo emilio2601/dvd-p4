@@ -375,3 +375,36 @@ The current generator adds the moving marker to both aspect ratios.
 | --- | --- |
 | Wide menu disc | `fae4ed166bee2b1c7385f5b806e80aa327fd59bb947760984c0b0c794de27d4f` |
 | Standard menu disc | `ae73c041ad905dd7008b1f9c6f4c8858912809bff0523133814c1df8edb10d8a` |
+
+## DVD subtitle checks
+
+The menu generator now adds two title subtitle tracks (EN and FR). Each track
+has two normal captions and one forced caption. Caption intervals are
+0.5-2.0, 2.2-2.8 (forced), and 3.2-5.5 seconds. The title pre-command selects
+English. Images use three colours; antialiased glyphs exceed the DVD palette
+limit. The generator records failed tool runs as well as successful builds.
+
+```sh
+python3 tools/menus/generate.py /tmp/dvd-subtitles --aspect 16:9
+DVDP4_SUBTITLE_ISO=/tmp/dvd-subtitles/menus.iso cargo test -p dvd-p4-host \
+  --bin dvd-p4-host --locked generated_subtitle -- --ignored --nocapture
+```
+
+Repeat with `--aspect 4:3`. The generated-disc tests check IFO languages and
+stream mappings, normal and forced display, selection and toggle, menu return,
+and active-caption reconstruction. A bounded decode-worker channel checks
+that audio and video before the saved time are discarded after a track change.
+Unit tests check display start/stop, cached visibility changes, and reset.
+The fuzz target includes subtitle counts and attributes.
+
+Local checks on 2026-09-18 passed for both aspects. The 4:3 disc also passed
+the menu regression. Manifests and validation logs are under
+`/private/tmp/dvd-p4-subtitles-wide-v2` and
+`/private/tmp/dvd-p4-subtitles-standard`. The new subtitle controls have not
+had a manual window check: automatic approval review blocked launching the
+rebuilt test player.
+
+| Subtitle fixture | SHA-256 |
+| --- | --- |
+| wide-v2 | `53fedec81df4393193080f79dc3924e6e98befb59d065c8a3cbd94775a37fa7d` |
+| standard | `786af8b9241e5e69ee7fa99764752f9fe7e74756e3f0ce620bafe7c89b603f80` |

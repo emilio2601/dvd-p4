@@ -64,6 +64,7 @@ type RenderKey = (
     u8,
     bool,
     bool,
+    bool,
     (u16, u16),
 );
 #[derive(Default)]
@@ -138,6 +139,7 @@ impl Overlays {
         size: (u16, u16),
         palette: &[u32; 16],
         action: bool,
+        enabled: bool,
     ) -> io::Result<Option<Vec<u8>>> {
         let state = self
             .current
@@ -153,6 +155,7 @@ impl Overlays {
             self.selected,
             action,
             self.highlights.as_ref().is_some_and(|h| h.active(pts)),
+            enabled,
             size,
         );
         if self.last_key == Some(key) {
@@ -162,7 +165,7 @@ impl Overlays {
         if let Some((start, bytes)) = &self.current {
             let unit = Unit::parse(bytes).map_err(invalid)?;
             let state = unit.state(pts.saturating_sub(*start)).map_err(invalid)?;
-            if state.visible {
+            if state.visible && (enabled || state.forced) {
                 if state.area.right >= size.0 || state.area.bottom >= size.1 {
                     return Err(invalid("SPU exceeds video dimensions"));
                 }
@@ -218,6 +221,71 @@ impl Overlays {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn subtitle_visibility_timing_and_cached_toggle() {
+        // Independent two-field SPU: start at zero, stop at 1024 ticks.
+        let mut bytes = vec![
+            0, 36, 0, 6, 0x90, 0xa0, 0, 0, 0, 30, 1, 3, 0x32, 0x10, 4, 0xff, 0xff, 5, 0, 0, 1, 0,
+            0, 1, 6, 0, 4, 0, 5, 0xff, 0, 1, 0, 30, 2, 0xff,
+        ];
+        let mut overlays = Overlays::default();
+        overlays.spu.push_back((90_000, bytes.clone()));
+        let visible = |pixels: Vec<u8>| pixels.as_chunks::<4>().0.iter().any(|p| p[3] != 0);
+        overlays.update(89_999, 1);
+        assert!(!visible(
+            overlays
+                .render(89_999, (2, 2), &[0; 16], false, true)
+                .unwrap()
+                .unwrap()
+        ));
+        overlays.update(90_000, 1);
+        assert!(visible(
+            overlays
+                .render(90_000, (2, 2), &[0; 16], false, true)
+                .unwrap()
+                .unwrap()
+        ));
+        assert!(!visible(
+            overlays
+                .render(90_000, (2, 2), &[0; 16], false, false)
+                .unwrap()
+                .unwrap()
+        ));
+        assert!(visible(
+            overlays
+                .render(90_000, (2, 2), &[0; 16], false, true)
+                .unwrap()
+                .unwrap()
+        ));
+        assert!(!visible(
+            overlays
+                .render(91_024, (2, 2), &[0; 16], false, true)
+                .unwrap()
+                .unwrap()
+        ));
+        bytes[10] = 0; // Forced start, not normal start.
+        overlays.spu.push_back((92_000, bytes));
+        overlays.update(92_000, 1);
+        assert!(visible(
+            overlays
+                .render(92_000, (2, 2), &[0; 16], false, false)
+                .unwrap()
+                .unwrap()
+        ));
+        assert!(!visible(
+            overlays
+                .render(93_024, (2, 2), &[0; 16], false, false)
+                .unwrap()
+                .unwrap()
+        ));
+        let mut cleared = Overlays::default();
+        assert!(!visible(
+            cleared
+                .render(92_000, (2, 2), &[0; 16], false, true)
+                .unwrap()
+                .unwrap()
+        ));
+    }
     #[test]
     fn assembly_preserves_first_pts_across_every_split() {
         let bytes = [0, 10, 0, 4, 0, 0, 0, 4, 1, 255];

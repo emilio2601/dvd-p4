@@ -29,6 +29,8 @@ pub(crate) struct Route {
     pub video: VideoAttributes,
     pub audio: Option<AudioStream>,
     pub subpicture: Option<u8>,
+    pub subtitles_enabled: bool,
+    pub subtitle_label: String,
     pub palette: [u32; 16],
     pub prohibited: u32,
 }
@@ -377,16 +379,45 @@ impl Navigator {
         if cells.is_empty() {
             return Err("invalid start cell".into());
         }
-        let subpicture = pgc
-            .subpicture(
-                if menu {
-                    0
+        let selected = self.machine.system[2] & 63;
+        let subtitles_enabled = menu || self.machine.system[2] & 64 != 0;
+        let subpicture = if menu {
+            pgc.subpicture(0, video.aspect).map_err(invalid)?
+        } else if selected == 62 {
+            None
+        } else if selected >= 32 {
+            return Err("unsupported special subtitle stream selection".into());
+        } else {
+            pgc.subpicture(u8::try_from(selected)?, video.aspect)
+                .map_err(invalid)?
+        };
+        let subtitle_label = if menu {
+            String::new()
+        } else if subpicture.is_none() {
+            "Subtitles: none".into()
+        } else {
+            let Domain::Title(set) = p.domain else {
+                unreachable!()
+            };
+            let track = self
+                .set(set)?
+                .subtitle(u8::try_from(selected)?)
+                .map_err(invalid)?;
+            let language = track.language.map_or_else(
+                || "UND".into(),
+                |code| String::from_utf8_lossy(&code).to_uppercase(),
+            );
+            format!(
+                "Subtitles: {} {}{}",
+                selected + 1,
+                language,
+                if subtitles_enabled {
+                    ""
                 } else {
-                    (self.machine.system[2] & 31) as u8
-                },
-                video.aspect,
+                    " (off; forced only)"
+                }
             )
-            .map_err(invalid)?;
+        };
         if (menu || subpicture.is_some())
             && (video.width != 720 || !matches!(video.height, 480 | 576))
         {
@@ -402,6 +433,8 @@ impl Navigator {
             video,
             audio,
             subpicture,
+            subtitles_enabled,
+            subtitle_label,
             palette: pgc.palette(),
             prohibited: pgc.prohibited_operations(),
         })
@@ -413,6 +446,50 @@ impl Navigator {
             return Ok(None);
         }
         self.follow(action, false)
+    }
+    /// Cycle available title tracks, or toggle normal subtitle display.
+    pub fn subtitles(&mut self, toggle: bool, tick: u64) -> Result<Option<Route>> {
+        let Domain::Title(set) = self.position.domain else {
+            return Ok(None);
+        };
+        let vts = self.set(set)?;
+        let pgc = self.pgc()?;
+        let aspect = vts.video(false).map_err(invalid)?.aspect;
+        let mut tracks = Vec::new();
+        for n in 0..vts.subtitle_count().map_err(invalid)? {
+            if pgc.subpicture(n, aspect).map_err(invalid)?.is_some() {
+                vts.subtitle(n).map_err(invalid)?;
+                tracks.push(u16::from(n));
+            }
+        }
+        if tracks.is_empty() {
+            return Ok(None);
+        }
+        let old = self.machine.system[2];
+        let selected = old & 63;
+        let next = if toggle {
+            if tracks.contains(&selected) {
+                old ^ 64
+            } else {
+                tracks[0] | 64
+            }
+        } else if old & 64 == 0 {
+            tracks[0] | 64
+        } else if let Some(n) = tracks.iter().copied().find(|&n| n > selected) {
+            n | 64
+        } else {
+            selected
+        };
+        self.machine.system[2] = next;
+        let route = match self.route() {
+            Ok(route) => route,
+            Err(e) => {
+                self.machine.system[2] = old;
+                return Err(e);
+            }
+        };
+        self.resume_tick = Some(tick);
+        Ok(Some(route))
     }
     pub fn still(&self, route: &Route) -> Result<u8> {
         let cell = route.cells.last().ok_or("empty route")?;
@@ -539,6 +616,73 @@ mod tests {
         output
     }
     #[test]
+    #[ignore = "requires generated subtitle disc: DVDP4_SUBTITLE_ISO"]
+    fn generated_subtitle_selection_timing_and_resume() {
+        let path = std::path::PathBuf::from(
+            std::env::var_os("DVDP4_SUBTITLE_ISO").expect("set DVDP4_SUBTITLE_ISO"),
+        );
+        let mut nav = Navigator::open(&path).unwrap();
+        nav.start().unwrap();
+        let title = nav.activate([0x30, 2, 0, 0, 0, 1, 0, 0]).unwrap().unwrap();
+        assert!(title.subtitles_enabled);
+        assert!(title.subtitle_label.contains("EN"));
+        assert_eq!(title.subpicture, Some(0));
+        let mut output = decode(&path, &title);
+        assert_eq!(output.overlays.spu.len(), 3);
+        let units: Vec<_> = output.overlays.spu.iter().cloned().collect();
+        assert!(units.windows(2).all(|w| w[0].0 < w[1].0));
+        for (i, (pts, bytes)) in units.iter().enumerate() {
+            let unit = dvd_p4_dvd_menu::spu::Unit::parse(bytes).unwrap();
+            assert_eq!(unit.state(0).unwrap().forced, i == 1);
+            output.overlays.update(*pts, 1);
+            let rgba = output
+                .overlays
+                .render(*pts, (720, 480), &title.palette, false, false)
+                .unwrap()
+                .unwrap();
+            assert_eq!(rgba.as_chunks::<4>().0.iter().any(|p| p[3] != 0), i == 1);
+            let rgba = output
+                .overlays
+                .render(*pts, (720, 480), &title.palette, false, true)
+                .unwrap()
+                .unwrap();
+            assert!(rgba.as_chunks::<4>().0.iter().any(|p| p[3] != 0));
+        }
+        let tick = (units[2].0 + 90_000) * 8;
+        let french = nav.subtitles(false, tick).unwrap().unwrap();
+        assert_eq!(french.subpicture, Some(1));
+        assert!(french.subtitle_label.contains("FR"));
+        assert_eq!(nav.resume_tick, Some(tick));
+        let mut french_output = decode(&path, &french);
+        french_output.overlays.update(tick / 8, 1);
+        let rgba = french_output
+            .overlays
+            .render(tick / 8, (720, 480), &french.palette, false, true)
+            .unwrap()
+            .unwrap();
+        assert!(rgba.as_chunks::<4>().0.iter().any(|p| p[3] != 0));
+        let off = nav.subtitles(false, tick).unwrap().unwrap();
+        assert_eq!(off.subpicture, Some(1));
+        assert!(!off.subtitles_enabled);
+        let on = nav.subtitles(true, tick).unwrap().unwrap();
+        assert!(on.subtitles_enabled);
+        assert_eq!(on.subpicture, Some(1));
+        nav.menu(tick).unwrap();
+        let resumed = nav.activate([0x20, 1, 0, 0, 0, 0, 0, 16]).unwrap().unwrap();
+        assert_eq!(resumed.subpicture, Some(1));
+        assert!(resumed.subtitles_enabled);
+        assert_eq!(nav.resume_tick, Some(tick));
+        nav.subtitles(false, tick).unwrap(); // Off after last track.
+        assert_eq!(
+            nav.subtitles(false, tick).unwrap().unwrap().subpicture,
+            Some(0)
+        );
+        nav.machine.system[2] = 62;
+        assert_eq!(nav.route().unwrap().subpicture, None);
+        nav.machine.system[2] = 63;
+        assert!(nav.route().is_err());
+    }
+    #[test]
     #[ignore = "requires a generated disc: DVDP4_MENU_ISO"]
     fn generated_menu_disc_navigation_and_overlays() {
         let path = std::path::PathBuf::from(
@@ -556,7 +700,13 @@ mod tests {
         assert_eq!(h.count, 4);
         let rgba = output
             .overlays
-            .render(output.first.unwrap(), (720, 480), &root.palette, false)
+            .render(
+                output.first.unwrap(),
+                (720, 480),
+                &root.palette,
+                false,
+                true,
+            )
             .unwrap()
             .unwrap();
         assert!(rgba.as_chunks::<4>().0.iter().any(|p| p[3] != 0));
