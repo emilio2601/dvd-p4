@@ -95,7 +95,10 @@ current chapter, A to cycle supported audio tracks, and Escape to quit.
 A track change holds the picture briefly and resumes at the same timestamp.
 `--audio N` selects an IFO audio track
 (default 1). Both DVD commands accept 48 kHz AC-3 with up to six channels,
-converted to stereo, or 16-bit stereo LPCM. See `docs/TESTING.md` for limits.
+or 16-bit stereo LPCM. Local playback selects 5.1 when the macOS device
+reports a supported speaker layout; otherwise it falls back to stereo.
+Use `--speaker-map FL,FR,FC,LFE,SL,SR` for an explicit device channel order,
+or `--stereo` to force downmix. See `docs/TESTING.md` for limits.
 
 ## Documents
 

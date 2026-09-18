@@ -150,7 +150,7 @@ test, not proof of full conformance.
 The host `play-dvd` and `decode-dvd` commands accept `--audio N` (default 1).
 The selected IFO track can use 48 kHz AC-3 with up to six channels and up to
 448 kbit/s. The host assembles private-stream frames and applies dialogue
-normalization and a Lo/Ro stereo downmix. See `docs/DVD_FORMATS.md` for packet,
+normalization and either a Lo/Ro stereo downmix or native 5.1 speaker routing. See `docs/DVD_FORMATS.md` for packet,
 clock, chapter-cut, and gain policies. The native decoder reports mix metadata;
 it does not apply playback gains to its native-channel output.
 
@@ -159,3 +159,57 @@ it does not apply playback gains to its native-channel output.
 Expand independent conformance coverage for rare metadata and delta
 allocation combinations. Optimize the scalar inverse transform, then validate
 SIMD or DSP kernels against it. Measure time and memory on ESP32-P4.
+
+
+## Host surround output
+
+Local `play-dvd` output can use 48 kHz six-channel PCM. The internal order is
+FL, FR, FC, LFE, SL, SR. AC-3 native order comes from ETSI TS 102 366 V1.4.1,
+Table 4.3. The host reorders these samples, applies dialogue gain from 6.6,
+and rounds to S16LE. It does not apply downmix headroom, bass management,
+compression, or extra LFE gain. A single surround channel is sent to both
+surround speakers at -3 dB. Mono uses FC. Stereo and dual mono use FL/FR;
+dual mono retains independent dialogue gains. Absent channels are zero.
+LPCM stereo uses FL/FR. Only one source decoder is active.
+
+CPAL 0.18.2 `SupportedStreamConfig` reports channel count, sample format, and
+rate, but no speaker positions. API documentation, accessed 2026-09-18:
+<https://docs.rs/cpal/0.18.2/cpal/struct.SupportedStreamConfig.html>.
+The sink accepts exactly six channels at 48 kHz only after it has a speaker
+map. Eight-channel devices without a six-channel format use stereo fallback.
+The map is applied at the callback queue boundary. Counts, queue capacity,
+seek trims, and clocks use sample frames, not interleaved sample counts.
+
+On macOS, the map uses the selected CPAL device ID as a CoreAudio UID. A UID
+that cannot be resolved disables automatic surround. The host reads that
+device's output `kAudioDevicePropertyPreferredChannelLayout`. Standard tags
+and bitmaps are expanded by `AudioFormatGetProperty`. It accepts exactly one
+each of left, right, center, LFE, left surround, and right surround. Side,
+direct, and rear surround labels map to SL/SR. Unknown or duplicate positions
+use stereo. It does not infer positions from the channel count.
+
+Apple API provenance: installed macOS SDK 15.5 declarations and documentation:
+`CoreAudio/AudioHardware.h`, `kAudioHardwarePropertyTranslateUIDToDevice`;
+`CoreAudio/AudioHardwareBase.h`, `kAudioDevicePropertyPreferredChannelLayout`;
+`CoreAudioTypes/CoreAudioBaseTypes.h`, `AudioChannelLayout`,
+`AudioChannelDescription`, and channel-label constants;
+`AudioToolbox/AudioFormat.h`, `kAudioFormatProperty_ChannelLayoutForTag` and
+`kAudioFormatProperty_ChannelLayoutForBitmap`; `CoreFoundation/CFString.h`,
+UTF-8 string creation. The FFI is isolated in `audio/macos_layout.rs`.
+These are platform API declarations, not codec or player source.
+
+Other platforms require `--speaker-map` for six-channel output. Supply all
+six labels in the order used by the configured device. Example:
+
+```sh
+cargo run --release -p dvd-p4-host -- play-dvd disc.iso --audio 2 \
+  --speaker-map FL,FR,FC,LFE,SL,SR
+```
+
+`--stereo` forces downmix. These options are exclusive and apply to `play-dvd`
+only. If a six-channel stream cannot be opened, the host reports the reason
+and attempts stereo. The negotiated output remains fixed across track and
+chapter changes. The track notice shows source and output channel counts.
+The device must be configured and calibrated by the OS or audio interface.
+This is decoded PCM output. AC-3 bitstream passthrough is not implemented.
+The P4 companion wire protocol remains 48 kHz stereo S16LE.

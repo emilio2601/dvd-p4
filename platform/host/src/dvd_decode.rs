@@ -30,6 +30,7 @@ pub(crate) struct Options {
     pub(crate) path: PathBuf,
     pub(crate) title: u16,
     pub(crate) audio: u16,
+    pub(crate) output: dvd_p4_host::audio::OutputPreference,
     pub(crate) chapter: u16,
     pub(crate) end_chapter: Option<u16>,
 }
@@ -40,7 +41,22 @@ pub(crate) fn arguments(args: &mut impl Iterator<Item = OsString>) -> Result<Opt
     let mut audio = None;
     let mut chapter = None;
     let mut end_chapter = None;
+    let mut output = None;
     while let Some(flag) = args.next() {
+        if matches!(flag.to_str(), Some("--stereo" | "--speaker-map")) {
+            if output.is_some() {
+                return Err("duplicate audio output option".into());
+            }
+            output = Some(if flag == "--stereo" {
+                dvd_p4_host::audio::OutputPreference::Stereo
+            } else {
+                let value = args.next().ok_or("--speaker-map needs channel labels")?;
+                dvd_p4_host::audio::OutputPreference::Surround(
+                    value.to_str().ok_or("speaker map is not UTF-8")?.parse()?,
+                )
+            });
+            continue;
+        }
         let slot = match flag.to_str() {
             Some("--title") => &mut title,
             Some("--audio") => &mut audio,
@@ -73,6 +89,7 @@ pub(crate) fn arguments(args: &mut impl Iterator<Item = OsString>) -> Result<Opt
         path,
         title: title.unwrap_or(1),
         audio,
+        output: output.unwrap_or_default(),
         chapter,
         end_chapter,
     })
@@ -86,6 +103,9 @@ pub(crate) struct AudioTrack {
 }
 
 pub(crate) trait Observer {
+    fn output_channels(&self) -> u8 {
+        2
+    }
     fn tracks(&mut self, _tracks: Vec<AudioTrack>) -> io::Result<()> {
         Ok(())
     }
@@ -113,6 +133,9 @@ pub(crate) trait Observer {
 impl Observer for () {}
 
 pub(crate) fn run(options: &Options) -> Result<()> {
+    if options.output != dvd_p4_host::audio::OutputPreference::Auto {
+        return Err("--stereo and --speaker-map apply only to play-dvd".into());
+    }
     decode(options, &mut (), true)
 }
 
@@ -182,7 +205,8 @@ pub(crate) fn decode(options: &Options, observer: &mut dyn Observer, hash: bool)
     let mut scratch = vec![0; MAX_UNIT_BYTES];
     let mut parser = ProgramStreamParser::new(&mut scratch);
     let cut_selection = options.end_chapter.is_some_and(|end| end < title.chapters);
-    let mut streams = Streams::with_audio(route.audio(), cut_selection)?;
+    let mut streams =
+        Streams::with_output(route.audio(), cut_selection, observer.output_channels())?;
     observer.tracks(audio_tracks(route, set, options.audio))?;
     streams.output.hash = hash;
     let mut input = vec![0; 32 * 2048];
@@ -343,14 +367,22 @@ impl Streams {
             false,
         )
     }
+    #[cfg(test)]
     fn with_audio(selected: AudioStream, cut_selection: bool) -> Result<Self> {
+        Self::with_output(selected, cut_selection, 2)
+    }
+    fn with_output(
+        selected: AudioStream,
+        cut_selection: bool,
+        output_channels: u8,
+    ) -> Result<Self> {
         Ok(Self {
             video: IncrementalVideoDecoder::default(),
             output: VideoOutput {
                 hash: true,
                 ..VideoOutput::default()
             },
-            audio: Audio::new(selected)?,
+            audio: Audio::with_channels(selected, output_channels)?,
             cut_selection,
             discarded_audio_bytes: 0,
             audio_digest: Sha256::new(),
@@ -515,6 +547,38 @@ mod tests {
             vec!["disc.iso", "--chapter", "9", "--end-chapter", "8"],
         ] {
             assert!(options(&args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn speaker_output_options_are_explicit_and_mutually_exclusive() {
+        use dvd_p4_host::audio::{OutputPreference, SurroundMap};
+        assert_eq!(
+            options(&["disc.iso"]).unwrap().output,
+            OutputPreference::Auto
+        );
+        assert_eq!(
+            options(&["disc.iso", "--stereo"]).unwrap().output,
+            OutputPreference::Stereo
+        );
+        assert_eq!(
+            options(&["disc.iso", "--speaker-map", "FL,FR,FC,LFE,SL,SR"])
+                .unwrap()
+                .output,
+            OutputPreference::Surround(SurroundMap::STANDARD)
+        );
+        for args in [
+            vec!["disc.iso", "--speaker-map"],
+            vec![
+                "disc.iso",
+                "--stereo",
+                "--speaker-map",
+                "FL,FR,FC,LFE,SL,SR",
+            ],
+            vec!["disc.iso", "--speaker-map", "FL,FR"],
+            vec!["disc.iso", "--stereo", "--stereo"],
+        ] {
+            assert!(options(&args).is_err());
         }
     }
 

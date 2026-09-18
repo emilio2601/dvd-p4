@@ -297,3 +297,38 @@ English stereo. The notices showed the correct track, language, codec, and
 channel count. The final resumed epoch presented 15 pictures with no drops.
 A at EOF selected track 2; R retained it and presented all 180 chapter pictures
 with no drops. `work/ac3-switch-dvd/validation.json` has the playback log.
+
+
+## Native surround output checks
+
+Host tests check each 5.1 speaker with independent channel impulses, including
+LFE and center. They check dialogue gain, mono/stereo routes, LPCM front-pair
+expansion, device-order permutations, invalid maps, six-channel queue bounds,
+and sample-frame clock accounting. Device format tests reject 44.1 kHz and
+channel counts other than the requested two or six. macOS-only tests expand
+Apple standard layout tags and bitmaps through AudioFormatGetProperty.
+
+The ignored `generated_dvd_switch` test runs with both two- and six-channel
+output. It decodes stereo and 5.1 tracks, checks packet byte counts, and checks
+sample-aligned resume after switching. It does not require an audio device.
+The existing headless stereo regression hashes remain unchanged.
+
+Automatic layout detection is currently macOS-only. Linux and other hosts
+need an explicit speaker map for surround. Physical six-speaker delivery
+requires a configured multichannel device; CPU and queue tests do not verify
+its cables, speaker positions, or calibration.
+
+
+Local device check, 2026-09-18: `work/ac3-dvd/ac3.iso` (digest in the generated
+DVD section) with `target/release/dvd-p4-host play-dvd ... --audio 2`, first
+with automatic output, then with `--speaker-map FL,FR,FC,LFE,SL,SR`.
+MacBook Pro Speakers exposed no supported six-channel format. Both runs
+reported stereo fallback, consumed 96768 audio frames, and presented all
+60 pictures with no drops. The local command and output record is
+`work/ac3-dvd/surround-validation.json`. The test processes were terminated
+after the completion report. No physical 5.1 speaker test is claimed.
+
+On this macOS host, the layout API test expanded standard tag `(121 << 16) | 6`
+and bitmap `0x3f` into FL, FR, FC, LFE, SL, SR. Apple AudioFormatGetProperty
+retained the original tag while also returning six channel descriptions.
+The host uses those returned descriptions after checking status and size.

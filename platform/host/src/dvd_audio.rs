@@ -1,11 +1,11 @@
-//! DVD audio routing and stereo output. See `docs/DVD_FORMATS.md` and `docs/AC3.md`.
+//! DVD audio routing and PCM output. See `docs/DVD_FORMATS.md` and `docs/AC3.md`.
 use dvd_p4_ac3::{AudioFormat, Decoder, FrameHeader, MixMetadata, Workspace};
 use dvd_p4_dvd_ifo::{AudioCodec, AudioStream};
 use dvd_p4_dvd_lpcm::Decoder as LpcmDecoder;
 use dvd_p4_mpeg_ps::MAX_UNIT_BYTES;
 use std::io;
 
-/// Codec-independent metadata for 48 kHz stereo S16LE samples.
+/// Codec-independent metadata for 48 kHz S16LE samples.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct AudioOutput {
     pub(crate) first_sample: u64,
@@ -23,9 +23,18 @@ enum Codec {
 pub(crate) struct Audio {
     selected: AudioStream,
     codec: Codec,
+    output_channels: u8,
+    expanded: Vec<u8>,
 }
 impl Audio {
+    #[cfg(test)]
     pub(crate) fn new(selected: AudioStream) -> io::Result<Self> {
+        Self::with_channels(selected, 2)
+    }
+    pub(crate) fn with_channels(selected: AudioStream, output_channels: u8) -> io::Result<Self> {
+        if !matches!(output_channels, 2 | 6) {
+            return Err(invalid("output channels"));
+        }
         if selected.stream_number > 7 {
             return Err(invalid("audio stream number"));
         }
@@ -34,9 +43,21 @@ impl Audio {
                 LpcmDecoder::new(selected.stream_number).map_err(invalid)?,
                 vec![0; MAX_UNIT_BYTES + 4],
             ),
-            AudioCodec::Ac3 => Codec::Ac3(Box::new(Ac3Packets::new(selected.channels))),
+            AudioCodec::Ac3 => Codec::Ac3(Box::new(Ac3Packets::new(
+                selected.channels,
+                output_channels,
+            ))),
         };
-        Ok(Self { selected, codec })
+        Ok(Self {
+            selected,
+            codec,
+            output_channels,
+            expanded: if output_channels == 6 && selected.codec == AudioCodec::Lpcm {
+                vec![0; (MAX_UNIT_BYTES + 4) * 3]
+            } else {
+                Vec::new()
+            },
+        })
     }
     /// Returns LPCM header disagreement count. Unselected streams are ignored.
     /// A failure is fatal for this selection; earlier complete frames may have
@@ -57,6 +78,21 @@ impl Audio {
             Codec::Lpcm(decoder, pcm) => {
                 let output = decoder.push_packet(payload, pts, pcm).map_err(invalid)?;
                 if output.bytes_written != 0 {
+                    let samples = if self.output_channels == 6 {
+                        for (frame, stereo) in pcm[..output.bytes_written]
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .enumerate()
+                        {
+                            let surround = &mut self.expanded[frame * 12..frame * 12 + 12];
+                            surround.fill(0);
+                            surround[..4].copy_from_slice(stereo);
+                        }
+                        &self.expanded[..output.bytes_written * 3]
+                    } else {
+                        &pcm[..output.bytes_written]
+                    };
                     emit(
                         AudioOutput {
                             first_sample: output.first_sample,
@@ -66,7 +102,7 @@ impl Audio {
                                 .ok_or_else(|| invalid("LPCM has no initial PTS"))?
                                 .ticks_720khz(),
                         },
-                        &pcm[..output.bytes_written],
+                        samples,
                     )?;
                 }
                 Ok(u64::from(output.header_disagreement.is_some()))
@@ -97,7 +133,8 @@ struct Ac3Packets {
     decoder: Decoder,
     work: Workspace,
     native: Vec<f32>,
-    stereo: Vec<u8>,
+    pcm: Vec<u8>,
+    output_channels: u8,
     encoded: [u8; 3840],
     filled: usize,
     required: usize,
@@ -107,12 +144,13 @@ struct Ac3Packets {
     channels: u8,
 }
 impl Ac3Packets {
-    fn new(channels: u8) -> Self {
+    fn new(channels: u8, output_channels: u8) -> Self {
         Self {
             decoder: Decoder::new(),
             work: Workspace::default(),
             native: vec![0.0; 9216],
-            stereo: vec![0; 6144],
+            pcm: vec![0; 1536 * usize::from(output_channels) * 2],
+            output_channels,
             encoded: [0; 3840],
             filled: 0,
             required: 6,
@@ -220,18 +258,23 @@ impl Ac3Packets {
             if info.format.channels() != usize::from(self.channels) {
                 return Err(invalid("AC-3 channel count differs from IFO"));
             }
-            downmix(
+            let convert = if self.output_channels == 6 {
+                surround
+            } else {
+                downmix
+            };
+            convert(
                 info.format,
                 info.mix,
                 &self.native[..info.samples_written],
-                &mut self.stereo,
+                &mut self.pcm,
             );
             let output = AudioOutput {
                 first_sample: self.sample,
                 sample_frames: 1536,
                 first_tick_720khz: self.timestamp(None)?,
             };
-            emit(output, &self.stereo)?;
+            emit(output, &self.pcm)?;
             self.sample = self
                 .sample
                 .checked_add(1536)
@@ -242,6 +285,59 @@ impl Ac3Packets {
             return Err(invalid("AC-3 frame count disagrees with packet"));
         }
         Ok(())
+    }
+}
+
+/// Route AC-3 Table 4.3 channel order into FL, FR, FC, LFE, SL, SR.
+/// Dialogue gain applies to every source channel, including LFE. No downmix
+/// headroom or bass-management gain is applied to native surround output.
+fn surround(format: AudioFormat, mix: MixMetadata, native: &[f32], output: &mut [u8]) {
+    let gain = mix
+        .dialogue_normalization
+        .map(|level| 10_f64.powf((f64::from(level) - 31.0) / 20.0));
+    for (index, frame) in native.chunks_exact(format.channels()).enumerate() {
+        let mut speakers = [0_f64; 6];
+        let mut take = |to: usize, from: usize| {
+            speakers[to] = f64::from(frame[from]) * gain[0];
+        };
+        match format.audio_coding_mode {
+            1 => take(2, 0),
+            3 | 5 | 7 => {
+                take(0, 0);
+                take(2, 1);
+                take(1, 2);
+            }
+            _ => {
+                take(0, 0);
+                take(1, 1);
+            }
+        }
+        match format.audio_coding_mode {
+            4 | 5 => {
+                let mono = f64::from(frame[format.full_bandwidth_channels() - 1])
+                    * gain[0]
+                    * core::f64::consts::FRAC_1_SQRT_2;
+                speakers[4] = mono;
+                speakers[5] = mono;
+            }
+            6 | 7 => {
+                speakers[4] = f64::from(frame[format.full_bandwidth_channels() - 2]) * gain[0];
+                speakers[5] = f64::from(frame[format.full_bandwidth_channels() - 1]) * gain[0];
+            }
+            _ => (),
+        }
+        if format.audio_coding_mode == 0 {
+            speakers[1] = f64::from(frame[1]) * gain[1];
+        }
+        if format.lfe {
+            speakers[3] = f64::from(frame[format.full_bandwidth_channels()]) * gain[0];
+        }
+        for (speaker, sample) in speakers.into_iter().enumerate() {
+            #[allow(clippy::cast_possible_truncation)]
+            let pcm = (sample * 32768.0).round().clamp(-32768.0, 32767.0) as i16;
+            let at = index * 12 + speaker * 2;
+            output[at..at + 2].copy_from_slice(&pcm.to_le_bytes());
+        }
     }
 }
 
@@ -323,7 +419,7 @@ fn downmix(format: AudioFormat, mix: MixMetadata, native: &[f32], output: &mut [
 
 #[cfg(test)]
 mod tests {
-    use super::{Audio, AudioOutput, downmix};
+    use super::{Audio, AudioOutput, downmix, surround};
     use dvd_p4_ac3::{AudioFormat, MixMetadata};
     use dvd_p4_dvd_ifo::{AudioCodec, AudioStream};
 
@@ -498,6 +594,110 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn lpcm_fills_only_front_channels_in_surround_output() {
+        let mut audio = Audio::with_channels(
+            AudioStream {
+                codec: AudioCodec::Lpcm,
+                stream_number: 0,
+                channels: 2,
+            },
+            6,
+        )
+        .unwrap();
+        let mut payload = vec![0xa0, 1, 0, 4, 0, 1, 0x80];
+        payload.extend([0x12, 0x34, 0xfe, 0xdc].repeat(80));
+        let mut count = 0;
+        audio
+            .push(&payload, Some(90_000), |info, samples| {
+                assert_eq!(samples.len(), info.sample_frames * 12);
+                for frame in samples.as_chunks::<12>().0 {
+                    assert_eq!(frame, &[0x34, 0x12, 0xdc, 0xfe, 0, 0, 0, 0, 0, 0, 0, 0]);
+                }
+                count += info.sample_frames;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(count, 80);
+    }
+
+    #[test]
+    fn native_surround_preserves_each_speaker_and_lfe_without_downmix_gain() {
+        let format = AudioFormat {
+            sample_rate_hz: 48_000,
+            audio_coding_mode: 7,
+            lfe: true,
+        };
+        let mix = MixMetadata {
+            center_level: 0,
+            surround_level: 0,
+            dialogue_normalization: [31; 2],
+        };
+        // Independent one-channel impulses: AC-3 order is L,C,R,Ls,Rs,LFE.
+        for (source, target) in [(0, 0), (1, 2), (2, 1), (3, 4), (4, 5), (5, 3)] {
+            let mut native = [0.; 6];
+            native[source] = 0.5;
+            let mut pcm = [0; 12];
+            surround(format, mix, &native, &mut pcm);
+            let values: Vec<_> = pcm
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|bytes| i16::from_le_bytes(*bytes))
+                .collect();
+            for (speaker, value) in values.into_iter().enumerate() {
+                assert_eq!(value, if speaker == target { 16384 } else { 0 });
+            }
+        }
+        let mut pcm = [0; 12];
+        surround(
+            format,
+            MixMetadata {
+                dialogue_normalization: [11; 2],
+                ..mix
+            },
+            &[1., 0., 0., 0., 0., 1.],
+            &mut pcm,
+        );
+        assert_eq!(i16::from_le_bytes([pcm[0], pcm[1]]), 3277);
+        assert_eq!(i16::from_le_bytes([pcm[6], pcm[7]]), 3277);
+    }
+
+    #[test]
+    fn mono_stereo_and_single_surround_have_explicit_routes() {
+        let mix = MixMetadata {
+            center_level: 0,
+            surround_level: 0,
+            dialogue_normalization: [31; 2],
+        };
+        for (mode, input, expected) in [
+            (1, vec![0.5], [0, 0, 16384, 0, 0, 0]),
+            (2, vec![0.5, -0.5], [16384, -16384, 0, 0, 0, 0]),
+            (4, vec![0., 0., 0.5], [0, 0, 0, 0, 11585, 11585]),
+        ] {
+            let mut pcm = [0; 12];
+            surround(
+                AudioFormat {
+                    sample_rate_hz: 48_000,
+                    audio_coding_mode: mode,
+                    lfe: false,
+                },
+                mix,
+                &input,
+                &mut pcm,
+            );
+            assert_eq!(
+                pcm.as_chunks::<2>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(i16::from_le_bytes)
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
+    }
+
     #[test]
     fn dialogue_gain_and_stereo_saturation_are_defined() {
         let format = AudioFormat {

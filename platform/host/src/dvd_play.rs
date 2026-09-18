@@ -165,6 +165,7 @@ struct Output<'a> {
     format: Option<VideoFormat>,
     resume_tick: Option<u64>,
     audio_sample: u64,
+    channels: u8,
 }
 impl Output<'_> {
     fn emit(&self, media: Media) -> io::Result<()> {
@@ -179,6 +180,9 @@ impl Output<'_> {
     }
 }
 impl Observer for Output<'_> {
+    fn output_channels(&self) -> u8 {
+        self.channels
+    }
     fn tracks(&mut self, tracks: Vec<AudioTrack>) -> io::Result<()> {
         self.emit(Media::Tracks(tracks))
     }
@@ -248,7 +252,7 @@ impl Observer for Output<'_> {
         self.audio_sample += output.sample_frames as u64;
         self.emit(Media::Audio {
             output,
-            samples: samples[skip * 4..].to_vec(),
+            samples: samples[skip * usize::from(self.channels) * 2..].to_vec(),
         })
     }
 }
@@ -265,7 +269,12 @@ fn resume_skip(output: AudioOutput, tick: Option<u64>) -> usize {
         .min(output.sample_frames)
 }
 
-fn worker(mut options: Options, control: &Control, channel: &mpsc::SyncSender<Envelope>) {
+fn worker(
+    mut options: Options,
+    control: &Control,
+    channel: &mpsc::SyncSender<Envelope>,
+    output_channels: u8,
+) {
     while let Some(request) = control.next() {
         options.chapter = request.chapter;
         if request.audio != 0 {
@@ -278,6 +287,7 @@ fn worker(mut options: Options, control: &Control, channel: &mpsc::SyncSender<En
             format: None,
             resume_tick: request.resume_tick,
             audio_sample: 0,
+            channels: output_channels,
         };
         let result = dvd_decode::decode(&options, &mut output, false);
         if control.current(request.epoch) {
@@ -290,11 +300,11 @@ fn worker(mut options: Options, control: &Control, channel: &mpsc::SyncSender<En
     }
 }
 
-fn audio_config(epoch: u32) -> AudioConfig {
+fn audio_config(epoch: u32, channels: u8) -> AudioConfig {
     AudioConfig {
         epoch,
         sample_rate: 48_000,
-        channels: 2,
+        channels,
         format: SampleFormat::Signed16LittleEndian,
     }
 }
@@ -432,8 +442,12 @@ impl Player {
             |code| String::from_utf8_lossy(&code).to_uppercase(),
         );
         let label = format!(
-            "AUDIO {}  {}  {:?}  {} CH",
-            number, language, next.stream.codec, next.stream.channels
+            "AUDIO {}  {}  {:?}  {} CH  OUT {} CH",
+            number,
+            language,
+            next.stream.codec,
+            next.stream.channels,
+            self.audio.channels()
         )
         .to_uppercase();
         if number != self.selected_audio {
@@ -481,8 +495,9 @@ impl Player {
             resume_tick,
         });
         self.buffers.reset(epoch);
-        self.audio.start_epoch(audio_config(epoch))?;
-        self.timeline = AudioTimeline::new(audio_config(epoch));
+        self.audio
+            .start_epoch(audio_config(epoch, self.audio.channels()))?;
+        self.timeline = AudioTimeline::new(audio_config(epoch, self.audio.channels()));
         self.position_tick = resume_tick;
         self.anchored = false;
         self.tail = None;
@@ -676,8 +691,12 @@ impl Drop for Player {
 
 #[allow(deprecated, clippy::too_many_lines)]
 pub(crate) fn run(options: &Options) -> Result<()> {
-    let audio = CpalAudioSink::open_default(audio_config(1), AUDIO_CAPACITY)?;
-    eprintln!("local audio={}", audio.device_description());
+    let audio = CpalAudioSink::open_local(1, AUDIO_CAPACITY, options.output)?;
+    let output_channels = audio.channels();
+    eprintln!(
+        "local audio={} output_channels={output_channels}",
+        audio.device_description()
+    );
     let event_loop = EventLoop::builder().build()?;
     let (window, display) = glium::backend::glutin::SimpleWindowBuilder::new()
         .with_title("dvd-p4 · Loading ISO…")
@@ -690,13 +709,14 @@ pub(crate) fn run(options: &Options) -> Result<()> {
     let (sender, receiver) = mpsc::sync_channel(CHANNEL_CAPACITY);
     let worker_control = Arc::clone(&control);
     let worker_options = options.clone();
-    let decode = thread::spawn(move || worker(worker_options, &worker_control, &sender));
+    let decode =
+        thread::spawn(move || worker(worker_options, &worker_control, &sender, output_channels));
     let mut player = Player {
         buffers: Buffers::new(1),
         receiver,
         control: Arc::clone(&control),
         audio,
-        timeline: AudioTimeline::new(audio_config(1)),
+        timeline: AudioTimeline::new(audio_config(1, output_channels)),
         anchored: false,
         tracks: Vec::new(),
         selected_audio: options.audio,
@@ -838,6 +858,7 @@ mod tests {
             format: None,
             resume_tick: Some(720_016),
             audio_sample: 0,
+            channels: 2,
         };
         let packet = AudioOutput {
             first_sample: 9000,
@@ -883,56 +904,67 @@ mod tests {
             chapter: 1,
             end_chapter: None,
             audio: 1,
+            output: dvd_p4_host::audio::OutputPreference::Auto,
         };
-        let control = Arc::new(Control::new(1));
-        let (sender, receiver) = mpsc::sync_channel(16);
-        let worker_control = Arc::clone(&control);
-        let worker = thread::spawn(move || super::worker(options, &worker_control, &sender));
-        for (epoch, audio, tick) in [(1, 1, None), (2, 2, Some(800_003)), (3, 1, Some(800_003))] {
-            if epoch != 1 {
-                control.seek(Request {
-                    epoch,
-                    chapter: 1,
-                    audio,
-                    resume_tick: tick,
-                });
-            }
-            let mut first_audio = None;
-            let mut videos = 0;
-            loop {
-                let envelope = receiver.recv_timeout(Duration::from_secs(10)).unwrap();
-                assert_eq!(envelope.epoch, epoch);
-                match envelope.media {
-                    Media::Tracks(tracks) => {
-                        assert_eq!(tracks.len(), 2);
-                        assert_eq!(tracks[0].language, Some(*b"en"));
-                        assert_eq!(tracks[1].language, Some(*b"fr"));
-                    }
-                    Media::Audio { output, .. } => {
-                        if first_audio.is_none() {
-                            assert_eq!(output.first_sample, 0);
-                            if let Some(tick) = tick {
-                                assert!((tick..tick + 15).contains(&output.first_tick_720khz));
-                            }
-                            first_audio = Some(output.first_tick_720khz);
-                        }
-                    }
-                    Media::Video(picture) => {
-                        if let Some(tick) = tick {
-                            assert!(picture.frame.pts_90khz * 8 >= tick);
-                        }
-                        videos += 1;
-                    }
-                    Media::Finished => break,
-                    Media::Failed(error) => panic!("{error}"),
-                    Media::Opened(_) => (),
+        for output_channels in [2, 6] {
+            let control = Arc::new(Control::new(1));
+            let (sender, receiver) = mpsc::sync_channel(16);
+            let worker_control = Arc::clone(&control);
+            let worker_options = options.clone();
+            let worker = thread::spawn(move || {
+                super::worker(worker_options, &worker_control, &sender, output_channels);
+            });
+            for (epoch, audio, tick) in [(1, 1, None), (2, 2, Some(800_003)), (3, 1, Some(800_003))]
+            {
+                if epoch != 1 {
+                    control.seek(Request {
+                        epoch,
+                        chapter: 1,
+                        audio,
+                        resume_tick: tick,
+                    });
                 }
+                let mut first_audio = None;
+                let mut videos = 0;
+                loop {
+                    let envelope = receiver.recv_timeout(Duration::from_secs(10)).unwrap();
+                    assert_eq!(envelope.epoch, epoch);
+                    match envelope.media {
+                        Media::Tracks(tracks) => {
+                            assert_eq!(tracks.len(), 2);
+                            assert_eq!(tracks[0].language, Some(*b"en"));
+                            assert_eq!(tracks[1].language, Some(*b"fr"));
+                        }
+                        Media::Audio { output, samples } => {
+                            assert_eq!(
+                                samples.len(),
+                                output.sample_frames * usize::from(output_channels) * 2
+                            );
+                            if first_audio.is_none() {
+                                assert_eq!(output.first_sample, 0);
+                                if let Some(tick) = tick {
+                                    assert!((tick..tick + 15).contains(&output.first_tick_720khz));
+                                }
+                                first_audio = Some(output.first_tick_720khz);
+                            }
+                        }
+                        Media::Video(picture) => {
+                            if let Some(tick) = tick {
+                                assert!(picture.frame.pts_90khz * 8 >= tick);
+                            }
+                            videos += 1;
+                        }
+                        Media::Finished => break,
+                        Media::Failed(error) => panic!("{error}"),
+                        Media::Opened(_) => (),
+                    }
+                }
+                assert!(first_audio.is_some());
+                assert!(videos > 0);
             }
-            assert!(first_audio.is_some());
-            assert!(videos > 0);
+            control.stop();
+            worker.join().unwrap();
         }
-        control.stop();
-        worker.join().unwrap();
     }
 
     #[test]
