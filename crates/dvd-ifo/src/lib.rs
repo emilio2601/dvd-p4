@@ -19,6 +19,9 @@ pub enum ErrorKind {
     SectorRange,
 }
 
+mod menu;
+pub use menu::{Aspect, Commands, MenuLanguage, Menus, VideoAttributes};
+
 mod linear;
 pub use linear::{AudioCodec, AudioStream, LinearTitle, SelectionError};
 
@@ -143,6 +146,7 @@ pub struct Title {
 
 #[derive(Clone, Copy, Debug)]
 pub struct VideoManager<'a> {
+    file: View<'a>,
     titles: View<'a>,
     count: u16,
     title_sets: u16,
@@ -163,6 +167,7 @@ impl<'a> VideoManager<'a> {
         let count = titles.count(99)?;
         titles.slice(8, usize::from(count) * 12)?;
         let result = Self {
+            file,
             titles,
             count,
             title_sets,
@@ -381,12 +386,12 @@ impl<'a> ProgramChain<'a> {
 
     #[must_use]
     pub fn playback_mode(self) -> u8 {
-        self.view.bytes[0xa3]
+        self.view.bytes[0xa2]
     }
 
     #[must_use]
     pub fn still_seconds(self) -> u8 {
-        self.view.bytes[0xa2]
+        self.view.bytes[0xa3]
     }
 
     fn subtable(self, pointer: usize, len: usize) -> Result<View<'a>> {
@@ -452,14 +457,23 @@ impl<'a> ProgramChain<'a> {
     fn validate(self) -> Result<()> {
         let programs = self.program_count();
         let cells = self.cell_count();
-        if programs == 0 || cells == 0 || programs > cells {
+        if (programs == 0) != (cells == 0) || programs > cells {
             return Err(self.view.error(2, ErrorKind::Count));
         }
-        let maps = [
-            self.subtable(0xe6, usize::from(programs))?,
-            self.subtable(0xe8, usize::from(cells) * 24)?,
-            self.subtable(0xea, usize::from(cells) * 4)?,
-        ];
+        let maps = if cells == 0 {
+            for pointer in [0xe6, 0xe8, 0xea] {
+                if self.view.word(pointer)? != 0 {
+                    return Err(self.view.error(pointer, ErrorKind::Offset));
+                }
+            }
+            [self.view.slice(236, 0)?; 3]
+        } else {
+            [
+                self.subtable(0xe6, usize::from(programs))?,
+                self.subtable(0xe8, usize::from(cells) * 24)?,
+                self.subtable(0xea, usize::from(cells) * 4)?,
+            ]
+        };
         for (i, a) in maps.iter().enumerate() {
             for b in &maps[i + 1..] {
                 if overlaps(*a, *b) {

@@ -16,11 +16,22 @@ pub(crate) fn inspect(path: &Path) -> Result<(), Box<dyn Error>> {
         manager.title_count(),
         manager.title_set_count()
     );
+    if let Some(first) = manager.first_play().map_err(invalid)? {
+        println!(
+            "first_play_commands={:?}",
+            first.command_counts().map_err(invalid)?
+        );
+    }
+    inspect_menus("VMGM", manager.menus().map_err(invalid)?)?;
     for number in 1..=manager.title_count() {
         let title = manager.title(number).map_err(invalid)?;
         let name = format!("VTS_{:02}_0.IFO", title.title_set);
         let bytes = read_ifo(&mut udf, &name)?;
         let set = TitleSet::parse(&bytes).map_err(invalid)?;
+        inspect_menus(
+            &format!("VTSM {}", title.title_set),
+            set.menus().map_err(invalid)?,
+        )?;
         let local_title = u16::from(title.title_in_set);
         let chapters = set.chapter_count(local_title).map_err(invalid)?;
         if chapters != title.chapters {
@@ -81,6 +92,33 @@ pub(crate) fn inspect(path: &Path) -> Result<(), Box<dyn Error>> {
                 "title={number} chapter={chapter} pgc={} program={} entry_cell={cell_number} first_sector={}",
                 entry.pgc, entry.program, cell.first_sector.0
             );
+        }
+    }
+    Ok(())
+}
+
+fn inspect_menus(
+    label: &str,
+    menus: Option<dvd_p4_dvd_ifo::Menus<'_>>,
+) -> Result<(), Box<dyn Error>> {
+    if let Some(menus) = menus {
+        for n in 1..=menus.language_count() {
+            let language = menus.language(n).map_err(invalid)?;
+            println!(
+                "menu_domain={label} language={} pgcs={}",
+                String::from_utf8_lossy(&language.code),
+                language.pgc_count()
+            );
+            for number in 1..=language.pgc_count() {
+                let pgc = language.pgc(number).map_err(invalid)?;
+                println!(
+                    "menu_pgc={number} programs={} cells={} still={} commands={:?}",
+                    pgc.program_count(),
+                    pgc.cell_count(),
+                    pgc.still_seconds(),
+                    pgc.command_counts().map_err(invalid)?
+                );
+            }
         }
     }
     Ok(())

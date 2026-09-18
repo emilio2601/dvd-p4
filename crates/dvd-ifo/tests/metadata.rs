@@ -240,8 +240,8 @@ fn keeps_navigation_flags_as_metadata() {
     let mut bytes = title_set();
     bytes[4384] = 0x50; // Angle block; metadata inspection does not select an angle.
     bytes[4386] = 255;
-    bytes[4290] = 255;
-    bytes[4291] = 0x81;
+    bytes[4290] = 0x81;
+    bytes[4291] = 255;
     let pgc = TitleSet::parse(&bytes).unwrap().pgc(1).unwrap();
     assert_eq!(pgc.playback_mode(), 0x81);
     assert_eq!(pgc.still_seconds(), 255);
