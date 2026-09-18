@@ -8,6 +8,7 @@ publish = false
 cargo-fuzz = true
 
 [dependencies]
+dvd-p4-cea608 = { path = "../crates/cea608" }
 dvd-p4-dvd-ifo = { path = "../crates/dvd-ifo" }
 dvd-p4-dvd-menu = { path = "../crates/dvd-menu" }
 dvd-p4-ac3 = { path = "../crates/ac3" }
@@ -42,6 +43,13 @@ bench = false
 [[bin]]
 name = "dvd_menus"
 path = "fuzz_targets/dvd_menus.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "captions"
+path = "fuzz_targets/captions.rs"
 test = false
 doc = false
 bench = false

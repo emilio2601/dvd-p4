@@ -68,6 +68,10 @@ name = "dvd-p4-ac3"
 version = "0.1.0"
 
 [[package]]
+name = "dvd-p4-cea608"
+version = "0.1.0"
+
+[[package]]
 name = "dvd-p4-dvd-ifo"
 version = "0.1.0"
 
@@ -87,6 +91,7 @@ name = "dvd-p4-mpeg2-fuzz"
 version = "0.0.0"
 dependencies = [
  "dvd-p4-ac3",
+ "dvd-p4-cea608",
  "dvd-p4-dvd-ifo",
  "dvd-p4-dvd-menu",
  "dvd-p4-mpeg2",

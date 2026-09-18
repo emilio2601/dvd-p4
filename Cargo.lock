@@ -455,6 +455,10 @@ name = "dvd-p4-ac3"
 version = "0.1.0"
 
 [[package]]
+name = "dvd-p4-cea608"
+version = "0.1.0"
+
+[[package]]
 name = "dvd-p4-companion-protocol"
 version = "0.1.0"
 dependencies = [
@@ -484,8 +488,10 @@ dependencies = [
 name = "dvd-p4-host"
 version = "0.1.0"
 dependencies = [
+ "ab_glyph",
  "cpal",
  "dvd-p4-ac3",
+ "dvd-p4-cea608",
  "dvd-p4-companion-protocol",
  "dvd-p4-dvd-ifo",
  "dvd-p4-dvd-lpcm",
