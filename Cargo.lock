@@ -470,6 +470,10 @@ name = "dvd-p4-dvd-lpcm"
 version = "0.1.0"
 
 [[package]]
+name = "dvd-p4-dvd-menu"
+version = "0.1.0"
+
+[[package]]
 name = "dvd-p4-frame-pool"
 version = "0.1.0"
 dependencies = [
@@ -485,6 +489,7 @@ dependencies = [
  "dvd-p4-companion-protocol",
  "dvd-p4-dvd-ifo",
  "dvd-p4-dvd-lpcm",
+ "dvd-p4-dvd-menu",
  "dvd-p4-linux-scsi",
  "dvd-p4-media-io",
  "dvd-p4-mmc",

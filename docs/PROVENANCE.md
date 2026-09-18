@@ -24,7 +24,7 @@ and observed behavior. No existing DVD, player, or codec source was inspected.
 ## Required records
 
 - Each format module cites specification, edition, and clauses in its design
-  note: `docs/MPEG2.md`, `docs/AC3.md`, `docs/DVD_FORMATS.md`,
+  note: `docs/MPEG2.md`, `docs/AC3.md`, `docs/DVD_FORMATS.md`, `docs/DVD_MENUS.md`,
   `docs/COMPANION.md`.
 - Test manifests tag manual and tool-generated sources. Each kind needs only
   its applicable provenance fields.
