@@ -47,13 +47,13 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
     digest
 }
 
-struct FileBlockDevice {
+pub(crate) struct FileBlockDevice {
     file: File,
     blocks: u64,
 }
 
 impl FileBlockDevice {
-    fn open(path: &Path) -> io::Result<Self> {
+    pub(crate) fn open(path: &Path) -> io::Result<Self> {
         let file = File::open(path)?;
         let length = file.metadata()?.len();
         if !length.is_multiple_of(u64::from(DVD_SECTOR_SIZE)) {

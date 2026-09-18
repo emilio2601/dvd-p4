@@ -98,3 +98,26 @@ The acceptance fixture is a closed single-layer DVD-R or DVD+RW image: UDF 1.02,
 - [ ] Reproduces sector, video, and PCM digests across proxy runs.
 - [ ] Meets the flash/click A/V offset and drift tolerance.
 - [ ] Direct-drive backend matches proxy traces and digests.
+
+## Local IFO inspection
+
+```sh
+cargo run --release --locked -p dvd-p4-host -- inspect-dvd path/to/disc.iso
+```
+
+The command reads IFO files through the project UDF reader. It reports title,
+chapter, PGC, program, and cell numbers. Sector ranges use the title VOB set
+as their origin. It checks each range against the total size of the consecutive
+VOB files. It does not execute commands or play media.
+
+The `dvd-ifo` integration tests use synthetic byte arrays. They cover multiple
+titles, shared PGCs, chapter references, all file truncations, subtable bounds,
+command storage, invalid sector ranges, and one-based API indices.
+
+Local check, 2026-09-18: `DVDP4_TEST_V1.iso`, SHA-256
+`2a74434508a4af7012032de6d400dafec75616af876a51c52327e06b5e96d93a`.
+Result: one title, one title set, 21 chapters, one PGC, 21 programs, 21 cells.
+The final cell ends at sector 1,861,138 in a 1,861,139-sector VOB set.
+The source manifest reports the same title and chapter counts. Commands and
+input files are local; media is not a CI fixture. This is metadata evidence,
+not a navigation or A/V test.

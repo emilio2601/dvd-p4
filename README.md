@@ -69,6 +69,8 @@ cargo run -p dvd-p4-host -- inspect-m2v path/to/stream.m2v
 cargo run --release -p dvd-p4-host -- decode-m2v input.m2v output.yuv
 cargo run --release -p dvd-p4-host -- compare-m2v input.m2v reference.yuv
 cargo run --release -p dvd-p4-host -- benchmark-m2v input.m2v 5
+# Read titles, chapters, program chains, and cell ranges from an ISO:
+cargo run --release -p dvd-p4-host -- inspect-dvd path/to/disc.iso
 # Decode an AC-3 elementary stream to native-channel interleaved f32le:
 cargo run --release -p dvd-p4-host --bin decode-ac3 -- input.ac3 output.f32
 # Cross-platform default audio and window/EGL deployment probes:

@@ -1,6 +1,6 @@
 # DVD formats
 
-Three portable `no_std` crates parse the DVD-Video container layers (`docs/TESTING.md`).
+Portable `no_std` crates parse the DVD-Video container layers (`docs/TESTING.md`).
 
 ## UDF
 
@@ -114,3 +114,85 @@ dvdauthor (`dvdauthor -o <dir> -t <input>`, then `-T`) passed both inputs' packe
 | `VTS_01_1.VOB` from `ff_av.mpg` | `5f4b6fcd420c7fd2e0cdbf7e8df9d2f8f528a40bb24138c2363ee90647f33af6` |
 
 DVD Book ambiguities: the zero-frame pointer value and whether a discontinuous PTS opens a new timeline. The crate chooses zero and continuity, and neither choice affects either oracle.
+
+## DVD IFO metadata
+
+`dvd-p4-dvd-ifo` borrows complete IFO byte slices. It has no allocation or I/O.
+It reads VMG titles, VTS chapter references, PGC program maps, and cell ranges.
+The host `inspect-dvd IMAGE.iso` resolves IFO names through UDF.
+It limits each IFO to 8 MiB. It does not execute navigation commands.
+
+### Sources and limits
+
+DVD Specifications for Read-Only Disc, Part 3: Video Specifications, Version
+1.14 is unavailable. The DVD-Book exception in `docs/PROVENANCE.md` applies.
+No Book clause is claimed. Public syntax sources, accessed 2026-09-18:
+
+- DVD SourceForge project, "Video Manager and Video Title Set IFO file headers",
+  <https://dvd.sourceforge.net/dvdinfo/ifo.html>, header section.
+- Same maintainer, "Tables specific to the Video Manager IFO",
+  <https://dvd.sourceforge.net/dvdinfo/ifo_vmg.html>, TT_SRPT.
+- Same maintainer, "Tables specific to the Video Title Set IFO",
+  <https://dvd.sourceforge.net/dvdinfo/ifo_vts.html>, VTS_PTT_SRPT and VTS_PGCI.
+- Same maintainer, "Program Chain structure",
+  <https://dvd.sourceforge.net/dvdinfo/pgc.html>, header, command table,
+  program map, cell playback information, and cell position information.
+
+These pages have no stated revision. Their index credits the Ogle team and
+MPUCoder. They are public format descriptions, not implementation source.
+They do not constitute independent corroboration.
+
+### Address model and validation
+
+Integers are big-endian. Table sector pointers are relative to the IFO start.
+Table byte pointers are relative to their table; PGC byte pointers are relative
+to their PGC. End addresses are inclusive. Program and cell numbers start at 1.
+`VobSector` is relative to the title VOB set, not the disc or an individual file.
+This origin is inferred from the table context and checked against the local
+generated disc. It is not independently established for other authoring tools.
+The VMG title-set address has ambiguous wording in the substitute source.
+It is not used: the host resolves `VTS_nn_0.IFO` through UDF instead.
+
+The parser checks file, table, and subtable bounds, non-overlap, counts, ordered
+program maps, chapter references, and ordered sector endpoints in each cell.
+Project limits are 99 titles, 99 title sets, and 1,024 PGCs. PGC pointers must
+increase. Each chapter list must have at least one entry. The first program
+must start at cell 1. These are parser subset rules, not Book requirements.
+Unparsed fields and tables are not validated. Command bytes remain opaque;
+counts and storage bounds are checked. Angle flags, still times, and playback
+mode are metadata. `LinearTitle` applies the selection rules below. Menus, the DVD virtual
+machine, general stream selection, BUP recovery, and NAV packets are not implemented.
+The parser makes no claim about CSS or region support.
+
+### Evidence
+
+Tests use independently constructed byte arrays and literal field offsets.
+They do not use production encoders or tables. Local generated-disc checks
+compare title and chapter counts with the external fixture manifest. Input
+files and derived media remain outside the repository. That check corroborates
+this fixture only; it is not general DVD conformance evidence.
+
+### Sequential chapter selection
+
+`LinearTitle` selects an inclusive chapter range in one PGC. It resolves the
+first program to its entry cell. The next chapter starts the excluded cell
+range; the final chapter ends at the last cell. Cells stay in PGC order.
+This direct title selection does not run the VMG first-play PGC.
+
+The accepted subset has one angle, increasing chapter programs in one PGC,
+sequential playback, no PGC links or still times, no pre or cell commands,
+and either no post command or one unconditional `Exit`. Other command bytes
+are rejected. The exact accepted `Exit` encoding is derived from DVD
+SourceForge, "Virtual Machine Instruction Set - broken down by value",
+<https://dvd.sourceforge.net/dvdinfo/vmi.html>, Type 1, Direct 1, CMP 0,
+CMD 1 (accessed 2026-09-18; no revision stated). This uses the same unavailable
+DVD Book exception. It does not add a general virtual machine.
+
+Selected title audio must be 48 kHz AC-3 or 16-bit stereo LPCM. The PGC
+control maps the logical track to a physical substream. Video must be MPEG-2 stream 0. Subpictures are rejected. Attribute syntax uses the
+"Video Attributes" and "Audio Attributes" sections of `ifo.html` and
+"PGC header" in `pgc.html`. The decoder also checks packet format.
+Angle, interleave, seamless-angle, still, and command cells are rejected.
+An STC discontinuity is accepted only at the first cell of the selection.
+Selected cell sector ranges must increase and must not overlap. Gaps are
+allowed; sectors in a gap are not read. No NAV-pack branch is followed.

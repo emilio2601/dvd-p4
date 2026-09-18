@@ -462,6 +462,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "dvd-p4-dvd-ifo"
+version = "0.1.0"
+
+[[package]]
 name = "dvd-p4-dvd-lpcm"
 version = "0.1.0"
 
@@ -479,6 +483,7 @@ dependencies = [
  "cpal",
  "dvd-p4-ac3",
  "dvd-p4-companion-protocol",
+ "dvd-p4-dvd-ifo",
  "dvd-p4-linux-scsi",
  "dvd-p4-media-io",
  "dvd-p4-mmc",

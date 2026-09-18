@@ -2,6 +2,7 @@
 members = [
     "crates/ac3",
     "crates/companion-protocol",
+    "crates/dvd-ifo",
     "crates/dvd-lpcm",
     "crates/frame-pool",
     "crates/media-io",

@@ -7,6 +7,7 @@ use std::{
     time::Instant,
 };
 
+mod dvd_probe;
 mod io_retry;
 mod ps_probe;
 mod scsi_probe;
@@ -51,6 +52,9 @@ fn run() -> Result<(), Box<dyn Error>> {
             .and_then(|device| scsi_probe::trace_drive(&DriveSpec::parse(&device)?)),
         Some("probe-link") => {
             exactly_one_path(&mut args).and_then(|link| probe_link(&LinkSpec::parse(&link)?))
+        }
+        Some("inspect-dvd") => {
+            exactly_one_path(&mut args).and_then(|image| dvd_probe::inspect(Path::new(&image)))
         }
         Some("inspect-udf") => {
             exactly_one_path(&mut args).and_then(|image| udf_probe::inspect(Path::new(&image)))
@@ -176,7 +180,7 @@ fn benchmark_arguments(
 fn print_usage(program: &Path) {
     let program = program.file_name().unwrap_or_default().to_string_lossy();
     eprintln!(
-        "usage:\n  {program} inspect-m2v INPUT.m2v\n  {program} decode-m2v INPUT.m2v OUTPUT.yuv\n  {program} compare-m2v INPUT.m2v REFERENCE.yuv\n  {program} benchmark-m2v INPUT.m2v [ITERATIONS]\n  {program} inspect-ps INPUT.mpg\n  {program} inspect-udf IMAGE.iso\n  {program} probe-audio\n  {program} probe-video\n  {program} probe-link LINK\n  {program} probe-drive DRIVE\n  {program} trace-drive DRIVE\n  {program} serve LINK DRIVE\n  {program} play LINK DRIVE [--start SECTORS|PERCENT%]\n\nLINK is a CDC ACM tty path, or usb[:VVVV:PPPP[:SERIAL]] for the raw USB CDC interface (default 303a:4001).\nDRIVE is a Linux SCSI node (/dev/bsg/*, /dev/sg*, /dev/sr*), or usb[:VVVV:PPPP[:SERIAL]] for USB Bulk-Only Transport."
+        "usage:\n  {program} inspect-m2v INPUT.m2v\n  {program} decode-m2v INPUT.m2v OUTPUT.yuv\n  {program} compare-m2v INPUT.m2v REFERENCE.yuv\n  {program} benchmark-m2v INPUT.m2v [ITERATIONS]\n  {program} inspect-ps INPUT.mpg\n  {program} inspect-dvd IMAGE.iso\n  {program} inspect-udf IMAGE.iso\n  {program} probe-audio\n  {program} probe-video\n  {program} probe-link LINK\n  {program} probe-drive DRIVE\n  {program} trace-drive DRIVE\n  {program} serve LINK DRIVE\n  {program} play LINK DRIVE [--start SECTORS|PERCENT%]\n\nLINK is a CDC ACM tty path, or usb[:VVVV:PPPP[:SERIAL]] for the raw USB CDC interface (default 303a:4001).\nDRIVE is a Linux SCSI node (/dev/bsg/*, /dev/sg*, /dev/sr*), or usb[:VVVV:PPPP[:SERIAL]] for USB Bulk-Only Transport."
     );
 }
 
