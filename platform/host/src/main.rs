@@ -8,6 +8,7 @@ use std::{
 };
 
 mod dvd_audio;
+mod dvd_captions;
 mod dvd_decode;
 mod dvd_navigation;
 mod dvd_overlay;

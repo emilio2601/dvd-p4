@@ -103,6 +103,7 @@ pub(crate) struct AudioTrack {
 }
 
 pub(crate) trait Observer {
+    fn captions(&mut self, _pairs: [Option<[u8; 2]>; 2]) {}
     fn nav(&mut self, _nav: dvd_p4_dvd_menu::nav::Nav) -> io::Result<()> {
         Ok(())
     }
@@ -378,6 +379,7 @@ impl Write for HashWriter {
 
 #[derive(Default)]
 struct VideoOutput {
+    captions: crate::dvd_captions::Extractor,
     digest: HashWriter,
     timestamps: VideoPtsAssociator<256>,
     timeline: VideoTimeline,
@@ -416,6 +418,12 @@ impl VideoOutput {
                 self.chapters.pop_front();
             }
             let chapter = self.chapters.front().map_or(0, |entry| entry.1);
+            let pairs = self.captions.picture(
+                frame.syntax.first_picture().header.position.byte_offset,
+                frame.syntax.first_picture().header.temporal_reference,
+                pts.duration_90khz,
+            )?;
+            observer.captions(pairs);
             observer.video(frame, pts, chapter)?;
         }
         Ok(())
@@ -506,6 +514,7 @@ impl Streams {
                         .timestamps
                         .push_packet(pts_90khz, payload)
                         .map_err(invalid)?;
+                    self.output.captions.push(payload)?;
                     self.video
                         .push(payload, |event| self.output.event(event, observer))?;
                     self.video_bytes += u64::try_from(payload.len())?;

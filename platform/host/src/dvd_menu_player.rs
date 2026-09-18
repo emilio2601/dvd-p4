@@ -22,6 +22,7 @@ impl Player {
         self.title = route.position.title;
         self.route = Some(route);
         self.overlays = Overlays::default();
+        *self.cc_screens = [[dvd_p4_cea608::Cell::EMPTY; 480]; 4];
         self.silent_start = None;
         self.still_deadline = None;
         self.completion_handled = false;
@@ -57,7 +58,12 @@ impl Player {
             return Ok(());
         };
         let pts = self.menu_pts();
-        if let Some(pixels) = self.overlays.render(
+        let phase = (pts / 45_000).is_multiple_of(2);
+        if self.cc_channel != 0 && self.cc_phase != phase {
+            self.overlays.invalidate();
+        }
+        self.cc_phase = phase;
+        if let Some(mut pixels) = self.overlays.render(
             pts,
             (config.width, config.height),
             &route.palette,
@@ -65,6 +71,19 @@ impl Player {
             route.subtitles_enabled,
         )? && let Some(renderer) = &mut self.renderer
         {
+            if self.cc_channel != 0
+                && matches!(
+                    route.position.domain,
+                    crate::dvd_navigation::Domain::Title(_)
+                )
+            {
+                dvd_p4_host::video::paint_captions(
+                    &mut pixels,
+                    (config.width, config.height),
+                    &self.cc_screens[self.cc_channel - 1],
+                    phase,
+                )?;
+            }
             renderer.set_dvd_overlay(&pixels)?;
             if self.has_picture {
                 renderer.redraw()?;
@@ -159,6 +178,13 @@ impl Player {
         self.redraw_menu()
     }
     pub(super) fn menu_key(&mut self, key: &Key) -> Result<()> {
+        if let Key::Character(text) = key
+            && text.eq_ignore_ascii_case("c")
+        {
+            self.cc_channel = (self.cc_channel + 1) % 5;
+            self.overlays.invalidate();
+            return self.redraw_menu();
+        }
         if self.action_pending.is_some() {
             return Ok(());
         }

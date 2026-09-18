@@ -410,3 +410,44 @@ record contains the window command, binary digest, and log path.
 | --- | --- |
 | wide-v2 | `53fedec81df4393193080f79dc3924e6e98befb59d065c8a3cbd94775a37fa7d` |
 | standard | `786af8b9241e5e69ee7fa99764752f9fe7e74756e3f0ce620bafe7c89b603f80` |
+
+
+## DVD closed-caption checks
+
+The menu generator accepts `--captions`. It inserts independent DVD GOP
+caption packets into a 29.97 fps title with B pictures. The packets exercise
+CC1 through CC4, both fields, pop-on, paint-on, roll-up, and erase.
+
+```sh
+python3 tools/menus/generate.py /tmp/dvd-captions --aspect 16:9 --captions
+DVDP4_CC_ISO=/tmp/dvd-captions/menus.iso cargo test -p dvd-p4-host \
+  --bin dvd-p4-host --locked generated_caption -- --ignored --nocapture
+```
+
+Repeat with `--aspect 4:3`. Tests check picture display order, timestamps,
+channel memories, and caption reconstruction before the resume timestamp.
+The worker test also checks font rendering. Core tests use independent packet
+and command bytes. The `captions` fuzz target covers packets and channel state.
+See `CEA608.md` for the supported subset and font paths.
+
+Local checks on 2026-09-18 passed for both aspects. The workspace suite passed
+575 tests with 6 ignored media tests. Formatting, Clippy, and the locked fuzz
+build passed. The macOS window showed all four channels. C changed channels
+without a restart. Resize retained caption placement. The final font check
+showed two roll-up rows. Escape closed the player. Caption and DVD subtitle
+selection are independent; their text can overlap.
+
+Fixture manifests are in `/private/tmp/dvd-p4-cc-wide/manifest.json` and
+`/private/tmp/dvd-p4-cc-standard/manifest.json`. The wide directory also has
+`window-validation.json` with the command, binary and font digests, and result.
+The existing local disc chapter 9-10 decode retained the prior PS, video, and
+audio hashes. The log is `/private/tmp/cc-regression.log`.
+
+- PS: `dd667585219f7ec680616014361367d0039d42cb133e0ba0b0e485afbe730008`
+- Video: `f7aa5cbfe0d4fa67dffe77fa3f6203a0422c0931fa5fbaa13471229740727cc6`
+- Audio: `41b92a9a3ea0a4fbc97ccd5191536120357470f2fee6ec73740f81140f8f6004`
+
+| Caption fixture | SHA-256 |
+| --- | --- |
+| wide | `27f436fa088004f0828af6926fcbe22a72792fc2ee0b2ee522874c7038067974` |
+| standard | `1941c3256e0f562ecc1176915b9e1fc0315e7b8ee981ebb78064c957739b8185` |

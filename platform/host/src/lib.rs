@@ -4,6 +4,7 @@ use dvd_p4_mpeg2::{FrameAllocation, FrameLayout, FrameStore};
 
 pub mod audio;
 mod benchmark;
+mod caption_text;
 pub mod companion;
 mod compare;
 mod decode;

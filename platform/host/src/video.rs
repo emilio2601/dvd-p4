@@ -1,5 +1,7 @@
 //! Cross-platform Wayland/EGL-first YUV420 video presentation.
 
+pub use crate::caption_text::paint_captions;
+
 use std::{
     borrow::Cow,
     collections::VecDeque,

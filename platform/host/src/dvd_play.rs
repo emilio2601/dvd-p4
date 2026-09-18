@@ -117,6 +117,7 @@ impl Control {
 }
 
 struct Picture {
+    captions: Box<[dvd_p4_cea608::Screen; 4]>,
     config: VideoConfig,
     frame: VideoFrame,
     pixels: Vec<u8>,
@@ -167,6 +168,7 @@ fn send(
 }
 
 struct Output<'a> {
+    captions: dvd_p4_cea608::Decoder,
     route: Option<Arc<Route>>,
     assembly: Assembly,
     epoch: u32,
@@ -190,6 +192,11 @@ impl Output<'_> {
     }
 }
 impl Observer for Output<'_> {
+    fn captions(&mut self, pairs: [Option<[u8; 2]>; 2]) {
+        for (field, pair) in pairs.into_iter().enumerate() {
+            self.captions.push(field, pair.unwrap_or([0x80; 2]));
+        }
+    }
     fn nav(&mut self, nav: dvd_p4_dvd_menu::nav::Nav) -> io::Result<()> {
         self.emit(Media::Nav(Box::new(nav)))
     }
@@ -280,6 +287,7 @@ impl Observer for Output<'_> {
             picture_flags,
         };
         self.emit(Media::Video(Picture {
+            captions: Box::new(self.captions.screens()),
             config,
             frame: metadata,
             pixels,
@@ -326,6 +334,7 @@ fn worker(
             options.audio = request.audio;
         }
         let mut output = Output {
+            captions: dvd_p4_cea608::Decoder::default(),
             route: None,
             assembly: Assembly::default(),
             epoch: request.epoch,
@@ -442,6 +451,9 @@ impl Buffers {
 
 #[allow(clippy::struct_excessive_bools)] // Independent decoder, output, and menu completion states.
 struct Player {
+    cc_channel: usize,
+    cc_screens: Box<[dvd_p4_cea608::Screen; 4]>,
+    cc_phase: bool,
     navigation: Option<Navigator>,
     route: Option<Arc<Route>>,
     overlays: Overlays,
@@ -482,8 +494,15 @@ impl Player {
     fn caption(&self) -> String {
         if let Some(route) = &self.route {
             return format!(
-                "dvd-p4 · {:?} · PGC {} · {} · S subtitles · T on/off · arrows select · Enter activate · M menu · Esc quit",
-                route.position.domain, route.position.pgc, route.subtitle_label
+                "dvd-p4 · {:?} · PGC {} · {} · {} (C) · S subtitles · T on/off · arrows select · Enter activate · M menu · Esc quit",
+                route.position.domain,
+                route.position.pgc,
+                route.subtitle_label,
+                if self.cc_channel == 0 {
+                    "CC off".into()
+                } else {
+                    format!("CC{}", self.cc_channel)
+                }
             );
         }
         format!(
@@ -773,6 +792,10 @@ impl Player {
     }
 
     fn present(&mut self, picture: &Picture) -> Result<()> {
+        if self.cc_screens != picture.captions {
+            self.cc_screens.clone_from(&picture.captions);
+            self.overlays.invalidate();
+        }
         if self.config != Some(picture.config) {
             if let Some(renderer) = &mut self.renderer {
                 renderer.reconfigure(picture.config)?;
@@ -862,6 +885,9 @@ fn run_mode(options: &Options, menus: bool) -> Result<()> {
     let decode =
         thread::spawn(move || worker(worker_options, &worker_control, &sender, output_channels));
     let mut player = Player {
+        cc_channel: 0,
+        cc_screens: Box::new([[dvd_p4_cea608::Cell::EMPTY; 480]; 4]),
+        cc_phase: false,
         navigation,
         route,
         overlays: Overlays::default(),
@@ -1040,6 +1066,7 @@ mod tests {
         let control = Control::new(1);
         let (sender, receiver) = mpsc::sync_channel(2);
         let mut output = Output {
+            captions: dvd_p4_cea608::Decoder::default(),
             route: None,
             assembly: Assembly::default(),
             epoch: 1,
@@ -1263,6 +1290,74 @@ mod tests {
         }
         control.stop();
         worker.join().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires generated caption disc: DVDP4_CC_ISO"]
+    fn generated_caption_worker_restores_caption_on_resume() {
+        let options = Options {
+            path: std::env::var_os("DVDP4_CC_ISO")
+                .expect("set DVDP4_CC_ISO")
+                .into(),
+            title: 1,
+            chapter: 1,
+            end_chapter: None,
+            audio: 1,
+            output: dvd_p4_host::audio::OutputPreference::Stereo,
+        };
+        let mut nav = Navigator::open(&options.path).unwrap();
+        nav.start().unwrap();
+        let route = nav.activate([0x30, 2, 0, 0, 0, 1, 0, 0]).unwrap().unwrap();
+        let control = Arc::new(Control::new(1));
+        let tick = 5 * 720_000;
+        control.seek(Request {
+            epoch: 1,
+            route: Some(Arc::new(route)),
+            chapter: 1,
+            audio: 1,
+            resume_tick: Some(tick),
+        });
+        let (sender, receiver) = mpsc::sync_channel(16);
+        let worker_control = Arc::clone(&control);
+        let worker = thread::spawn(move || super::worker(options, &worker_control, &sender, 2));
+        let mut first = true;
+        loop {
+            match receiver
+                .recv_timeout(Duration::from_secs(15))
+                .unwrap()
+                .media
+            {
+                Media::Video(picture) => {
+                    assert!(picture.frame.pts_90khz * 8 >= tick);
+                    if first {
+                        let text: String =
+                            picture.captions[0][..5].iter().map(|c| c.glyph).collect();
+                        assert_eq!(text, "PAINT");
+                        let mut rgba = vec![0; 720 * 480 * 4];
+                        dvd_p4_host::video::paint_captions(
+                            &mut rgba,
+                            (720, 480),
+                            &picture.captions[0],
+                            true,
+                        )
+                        .unwrap();
+                        assert!(
+                            rgba.as_chunks::<4>()
+                                .0
+                                .iter()
+                                .any(|p| p[0] != 0 && p[3] != 0)
+                        );
+                        first = false;
+                    }
+                }
+                Media::Finished => break,
+                Media::Failed(e) => panic!("{e}"),
+                _ => (),
+            }
+        }
+        control.stop();
+        worker.join().unwrap();
+        assert!(!first);
     }
 
     #[test]
