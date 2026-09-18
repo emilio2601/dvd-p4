@@ -538,8 +538,12 @@ impl Navigator {
     }
     pub fn menu(&mut self, tick: u64) -> Result<Option<Route>> {
         if let Domain::Title(set) = self.position.domain {
-            self.resume = Some((self.position, tick));
+            if self.set(set)?.menus().map_err(invalid)?.is_none() {
+                return Ok(None);
+            }
+            let resume = (self.position, tick);
             self.enter_menu(Domain::Menu(set), 3)?;
+            self.resume = Some(resume);
             self.resume_tick = None;
             self.follow(Action::Continue, true)
         } else {
@@ -747,3 +751,7 @@ mod tests {
         assert_eq!(post.position.domain, Domain::Menu(1));
     }
 }
+
+#[cfg(test)]
+#[path = "dvd_compatibility.rs"]
+mod compatibility;

@@ -60,7 +60,8 @@ manifest records exact commands, binary versions and digests, and input hashes.
 `play-disc IMAGE.iso` starts at first-play. `play-dvd` retains direct title
 selection. Arrow keys follow the authored button links. Enter activates the
 selected button. Mouse input uses physical window coordinates. M calls the
-root menu and saves the title position. Escape closes the player.
+root menu and saves the title position. If the title set has no menu domain,
+M leaves playback and resume state unchanged. Escape closes the player.
 
 The command core supports types 0-3: NOP, Goto, Break, Exit, title jumps,
 menu jumps/calls, PGC/program/cell/chapter links, resume, stream selection,
