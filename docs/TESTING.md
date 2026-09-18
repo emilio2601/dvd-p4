@@ -332,3 +332,46 @@ On this macOS host, the layout API test expanded standard tag `(121 << 16) | 6`
 and bitmap `0x3f` into FL, FR, FC, LFE, SL, SR. Apple AudioFormatGetProperty
 retained the original tag while also returning six channel descriptions.
 The host uses those returned descriptions after checking status and size.
+
+## DVD menu checks
+
+`tools/menus/generate.py` creates project-owned test discs. It needs Python with
+Pillow, the macOS Arial font, FFmpeg, spumux, dvdauthor, and mkisofs. The output
+directory must not exist. Each run writes source images, authoring XML, exact
+commands, tool versions and binary digests, and input/output SHA-256 hashes.
+External tools are used as black boxes. Generated media stays outside Git.
+
+```sh
+python3 tools/menus/generate.py /tmp/dvd-menu-wide --aspect 16:9
+python3 tools/menus/generate.py /tmp/dvd-menu-standard --aspect 4:3
+DVDP4_MENU_ISO=/tmp/dvd-menu-wide/menus.iso cargo test -p dvd-p4-host \
+  --bin dvd-p4-host --locked generated_menu_disc -- --ignored --nocapture
+cargo run --release --locked -p dvd-p4-host -- play-disc /tmp/dvd-menu-wide/menus.iso
+```
+
+The test follows first-play, changes audio through an authored button, enters
+the chapter submenu, checks its loop, starts chapter 2, returns to the menu,
+and resumes. It checks decoded picture/audio counts and visible SPU pixels.
+Run it once for each aspect ratio. The normal unit tests do not require media.
+They cover independent command bytes, loops, malformed packet bounds, bitmap
+runs, split SPU assembly, forced-action timing, and coordinate inverses.
+The `dvd_menus` fuzz target covers IFO, NAV, SPU, and VM inputs.
+
+Local checks, 2026-09-18: generated 4:3 and 16:9 discs passed the navigation
+test. On macOS, the window showed a circular aspect marker and an aligned
+highlight. Arrow keys, Enter, mouse activation, audio-menu selection, chapter
+launch, M, Resume, resize, and Escape were checked. A resized 16:9 window
+retained correct button hit-testing. Repeated two-second menu loops presented
+60 pictures each with no dropped pictures in the recorded sample. These are
+local output checks; they do not measure speaker/display synchronization.
+
+The local fixture records are `/private/tmp/dvd-p4-menus-wide/manifest.json`
+and `/private/tmp/dvd-p4-menus-standard/manifest.json`. The window command,
+binary digest, and result are in `dvd-p4-menus-wide/window-validation.json`.
+The wide fixture has a static loop; the standard fixture has a moving marker.
+The current generator adds the moving marker to both aspect ratios.
+
+| Local image | SHA-256 |
+| --- | --- |
+| Wide menu disc | `fae4ed166bee2b1c7385f5b806e80aa327fd59bb947760984c0b0c794de27d4f` |
+| Standard menu disc | `ae73c041ad905dd7008b1f9c6f4c8858912809bff0523133814c1df8edb10d8a` |

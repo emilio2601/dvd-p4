@@ -103,6 +103,12 @@ pub(crate) struct AudioTrack {
 }
 
 pub(crate) trait Observer {
+    fn nav(&mut self, _nav: dvd_p4_dvd_menu::nav::Nav) -> io::Result<()> {
+        Ok(())
+    }
+    fn subpicture(&mut self, _pts: Option<u64>, _payload: &[u8]) -> io::Result<()> {
+        Ok(())
+    }
     fn output_channels(&self) -> u8 {
         2
     }
@@ -261,6 +267,80 @@ pub(crate) fn decode(options: &Options, observer: &mut dyn Observer, hash: bool)
     Ok(())
 }
 
+/// Decodes one navigation route. Cell addresses use the selected domain's VOB set.
+pub(crate) fn decode_route(
+    path: &std::path::Path,
+    route: &crate::dvd_navigation::Route,
+    observer: &mut dyn Observer,
+) -> Result<()> {
+    use crate::dvd_navigation::Domain;
+    observer.poll()?;
+    let mut udf = UdfReader::mount(FileBlockDevice::open(path)?).map_err(invalid)?;
+    let files = match route.position.domain {
+        Domain::Title(n) => vob_files(&mut udf, n)?,
+        domain => {
+            let name = match domain {
+                Domain::Manager => "VIDEO_TS.VOB".to_owned(),
+                Domain::Menu(n) => format!("VTS_{n:02}_0.VOB"),
+                Domain::Title(_) => unreachable!(),
+            };
+            let file = udf.find(&["VIDEO_TS", &name]).map_err(invalid)?;
+            if file.is_directory() || !file.information_length.is_multiple_of(2048) {
+                return Err("invalid menu VOB file".into());
+            }
+            vec![file]
+        }
+    };
+    let total: u64 = files.iter().map(|f| f.information_length / 2048).sum();
+    let mut streams = Streams::with_output(
+        route.audio.unwrap_or(AudioStream {
+            codec: dvd_p4_dvd_ifo::AudioCodec::Lpcm,
+            stream_number: 0,
+            channels: 2,
+        }),
+        true,
+        observer.output_channels(),
+    )?;
+    if route.audio.is_none() {
+        streams.audio = None;
+    }
+    streams.output.hash = false;
+    streams.output.chapter_boundary(0, route.position.chapter);
+    let mut storage = vec![0; MAX_UNIT_BYTES];
+    let mut parser = ProgramStreamParser::new(&mut storage);
+    let mut input = vec![0; 32 * 2048];
+    for cell in &route.cells {
+        if u64::from(cell.last_sector.0) >= total {
+            return Err("navigation cell exceeds VOB set".into());
+        }
+        let mut sector = u64::from(cell.first_sector.0);
+        let end = u64::from(cell.last_sector.0) + 1;
+        while sector < end {
+            observer.poll()?;
+            let (file, offset, count) = locate(&files, sector, (end - sector).min(32))?;
+            let bytes = count as usize * 2048;
+            udf.read_file_blocks(files[file], offset, &mut input[..bytes])
+                .map_err(invalid)?;
+            for (n, block) in input[..bytes].as_chunks::<2048>().0.iter().enumerate() {
+                if let Some(nav) = dvd_p4_dvd_menu::nav::Nav::sector(block).map_err(invalid)? {
+                    if u64::from(nav.sector) != sector + n as u64
+                        || nav.end_sector > cell.last_sector.0
+                        || nav.vob != cell.vob_id
+                        || nav.cell != cell.cell_id
+                    {
+                        return Err("NAV/IFO cell address mismatch".into());
+                    }
+                    observer.nav(nav)?;
+                }
+                streams.push_to(&mut parser, block, observer)?;
+            }
+            sector += u64::from(count);
+        }
+        parser.finish().map_err(invalid)?;
+    }
+    streams.finish_to(observer)
+}
+
 /// Limits each read to one physical file, one selected cell, and the input buffer.
 fn locate(files: &[UdfFile], mut sector: u64, requested: u64) -> io::Result<(usize, u32, u32)> {
     if requested == 0 {
@@ -345,7 +425,7 @@ impl VideoOutput {
 struct Streams {
     video: IncrementalVideoDecoder,
     output: VideoOutput,
-    audio: Audio,
+    audio: Option<Audio>,
     cut_selection: bool,
     discarded_audio_bytes: usize,
     audio_digest: Sha256,
@@ -382,7 +462,7 @@ impl Streams {
                 hash: true,
                 ..VideoOutput::default()
             },
-            audio: Audio::with_channels(selected, output_channels)?,
+            audio: Some(Audio::with_channels(selected, output_channels)?),
             cut_selection,
             discarded_audio_bytes: 0,
             audio_digest: Sha256::new(),
@@ -433,21 +513,28 @@ impl Streams {
                 Status::Event(Event::PrivateStream1 {
                     pts_90khz, payload, ..
                 }) => {
-                    self.header_disagreements +=
-                        self.audio.push(payload, pts_90khz, |output, samples| {
-                            let time = output.first_tick_720khz;
-                            self.first_audio_tick.get_or_insert(time);
-                            self.end_audio_tick = Some(
-                                time + u64::try_from(output.sample_frames).map_err(invalid)? * 15,
-                            );
-                            if self.output.hash {
-                                self.audio_digest.update(samples);
-                            }
-                            observer.audio(output, samples)?;
-                            self.sample_frames +=
-                                u64::try_from(output.sample_frames).map_err(invalid)?;
-                            Ok(())
-                        })?;
+                    if payload.first().is_some_and(|id| (0x20..=0x3f).contains(id)) {
+                        observer.subpicture(pts_90khz, payload)?;
+                        continue;
+                    }
+                    if let Some(audio) = &mut self.audio {
+                        self.header_disagreements +=
+                            audio.push(payload, pts_90khz, |output, samples| {
+                                let time = output.first_tick_720khz;
+                                self.first_audio_tick.get_or_insert(time);
+                                self.end_audio_tick = Some(
+                                    time + u64::try_from(output.sample_frames).map_err(invalid)?
+                                        * 15,
+                                );
+                                if self.output.hash {
+                                    self.audio_digest.update(samples);
+                                }
+                                observer.audio(output, samples)?;
+                                self.sample_frames +=
+                                    u64::try_from(output.sample_frames).map_err(invalid)?;
+                                Ok(())
+                            })?;
+                    }
                 }
                 Status::Event(Event::Pack { .. } | Event::Skipped { .. } | Event::End) => {}
             }
@@ -461,10 +548,12 @@ impl Streams {
     }
 
     fn finish_to(&mut self, observer: &mut dyn Observer) -> Result<()> {
-        self.discarded_audio_bytes = self.audio.finish(self.cut_selection)?;
+        if let Some(audio) = &mut self.audio {
+            self.discarded_audio_bytes = audio.finish(self.cut_selection)?;
+        }
         self.video
             .finish(|event| self.output.event(event, observer))?;
-        if self.video.report().frames == 0 || self.sample_frames == 0 {
+        if self.video.report().frames == 0 || (self.audio.is_some() && self.sample_frames == 0) {
             return Err(
                 "selected range contains no decoded video or selected audio samples".into(),
             );

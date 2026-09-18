@@ -30,7 +30,7 @@ See `docs/COMPANION.md`.
 
 ## `no_std` policy
 
-`ac3`, `companion-protocol`, `dvd-ifo`, `dvd-lpcm`, `media-io`, `mmc`, `mpeg-ps`, `mpeg2`,
+`ac3`, `companion-protocol`, `dvd-menu`, `dvd-ifo`, `dvd-lpcm`, `media-io`, `mmc`, `mpeg-ps`, `mpeg2`,
 `player-core`, and `udf` compile without `std`. `mpeg2` uses `alloc` for
 bounded data. `frame-pool` and platform crates use `std`. ESP32-P4 runs `std`
 on ESP-IDF.
@@ -45,6 +45,7 @@ on ESP-IDF.
 | `mmc` | `MmcTransport`, M0 proxy framing, read-only probe, bounded DVD-sector reads |
 | `mpeg2` | MPEG-2 video ES syntax and reconstruction, subset below |
 | `mpeg-ps` | bounded incremental PS/PES routing, PTS-to-picture binding |
+| `dvd-menu` | bounded DVD command, NAV, and subpicture interpretation |
 | `dvd-ifo` | borrowed IFO metadata and a constrained sequential chapter route |
 | `dvd-lpcm` | DVD LPCM validation, PTS binding, 48 kHz stereo S16LE unpack |
 | `udf` | validated UDF 1.02 descriptor and path reader |
@@ -110,3 +111,9 @@ Matrices: an intra download needs DC weight 8 and non-zero weights. Downloads
 are converted from zigzag to raster order and persist until the next download
 or sequence header. A non-intra download applies to coded P residuals.
 Syntax, field-pair, and reconstruction detail: `docs/MPEG2.md`.
+
+Local disc navigation uses the menu IFO tables and the `dvd-menu` primitives.
+The host resolves domain transitions to UDF files and cell routes. It owns
+menu clocks, queues, pixel buffers, and input. Shared presentation geometry
+maps DVD coordinates to the framebuffer and maps mouse input back to the DVD.
+The P4 companion protocol has no menu input or overlay extension.

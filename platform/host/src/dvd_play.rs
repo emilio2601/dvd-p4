@@ -1,4 +1,6 @@
 //! Local ISO presentation. The P4 transport is not involved.
+#[path = "dvd_menu_player.rs"]
+mod menu;
 use std::{
     collections::VecDeque,
     error::Error,
@@ -13,6 +15,8 @@ use std::{
 };
 
 use crate::dvd_audio::AudioOutput;
+use crate::dvd_navigation::{Navigator, Route};
+use crate::dvd_overlay::{Assembly, Overlays};
 use dvd_p4_companion_protocol::{
     AudioConfig, AudioData, ColourMatrix, PixelFormat, SampleFormat, VideoConfig, VideoFrame,
     VideoRange,
@@ -42,8 +46,9 @@ const CHANNEL_CAPACITY: usize = 16;
 const AUDIO_CAPACITY: u32 = 48_000;
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct Request {
+    route: Option<Arc<Route>>,
     epoch: u32,
     chapter: u16,
     audio: u16,
@@ -62,6 +67,7 @@ impl Control {
             epoch: AtomicU32::new(1),
             stopped: AtomicBool::new(false),
             request: Mutex::new(Some(Request {
+                route: None,
                 epoch: 1,
                 chapter,
                 audio: 0,
@@ -118,6 +124,8 @@ struct Picture {
 }
 
 enum Media {
+    Nav(Box<dvd_p4_dvd_menu::nav::Nav>),
+    Spu(u64, Vec<u8>),
     Opened(u16),
     Tracks(Vec<AudioTrack>),
     Video(Picture),
@@ -159,6 +167,8 @@ fn send(
 }
 
 struct Output<'a> {
+    route: Option<Arc<Route>>,
+    assembly: Assembly,
     epoch: u32,
     control: &'a Control,
     channel: &'a mpsc::SyncSender<Envelope>,
@@ -180,6 +190,32 @@ impl Output<'_> {
     }
 }
 impl Observer for Output<'_> {
+    fn nav(&mut self, nav: dvd_p4_dvd_menu::nav::Nav) -> io::Result<()> {
+        self.emit(Media::Nav(Box::new(nav)))
+    }
+    fn subpicture(&mut self, pts: Option<u64>, payload: &[u8]) -> io::Result<()> {
+        if self
+            .route
+            .as_ref()
+            .and_then(|r| r.subpicture)
+            .is_some_and(|id| payload.first() == Some(&(0x20 + id)))
+        {
+            let epoch = self.epoch;
+            let control = self.control;
+            let channel = self.channel;
+            self.assembly.push(pts, &payload[1..], |time, bytes| {
+                send(
+                    control,
+                    channel,
+                    Envelope {
+                        epoch,
+                        media: Media::Spu(time, bytes),
+                    },
+                )
+            })?;
+        }
+        Ok(())
+    }
     fn output_channels(&self) -> u8 {
         self.channels
     }
@@ -197,6 +233,15 @@ impl Observer for Output<'_> {
         self.emit(Media::Opened(chapters))
     }
     fn format(&mut self, format: VideoFormat) -> io::Result<()> {
+        if let Some(route) = &self.route {
+            let expected = route.video;
+            let actual = video_config(self.epoch, format)?;
+            if (actual.width, actual.height) != (expected.width, expected.height)
+                || (actual.display_aspect_num, actual.display_aspect_den) != expected.aspect.ratio()
+            {
+                return Err(invalid("IFO/MPEG video attributes disagree"));
+            }
+        }
         self.format = Some(format);
         Ok(())
     }
@@ -281,6 +326,8 @@ fn worker(
             options.audio = request.audio;
         }
         let mut output = Output {
+            route: None,
+            assembly: Assembly::default(),
             epoch: request.epoch,
             control,
             channel,
@@ -289,7 +336,13 @@ fn worker(
             audio_sample: 0,
             channels: output_channels,
         };
-        let result = dvd_decode::decode(&options, &mut output, false);
+        output.route.clone_from(&request.route);
+        let result = if let Some(route) = &request.route {
+            dvd_decode::decode_route(&options.path, route, &mut output)
+                .and_then(|()| output.assembly.finish().map_err(Into::into))
+        } else {
+            dvd_decode::decode(&options, &mut output, false)
+        };
         if control.current(request.epoch) {
             let media = match result {
                 Ok(()) => Media::Finished,
@@ -387,7 +440,17 @@ impl Buffers {
     }
 }
 
+#[allow(clippy::struct_excessive_bools)] // Independent decoder, output, and menu completion states.
 struct Player {
+    navigation: Option<Navigator>,
+    route: Option<Arc<Route>>,
+    overlays: Overlays,
+    silent_start: Option<(Instant, u64)>,
+    still_deadline: Option<Instant>,
+    completion_handled: bool,
+    action_pending: Option<(Instant, [u8; 8])>,
+    cursor: (f64, f64),
+    framebuffer: (u32, u32),
     buffers: Buffers,
     receiver: mpsc::Receiver<Envelope>,
     control: Arc<Control>,
@@ -417,6 +480,12 @@ struct Player {
 
 impl Player {
     fn caption(&self) -> String {
+        if let Some(route) = &self.route {
+            return format!(
+                "dvd-p4 · {:?} · PGC {} · arrows select · Enter activate · M menu · Esc quit",
+                route.position.domain, route.position.pgc
+            );
+        }
         format!(
             "dvd-p4 · Title {} · Chapter {}/{}{} · ←/→ chapters · Home first · R restart · A audio · Esc quit",
             self.title,
@@ -489,6 +558,7 @@ impl Player {
             .ok_or("playback epoch overflow")?;
         // Invalidate the worker before flushing either output queue.
         self.control.seek(Request {
+            route: None,
             epoch,
             chapter,
             audio: self.selected_audio,
@@ -528,6 +598,20 @@ impl Player {
                 break;
             };
             match media {
+                Media::Nav(nav) => {
+                    if self.overlays.nav.len() >= 64 {
+                        self.buffers.defer(Media::Nav(nav));
+                        break;
+                    }
+                    self.overlays.nav.push_back(*nav);
+                }
+                Media::Spu(pts, bytes) => {
+                    if self.overlays.spu.len() >= 64 {
+                        self.buffers.defer(Media::Spu(pts, bytes));
+                        break;
+                    }
+                    self.overlays.spu.push_back((pts, bytes));
+                }
                 Media::Opened(chapters) => self.chapters = chapters,
                 Media::Tracks(tracks) => {
                     self.tracks = tracks;
@@ -574,6 +658,7 @@ impl Player {
         Ok(())
     }
 
+    #[allow(clippy::too_many_lines)]
     fn pump(&mut self) -> Result<()> {
         if self
             .notice_until
@@ -591,19 +676,38 @@ impl Player {
             self.last_motion = Instant::now();
             self.last_rendered = clock.rendered_frames;
         }
+        let silent = self.route.as_ref().is_some_and(|r| r.audio.is_none());
         let progress_limit = if self.anchored { 10 } else { 120 };
-        if !self.finished && self.last_motion.elapsed() > Duration::from_secs(progress_limit) {
+        if !silent
+            && !self.finished
+            && self.last_motion.elapsed() > Duration::from_secs(progress_limit)
+        {
             return Err("local playback exceeded the audio progress timeout".into());
         }
-        if !self.anchored {
-            return Ok(());
-        }
-        let mut presentation = self
-            .timeline
-            .observe_clock(clock)
-            .map_err(|e| invalid(format!("{e:?}")))?;
+        let mut presentation = if silent {
+            if self.silent_start.is_none() {
+                let Some(front) = self.buffers.video.front() else {
+                    return Ok(());
+                };
+                self.silent_start = Some((Instant::now(), front.frame.pts_90khz));
+            }
+            let (start, pts) = self.silent_start.ok_or("missing silent clock")?;
+            dvd_p4_player_core::PresentationClock {
+                epoch: self.buffers.epoch,
+                pts_90khz: pts
+                    + u64::try_from(start.elapsed().as_micros())?.saturating_mul(90) / 1000,
+                monotonic_ns: 0,
+            }
+        } else {
+            if !self.anchored {
+                return Ok(());
+            }
+            self.timeline
+                .observe_clock(clock)
+                .map_err(|e| invalid(format!("{e:?}")))?
+        };
         self.position_tick = Some(presentation.pts_90khz.saturating_mul(8));
-        if self.buffers.ended && clock.queued_frames == 0 {
+        if !silent && self.buffers.ended && clock.queued_frames == 0 {
             let (start, pts) = *self
                 .tail
                 .get_or_insert((Instant::now(), presentation.pts_90khz));
@@ -644,6 +748,7 @@ impl Player {
                 self.audio.diagnostics()
             );
         }
+        self.menu_tick(presentation.pts_90khz)?;
         if !self.finished && self.last_progress.elapsed() >= Duration::from_secs(5) {
             self.last_progress = Instant::now();
             eprintln!(
@@ -671,6 +776,7 @@ impl Player {
                 )?);
             }
             self.config = Some(picture.config);
+            self.overlays.invalidate();
         }
         self.renderer
             .as_mut()
@@ -691,6 +797,34 @@ impl Drop for Player {
 
 #[allow(deprecated, clippy::too_many_lines)]
 pub(crate) fn run(options: &Options) -> Result<()> {
+    run_mode(options, false)
+}
+pub(crate) fn run_menus(options: &Options) -> Result<()> {
+    if options.title != 1
+        || options.chapter != 1
+        || options.end_chapter.is_some()
+        || options.audio != 1
+    {
+        return Err("play-disc starts at first-play; use play-dvd for direct title, chapter, or audio selection".into());
+    }
+    run_mode(options, true)
+}
+#[allow(deprecated, clippy::too_many_lines)]
+fn run_mode(options: &Options, menus: bool) -> Result<()> {
+    let mut navigation = if menus {
+        Some(Navigator::open(&options.path)?)
+    } else {
+        None
+    };
+    let route = navigation
+        .as_mut()
+        .map(Navigator::start)
+        .transpose()?
+        .flatten()
+        .map(Arc::new);
+    if menus && route.is_none() {
+        return Ok(());
+    }
     let audio = CpalAudioSink::open_local(1, AUDIO_CAPACITY, options.output)?;
     let output_channels = audio.channels();
     eprintln!(
@@ -706,12 +840,30 @@ pub(crate) fn run(options: &Options) -> Result<()> {
     initial.clear_color(0.0, 0.0, 0.0, 1.0);
     initial.finish()?;
     let control = Arc::new(Control::new(options.chapter));
+    if route.is_some() {
+        control.seek(Request {
+            route: route.clone(),
+            epoch: 1,
+            chapter: 1,
+            audio: 1,
+            resume_tick: None,
+        });
+    }
     let (sender, receiver) = mpsc::sync_channel(CHANNEL_CAPACITY);
     let worker_control = Arc::clone(&control);
     let worker_options = options.clone();
     let decode =
         thread::spawn(move || worker(worker_options, &worker_control, &sender, output_channels));
     let mut player = Player {
+        navigation,
+        route,
+        overlays: Overlays::default(),
+        silent_start: None,
+        still_deadline: None,
+        completion_handled: false,
+        action_pending: None,
+        cursor: (-1.0, -1.0),
+        framebuffer: window.inner_size().into(),
         buffers: Buffers::new(1),
         receiver,
         control: Arc::clone(&control),
@@ -764,6 +916,12 @@ pub(crate) fn run(options: &Options) -> Result<()> {
                     event: WindowEvent::KeyboardInput { event, .. },
                     ..
                 } if event.state == ElementState::Pressed && !event.repeat => {
+                    if player.navigation.is_some()
+                        && event.logical_key != Key::Named(NamedKey::Escape)
+                    {
+                        player.menu_key(&event.logical_key)?;
+                        return Ok(());
+                    }
                     let chapter = match event.logical_key {
                         Key::Named(NamedKey::Escape) => {
                             player.control.stop();
@@ -791,9 +949,26 @@ pub(crate) fn run(options: &Options) -> Result<()> {
                     }
                 }
                 Event::WindowEvent {
+                    event: WindowEvent::CursorMoved { position, .. },
+                    ..
+                } => {
+                    player.cursor = (position.x, position.y);
+                    player.menu_mouse(false)?;
+                }
+                Event::WindowEvent {
+                    event:
+                        WindowEvent::MouseInput {
+                            state: ElementState::Pressed,
+                            button: glium::winit::event::MouseButton::Left,
+                            ..
+                        },
+                    ..
+                } => player.menu_mouse(true)?,
+                Event::WindowEvent {
                     event: WindowEvent::Resized(size),
                     ..
                 } => {
+                    player.framebuffer = (size.width, size.height);
                     if let Some(renderer) = &player.renderer {
                         renderer.resize((size.width, size.height));
                     } else if let Some(display) = &player.display
@@ -816,6 +991,12 @@ pub(crate) fn run(options: &Options) -> Result<()> {
                 }
                 Event::AboutToWait => {
                     player.pump()?;
+                    if player.navigation.as_ref().is_some_and(|n| n.stopped) {
+                        player.control.stop();
+                        player.audio.reset();
+                        closing = true;
+                        target.exit();
+                    }
                     let next_caption = player.caption();
                     if next_caption != caption {
                         window.set_title(&next_caption);
@@ -852,6 +1033,8 @@ mod tests {
         let control = Control::new(1);
         let (sender, receiver) = mpsc::sync_channel(2);
         let mut output = Output {
+            route: None,
+            assembly: Assembly::default(),
             epoch: 1,
             control: &control,
             channel: &sender,
@@ -918,6 +1101,7 @@ mod tests {
             {
                 if epoch != 1 {
                     control.seek(Request {
+                        route: None,
                         epoch,
                         chapter: 1,
                         audio,
@@ -957,6 +1141,9 @@ mod tests {
                         Media::Finished => break,
                         Media::Failed(error) => panic!("{error}"),
                         Media::Opened(_) => (),
+                        Media::Nav(_) | Media::Spu(_, _) => {
+                            panic!("unexpected menu data on direct route")
+                        }
                     }
                 }
                 assert!(first_audio.is_some());
@@ -971,12 +1158,14 @@ mod tests {
     fn latest_seek_replaces_pending_selection() {
         let control = Control::new(1);
         control.seek(Request {
+            route: None,
             epoch: 2,
             chapter: 9,
             audio: 1,
             resume_tick: None,
         });
         control.seek(Request {
+            route: None,
             epoch: 3,
             chapter: 12,
             audio: 2,
@@ -1018,6 +1207,7 @@ mod tests {
             done.send(result.unwrap_err().kind()).unwrap();
         });
         control.seek(Request {
+            route: None,
             epoch: 2,
             chapter: 12,
             audio: 1,

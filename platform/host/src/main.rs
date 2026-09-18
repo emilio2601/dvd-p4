@@ -9,6 +9,8 @@ use std::{
 
 mod dvd_audio;
 mod dvd_decode;
+mod dvd_navigation;
+mod dvd_overlay;
 mod dvd_play;
 mod dvd_probe;
 mod io_retry;
@@ -55,6 +57,9 @@ fn run() -> Result<(), Box<dyn Error>> {
             .and_then(|device| scsi_probe::trace_drive(&DriveSpec::parse(&device)?)),
         Some("probe-link") => {
             exactly_one_path(&mut args).and_then(|link| probe_link(&LinkSpec::parse(&link)?))
+        }
+        Some("play-disc") => {
+            dvd_decode::arguments(&mut args).and_then(|options| dvd_play::run_menus(&options))
         }
         Some("play-dvd") => {
             dvd_decode::arguments(&mut args).and_then(|options| dvd_play::run(&options))
@@ -189,7 +194,7 @@ fn benchmark_arguments(
 fn print_usage(program: &Path) {
     let program = program.file_name().unwrap_or_default().to_string_lossy();
     eprintln!(
-        "usage:\n  {program} inspect-m2v INPUT.m2v\n  {program} decode-m2v INPUT.m2v OUTPUT.yuv\n  {program} compare-m2v INPUT.m2v REFERENCE.yuv\n  {program} benchmark-m2v INPUT.m2v [ITERATIONS]\n  {program} inspect-ps INPUT.mpg\n  {program} play-dvd IMAGE.iso [--title N] [--chapter N] [--end-chapter N] [--audio N] [--stereo | --speaker-map FL,FR,FC,LFE,SL,SR]\n  {program} decode-dvd IMAGE.iso [--title N] [--chapter N] [--end-chapter N] [--audio N]\n  {program} inspect-dvd IMAGE.iso\n  {program} inspect-udf IMAGE.iso\n  {program} probe-audio\n  {program} probe-video\n  {program} probe-link LINK\n  {program} probe-drive DRIVE\n  {program} trace-drive DRIVE\n  {program} serve LINK DRIVE\n  {program} play LINK DRIVE [--start SECTORS|PERCENT%]\n\nLINK is a CDC ACM tty path, or usb[:VVVV:PPPP[:SERIAL]] for the raw USB CDC interface (default 303a:4001).\nDRIVE is a Linux SCSI node (/dev/bsg/*, /dev/sg*, /dev/sr*), or usb[:VVVV:PPPP[:SERIAL]] for USB Bulk-Only Transport."
+        "usage:\n  {program} inspect-m2v INPUT.m2v\n  {program} decode-m2v INPUT.m2v OUTPUT.yuv\n  {program} compare-m2v INPUT.m2v REFERENCE.yuv\n  {program} benchmark-m2v INPUT.m2v [ITERATIONS]\n  {program} inspect-ps INPUT.mpg\n  {program} play-disc IMAGE.iso\n  {program} play-dvd IMAGE.iso [--title N] [--chapter N] [--end-chapter N] [--audio N] [--stereo | --speaker-map FL,FR,FC,LFE,SL,SR]\n  {program} decode-dvd IMAGE.iso [--title N] [--chapter N] [--end-chapter N] [--audio N]\n  {program} inspect-dvd IMAGE.iso\n  {program} inspect-udf IMAGE.iso\n  {program} probe-audio\n  {program} probe-video\n  {program} probe-link LINK\n  {program} probe-drive DRIVE\n  {program} trace-drive DRIVE\n  {program} serve LINK DRIVE\n  {program} play LINK DRIVE [--start SECTORS|PERCENT%]\n\nLINK is a CDC ACM tty path, or usb[:VVVV:PPPP[:SERIAL]] for the raw USB CDC interface (default 303a:4001).\nDRIVE is a Linux SCSI node (/dev/bsg/*, /dev/sg*, /dev/sr*), or usb[:VVVV:PPPP[:SERIAL]] for USB Bulk-Only Transport."
     );
 }
 

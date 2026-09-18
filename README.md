@@ -69,6 +69,8 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo run --release -p dvd-p4-host -- inspect-dvd path/to/disc.iso
 # Decode a chapter range locally; report hashes and timestamps, without A/V output:
 cargo run --release -p dvd-p4-host -- decode-dvd path/to/disc.iso --title 1 --chapter 9 --end-chapter 10
+# Follow first-play and authored menus (supported subset):
+cargo run --release -p dvd-p4-host -- play-disc path/to/disc.iso
 # Play an ISO locally with audio and chapter controls:
 cargo run --release -p dvd-p4-host -- play-dvd path/to/disc.iso --chapter 1
 cargo run -p dvd-p4-host -- inspect-m2v path/to/stream.m2v
@@ -99,6 +101,10 @@ or 16-bit stereo LPCM. Local playback selects 5.1 when the macOS device
 reports a supported speaker layout; otherwise it falls back to stereo.
 Use `--speaker-map FL,FR,FC,LFE,SL,SR` for an explicit device channel order,
 or `--stereo` to force downmix. See `docs/TESTING.md` for limits.
+
+`play-disc` uses arrows and Enter for DVD buttons, the mouse for selection,
+M for the root menu, and Escape to quit. See [menu support](docs/DVD_MENUS.md)
+for the supported command and presentation subset.
 
 ## Documents
 

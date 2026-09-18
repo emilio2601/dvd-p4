@@ -161,8 +161,9 @@ increase. Each chapter list must have at least one entry. The first program
 must start at cell 1. These are parser subset rules, not Book requirements.
 Unparsed fields and tables are not validated. Command bytes remain opaque;
 counts and storage bounds are checked. Angle flags, still times, and playback
-mode are metadata. `LinearTitle` applies the selection rules below. Menus, the DVD virtual
-machine, general stream selection, BUP recovery, and NAV packets are not implemented.
+mode are metadata. `LinearTitle` applies the selection rules below.
+The separate `play-disc` route adds menus, commands, NAV packets, and
+subpictures within the limits in `DVD_MENUS.md`. BUP recovery is not implemented.
 The parser makes no claim about CSS or region support.
 
 ### Evidence

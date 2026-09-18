@@ -78,6 +78,7 @@ pub struct GliumVideoSink {
     y: Texture2d,
     cb: Texture2d,
     cr: Texture2d,
+    dvd_overlay: Texture2d,
     overlay: Option<crate::overlay::Overlay>,
 }
 
@@ -126,7 +127,13 @@ impl GliumVideoSink {
             u32::from(config.width / 2),
             u32::from(config.height / 2),
         )?;
+        let dvd_overlay = rgba_texture(
+            &display,
+            config,
+            &vec![0; usize::from(config.width) * usize::from(config.height) * 4],
+        )?;
         Ok(Self {
+            dvd_overlay,
             display,
             config,
             vertices,
@@ -168,6 +175,11 @@ impl GliumVideoSink {
             &self.display,
             u32::from(config.width / 2),
             u32::from(config.height / 2),
+        )?;
+        self.dvd_overlay = rgba_texture(
+            &self.display,
+            config,
+            &vec![0; usize::from(config.width) * usize::from(config.height) * 4],
         )?;
         self.config = config;
         Ok(())
@@ -230,6 +242,7 @@ impl GliumVideoSink {
             y_plane: plane_sampler(&self.y),
             cb_plane: plane_sampler(&self.cb),
             cr_plane: plane_sampler(&self.cr),
+            dvd_overlay: plane_sampler(&self.dvd_overlay),
             display_scale: scale,
         };
         let mut target = self.display.draw();
@@ -247,6 +260,14 @@ impl GliumVideoSink {
             overlay.draw(&mut target, dimensions)?;
         }
         target.finish().map_err(backend)
+    }
+
+    /// Uploads a DVD-coordinate RGBA overlay. It shares the video viewport.
+    /// # Errors
+    /// Returns an error for invalid dimensions or failed texture allocation.
+    pub fn set_dvd_overlay(&mut self, pixels: &[u8]) -> Result<(), VideoSinkError> {
+        self.dvd_overlay = rgba_texture(&self.display, self.config, pixels)?;
+        Ok(())
     }
 
     /// Sets a short ASCII playback notice. Empty text removes the notice.
@@ -647,6 +668,26 @@ fn write_plane(texture: &Texture2d, bytes: &[u8], width: u32, height: u32) {
     );
 }
 
+fn rgba_texture(
+    display: &WindowDisplay,
+    config: VideoConfig,
+    pixels: &[u8],
+) -> Result<Texture2d, VideoSinkError> {
+    if pixels.len() != usize::from(config.width) * usize::from(config.height) * 4 {
+        return Err(VideoSinkError::InvalidConfiguration);
+    }
+    Texture2d::new(
+        display,
+        RawImage2d {
+            data: Cow::Borrowed(pixels),
+            width: u32::from(config.width),
+            height: u32::from(config.height),
+            format: ClientFormat::U8U8U8U8,
+        },
+    )
+    .map_err(backend)
+}
+
 fn plane_sampler(texture: &Texture2d) -> Sampler<'_, Texture2d> {
     texture
         .sampled()
@@ -674,6 +715,7 @@ fn yuv_program(display: &WindowDisplay) -> Result<Program, VideoSinkError> {
         uniform sampler2D y_plane;
         uniform sampler2D cb_plane;
         uniform sampler2D cr_plane;
+        uniform sampler2D dvd_overlay;
         void main() {
             float y = 1.164383 * (texture(y_plane, v_tex_coord).r - 0.062745);
             float cb = texture(cb_plane, v_tex_coord).r - 0.5;
@@ -683,7 +725,8 @@ fn yuv_program(display: &WindowDisplay) -> Result<Program, VideoSinkError> {
                 y - 0.391762 * cb - 0.812968 * cr,
                 y + 2.017232 * cb
             );
-            color = vec4(clamp(rgb, 0.0, 1.0), 1.0);
+            vec4 overlay = texture(dvd_overlay, v_tex_coord);
+            color = vec4(mix(clamp(rgb, 0.0, 1.0), overlay.rgb, overlay.a), 1.0);
         }
     ";
     const VERTEX_ES_100: &str = r"
@@ -704,6 +747,7 @@ fn yuv_program(display: &WindowDisplay) -> Result<Program, VideoSinkError> {
         uniform sampler2D y_plane;
         uniform sampler2D cb_plane;
         uniform sampler2D cr_plane;
+        uniform sampler2D dvd_overlay;
         void main() {
             float y = 1.164383 * (texture2D(y_plane, v_tex_coord).r - 0.062745);
             float cb = texture2D(cb_plane, v_tex_coord).r - 0.5;
@@ -713,7 +757,8 @@ fn yuv_program(display: &WindowDisplay) -> Result<Program, VideoSinkError> {
                 y - 0.391762 * cb - 0.812968 * cr,
                 y + 2.017232 * cb
             );
-            gl_FragColor = vec4(clamp(rgb, 0.0, 1.0), 1.0);
+            vec4 overlay = texture2D(dvd_overlay, v_tex_coord);
+            gl_FragColor = vec4(mix(clamp(rgb, 0.0, 1.0), overlay.rgb, overlay.a), 1.0);
         }
     ";
 
@@ -751,16 +796,19 @@ fn plane_ranges(config: VideoConfig, actual: usize) -> Result<PlaneRanges, Video
     })
 }
 
-#[allow(clippy::cast_precision_loss)]
+#[allow(clippy::cast_possible_truncation)] // Scale is bounded to 0..=1.
 fn aspect_scale(config: VideoConfig, framebuffer: (u32, u32)) -> [f32; 2] {
-    let framebuffer_aspect = framebuffer.0 as f32 / framebuffer.1.max(1) as f32;
-    let display_aspect =
-        f32::from(config.display_aspect_num) / f32::from(config.display_aspect_den);
-    if framebuffer_aspect > display_aspect {
-        [display_aspect / framebuffer_aspect, 1.0]
-    } else {
-        [1.0, framebuffer_aspect / display_aspect]
-    }
+    dvd_p4_player_core::geometry::Viewport::fit(
+        (config.width, config.height),
+        (config.display_aspect_num, config.display_aspect_den),
+        framebuffer,
+    )
+    .map_or([0.0, 0.0], |v| {
+        [
+            (v.width / f64::from(framebuffer.0)) as f32,
+            (v.height / f64::from(framebuffer.1)) as f32,
+        ]
+    })
 }
 
 fn probe_config() -> VideoConfig {
