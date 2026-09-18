@@ -17,6 +17,10 @@ jobs:
           components: rustfmt, clippy
       - name: Format
         run: cargo fmt --all -- --check
+      - name: Install Linux audio dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends libasound2-dev
       - name: Test
         run: cargo test --workspace --all-targets --locked
       - name: Clippy
