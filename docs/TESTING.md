@@ -400,9 +400,11 @@ The fuzz target includes subtitle counts and attributes.
 Local checks on 2026-09-18 passed for both aspects. The 4:3 disc also passed
 the menu regression. Manifests and validation logs are under
 `/private/tmp/dvd-p4-subtitles-wide-v2` and
-`/private/tmp/dvd-p4-subtitles-standard`. The new subtitle controls have not
-had a manual window check: automatic approval review blocked launching the
-rebuilt test player.
+`/private/tmp/dvd-p4-subtitles-standard`. After explicit launch approval, the macOS window check passed on the wide
+disc: English and French captions, S track selection, T hide/restore, and
+forced display with normal captions off. A resized 16:9 window retained
+subtitle placement. Escape closed the player. The wide fixture validation
+record contains the window command, binary digest, and log path.
 
 | Subtitle fixture | SHA-256 |
 | --- | --- |
