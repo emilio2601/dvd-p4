@@ -103,6 +103,7 @@ pub(crate) struct AudioTrack {
 }
 
 pub(crate) trait Observer {
+    fn reset_captions(&mut self) {}
     fn captions(&mut self, _pairs: [Option<[u8; 2]>; 2]) {}
     fn nav(&mut self, _nav: dvd_p4_dvd_menu::nav::Nav) -> io::Result<()> {
         Ok(())
@@ -418,12 +419,17 @@ impl VideoOutput {
                 self.chapters.pop_front();
             }
             let chapter = self.chapters.front().map_or(0, |entry| entry.1);
-            let pairs = self.captions.picture(
+            match self.captions.picture(
                 frame.syntax.first_picture().header.position.byte_offset,
                 frame.syntax.first_picture().header.temporal_reference,
                 pts.duration_90khz,
-            )?;
-            observer.captions(pairs);
+            ) {
+                Ok(pairs) => observer.captions(pairs),
+                Err(error) => {
+                    eprintln!("DVD captions disabled for this route: {error}");
+                    observer.reset_captions();
+                }
+            }
             observer.video(frame, pts, chapter)?;
         }
         Ok(())
@@ -836,6 +842,66 @@ mod stream_tests {
         assert_eq!(capture.pictures[0].0.pts_90khz, 90_000);
         assert_eq!(capture.pictures[0].1, 9);
         assert_eq!(capture.pictures[0].2, vec![128; 16 * 16 * 3 / 2]);
+    }
+
+    #[test]
+    fn unsupported_caption_timing_keeps_audio_and_video() {
+        #[derive(Default)]
+        struct Capture {
+            resets: usize,
+            pictures: usize,
+            pcm: Vec<u8>,
+        }
+        impl Observer for Capture {
+            fn reset_captions(&mut self) {
+                self.resets += 1;
+            }
+            fn video(
+                &mut self,
+                frame: HostDecodedFrame,
+                pts: VideoTimestamp,
+                _: u16,
+            ) -> io::Result<()> {
+                assert_eq!(pts.duration_90khz, 3600);
+                let mut pixels = Vec::new();
+                write_visible_frame(&mut pixels, frame.layout, frame.frame.as_ref())?;
+                assert_eq!(pixels, vec![128; 16 * 16 * 3 / 2]);
+                self.pictures += 1;
+                Ok(())
+            }
+            fn audio(&mut self, _: AudioOutput, samples: &[u8]) -> io::Result<()> {
+                self.pcm.extend_from_slice(samples);
+                Ok(())
+            }
+        }
+        let (plain, expected_pcm) = cell();
+        let video_end = 6 + usize::from(u16::from_be_bytes([plain[4], plain[5]]));
+        let mut video = plain[14..video_end].to_vec();
+        let picture = video.windows(4).position(|b| b == [0, 0, 1, 0]).unwrap();
+        // Independent GOP + one DVD caption segment, before the 25 fps picture.
+        video.splice(
+            picture..picture,
+            [
+                0, 0, 1, 0xb8, 0, 8, 0, 0x40, 0, 0, 1, 0xb2, 0x43, 0x43, 1, 0xf8, 0x82, 0xff, 0x94,
+                0x20, 0xfe, 0x80, 0x80,
+            ],
+        );
+        let mut bytes = pes(0xe0, 90_000, &video);
+        bytes.extend_from_slice(&plain[video_end..]);
+        for chunk in [1, 13, 2048] {
+            let mut storage = vec![0; MAX_UNIT_BYTES];
+            let mut parser = ProgramStreamParser::new(&mut storage);
+            let mut streams = Streams::new().unwrap();
+            let mut capture = Capture::default();
+            for part in bytes.chunks(chunk) {
+                streams.push_to(&mut parser, part, &mut capture).unwrap();
+            }
+            parser.finish().unwrap();
+            streams.finish_to(&mut capture).unwrap();
+            assert_eq!(capture.resets, 1);
+            assert_eq!(capture.pictures, 1);
+            assert_eq!(capture.pcm, expected_pcm);
+        }
     }
 
     #[test]

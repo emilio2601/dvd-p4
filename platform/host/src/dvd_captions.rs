@@ -6,6 +6,7 @@ pub(crate) struct Extractor {
     units: StartCodeUnitAssembler,
     groups: VecDeque<(u64, Option<Packet>)>,
     before_picture: bool,
+    disabled: bool,
 }
 impl Default for Extractor {
     fn default() -> Self {
@@ -13,11 +14,15 @@ impl Default for Extractor {
             units: StartCodeUnitAssembler::new(4 * 1024 * 1024),
             groups: VecDeque::new(),
             before_picture: false,
+            disabled: false,
         }
     }
 }
 impl Extractor {
     pub fn push(&mut self, bytes: &[u8]) -> io::Result<()> {
+        if self.disabled {
+            return Ok(());
+        }
         let mut result = Ok(());
         let groups = &mut self.groups;
         let before = &mut self.before_picture;
@@ -77,6 +82,8 @@ impl Extractor {
             return Ok([None; 2]);
         }
         if duration != 3003 {
+            self.disabled = true;
+            self.groups.clear();
             return Err(io::Error::other(
                 "DVD CC currently requires 29.97 fps without repeated fields",
             ));
@@ -111,6 +118,10 @@ mod tests {
             assert_eq!(e.picture(34, 1, 3003).unwrap()[0], Some([0xc8, 0x49]));
             assert_eq!(e.picture(34, 0, 3003).unwrap()[0], Some([0x94, 0x20]));
             assert!(e.picture(34, 0, 4504).is_err());
+            // A later ordinary picture cannot restart a partially decoded service.
+            e.push(&bytes).unwrap();
+            assert_eq!(e.picture(34, 0, 3003).unwrap(), [None; 2]);
+            assert_eq!(e.picture(34, 0, 4505).unwrap(), [None; 2]);
         }
     }
     #[test]

@@ -192,6 +192,9 @@ impl Output<'_> {
     }
 }
 impl Observer for Output<'_> {
+    fn reset_captions(&mut self) {
+        self.captions = dvd_p4_cea608::Decoder::default();
+    }
     fn captions(&mut self, pairs: [Option<[u8; 2]>; 2]) {
         for (field, pair) in pairs.into_iter().enumerate() {
             self.captions.push(field, pair.unwrap_or([0x80; 2]));
@@ -1060,6 +1063,35 @@ fn run_mode(options: &Options, menus: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn caption_reset_clears_visible_and_hidden_channel_memories() {
+        let control = Control::new(1);
+        let (sender, _) = mpsc::sync_channel(2);
+        let mut output = Output {
+            captions: dvd_p4_cea608::Decoder::default(),
+            route: None,
+            assembly: Assembly::default(),
+            epoch: 1,
+            control: &control,
+            channel: &sender,
+            format: None,
+            resume_tick: None,
+            audio_sample: 0,
+            channels: 2,
+        };
+        // Paint-on then hidden pop-on text, independently specified odd parity.
+        for pair in [[0x94, 0x29], [0xc8, 0x49], [0x94, 0x20], [0xc8, 0x49]] {
+            output.captions([Some(pair), Some(pair)]);
+        }
+        assert!(output.captions.screens()[0].iter().any(|c| c.glyph == 'H'));
+        output.reset_captions();
+        output.captions([Some([0x94, 0x2f]); 2]);
+        assert_eq!(
+            output.captions.screens(),
+            [[dvd_p4_cea608::Cell::EMPTY; 480]; 4]
+        );
+    }
 
     #[test]
     fn resume_trims_pcm_at_a_sample_boundary_and_rebases_the_new_epoch() {
