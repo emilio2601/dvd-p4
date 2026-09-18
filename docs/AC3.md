@@ -91,6 +91,20 @@ Dither uses an independent, deterministic uniform generator, as permitted by
 6.3.4. It will not match another decoder's random samples. Floating-point
 rounding can also differ across targets.
 
+## Host command
+
+From the repository root:
+
+```sh
+cargo run --release -p dvd-p4-host --bin decode-ac3 -- input.ac3 output.f32
+```
+
+The output is native-channel interleaved `f32le`. The command prints the rate,
+layout, and frame count. It creates a new output file and rejects an existing
+path. On a later input error, the file contains only preceding complete frames.
+DVD PES assembly, player routing, timestamps, gain, and device output are not
+part of this command.
+
 ## Test evidence
 
 `testdata/ac3/manifest.json` records synthetic PCM generation, FFmpeg 8.1.1
@@ -117,6 +131,19 @@ python3 tools/ac3/generate-fixtures.py
 python3 tools/ac3/manual-fixture.py
 cargo test -p dvd-p4-ac3 --locked
 ```
+
+Run the host-only fuzz target from `fuzz/`:
+
+```sh
+mkdir -p corpus/ac3_decoder
+cp ../testdata/ac3/*.ac3 corpus/ac3_decoder/
+cargo fuzz run ac3_decoder corpus/ac3_decoder -- -max_len=8192 -max_total_time=30 -timeout=10
+```
+
+The harness tries original input, then repairs CRC words with independent
+polynomial division to test syntax and DSP paths. A local sanitizer run
+completed 25028 executions in 31 seconds without a failure. This is a smoke
+test, not proof of full conformance.
 
 ## Remaining work
 
