@@ -6,6 +6,7 @@ from PIL import Image, ImageDraw, ImageFont
 parser=argparse.ArgumentParser()
 parser.add_argument('output',type=Path)
 parser.add_argument('--aspect',choices=['4:3','16:9'],default='16:9')
+parser.add_argument('--captions',action='store_true')
 args=parser.parse_args();root=args.output.resolve();root.mkdir(parents=True,exist_ok=False)
 records=[]
 def digest(p):return hashlib.sha256(p.read_bytes()).hexdigest()
@@ -54,7 +55,52 @@ for name,labels in menus:
     xml=root/f'{name}-spu.xml';xml.write_text(f'<subpictures><stream><spu start="00:00:00.00" force="yes" image="{root/f"{name}-normal.png"}" highlight="{root/f"{name}-highlight.png"}" select="{root/f"{name}-select.png"}">{buttons}</spu></stream></subpictures>')
     run(['spumux',xml],stdin=base,stdout=root/f'{name}.mpg')
 program=root/'title.mpg'
-run(['ffmpeg','-nostdin','-y','-v','error','-f','lavfi','-i','testsrc2=size=720x480:rate=30000/1001:duration=6','-f','lavfi','-i','sine=frequency=440:sample_rate=48000:duration=6','-f','lavfi','-i','sine=frequency=660:sample_rate=48000:duration=6','-map','0:v','-map','1:a','-map','2:a','-target','ntsc-dvd','-aspect',args.aspect,'-g','15','-bf','0','-flags','+cgop','-sc_threshold','1000000000','-c:a','ac3','-ac','2','-b:a','192k','-f','dvd',program])
+run(['ffmpeg','-nostdin','-y','-v','error','-f','lavfi','-i','testsrc2=size=720x480:rate=30000/1001:duration=6','-f','lavfi','-i','sine=frequency=440:sample_rate=48000:duration=6','-f','lavfi','-i','sine=frequency=660:sample_rate=48000:duration=6','-map','0:v','-map','1:a','-map','2:a','-target','ntsc-dvd','-aspect',args.aspect,'-g','15','-bf',('2' if args.captions else '0'),'-flags','+cgop','-sc_threshold','1000000000','-c:a','ac3','-ac','2','-b:a','192k','-f','dvd',program])
+if args.captions:
+    # Independent fixture writer: FCC 15.119 commands; McPoodle DVD GOP wrapper.
+    elementary=root/'title.m2v'
+    run(['ffmpeg','-nostdin','-y','-v','error','-i',program,'-map','0:v:0','-c:v','copy','-f','mpeg2video',elementary])
+    fields=[{},{}]
+    def phrase(field,frame,control,text):
+        words=[(control,0x20),(control,0x20),(control,0x2e),(control,0x70)]
+        data=text.encode('ascii')
+        if len(data)%2:data+=b'\x00'
+        words+=list(zip(data[::2],data[1::2]))+[(control,0x2f),(control,0x2f)]
+        for n,word in enumerate(words):fields[field][frame+n]=word
+    phrase(0,0,0x14,'CC1 Pop-on')
+    phrase(1,0,0x14,'CC3 Field two')
+    phrase(0,30,0x1c,'CC2 Alternate')
+    phrase(1,30,0x1c,'CC4 Alternate')
+    for frame,word in enumerate([(0x14,0x25),(0x14,0x70),(ord('R'),ord('U')),(0x14,0x2d),(ord('U'),ord('P'))],60):fields[0][frame]=word
+    for frame,word in enumerate([(0x14,0x29),(0x11,0x40),(ord('P'),ord('A')),(ord('I'),ord('N')),(ord('T'),0)],100):fields[0][frame]=word
+    fields[0][160]=(0x14,0x2c)
+    data=elementary.read_bytes();starts=[];at=0
+    while True:
+        at=data.find(b'\x00\x00\x01\xb8',at)
+        if at<0:break
+        starts.append(at);at+=4
+    built=bytearray();previous=0;frame=0
+    for index,start in enumerate(starts):
+        end=starts[index+1] if index+1<len(starts) else len(data)
+        gop=data[start:end];refs=[];at=0
+        while True:
+            at=gop.find(b'\x00\x00\x01\x00',at)
+            if at<0:break
+            refs.append((gop[at+4]<<2)|(gop[at+5]>>6));at+=4
+        count=max(refs)+1
+        assert count<=15 and sorted(refs)==list(range(count))
+        packet=bytearray([0,0,1,0xb2,0x43,0x43,1,0xf8,0x80|(count<<1)])
+        for n in range(count):
+            for field in range(2):
+                pair=fields[field].get(frame+n,(0,0))
+                packet.append(0xff-field)
+                for byte in pair:packet.append(byte | (0x80 if byte.bit_count()%2==0 else 0))
+        built+=data[previous:start+8]+packet;previous=start+8;frame+=count
+    built+=data[previous:]
+    captioned=root/'title-captioned.m2v';captioned.write_bytes(built)
+    output=root/'title-captioned.mpg'
+    run(['ffmpeg','-nostdin','-y','-v','error','-fflags','+genpts','-r','30000/1001','-i',captioned,'-i',program,'-map','0:v:0','-map','1:a','-c','copy','-f','dvd',output])
+    program=output
 # Two independently authored subtitle streams, with a forced caption in each.
 subtitle_tags=[]
 for stream,language in enumerate(['en','fr']):
@@ -82,5 +128,5 @@ xml.write_text(f'''<dvdauthor dest="{root/'dvd'}"><vmgm><fpc>jump titleset 1 men
 {pgc('audio','audio',['audio=0; jump menu 1;','audio=1; jump menu 1;','jump menu 1;','jump menu 1;'])}
 </menus><titles><video format="ntsc" aspect="{args.aspect}"/><audio format="ac3" channels="2" lang="en"/><audio format="ac3" channels="2" lang="fr"/>{"".join(subtitle_tags)}<pgc><pre>subtitle=64;</pre><vob file="{program}" chapters="0,3"/><post>call menu;</post></pgc></titles></titleset></dvdauthor>''')
 run(['dvdauthor','-x',xml]);run(['mkisofs','-dvd-video','-udf','-o',root/'menus.iso',root/'dvd'])
-(root/'manifest.json').write_text(json.dumps({'source':'Project-owned generated grid, circle, labelled buttons, test pattern and sine tones','aspect':args.aspect,'tools':versions,'commands':records,'sha256':{str(p.relative_to(root)):digest(p) for p in root.rglob('*') if p.is_file()}},indent=2)+'\n')
+(root/'manifest.json').write_text(json.dumps({'source':'Project-owned generated grid, circle, labelled buttons, test pattern and sine tones','aspect':args.aspect,'captions':args.captions,'generator_sha256':digest(Path(__file__)),'tools':versions,'commands':records,'sha256':{str(p.relative_to(root)):digest(p) for p in root.rglob('*') if p.is_file()}},indent=2)+'\n')
 print(root/'menus.iso')
