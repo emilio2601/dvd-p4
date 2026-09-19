@@ -94,6 +94,9 @@ cargo run --release -p dvd-p4-host -- play usb usb --start 46.5%
 
 `play-dvd` uses Left/Right for chapters, Home for chapter 1, R to restart the
 current chapter, A to cycle supported audio tracks, and Escape to quit.
+Both local players use Space to pause/resume, J/L to seek by 10 seconds, and
+Shift+J/L to seek by 60 seconds. Seeking while paused shows a preview and
+keeps playback paused. See [pause and seeking](docs/SEEKING.md) for limits.
 A track change holds the picture briefly and resumes at the same timestamp.
 `--audio N` selects an IFO audio track
 (default 1). Both DVD commands accept 48 kHz AC-3 with up to six channels,

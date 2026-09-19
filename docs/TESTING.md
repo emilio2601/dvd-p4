@@ -201,7 +201,9 @@ and creates fresh parser, decoder, and timestamp state. A new epoch rejects old
 media that was in flight. A playback interval with no audio progress for 10
 seconds returns an error. At EOF, after audio drains, a host clock completes
 the final picture duration. This command does not add P4 integration, menus,
-DVD VM execution, angle selection, arbitrary time seeking, or deinterlacing.
+DVD VM execution, angle selection, or deinterlacing.
+Space pauses playback. J/L seek by 10 seconds; Shift+J/L seek by 60 seconds.
+See SEEKING.md for the index bounds and fallback behavior.
 The selected audio track can use 48 kHz AC-3 (up to six channels) or 16-bit
 stereo LPCM. `--audio N` selects the one-based IFO track; the default is 1.
 AC-3 output uses stereo downmix and dialogue normalization.
@@ -477,3 +479,27 @@ Use the generated menu/subtitle/caption tests above for complete authored
 button and track paths. Use `decode-dvd` without chapter limits for a full
 title decode. `docs/COMPATIBILITY.md` records the 2026-09-18 local pass and
 its coverage limits. These checks do not use a third-party player as an oracle.
+
+
+## Local pause and time-search checks
+
+Run the independent generated subtitle fixture with:
+
+```sh
+DVDP4_SEEK_ISO=/private/tmp/dvd-p4-seek-wide/menus.iso cargo test -p dvd-p4-host generated_time_seeks_match_linear_video_audio_and_subtitles --locked -- --ignored
+DVDP4_SUBTITLE_ISO=/private/tmp/dvd-p4-seek-wide/menus.iso cargo test -p dvd-p4-host generated_subtitle_worker_resumes_with_active_caption --locked -- --ignored
+```
+
+On 2026-09-18, the 16:9 fixture passed forward, backward, start, and end
+searches against linear decoding. Video and subtitle hashes matched. Audio
+sample counts matched; peak AC-3 dither difference was four S16 levels.
+The generated caption fixture also restored caption state with full pre-roll.
+
+Manual macOS window checks used the local AC-3 chaptered test disc with
+`play-disc` and the LPCM test disc with `play-dvd --chapter 9 --end-chapter 10`.
+Pause held the picture and displayed time. Searches of 10 and 60 seconds
+updated the paused preview. A backward search crossed from chapter 10 to 9.
+Resume advanced video and the audio sample clock without adding the pause
+interval to the displayed time. Input digests and commands are in the local
+`/private/tmp/dvd-p4-seek-wide/window-validation.json` record. Media and
+window captures are not repository fixtures.

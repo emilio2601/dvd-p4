@@ -130,7 +130,9 @@ SPRM 2 value 62 selects no stream. Special selection 63 is rejected; it is not
 silently mapped to logical stream 31. Initial selection follows disc commands.
 A disc can change the selection with SetSTN at a navigation boundary.
 
-A track change resets the media epoch and decodes from the current route entry.
+A track change resets the media epoch and uses the time-search index when a
+safe restart exists. Otherwise, it decodes from the current route entry.
+See SEEKING.md for the index bounds and caption fallback.
 Audio and video before the current timestamp are discarded. Subpicture data
 before that timestamp is retained so an active caption can be reconstructed.
 The window drains these pre-roll events before the audio clock starts. This

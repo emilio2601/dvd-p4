@@ -103,6 +103,12 @@ pub(crate) struct AudioTrack {
 }
 
 pub(crate) trait Observer {
+    fn seek_target(&self) -> Option<u64> {
+        None
+    }
+    fn seek_ready(&mut self, _tick: u64) -> io::Result<()> {
+        Ok(())
+    }
     fn reset_captions(&mut self) {}
     fn captions(&mut self, _pairs: [Option<[u8; 2]>; 2]) {}
     fn nav(&mut self, _nav: dvd_p4_dvd_menu::nav::Nav) -> io::Result<()> {
@@ -171,6 +177,20 @@ fn audio_tracks<'a>(route: LinearTitle<'a>, set: TitleSet<'a>, selected: u16) ->
 }
 
 pub(crate) fn decode(options: &Options, observer: &mut dyn Observer, hash: bool) -> Result<()> {
+    decode_cached(
+        options,
+        observer,
+        hash,
+        &mut crate::dvd_seek::Cache::default(),
+    )
+}
+#[allow(clippy::too_many_lines)] // One ordered metadata, demux, and decode path.
+pub(crate) fn decode_cached(
+    options: &Options,
+    observer: &mut dyn Observer,
+    hash: bool,
+    cache: &mut crate::dvd_seek::Cache,
+) -> Result<()> {
     observer.poll()?;
     let started = Instant::now();
     let mut udf = UdfReader::mount(FileBlockDevice::open(&options.path)?).map_err(invalid)?;
@@ -217,11 +237,18 @@ pub(crate) fn decode(options: &Options, observer: &mut dyn Observer, hash: bool)
         Streams::with_output(route.audio(), cut_selection, observer.output_channels())?;
     observer.tracks(audio_tracks(route, set, options.audio))?;
     streams.output.hash = hash;
+    let cells = (route.first_cell()..=route.last_cell())
+        .map(|n| route.cell(n).map_err(invalid))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let anchor = cache.prepare(&mut udf, &files, &cells, observer)?;
     let mut input = vec![0; 32 * 2048];
     let mut ps_digest = Sha256::new();
     let mut sectors = 0_u64;
     for n in route.first_cell()..=route.last_cell() {
         let cell = route.cell(n).map_err(invalid)?;
+        if anchor.is_some_and(|a| cell.last_sector.0 < a) {
+            continue;
+        }
         let mut chapter_number = options.chapter;
         for chapter in options.chapter..=options.end_chapter.unwrap_or(title.chapters) {
             let entry = set
@@ -240,7 +267,7 @@ pub(crate) fn decode(options: &Options, observer: &mut dyn Observer, hash: bool)
         streams
             .output
             .chapter_boundary(streams.video_bytes, chapter_number);
-        let mut sector = u64::from(cell.first_sector.0);
+        let mut sector = u64::from(cell.first_sector.0.max(anchor.unwrap_or(0)));
         let end = u64::from(cell.last_sector.0) + 1;
         eprintln!("cell={n} first_sector={sector} last_sector={}", end - 1);
         while sector < end {
@@ -270,10 +297,24 @@ pub(crate) fn decode(options: &Options, observer: &mut dyn Observer, hash: bool)
 }
 
 /// Decodes one navigation route. Cell addresses use the selected domain's VOB set.
+#[cfg(test)]
 pub(crate) fn decode_route(
     path: &std::path::Path,
     route: &crate::dvd_navigation::Route,
     observer: &mut dyn Observer,
+) -> Result<()> {
+    decode_route_cached(
+        path,
+        route,
+        observer,
+        &mut crate::dvd_seek::Cache::default(),
+    )
+}
+pub(crate) fn decode_route_cached(
+    path: &std::path::Path,
+    route: &crate::dvd_navigation::Route,
+    observer: &mut dyn Observer,
+    cache: &mut crate::dvd_seek::Cache,
 ) -> Result<()> {
     use crate::dvd_navigation::Domain;
     observer.poll()?;
@@ -310,12 +351,16 @@ pub(crate) fn decode_route(
     streams.output.chapter_boundary(0, route.position.chapter);
     let mut storage = vec![0; MAX_UNIT_BYTES];
     let mut parser = ProgramStreamParser::new(&mut storage);
+    let anchor = cache.prepare(&mut udf, &files, &route.cells, observer)?;
     let mut input = vec![0; 32 * 2048];
     for cell in &route.cells {
+        if anchor.is_some_and(|a| cell.last_sector.0 < a) {
+            continue;
+        }
         if u64::from(cell.last_sector.0) >= total {
             return Err("navigation cell exceeds VOB set".into());
         }
-        let mut sector = u64::from(cell.first_sector.0);
+        let mut sector = u64::from(cell.first_sector.0.max(anchor.unwrap_or(0)));
         let end = u64::from(cell.last_sector.0) + 1;
         while sector < end {
             observer.poll()?;
@@ -344,7 +389,11 @@ pub(crate) fn decode_route(
 }
 
 /// Limits each read to one physical file, one selected cell, and the input buffer.
-fn locate(files: &[UdfFile], mut sector: u64, requested: u64) -> io::Result<(usize, u32, u32)> {
+pub(crate) fn locate(
+    files: &[UdfFile],
+    mut sector: u64,
+    requested: u64,
+) -> io::Result<(usize, u32, u32)> {
     if requested == 0 {
         return Err(invalid("empty read"));
     }

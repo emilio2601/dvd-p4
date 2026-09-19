@@ -18,6 +18,7 @@ impl Player {
         self.buffers.reset(epoch);
         self.audio
             .start_epoch(audio_config(epoch, self.audio.channels()))?;
+        self.audio.set_paused(self.paused_at.is_some())?;
         self.timeline = AudioTimeline::new(audio_config(epoch, self.audio.channels()));
         self.title = route.position.title;
         self.route = Some(route);
@@ -37,7 +38,9 @@ impl Player {
         self.last_rendered = 0;
         self.presented = 0;
         self.dropped = 0;
-        if let Some(renderer) = &self.renderer {
+        if resume_tick.is_none()
+            && let Some(renderer) = &self.renderer
+        {
             renderer.clear()?;
         }
         Ok(())
@@ -50,7 +53,7 @@ impl Player {
             pts
         }
     }
-    fn redraw_menu(&mut self) -> Result<()> {
+    pub(super) fn redraw_menu(&mut self) -> Result<()> {
         let Some(route) = &self.route else {
             return Ok(());
         };
@@ -178,6 +181,11 @@ impl Player {
         self.redraw_menu()
     }
     pub(super) fn menu_key(&mut self, key: &Key) -> Result<()> {
+        if self.paused_at.is_some()
+            && !matches!(key, Key::Character(t) if t.eq_ignore_ascii_case("c") || t.eq_ignore_ascii_case("s") || t.eq_ignore_ascii_case("t"))
+        {
+            return Ok(());
+        }
         if let Key::Character(text) = key
             && text.eq_ignore_ascii_case("c")
         {
@@ -259,6 +267,9 @@ impl Player {
         Ok(())
     }
     pub(super) fn menu_mouse(&mut self, activate: bool) -> Result<()> {
+        if self.paused_at.is_some() {
+            return Ok(());
+        }
         if self.navigation.is_none() || self.action_pending.is_some() {
             return Ok(());
         }

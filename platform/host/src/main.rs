@@ -14,6 +14,7 @@ mod dvd_navigation;
 mod dvd_overlay;
 mod dvd_play;
 mod dvd_probe;
+mod dvd_seek;
 mod io_retry;
 mod ps_probe;
 mod scsi_probe;

@@ -125,6 +125,7 @@ struct Picture {
 }
 
 enum Media {
+    SeekReady(u64),
     Nav(Box<dvd_p4_dvd_menu::nav::Nav>),
     Spu(u64, Vec<u8>),
     Opened(u16),
@@ -192,6 +193,13 @@ impl Output<'_> {
     }
 }
 impl Observer for Output<'_> {
+    fn seek_target(&self) -> Option<u64> {
+        self.resume_tick
+    }
+    fn seek_ready(&mut self, tick: u64) -> io::Result<()> {
+        self.resume_tick = Some(tick);
+        self.emit(Media::SeekReady(tick))
+    }
     fn reset_captions(&mut self) {
         self.captions = dvd_p4_cea608::Decoder::default();
     }
@@ -331,6 +339,7 @@ fn worker(
     channel: &mpsc::SyncSender<Envelope>,
     output_channels: u8,
 ) {
+    let mut cache = crate::dvd_seek::Cache::default();
     while let Some(request) = control.next() {
         options.chapter = request.chapter;
         if request.audio != 0 {
@@ -350,10 +359,10 @@ fn worker(
         };
         output.route.clone_from(&request.route);
         let result = if let Some(route) = &request.route {
-            dvd_decode::decode_route(&options.path, route, &mut output)
+            dvd_decode::decode_route_cached(&options.path, route, &mut output, &mut cache)
                 .and_then(|()| output.assembly.finish().map_err(Into::into))
         } else {
-            dvd_decode::decode(&options, &mut output, false)
+            dvd_decode::decode_cached(&options, &mut output, false, &mut cache)
         };
         if control.current(request.epoch) {
             let media = match result {
@@ -454,6 +463,8 @@ impl Buffers {
 
 #[allow(clippy::struct_excessive_bools)] // Independent decoder, output, and menu completion states.
 struct Player {
+    first_chapter: u16,
+    paused_at: Option<Instant>,
     cc_channel: usize,
     cc_screens: Box<[dvd_p4_cea608::Screen; 4]>,
     cc_phase: bool,
@@ -494,10 +505,60 @@ struct Player {
 }
 
 impl Player {
+    fn toggle_pause(&mut self) -> Result<()> {
+        if self.paused_at.is_none() && self.user_prohibited() & (1 << 19) != 0 {
+            return Ok(());
+        }
+        if let Some(since) = self.paused_at.take() {
+            let elapsed = since.elapsed();
+            for time in [&mut self.silent_start, &mut self.tail]
+                .into_iter()
+                .flatten()
+            {
+                time.0 += elapsed;
+            }
+            for time in [&mut self.still_deadline, &mut self.notice_until]
+                .into_iter()
+                .flatten()
+            {
+                *time += elapsed;
+            }
+            if let Some((deadline, _)) = &mut self.action_pending {
+                *deadline += elapsed;
+            }
+            self.last_motion = Instant::now();
+            self.audio.set_paused(false)?;
+        } else {
+            self.audio.set_paused(true)?;
+            self.paused_at = Some(Instant::now());
+        }
+        eprintln!(
+            "local paused={} position_tick={:?}",
+            self.paused_at.is_some(),
+            self.position_tick
+        );
+        Ok(())
+    }
+    fn user_prohibited(&self) -> u32 {
+        self.route.as_ref().map_or(0, |r| r.prohibited)
+            | self
+                .overlays
+                .highlights
+                .as_ref()
+                .map_or(0, |h| h.prohibited)
+    }
+
     fn caption(&self) -> String {
+        let seconds = self.position_tick.unwrap_or(0) / 720_000;
+        let time = format!("{:02}:{:02}", seconds / 60, seconds % 60);
         if let Some(route) = &self.route {
             return format!(
-                "dvd-p4 · {:?} · PGC {} · {} · {} (C) · S subtitles · T on/off · arrows select · Enter activate · M menu · Esc quit",
+                "dvd-p4 {time}{} · {:?} · PGC {} · {} · {} (C) · S subtitles · T on/off · arrows select · Enter activate · M menu · Space pause · J/L seek · Esc quit",
+                if self.paused_at.is_some() {
+                    " · Paused"
+                } else {
+                    ""
+                },
                 route.position.domain,
                 route.position.pgc,
                 route.subtitle_label,
@@ -509,11 +570,17 @@ impl Player {
             );
         }
         format!(
-            "dvd-p4 · Title {} · Chapter {}/{}{} · ←/→ chapters · Home first · R restart · A audio · Esc quit",
+            "dvd-p4 {time} · Title {} · Chapter {}/{}{} · ←/→ chapters · Home first · R restart · A audio · Space pause · J/L seek · Esc quit",
             self.title,
             self.chapter,
             self.chapters,
-            if self.finished { " · Finished" } else { "" }
+            if self.paused_at.is_some() {
+                " · Paused"
+            } else if self.finished {
+                " · Finished"
+            } else {
+                ""
+            }
         )
     }
 
@@ -565,6 +632,33 @@ impl Player {
         Ok(())
     }
 
+    fn seek_time(&mut self, seconds: i64) -> Result<()> {
+        if self.user_prohibited() & (1 << 5) != 0 {
+            return Ok(());
+        }
+        if self
+            .route
+            .as_ref()
+            .is_some_and(|r| !matches!(r.position.domain, crate::dvd_navigation::Domain::Title(_)))
+        {
+            return Ok(());
+        }
+        let tick = self
+            .position_tick
+            .unwrap_or(0)
+            .saturating_add_signed(seconds.saturating_mul(720_000));
+        if let Some(route) = self.route.as_ref().map(|r| (**r).clone()) {
+            if let Some(nav) = &mut self.navigation {
+                nav.resume_tick = Some(tick);
+            }
+            self.transition(route)?;
+        } else {
+            self.restart(self.first_chapter, Some(tick))?;
+            self.has_picture = false;
+        }
+        Ok(())
+    }
+
     fn seek(&mut self, chapter: u16) -> Result<()> {
         self.restart(chapter, None)
     }
@@ -589,6 +683,7 @@ impl Player {
         self.buffers.reset(epoch);
         self.audio
             .start_epoch(audio_config(epoch, self.audio.channels()))?;
+        self.audio.set_paused(self.paused_at.is_some())?;
         self.timeline = AudioTimeline::new(audio_config(epoch, self.audio.channels()));
         self.position_tick = resume_tick;
         self.anchored = false;
@@ -620,6 +715,7 @@ impl Player {
                 break;
             };
             match media {
+                Media::SeekReady(tick) => self.position_tick = Some(tick),
                 Media::Nav(nav) => {
                     if self.overlays.nav.len() >= 64 {
                         self.buffers.defer(Media::Nav(nav));
@@ -692,6 +788,24 @@ impl Player {
             }
         }
         self.receive_media()?;
+        if self.paused_at.is_some() {
+            if !self.has_picture
+                && let Some(tick) = self.position_tick
+            {
+                self.overlays.update(tick / 8, 1);
+            }
+            if !self.has_picture
+                && let Some(picture) = self.buffers.video.pop_front()
+            {
+                self.position_tick = Some(picture.frame.pts_90khz.saturating_mul(8));
+                self.last_end_pts =
+                    picture.frame.pts_90khz + u64::from(picture.frame.duration_90khz);
+                self.present(&picture)?;
+                self.overlays.update(picture.frame.pts_90khz, 1);
+                self.redraw_menu()?;
+            }
+            return Ok(());
+        }
         // Drain pre-roll overlays while audio/video before the resume point is skipped.
         // Otherwise a long seek can fill the bounded NAV/SPU queues before anchoring.
         if !self.anchored
@@ -888,6 +1002,8 @@ fn run_mode(options: &Options, menus: bool) -> Result<()> {
     let decode =
         thread::spawn(move || worker(worker_options, &worker_control, &sender, output_channels));
     let mut player = Player {
+        first_chapter: options.chapter,
+        paused_at: None,
         cc_channel: 0,
         cc_screens: Box::new([[dvd_p4_cea608::Cell::EMPTY; 480]; 4]),
         cc_phase: false,
@@ -952,6 +1068,25 @@ fn run_mode(options: &Options, menus: bool) -> Result<()> {
                     event: WindowEvent::KeyboardInput { event, .. },
                     ..
                 } if event.state == ElementState::Pressed && !event.repeat => {
+                    if event.logical_key == Key::Named(NamedKey::Space) {
+                        player.toggle_pause()?;
+                        return Ok(());
+                    }
+                    if let Key::Character(text) = &event.logical_key
+                        && (text.eq_ignore_ascii_case("j") || text.eq_ignore_ascii_case("l"))
+                    {
+                        let step = if text.as_str() == "J" || text.as_str() == "L" {
+                            60
+                        } else {
+                            10
+                        };
+                        player.seek_time(if text.eq_ignore_ascii_case("j") {
+                            -step
+                        } else {
+                            step
+                        })?;
+                        return Ok(());
+                    }
                     if player.navigation.is_some()
                         && event.logical_key != Key::Named(NamedKey::Escape)
                     {
@@ -1206,7 +1341,7 @@ mod tests {
                         }
                         Media::Finished => break,
                         Media::Failed(error) => panic!("{error}"),
-                        Media::Opened(_) => (),
+                        Media::Opened(_) | Media::SeekReady(_) => (),
                         Media::Nav(_) | Media::Spu(_, _) => {
                             panic!("unexpected menu data on direct route")
                         }
