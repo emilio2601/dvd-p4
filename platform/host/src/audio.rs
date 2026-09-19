@@ -238,13 +238,45 @@ impl CpalAudioSink {
     /// # Errors
     /// Returns a backend error if the device cannot start.
     pub fn play_pending(&self) -> Result<(), AudioSinkError> {
-        let pending = !lock_recover(&self.shared).samples.is_empty();
+        let pending = {
+            let state = lock_recover(&self.shared);
+            state.paused_at.is_none() && !state.samples.is_empty()
+        };
         if pending
             && !self.started.swap(true, Ordering::AcqRel)
             && let Err(error) = self.stream.play()
         {
             self.started.store(false, Ordering::Release);
             return Err(AudioSinkError::Backend(error.to_string()));
+        }
+        Ok(())
+    }
+
+    /// Holds queued samples and the media clock during a local user pause.
+    ///
+    /// # Errors
+    /// Returns a backend error if the device cannot pause or resume.
+    pub fn set_paused(&self, paused: bool) -> Result<(), AudioSinkError> {
+        let was_paused = lock_recover(&self.shared).paused_at.is_some();
+        if paused == was_paused {
+            return Ok(());
+        }
+        if paused {
+            if self.started.load(Ordering::Acquire) {
+                self.stream
+                    .pause()
+                    .map_err(|e| AudioSinkError::Backend(e.to_string()))?;
+            }
+            lock_recover(&self.shared).paused_at = Some(self.stream.now());
+        } else {
+            lock_recover(&self.shared).resume_clock(self.stream.now());
+            if self.started.load(Ordering::Acquire) {
+                self.stream
+                    .play()
+                    .map_err(|e| AudioSinkError::Backend(e.to_string()))?;
+            } else {
+                self.play_pending()?;
+            }
         }
         Ok(())
     }
@@ -458,6 +490,7 @@ fn write_callback<T>(
 
 #[derive(Debug)]
 struct CallbackState {
+    paused_at: Option<StreamInstant>,
     channels: usize,
     map: Option<SurroundMap>,
     epoch: u32,
@@ -486,6 +519,7 @@ impl CallbackState {
         map: Option<SurroundMap>,
     ) -> Self {
         Self {
+            paused_at: None,
             channels,
             map,
             epoch,
@@ -564,6 +598,9 @@ impl CallbackState {
     }
 
     fn ready_to_start(&self) -> bool {
+        if self.paused_at.is_some() {
+            return false;
+        }
         let queued_frames = self.samples.len() / self.channels;
         let capacity_frames = usize::try_from(self.capacity_frames).unwrap_or(usize::MAX);
         let threshold = capacity_frames.min(START_BUFFER_FRAMES);
@@ -579,6 +616,9 @@ impl CallbackState {
         T: Sample + FromSample<i16>,
     {
         output.fill(silence);
+        if self.paused_at.is_some() {
+            return;
+        }
         let output_frames = output.len() / self.channels;
         let queued_frames = self.samples.len() / self.channels;
         let queue_first = self
@@ -676,6 +716,7 @@ impl CallbackState {
     }
 
     fn clock(&mut self, now: StreamInstant, monotonic_ns: u64, underrun_events: u32) -> Clock {
+        let now = self.paused_at.unwrap_or(now);
         while self.segments.len() > 1 && self.segments[1].starts_at <= now {
             self.segments.pop_front();
         }
@@ -704,7 +745,20 @@ impl CallbackState {
         }
     }
 
+    fn resume_clock(&mut self, now: StreamInstant) {
+        if let Some(paused) = self.paused_at.take() {
+            let elapsed = now.duration_since(paused);
+            for segment in &mut self.segments {
+                segment.starts_at += elapsed;
+            }
+            if let Some(since) = &mut self.stalled_since {
+                *since += elapsed;
+            }
+        }
+    }
+
     fn reset(&mut self) {
+        self.paused_at = None;
         self.samples.clear();
         self.next_enqueue_sample = None;
         self.next_output_sample = None;
@@ -757,6 +811,48 @@ mod tests {
             frames,
             samples_le: samples,
         }
+    }
+
+    #[test]
+    fn user_pause_holds_clock_queue_and_resume_segment_positions() {
+        let mut state = CallbackState::new(1, 4800, 9600);
+        state.enqueue(packet(1, 0, 4800, &vec![1; 19200])).unwrap();
+        let mut output = [0_i16; 960];
+        state.write_output(&mut output, StreamInstant::ZERO, 0);
+        let paused = StreamInstant::ZERO + Duration::from_millis(5);
+        state.paused_at = Some(paused);
+        let before = state.clock(paused, 0, 0);
+        let samples = state.samples.clone();
+        state.write_output(&mut output, paused + Duration::from_secs(10), 0);
+        assert!(output.iter().all(|&s| s == 0));
+        assert_eq!(state.samples, samples);
+        assert!(!state.ready_to_start());
+        assert_eq!(
+            state
+                .clock(paused + Duration::from_secs(10), 0, 0)
+                .rendered_frames,
+            before.rendered_frames
+        );
+        state.resume_clock(paused + Duration::from_secs(10));
+        assert_eq!(
+            state
+                .clock(paused + Duration::from_secs(10), 0, 0)
+                .rendered_frames,
+            before.rendered_frames
+        );
+        assert!(state.paused_at.is_none());
+        assert_eq!(
+            state
+                .clock(
+                    paused + Duration::from_secs(10) + Duration::from_millis(5),
+                    0,
+                    0
+                )
+                .rendered_frames,
+            480
+        );
+        state.start_epoch(2);
+        assert!(state.paused_at.is_none());
     }
 
     #[test]
