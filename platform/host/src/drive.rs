@@ -12,6 +12,7 @@ use dvd_p4_linux_scsi::{LinuxScsiError, LinuxScsiTransport};
 use dvd_p4_mmc::{MmcCompletion, MmcRequest, MmcTransport};
 use dvd_p4_usb_bot::{TransportFault, UsbBotError, UsbBotOpenError, UsbBotTransport};
 
+use crate::image_drive::ImageDrive;
 use crate::usb::{self, UsbFindError, UsbSelector, UsbSelectorError};
 
 /// How to reach the drive, as given on the command line.
@@ -19,19 +20,22 @@ use crate::usb::{self, UsbFindError, UsbSelector, UsbSelectorError};
 pub enum DriveSpec {
     /// A Linux SCSI device node.
     Path(PathBuf),
+    /// A read-only sector image.
+    Image(PathBuf),
     /// A USB selector; without identifiers, the first Bulk-Only device.
     Usb(UsbSelector),
 }
 
 impl DriveSpec {
     /// Interprets `usb`, `usb:VVVV:PPPP[:SERIAL]` as a USB selector and any
-    /// other argument as a device path.
+    /// `iso:PATH` as a read-only image, and other arguments as device paths.
     ///
     /// # Errors
     ///
     /// Returns the selector error for a malformed `usb:` argument.
     pub fn parse(argument: &OsStr) -> Result<Self, UsbSelectorError> {
         match argument.to_str() {
+            Some(text) if text.starts_with("iso:") => Ok(Self::Image(PathBuf::from(&text[4..]))),
             Some(text) if UsbSelector::is_selector(text) => UsbSelector::parse(text).map(Self::Usb),
             _ => Ok(Self::Path(PathBuf::from(argument))),
         }
@@ -46,6 +50,9 @@ impl DriveSpec {
     /// cannot be claimed.
     pub fn open(&self) -> Result<DriveTransport, DriveOpenError> {
         match self {
+            Self::Image(path) => ImageDrive::open(path)
+                .map(DriveTransport::Image)
+                .map_err(DriveOpenError::Image),
             #[cfg(target_os = "linux")]
             Self::Path(path) => LinuxScsiTransport::open(path)
                 .map(DriveTransport::LinuxScsi)
@@ -70,6 +77,7 @@ impl fmt::Display for DriveSpec {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Path(path) => write!(formatter, "{}", path.display()),
+            Self::Image(path) => write!(formatter, "iso:{}", path.display()),
             Self::Usb(selector) => write!(formatter, "{selector}"),
         }
     }
@@ -78,6 +86,8 @@ impl fmt::Display for DriveSpec {
 /// Failure to open the selected drive transport.
 #[derive(Debug)]
 pub enum DriveOpenError {
+    /// Image I/O or unsupported command.
+    Image(std::io::Error),
     /// The Linux passthrough node could not be opened.
     #[cfg(target_os = "linux")]
     LinuxScsi(LinuxScsiError),
@@ -93,6 +103,7 @@ pub enum DriveOpenError {
 impl fmt::Display for DriveOpenError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Image(error) => write!(formatter, "image drive: {error}"),
             #[cfg(target_os = "linux")]
             Self::LinuxScsi(error) => write!(formatter, "{error}"),
             #[cfg(not(target_os = "linux"))]
@@ -111,6 +122,7 @@ impl fmt::Display for DriveOpenError {
 impl Error for DriveOpenError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
+            Self::Image(error) => Some(error),
             #[cfg(target_os = "linux")]
             Self::LinuxScsi(error) => Some(error),
             #[cfg(not(target_os = "linux"))]
@@ -124,6 +136,8 @@ impl Error for DriveOpenError {
 /// One open drive transport.
 #[derive(Debug)]
 pub enum DriveTransport {
+    /// Read-only image with 2048-byte sectors.
+    Image(ImageDrive),
     /// Kernel SG v3 or BSG v4 passthrough.
     #[cfg(target_os = "linux")]
     LinuxScsi(LinuxScsiTransport),
@@ -136,6 +150,7 @@ impl DriveTransport {
     #[must_use]
     pub fn description(&self) -> String {
         match self {
+            Self::Image(_) => "read-only ISO image".to_owned(),
             #[cfg(target_os = "linux")]
             Self::LinuxScsi(transport) => format!("linux {:?}", transport.abi()),
             Self::UsbBot(transport) => transport.description().to_owned(),
@@ -147,6 +162,7 @@ impl DriveTransport {
     #[must_use]
     pub fn last_fault(&self) -> Option<TransportFault> {
         match self {
+            Self::Image(_) => None,
             #[cfg(target_os = "linux")]
             Self::LinuxScsi(_) => None,
             Self::UsbBot(transport) => transport.last_fault(),
@@ -157,6 +173,8 @@ impl DriveTransport {
 /// Backend failure of whichever transport is open.
 #[derive(Debug)]
 pub enum DriveError {
+    /// Image I/O or unsupported command.
+    Image(std::io::Error),
     /// Linux passthrough failure.
     #[cfg(target_os = "linux")]
     LinuxScsi(LinuxScsiError),
@@ -167,6 +185,7 @@ pub enum DriveError {
 impl fmt::Display for DriveError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Image(error) => write!(formatter, "image drive: {error}"),
             #[cfg(target_os = "linux")]
             Self::LinuxScsi(error) => write!(formatter, "{error}"),
             Self::UsbBot(error) => write!(formatter, "{error}"),
@@ -177,6 +196,7 @@ impl fmt::Display for DriveError {
 impl Error for DriveError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
+            Self::Image(error) => Some(error),
             #[cfg(target_os = "linux")]
             Self::LinuxScsi(error) => Some(error),
             Self::UsbBot(error) => Some(error),
@@ -193,6 +213,7 @@ impl MmcTransport for DriveTransport {
         data: &mut [u8],
     ) -> Result<MmcCompletion, Self::Error> {
         match self {
+            Self::Image(transport) => transport.execute(request, data).map_err(DriveError::Image),
             #[cfg(target_os = "linux")]
             Self::LinuxScsi(transport) => transport
                 .execute(request, data)
@@ -226,5 +247,9 @@ mod tests {
             "usb:0e8d:1887"
         );
         assert!(DriveSpec::parse(OsStr::new("usb:x")).is_err());
+        assert_eq!(
+            DriveSpec::parse(OsStr::new("iso:/tmp/test.iso")),
+            Ok(DriveSpec::Image(PathBuf::from("/tmp/test.iso")))
+        );
     }
 }

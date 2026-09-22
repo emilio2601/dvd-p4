@@ -9,6 +9,7 @@ pub mod companion;
 mod compare;
 mod decode;
 pub mod drive;
+pub mod image_drive;
 mod io_retry;
 pub mod link;
 pub mod playback;
