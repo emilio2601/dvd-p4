@@ -1,120 +1,78 @@
 # Architecture
 
-## Dependency direction
+Platform crates own files, devices, allocation, tasks, clocks, and rendering.
+Portable format, codec, and player crates do not depend on a platform. The
+host can inspect or play an ISO locally. In proxy playback the ESP32-P4 owns
+DVD interpretation and decoding; the host supplies drive I/O and A/V sinks.
+A drive backend (`MmcTransport`) is independent of the output backend. The
+standalone P4 path will use DSI and I2S; those sinks are not implemented.
 
-Platform crates own files, SD cards, ESP-IDF services, allocation, display,
-audio, and input. Format and codec crates do not depend on a platform crate.
-The decoder consumes byte chunks. It does not open files or read sectors.
+`player-core` owns presentation types, audio-master timing, device contracts,
+and bounded control state. `companion-protocol` encodes them on the USB link.
+The P4 engine owns route loading, decoder lifecycle, and cancellation. Its
+`DriveBackend`, `ControlBackend`, and `OutputBackend` keep USB framing out of
+DVD control. A chapter or track restart joins the old decoder and publishes a
+new epoch after output configuration succeeds. Queued PCM is not played PCM;
+the audio device’s consumed-sample clock controls video presentation. See
+`docs/COMPANION.md`.
 
-```text
-platform/host ─┬─ companion-protocol ── mmc ── media-io
-               ├─ player-core ── companion-protocol
-               ├─ ac3, dvd-ifo, dvd-lpcm, mpeg-ps, mpeg2, udf, media-io
-               ├─ linux-scsi ── mmc   (Linux only)
-               └─ CPAL, Glium/Winit, serial2
-platform/esp32p4 ─┬─ companion-protocol, mmc, media-io
-                  ├─ udf, mpeg-ps, mpeg2, dvd-lpcm, player-core
-                  └─ frame-pool ── mpeg2
-```
+## Portable and platform boundaries
 
-The host uses USB CDC for the companion link (the kernel ACM tty, or the raw
-CDC interfaces through `nusb`), BSG v4 for `/dev/bsg/*`, SG v3 for `/dev/sg*`
-and `/dev/sr*`, USB Bulk-Only Transport through `nusb` for a drive selected
-as `usb`, CPAL for audio, and a Winit/Glium EGL renderer. The SCSI worker, audio callback, and video loop run
-independently. Companion playback disc interpretation runs on the ESP32-P4. The host
-also has ISO metadata inspection, chapter-range decode, and local A/V playback
-commands. Local playback uses a bounded decode worker, an audio device clock,
-and fresh decoder state for each chapter jump. The host SCSI service and a
-P4 USB-host driver are interchangeable `MmcTransport` backends.
-See `docs/COMPANION.md`.
+`ac3`, `mp2`, `cea608`, `companion-protocol`, `dvd-menu`, `dvd-ifo`, `dvd-lpcm`,
+`media-io`, `mmc`, `mpeg-ps`, `mpeg2`, `player-core`, and `udf` compile without
+`std`. `mpeg2` uses `alloc` for bounded data. `frame-pool` and platform crates
+use `std`; ESP32-P4 runs `std` on ESP-IDF. Scalar codec kernels are the
+reference. Platform SIMD/PIE code receives checked blocks or prediction plans;
+unsafe and architecture code stay outside portable crates.
 
-## `no_std` policy
-
-`ac3`, `cea608`, `companion-protocol`, `dvd-menu`, `dvd-ifo`, `dvd-lpcm`, `media-io`, `mmc`, `mpeg-ps`, `mpeg2`,
-`player-core`, and `udf` compile without `std`. `mpeg2` uses `alloc` for
-bounded data. `frame-pool` and platform crates use `std`. ESP32-P4 runs `std`
-on ESP-IDF.
-
-## Crate boundaries
-
-| Crate | Owns |
+| Crate or platform | Owns |
 | --- | --- |
-| `ac3` | AC-3 CRC and syntax checks, scalar native-channel PCM decoding; see `AC3.md` |
-| `companion-protocol` | version-2 MMC and A/V framing and payload codecs |
-| `media-io` | sequential, random-access, and block-device traits |
-| `mmc` | `MmcTransport`, M0 proxy framing, read-only probe, bounded DVD-sector reads |
-| `mpeg2` | MPEG-2 video ES syntax and reconstruction, subset below |
-| `mpeg-ps` | bounded incremental PS/PES routing, PTS-to-picture binding |
-| `cea608` | fixed CEA-608 caption memories and DVD GOP packet parsing |
-| `dvd-menu` | bounded DVD command, NAV, and subpicture interpretation |
-| `dvd-ifo` | borrowed IFO metadata and a constrained sequential chapter route |
-| `dvd-lpcm` | DVD LPCM validation, PTS binding, 48 kHz stereo S16LE unpack |
-| `udf` | validated UDF 1.02 descriptor and path reader |
-| `frame-pool` | bounded cloneable frame recycling over `FrameBufferFactory` |
-| `player-core` | audio-master timing, PTS unwrap/inference, epoch validation, receiver credits |
-| `linux-scsi` | `MmcTransport` over BSG v4 and SG v3, UAPI ioctls isolated |
+| `mpeg2` | MPEG-2 video elementary-stream syntax and reconstruction |
+| `ac3`, `mp2`, `dvd-lpcm` | bounded audio decoding; see `docs/AUDIO_FORMATS.md` |
+| `udf`, `mpeg-ps` | UDF descriptors, PS/PES routing, PTS-to-picture binding; see `docs/DVD_NAVIGATION.md` |
+| `dvd-ifo`, `dvd-menu`, `cea608` | IFO routes, menu/NAV/SPU commands, caption memories; see `docs/DVD_NAVIGATION.md` |
+| `media-io`, `mmc` | block traits, CDB construction, probe and checked sector reads |
+| `player-core` | presentation, output contracts, control, epochs, credits, clocks |
+| `companion-protocol` | MMC and A/V wire codecs |
+| `frame-pool` | cloneable, generation-checked PSRAM frame leases |
+| `linux-scsi` | SG v3 and BSG v4 adapters with UAPI ioctls isolated |
 
-## Memory ownership
-
-The decoder requests a writable frame through `FrameStore::try_allocate` and
-freezes each completed frame into an immutable cloneable handle. The host
-wraps the allocation in a shared owner. The ESP32-P4 uses generation-checked
-reference-counted PSRAM leases from `frame-pool`. Each `step` consumes an
-input prefix and yields at most one event, `NeedInput`, or `NeedFrame`. On
-pool exhaustion a retry consumes no input until a lease exists. The platform
-owns waiting, queueing, and cancellation.
-
-The decoder retains at most two I/P anchors and one writable candidate. B
-pictures are not retained. Storage is recycled after both the decoder and
-the presenter release it. Three slots cover decoder-owned work. Queued
-pictures need more. The `visible-hash` feature (SHA-256) is disabled in the
-ESP package.
-
-## Error model
-
-Incomplete input is streaming state. Syntax errors carry an absolute byte/bit
-position and context. Valid syntax outside the subset returns
-`DecodeError::Unsupported` with a typed `UnsupportedError` and produces no
-pixels. Limits bound dimensions, buffered unit size, frame memory.
+The decoder requests a writable frame with `FrameStore::try_allocate`, then
+freezes it into an immutable cloneable handle. Each `step` consumes an exact
+input prefix and yields at most one event, `NeedInput`, or `NeedFrame`. Pool
+exhaustion consumes no further input until a lease exists. The decoder keeps
+at most two I/P anchors and one writable candidate. B pictures are never
+references. Three slots cover decoder-owned work; queued pictures need more.
+Storage is recycled after the decoder and presenter release it. Incomplete
+input is streaming state. Syntax errors include an absolute byte/bit position.
+Valid syntax outside the subset returns `DecodeError::Unsupported` without
+pixels. The ESP build disables the `visible-hash` SHA-256 feature.
 
 ## MPEG-2 subset
 
 | Area | Accepted |
 | --- | --- |
-| Stream | MPEG-2 video elementary stream, Main Profile at Main Level, 4:2:0 |
-| Sequence | progressive or interlaced, at most 720x576 |
-| Picture | I, P, B frame, or legal I/I, I/P, P/P, B/B field pair |
-| DCT | frame or field DCT in frame pictures |
-| Quant matrices | MPEG-2 defaults or intra and non-intra downloads |
-| Quantizer scale | linear or non-linear |
-| Intra VLC, scan | default or alternate table, zigzag or alternate scan |
-| Intra DC precision | 0 to 3 (8 to 11 bits) |
-| Motion | forward, backward, bidirectional frame or field, field-picture 16x8, dual-prime, P/B skips, syntax-only concealment vectors |
-| Timing | one output per progressive frame, legal field-order and repeat-first-field cadence |
-| Output | owned immutable planar 8-bit YUV420 handles |
+| Stream | MPEG-2 Main Profile at Main Level, 4:2:0 elementary stream |
+| Size | progressive or interlaced, at most 720x576 |
+| Picture | I/P/B frames and legal I/I, I/P, P/P, B/B field pairs |
+| DCT and quantizer | frame/field DCT; default or downloaded intra/non-intra matrices; linear or nonlinear scale |
+| VLC and scan | default/alternate intra VLC; zigzag/alternate scan; intra DC precision 0–3 |
+| Motion | forward/backward/bidirectional frame/field, 16x8 field, dual-prime, skips, syntax-only concealment vectors |
+| Timing/output | legal field-order/repeat-first-field cadence; immutable planar 8-bit YUV420 frames |
 
-GOP headers and user data may be present. Sequence-display, picture-display,
-copyright, and quant-matrix extensions are consumed and reported.
-Camera-parameters and ITU-T extensions are bounded and skipped.
+GOP headers and user data are permitted. Sequence-display,
+picture-display, copyright, and quant-matrix extensions are consumed and
+reported. Camera-parameters and ITU-T extensions are bounded and skipped.
+Reject MPEG-1 sequences, scalable profiles/extensions, reserved extension
+IDs, 4:2:2, 4:4:4, oversized pictures, and damaged-stream concealment or
+resynchronization. H.262 clause 8.1 MPEG-1 decoding is outside this subset.
+For 4:2:0, a set `load_chroma_*_quantiser_matrix` flag is a syntax error.
 
-Rejected: MPEG-1 sequences, scalable extensions and profiles, reserved
-extension identifiers, 4:2:2, 4:4:4, dimensions above limits, damaged-stream
-concealment and resynchronization. H.262 clause 8.1 MPEG-1 decoding is
-outside the project. In 4:2:0 `load_chroma_*_quantiser_matrix` is zero by
-rule. A set flag is a syntax error.
-
-Anchors: a P picture needs the latest anchor before allocation. A B picture
-uses the past/future pair, or a past anchor alone for backward-only or intra
-leading pictures. A completed B is emitted at once. I/P output is delayed per
-H.262 clause 6.1.1.11. A failed candidate does not rotate anchors.
-
-Matrices: an intra download needs DC weight 8 and non-zero weights. Downloads
-are converted from zigzag to raster order and persist until the next download
-or sequence header. A non-intra download applies to coded P residuals.
-Syntax, field-pair, and reconstruction detail: `docs/MPEG2.md`.
-
-Local disc navigation uses the menu IFO tables and the `dvd-menu` primitives.
-The host resolves domain transitions to UDF files and cell routes. It owns
-menu clocks, queues, pixel buffers, and input. Shared presentation geometry
-maps DVD coordinates to the framebuffer and maps mouse input back to the DVD.
-The P4 companion protocol has no menu input or overlay extension.
+A P picture needs the latest anchor before allocation. A B picture uses the
+past/future pair, or the past anchor alone for a backward-only or intra
+leading picture. B output is immediate; I/P output is delayed per H.262
+6.1.1.11. Failure does not rotate anchors. An intra matrix download needs
+DC weight 8 and nonzero weights. Downloads convert zigzag to raster and
+persist until replaced or reset by a sequence header. A non-intra download
+also applies to coded P residuals. Decoder equations and clause maps are in
+`docs/MPEG2.md`.

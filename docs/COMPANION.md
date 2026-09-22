@@ -1,48 +1,25 @@
 # Host companion
 
-`dvd-p4-host` is one executable. It links an ESP32-P4 player to an optical
-drive, an audio device, and a display over USB CDC. One session multiplexes
-raw SCSI commands, PCM, YUV420 frames, receiver credits, clocks, and recovery.
+`dvd-p4-host` connects the ESP32-P4 to a drive and A/V devices over one USB
+CDC session. The P4 owns UDF, IFO, Program Stream, codec, and navigation work.
+The host owns device I/O, buffers, clocks, audio, display, and recovery. Drive
+access is `MmcTransport`; presentation uses `AudioSink` and `VideoSink`.
+The host also accepts a read-only `iso:PATH` drive for the same P4 decode path.
+An image must have a nonzero whole number of 2,048-byte sectors. Use the
+commands in `README.md`; update host and P4 binaries together because playback
+wire frames have no version field.
 
-## Purpose
+The proxy plays a selected sequential `LinearTitle` route with LPCM or AC-3,
+chapter and time search, pause, track selection, captions, and DVD overlays.
+IFO mapping and seek bounds are in `docs/DVD_NAVIGATION.md`; audio formats are in
+`docs/AUDIO_FORMATS.md`. The host's rendered-sample clock is the presentation
+master. A silent route uses a pause-aware video clock and opens no audio
+device.
 
-The player plays one title from a short, self-authored, unencrypted DVD-Video
-disc. Portable `no_std` crates own UDF, IFO, program stream, MPEG-2, and DVD
-LPCM parsing, MMC command construction, checked block reads, and address
-types. Address types are distinct: absolute disc LBA, Video Manager-relative
-sector, Video Title Set-relative sector, logical VOB-set-relative sector, and
-IFO-relative byte offset. Conversions use checked bases. When UDF and IFO
-locate the same object at different addresses, the disc is malformed. Split
-numbered VOB files form one checked logical VOB set. The ESP32-P4 owns drive control, navigation, demultiplexing,
-decoding, LPCM unpacking, and bounded PSRAM buffers. Host platform code
-owns device I/O, allocation, threads, clocks, logging, buffering, and
-presentation. The host does not open VOB files or parse DVD
-metadata, program streams, or codecs.
+## Wire protocol
 
-Playback path: probe the drive (unit attention, capacity, 2048-byte blocks),
-mount UDF 1.02 (`dvd-p4-udf`), locate `VIDEO_TS/VIDEO_TS.IFO`, resolve the
-first title's VTS, program chain, and cells, read cell extents, route MPEG-2
-video and the selected DVD LPCM substream with PES PTS (`dvd-p4-mpeg-ps`),
-decode visible YUV420, unpack canonical interleaved signed little-endian
-48 kHz stereo PCM, and send both under receiver credit. Supported: sequential
-play of the numbered first-title VOB set with the first DVD LPCM substream of
-the required format. Rejected: IFO-directed title, cell, and audio-stream
-selection. Acceptance disc: `docs/TESTING.md`.
-
-## Interfaces
-
-`P4Link`: framed, ordered, full-duplex bytes. `MmcTransport`: synchronous raw
-CDB execution. `AudioSink`: canonical PCM submission and a rendered-sample
-clock. `VideoSink`: format configuration, timestamped presentation, late drop.
-
-```text
-P4 link/session ─┬─ SCSI service ── optical drive
-                 ├─ PCM queue ───── audio device
-                 ├─ YUV queue ───── display
-                 └─ credits and rendered-sample clock
-```
-
-## Wire protocol version 2
+This section specifies the `play` playback link. It has no protocol version.
+The separate `serve` drive-RPC link uses the framing in `mmc::wire`.
 
 The link is an ordered byte stream. USB packet boundaries have no meaning.
 Header integers are little-endian. CDB and SCSI response fields keep their
@@ -51,27 +28,42 @@ big-endian order. 16-byte header:
 | Offset | Size | Field |
 |---|---|---|
 | 0 | 4 | magic `D4AV` |
-| 4 | 1 | version: 2 (`play`), 1 (`serve`, the frozen drive-RPC profile) |
-| 5 | 1 | kind |
+| 4 | 1 | kind |
+| 5 | 1 | reserved, zero |
 | 6 | 2 | flags: bit 0 END, others zero |
 | 8 | 4 | id. Zero only for session messages |
 | 12 | 4 | payload length, at most 16 KiB |
 
 | Kind | Name | Payload, fields in order |
 |---|---|---|
-| `01h` | HELLO | From the P4. Id and flags zero. Version 1: `max_frame_payload` u32, `max_mmc_transfer` u32 |
-| `02h` | CAPABILITIES | Same layout, plus at 24 a start position u32 and at 28 its unit u8 (0 sectors into the first-title VOB set, 1 thousandths of it), reserved to 32. Required: 16 KiB frame payload, 128 KiB MMC transfer, and in version 2 the MMC, audio, video, and clock feature bits, 720x576 dimensions, nonzero bounded credits |
+| `01h` | HELLO | From the P4. END set, id zero. 32-byte capability layout below |
+| `02h` | CAPABILITIES | END set, id zero. At offsets 0, 4, 8, 12: payload limit, MMC limit, feature bits, audio credit (u32). At 16, 18, 20: video credit, width, height (u16). Initial logical audio track u16 at 22 (1 through 8), meaningful host to P4. One-based title u16 at 24, chapter u16 at 26; meaningful host to P4. Reserved u32 at 28. Required: 16 KiB payload, 128 KiB MMC transfer, MMC/audio/video/clock features, 720x576, nonzero bounded credits |
 | `10h` | MMC_REQUEST | END set. 28 bytes: LUN u8 (only 0), CDB length u8 (1 to 16), direction u8 (0 none, 1 from drive, 2 to drive), reserved u8, transfer length u32 (at most 128 KiB, 0 for none, else nonzero), timeout u32 ms (nonzero), CDB 16 bytes zero-padded |
 | `11h` | MMC_DATA | offset u32, then at most 16,380 bytes |
 | `12h` | MMC_COMPLETE | END set. 16-byte prefix: SCSI status u8, sense length u8, host status u16, driver status u16, reserved u16, residual u32, duration u32 ms. Then at most 252 sense bytes |
-| `20h` | AUDIO_CONFIG | Epoch. Interleaved signed little-endian 16-bit, 48 kHz, stereo |
+| `20h` | AUDIO_CONFIG | Epoch u32 at 0. For PCM: sample rate u32 at 4 (48000), channels u8 at 8 (2), sample format u8 at 9 (1 for signed little-endian 16-bit), reserved u16 at 10 (zero). For silent output: all eight bytes after the epoch are zero. Silent output opens no audio device and grants no PCM credit. Total 12 bytes |
 | `21h` | AUDIO_DATA | Epoch, unwrapped 90 kHz PTS, absolute first-sample index, frame count, exactly 4 bytes per frame. Nonempty, contiguous |
+| `22h` | AUDIO_END | END set, id zero. Epoch u32 at 0 and exclusive final sample index u64 at 4. Total 12 bytes. The index must match accepted PCM. Later PCM in this epoch is rejected |
 | `30h` | VIDEO_CONFIG | Epoch, visible dimensions, planar YUV420, limited range, colour matrix, frame rate, display aspect |
-| `31h` | VIDEO_FRAME | Timing and total packed length |
+| `31h` | VIDEO_FRAME | 24-byte timing and packed-length prefix. Eight-byte rectangle follows when overlay flag bit 3 is set. Optional 11,520-byte complete caption snapshot follows. No snapshot means blank caption memories |
 | `32h` | VIDEO_DATA | Offset-addressed contiguous chunks: Y, Cb, Cr. END only on the last chunk. No coded padding |
+| `33h` | OVERLAY_DATA | Same frame id as VIDEO_FRAME. Offset u32, then contiguous rectangle RGBA bytes. Starts after final VIDEO_DATA; END only on final overlay chunk |
 | `40h` | CREDIT | Receiver returns storage capacity |
 | `41h` | CLOCK | Audio epoch, sample rate, rendered sample position, monotonic ns, queued frames, underruns |
 | `42h` | END_STREAM | Drains a normal epoch |
+| `43h` | VIDEO_CLOCK | END set, id zero, host to P4. Epoch u32 at 0, current PTS u64 at 4 (90 kHz), monotonic nanoseconds u64 at 12. Total 20 bytes. Used before audio establishes an anchor. Pause time does not advance PTS. Stale epochs are discarded; future epochs and regressing observations are rejected |
+| `50h` | SELECT_CHAPTER | END set, strictly increasing nonzero request id. Title u16, chapter u16; both one-based |
+| `51h` | SELECTION_RESULT | END set. Request id, or zero for initial/configuration status. Epoch u32, selected title u16, selected chapter u16, chapter count u16, applied u8 (0 rejected, 1 applied), reserved u8 |
+| `52h` | SET_PAUSED | END set, increasing nonzero control id. Current epoch u32, paused u8 (0 resume, 1 pause), three zero bytes |
+| `53h` | PAUSE_STATE | Same payload as SET_PAUSED. Matching request id, or zero after epoch configuration |
+| `54h` | SELECT_AUDIO | END set, increasing nonzero control id. Logical track u16, one-based |
+| `55h` | AUDIO_SELECTION_RESULT | END set. Matching request id, or zero after configuration. Epoch u32, selected track u16, supported-track mask u8 (track 1 is bit 0; track and mask are both zero for a silent route), applied u8 (0 rejected, 1 applied) |
+| `56h` | SEEK | END set, increasing nonzero control id. Current epoch u32, four zero bytes, absolute 720 kHz target u64 |
+| `57h` | SEEK_RESULT | END set, matching nonzero request id. New epoch u32, four zero bytes, resolved 720 kHz target u64 |
+| `58h` | SELECT_SUBTITLE | END set, increasing nonzero control id. Logical subtitle track u16, 1 through 32 |
+| `59h` | SUBTITLE_SELECTION_RESULT | END set. Matching id, or zero after configuration. Epoch u32, track u16, applied u8, zero u8, supported-track mask u32, four zero bytes. Track zero requires an empty mask |
+| `5ah` | SET_OVERLAY_STATE | END set, nonzero control id. Epoch u32, caption channel u8 (0=off, 1..4=CC1..CC4), normal subtitles u8 (0 or 1), two zero bytes |
+| `5bh` | OVERLAY_STATE | END set. Matching control id, or zero after configuration. Same eight-byte payload as SET_OVERLAY_STATE |
 | `7fh` | ERROR | END set. code u16, reserved u16, optional UTF-8 text |
 
 - MMC requests and A/V streams use their own monotonic nonzero ids after
@@ -96,9 +88,6 @@ big-endian order. 16-byte header:
 - PTS must match the sample index within 90 ticks. A larger discontinuity
   starts a new epoch. CLOCK queued frames include the software queue and a
   future callback buffer.
-- CREDIT and CLOCK frames for an epoch the P4 has already left are ignored:
-  they were in flight when the discontinuity crossed the link. An epoch the
-  P4 has not announced is a protocol violation.
 - CREDIT and CLOCK frames for an epoch the P4 has already left are ignored:
   they were in flight when the discontinuity crossed the link. An epoch the
   P4 has not announced is a protocol violation.
@@ -129,152 +118,124 @@ link.
 - Input: one video elementary stream in the `docs/MPEG2.md` subset, with no
   program, transport, or VOB framing and no presentation pacing.
 
-## MMC drive layer
+## MMC and host backends
 
-`dvd-p4-mmc` is `no_std`. It owns command construction, raw completion values,
-the drive-RPC codec, probing, and checked 2048-byte block reads. Platform code
-owns file and USB I/O, device discovery, and retry delays. Supported read-only
-commands: INQUIRY, TEST UNIT READY with fixed-format sense to clear unit
-attention, REQUEST SENSE for backends without automatic sense, READ CAPACITY,
-bounded READ (12). Any CDB up to 16 bytes is accepted.
+`dvd-p4-mmc` is `no_std`. It constructs CDBs, preserves raw completion values,
+probes read-only drives, and reads checked 2,048-byte blocks. Supported
+commands are INQUIRY, TEST UNIT READY with fixed-format UNIT ATTENTION sense,
+REQUEST SENSE, READ CAPACITY, and bounded READ (12). Any CDB up to 16 bytes
+can pass through `MmcTransport::execute`. One call is outstanding per instance.
+A backend failure has no trustworthy completion; a negative or over-request
+residual is a local I/O failure. Probe accepts at most four consecutive UNIT
+ATTENTION reports, then requires peripheral type 5, removable media, and
+2,048-byte blocks. Reads use at most 32 sectors (64 KiB), below Linux
+usb-storage's 240-sector limit, and reject nonzero residuals.
 
-- `MmcTransport::execute` takes an owned CDB, direction, exact transfer
-  length, timeout, and a caller-owned buffer of that length. One call is
-  outstanding per instance. A backend error means no trustworthy completion.
-  Otherwise the result keeps raw SCSI, host, and driver status, residual,
-  duration, and sense. A negative or over-request residual is a local I/O
-  failure.
-- `DvdMmcDevice::probe` runs INQUIRY, TEST UNIT READY with at most 4
-  consecutive fixed-format UNIT ATTENTION reports, and READ CAPACITY.
-  `BlockDevice` requires peripheral type 5, removable media, and 2048-byte
-  blocks. Reads chunk at 32 sectors (64 KiB), under the 240-sector Linux
-  usb-storage limit, check the probed range, and reject status failure or
-  nonzero residual.
+| Document and edition | Governing clauses |
+| --- | --- |
+| [MMC-6](https://www.t10.org/members/w_mmc6.htm), INCITS 468-2010, T10/1836-D rev 2g, 2009-12-11 | 3.8; 5.3.3; 6.8; 6.15.2–6.15.3; 6.18; 6.30; 3.1.1–3.1.2; 6.44 |
+| [SPC-3](https://www.t10.org/drafts.htm), INCITS 408-2005, T10/1416-D rev 23, 2005-05-04 | 4.5.3, 4.5.6, 6.4, 6.27, 6.33 |
+| SAM-5, INCITS 515-2016, T10/2104-D rev 21, 2015-07-22 | 5.3; GOOD (`00h`) is success |
+| [USB MSC Bulk-Only Transport 1.0](https://www.usb.org/sites/default/files/usbmassbulk_10.pdf), 1999 | 3.1–3.4; 5.1–5.3.4; 6 data-phase cases |
 
-| Document | Clauses |
-|---|---|
-| MMC-6, INCITS 468-2010, T10/1836-D rev 2g, 11 December 2009, <https://www.t10.org/members/w_mmc6.htm> | 3.8 byte order. 5.3.3, 6.8 INQUIRY, 36-byte minimum. 6.15, 6.15.2, 6.15.3 READ (12). 6.18 READ CAPACITY. 6.30, 3.1.1 to 3.1.2 REQUEST SENSE. 6.44 TEST UNIT READY |
-| SPC-3, INCITS 408-2005, T10/1416-D rev 23, 4 May 2005, <https://www.t10.org/drafts.htm> | 4.5.3, 4.5.6 fixed-format sense, sense keys. 6.4 INQUIRY. 6.27 REQUEST SENSE. 6.33 TEST UNIT READY |
-| SAM-5, INCITS 515-2016, T10/2104-D rev 21, 22 July 2015, same index | 5.3 status. GOOD (`00h`) is success |
-| USB MSC Bulk-Only Transport rev 1.0, 1999, <https://www.usb.org/sites/default/files/usbmassbulk_10.pdf> | 3.1 to 3.4 reset, LUN discovery, packet order, queueing. 5.1, 5.2 CBW, CSW. 5.3.3 to 5.3.4 status validation, reset recovery. 6 data-phase cases. Governs `UsbBotMmcTransport` |
+A tty path selects kernel CDC ACM. `usb[:VVVV:PPPP[:SERIAL]]` selects raw
+CDC or USB mass storage through `nusb`. On Linux, the raw backend detaches
+its kernel class driver for the claim and needs `/dev/bus/usb` permission.
+On macOS, Apple class drivers prevent that claim; a `/dev/cu.usbmodem*` tty
+link works. A Linux device path selects SG v3 for `/dev/sg*` or `/dev/sr*`
+and BSG v4 for `/dev/bsg/*`. UAPI layouts are Linux 6.18
+`include/uapi/scsi/sg.h` and `include/uapi/linux/bsg.h` at
+<https://github.com/torvalds/linux/blob/v6.18/>. The backend validates
+sense lengths, status widths, and residual ranges.
 
-Tests transcribe subset fields by hand, assert exact big-endian bytes and
-literal header bytes, script fake transports, and feed every frame split
-through the incremental decoder. Fixtures do not call production encoders.
+The raw USB drive backend checks the 31-byte CBW, data phase, and 13-byte CSW.
+It clears one bulk IN stall before another CSW read. A failed CSW gets an
+18-byte REQUEST SENSE. A stalled CBW, phase error, invalid CSW, or timeout
+runs Bulk-Only Reset plus both endpoint-halt clears. A recovered failure
+returns `DID_ERROR` (`07h`) or `DID_TIME_OUT` (`03h`) and keeps the session.
+The `iso:PATH` backend accepts only the project's read-only MMC subset; it
+does not emulate a full optical drive.
 
-## Host backends
+## Runtime rules
 
-| Boundary | Backend |
-|---|---|
-| `P4Link` | A tty path selects the kernel CDC ACM driver. A `usb[:VVVV:PPPP[:SERIAL]]` selector (default `303a:4001`) claims the CDC communications and data interfaces through `nusb`, keeps 64 bulk IN transfers of 2 KiB queued, writes from a pool of 16 bulk OUT buffers that block only when all are in flight, and pulses DTR low then high with the CDC PSTN `SET_CONTROL_LINE_STATE` request, so the P4 starts a session generation even when the previous holder never lowered DTR |
-| `AudioSink` | CPAL. Selects the 48 kHz stereo output through ALSA, PipeWire, or CoreAudio |
-| `VideoSink` | Winit/Glium EGL on the Wayland compositor. The compositor keeps DRM master, modesetting, hotplug, and input |
-| `MmcTransport` | A device path selects the Linux passthrough: SG v3 `struct sg_io_hdr` for `/dev/sg*` and `/dev/sr*`, BSG v4 `struct sg_io_v4` for `/dev/bsg/*`. A `usb[:VVVV:PPPP[:SERIAL]]` selector claims the mass-storage interface (class `08h`, protocol `50h`) through `nusb` and runs USB Bulk-Only Transport in `platform/usb-bot` |
+One reader owns inbound frames, one writer serializes outbound frames, and a
+worker executes SCSI. Credits represent reusable receiver storage: sample
+frames for audio, complete frames for video. The callback returns audio
+credit after consumption; video credit returns after the complete picture
+and its overlays can be released. A normal end drains both sinks. A fatal
+framing or backend error ends the session generation. The P4 sends ERROR
+before abandonment when the link works, drains the old CDC FIFOs, and waits
+for that DTR generation to end before another HELLO.
 
-Layouts: Linux 6.18 UAPI `include/uapi/scsi/sg.h`, `include/uapi/linux/bsg.h`,
-`drivers/scsi/Kconfig` at <https://github.com/torvalds/linux/blob/v6.18/>. The
-backend resolves symlinks, selects the ABI from the device class, and
-validates sense lengths, status widths, and residual ranges.
+An audio underrun does not advance the media clock. The host ends the session
+after 15 s without media or 10 s while it waits for an owed P4 frame.
+Presentation checks video against rendered audio both when queued and at
+display; late frames can drop. A byte-drop recovery discards an incomplete
+unit, resynchronizes at a frame header, returns credits for skipped units,
+and inserts silence for skipped audio frames. More than eight link realignments
+in two seconds end the session. More than eight media resynchronizations in
+ten seconds end playback. A media resynchronization resets parsers and codecs
+and starts a new epoch at the next sequence header.
 
-The Bulk-Only backend follows USB Mass Storage Class Bulk-Only Transport 1.0:
-31-byte CBW (clause 5.1), data phase, 13-byte CSW with signature, tag, and
-residue checks (clauses 5.2 and 6.3), one cleared bulk IN stall before a
-second CSW read (clause 5.3.3), and reset recovery with Bulk-Only Mass Storage
-Reset plus both `CLEAR_FEATURE` halts (clause 5.3.4) after a stalled CBW, a
-phase error, an invalid CSW, or a timeout. A failed CSW is followed by an
-18-byte REQUEST SENSE and completes as `CHECK CONDITION` with the raw sense. A
-recovered transport failure completes with the Linux `host_byte` value
-`DID_ERROR` (`07h`) or `DID_TIME_OUT` (`03h`) so the session continues; the
-host prints the fault. The state machine is unit-tested against a scripted
-device.
+Every control request has one pending identifier. A rejected chapter, audio,
+or subtitle choice preserves the route and epoch. An applied result means the
+new output epoch is configured, not that a picture has displayed. Restart
+finishes an outstanding MMC request, cancels old decode and queues, and
+reports new A/V configurations before its result. Pause preserves queues and
+epoch. A seek while paused can show one preview. A fresh host clock fixes the
+played position before an audio or subtitle switch; queued PCM does not
+advance it. A/V discontinuity resets sample indices, flushes old A/V state,
+and leaves an unrelated MMC command running. In-flight credit/clock frames
+from an older epoch are ignored; a future epoch is a protocol error.
 
-Platform notes:
+`AUDIO_END` gives the exclusive final PCM sample. The host starts any short
+remaining buffer, uses the consumed-sample clock until drain, then sends
+`VIDEO_CLOCK` from a pause-aware monotonic tail clock. The engine currently
+reports completion at route decode end. A long video tail can still block
+completion behind video credit. The bounded regression in `docs/TESTING.md`
+reproduces this failure.
 
-- Linux. Both `usb` backends detach `cdc_acm` or `usb-storage` from the
-  claimed interfaces and the kernel re-attaches the driver on release. The
-  user needs write access to `/dev/bus/usb/BBB/DDD` (udev rule or ACL). The
-  device path backends remain the default and need no USB permissions.
-- macOS. The `usb` backends compile and enumerate, but macOS binds its own
-  CDC and mass-storage drivers to class interfaces and user space cannot
-  detach them; the claim fails with a "held by a kernel driver" error. The
-  tty link (`/dev/cu.usbmodem*`) works. The drive has no macOS path until it
-  is exposed on an interface without an Apple driver.
+## P4 playback status
 
-## Runtime policy
+The shared P4 engine owns route loading, decoder state, control state, and
+cancellation; the companion adapter owns USB framing and credits. A physical
+LPCM disc completed pause, repeated seek while paused, resume, rejection of
+unavailable selections, and normal title end. Generated AC-3, silent,
+caption, and subtitle routes have host and selected board checks. These runs
+do not establish real-time AC-3 output or interactive P4 menus. The shared
+navigator resolves menu routes, but normal P4 input and forced actions are not
+connected. AC-3 output can still starve, and completed generated runs have not
+cleared intermittent upstream framing failures. The early-audio-end regression
+above remains open.
 
-- One reader owns inbound framing. One writer serializes outbound messages. An
-  isolated worker executes SCSI.
-- The audio device opens once. A discontinuity flushes queued video
-  synchronously, then resets the audio stream to the new epoch. Old clock state
-  and queued PCM do not cross. The callback returns credit after it consumes
-  samples. Callback starvation, lock contention, and backend errors count as
-  underruns.
-- An empty audio queue pauses the presentation clock: silence played during
-  an underrun owns no sample positions, and media resumes at the position
-  where it stopped, so a starved source slows playback instead of losing it.
-  The host ends the session after 15 s without media.
-- The host letterboxes or pillarboxes to the display aspect. It does not
-  assume square pixels.
-- Rendered audio samples are the presentation master. Video is checked against
-  that clock when queued and at presentation. Late frames are dropped.
-- A normal end drains both sinks. A fatal backend or framing error tears down
-  the session generation.
-- The P4 sends an ERROR frame before it abandons a session, when the link
-  still works.
-- The host ends a session when the P4 owes it a frame and sends nothing for
-  10 s.
-- The host's CAPABILITIES may name a start position. The P4 begins reading
-  there and, as after any resync, drops video until the next sequence header
-  so the decoder starts on a sequence rather than mid-GOP.
-- A read the drive fails, or a unit the demuxer or a decoder rejects, is
-  skipped: the P4 discards it, resets its parser and decoders, and opens a
-  new epoch at the next sequence header. More than 8 such resyncs in 10 s
-  end the session as a media failure.
-- After a transport failure the P4 snapshots the CDC DTR generation, drains
-  both FIFOs, and sends the next HELLO only after that generation ends.
+## Picture-associated metadata
 
-## Commands
+A caption snapshot encodes CC1–CC4 in order. Each has 480 row-order cells:
+Unicode scalar u32 LE, colour u8 (0–6), and underline/italics/flash bits in
+one u8. NUL is transparent. The full payload is 11,520 bytes and is validated
+before display. It follows the VIDEO_FRAME prefix and any overlay rectangle;
+absence clears captions. A new epoch clears displayed memories, while the
+selected channel persists. A picture drop cannot leave the command decoder
+behind because the P4 processes captions before output. C and `cc 0..4`
+select the displayed channel, including while paused.
 
-```sh
-cargo run --release -p dvd-p4-host -- probe-audio
-cargo run --release -p dvd-p4-host -- probe-video
-# Link: tty path or usb[:VVVV:PPPP[:SERIAL]]; prints the P4 HELLO
-cargo run --release -p dvd-p4-host -- probe-link usb
-# Drive: Linux device path or usb[:VVVV:PPPP[:SERIAL]]
-cargo run --release -p dvd-p4-host -- probe-drive /dev/bsg/1:0:0:0
-cargo run --release -p dvd-p4-host -- probe-drive usb
-cargo run --release -p dvd-p4-host -- trace-drive usb:0e8d:1887
-# SCSI-only protocol v1
-cargo run --release -p dvd-p4-host -- \
-  serve LINK /dev/bsg/1:0:0:0
-# SCSI and A/V protocol v2
-XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=wayland-kiosk \
-  cargo run --release -p dvd-p4-host -- \
-  play LINK /dev/bsg/1:0:0:0
-XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=wayland-kiosk \
-  cargo run --release -p dvd-p4-host -- \
-  play usb usb
-```
-
-At a normal end `play` prints `link session ended frames=N resyncs=N
-bytes_skipped=N`; a sustained run with `resyncs=0` is the link continuity
-check.
-
-## Future transports
-
-`UsbBotMmcTransport` (P4 USB-host drive backend, same media traces and
-digests), a DRM/KMS `VideoSink`, and a vendor-specific bulk interface for the
-diagnostic protocol and for a macOS link without an Apple class driver.
+VIDEO_FRAME flag bit 3 declares a DVD overlay; bit 4 marks forced display and
+requires bit 3. The optional eight-byte rectangle is x, y, width, height as
+little-endian u16, inside the configured visible dimensions. OVERLAY_DATA is
+contiguous straight-alpha RGBA (`width * height * 4`) with END on the final
+chunk. The sender crops transparent margins and omits a fully transparent
+overlay. Every picture is self-contained. One video credit covers video,
+overlay, and caption storage. The host composes captions above DVD overlays.
+Normal subtitle visibility does not hide forced overlays. `SET_OVERLAY_STATE`
+and matching `OVERLAY_STATE` acknowledge caption and subtitle preferences;
+they survive route restarts.
 
 ## Provenance
 
-No existing DVD, player, or codec source was inspected. CDC transport:
-ESP-IDF v5.5.3 `tusb_serial_device` example and `esp_tinyusb` 2.2.1
-(`components_esp32p4.lock`); host DTR from USB CDC PSTN 1.2 clause 6.3.12.
-Host drive transport from USB Mass Storage Class Bulk-Only Transport 1.0
-clauses 3.1, 5.1 to 5.3, and 6.3 to 6.7. UDF (ECMA TR/112 Part 7, UDF 1.02, clauses 6.9
-to 6.9.2, ECMA-167), Program Stream (ITU-T H.222.0, 10/2014), and DVD LPCM
-clause maps are in `docs/DVD_FORMATS.md`. MPEG-2 is in `docs/MPEG2.md`. IFO
-navigation requires its own authorized clause map before implementation.
-Licensed DVD specifications, commercial sectors, and decoded derivatives stay
-outside the repository (`docs/PROVENANCE.md`).
+CDC transport follows ESP-IDF v5.5.3 `tusb_serial_device`, `esp_tinyusb` 2.2.1
+(`components_esp32p4.lock`), and USB CDC PSTN 1.2 clause 6.3.12 for DTR.
+Drive USB follows Bulk-Only Transport 1.0 clauses 3.1, 5.1–5.3, 6.3–6.7.
+UDF, Program Stream, and IFO/navigation sources are in
+`docs/DVD_NAVIGATION.md`; DVD LPCM and AC-3 sources are in
+`docs/AUDIO_FORMATS.md`. No DVD, player, or codec implementation source was
+inspected.
