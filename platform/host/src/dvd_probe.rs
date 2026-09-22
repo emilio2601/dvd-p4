@@ -1,14 +1,16 @@
 use std::{error::Error, io, path::Path};
 
 use dvd_p4_dvd_ifo::{TitleSet, VideoManager};
+use dvd_p4_host::drive::DriveSpec;
 use dvd_p4_udf::{UdfError, UdfFile, UdfReader};
 
-use crate::udf_probe::FileBlockDevice;
+use crate::dvd_source::DvdBlockDevice;
 
 const MAX_IFO_BYTES: usize = 8 * 1024 * 1024;
 
 pub(crate) fn inspect(path: &Path) -> Result<(), Box<dyn Error>> {
-    let mut udf = UdfReader::mount(FileBlockDevice::open(path)?).map_err(invalid)?;
+    let mut udf = UdfReader::mount(DvdBlockDevice::open(&DriveSpec::Image(path.to_path_buf()))?)
+        .map_err(invalid)?;
     let bytes = read_ifo(&mut udf, "VIDEO_TS.IFO")?;
     let manager = VideoManager::parse(&bytes).map_err(invalid)?;
     println!(
@@ -129,7 +131,7 @@ fn invalid(error: impl std::fmt::Debug) -> io::Error {
 }
 
 pub(crate) fn read_ifo(
-    udf: &mut UdfReader<FileBlockDevice>,
+    udf: &mut UdfReader<DvdBlockDevice>,
     name: &str,
 ) -> Result<Vec<u8>, Box<dyn Error>> {
     let file = udf.find(&["VIDEO_TS", name]).map_err(invalid)?;
@@ -144,7 +146,7 @@ pub(crate) fn read_ifo(
 }
 
 pub(crate) fn vob_files(
-    udf: &mut UdfReader<FileBlockDevice>,
+    udf: &mut UdfReader<DvdBlockDevice>,
     set: u8,
 ) -> Result<Vec<UdfFile>, Box<dyn Error>> {
     let mut files = Vec::new();

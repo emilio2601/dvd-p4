@@ -1,11 +1,14 @@
 //! Host metadata loader for shared DVD navigation.
-use crate::{dvd_probe::read_ifo, udf_probe::FileBlockDevice};
+use crate::{dvd_probe::read_ifo, dvd_source::DvdBlockDevice};
 use dvd_p4_dvd_ifo::VideoManager;
 #[cfg(test)]
 use dvd_p4_dvd_menu::vm::Action;
+use dvd_p4_host::drive::DriveSpec;
 pub(crate) use dvd_p4_playback::navigation::{Domain, Route};
 use dvd_p4_udf::UdfReader;
-use std::{error::Error, io, path::Path};
+#[cfg(test)]
+use std::path::Path;
+use std::{error::Error, io};
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 fn invalid(e: impl std::fmt::Debug) -> io::Error {
     io::Error::other(format!("{e:?}"))
@@ -24,8 +27,13 @@ impl std::ops::DerefMut for Navigator {
     }
 }
 impl Navigator {
+    #[cfg(test)]
     pub fn open(path: &Path) -> Result<Self> {
-        let mut udf = UdfReader::mount(FileBlockDevice::open(path)?).map_err(invalid)?;
+        Self::open_source(&DriveSpec::Image(path.to_path_buf()))
+    }
+
+    pub fn open_source(source: &DriveSpec) -> Result<Self> {
+        let mut udf = UdfReader::mount(DvdBlockDevice::open(source)?).map_err(invalid)?;
         let manager = read_ifo(&mut udf, "VIDEO_TS.IFO")?;
         let count = VideoManager::parse(&manager)
             .map_err(invalid)?

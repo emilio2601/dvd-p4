@@ -67,18 +67,20 @@ cargo test --workspace --all-targets --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 # Read titles, chapters, program chains, and cell ranges from an ISO:
 cargo run --release -p dvd-p4-host -- inspect-dvd path/to/disc.iso
-# Follow first-play and authored menus (supported subset):
-cargo run --release -p dvd-p4-host -- play-iso path/to/disc.iso --first-play
-# Play an ISO locally with audio and chapter controls:
-cargo run --release -p dvd-p4-host -- play-iso path/to/disc.iso --chapter 1
-# Unified drive and A/V companion (LINK: tty path or usb[:VVVV:PPPP]):
-cargo run --release -p dvd-p4-host -- play LINK /dev/bsg/1:0:0:0
-cargo run --release -p dvd-p4-host -- play usb usb
-# Select an IFO chapter; type chapter N on standard input to change it:
-cargo run --release -p dvd-p4-host -- play usb usb --title 1 --chapter 9
+# Host decode from an ISO or a connected drive:
+cargo run --release -p dvd-p4-host -- play iso:path/to/disc.iso --first-play
+cargo run --release -p dvd-p4-host -- play usb --chapter 1
+# P4 decode from an ISO or drive; LINK is a tty path or usb[:VVVV:PPPP]:
+cargo run --release -p dvd-p4-host -- play iso:path/to/disc.iso --p4 LINK
+cargo run --release -p dvd-p4-host -- play /dev/bsg/1:0:0:0 --p4 LINK --title 1 --chapter 9
 ```
 
-`play-iso` uses Left/Right for chapters, Home for chapter 1, R to restart the
+Without `--p4`, the host decodes and displays the disc. With `--p4`, the P4
+decodes and the host supplies drive I/O and A/V output. A Linux drive can use
+`/dev/bsg/*`, `/dev/sg*`, or `/dev/sr*`. A USB Bulk-Only drive can use `usb` or
+`usb:VVVV:PPPP[:SERIAL]`.
+
+Host playback uses Left/Right for chapters, Home for chapter 1, R to restart the
 current chapter, A to cycle supported audio tracks, and Escape to quit.
 Both local playback modes use Space to pause/resume, J/L to seek by 10 seconds, and
 Shift+J/L to seek by 60 seconds. Seeking while paused shows a preview and
@@ -91,7 +93,7 @@ reports a supported speaker layout; otherwise it falls back to stereo.
 Use `--speaker-map FL,FR,FC,LFE,SL,SR` for an explicit device channel order,
 or `--stereo` to force downmix. See `docs/TESTING.md` for limits.
 
-`play-iso --first-play` uses arrows, Enter, and the mouse for DVD buttons.
+Host playback with `--first-play` uses arrows, Enter, and the mouse for DVD buttons.
 Use M for the root menu, S to cycle title subtitles, T to toggle them, and Escape
 to quit. C cycles closed captions off/CC1–CC4. Subtitle off still permits
 forced captions on the selected track. See [closed captions](docs/DVD_NAVIGATION.md)

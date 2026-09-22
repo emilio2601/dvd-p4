@@ -156,7 +156,7 @@ emphasis, invalid quantizers, CRC failures, and truncation. Emphasis needs a
 de-emphasis filter, which is not implemented. CRC covers the header suffix,
 allocation, and scale-factor selection, not the full frame. Ancillary bits are
 ignored. Output clips to [-1,1]; synthesis history does not. No filter-delay
-trim or flush tail is added. No DVD PES routing or `play-iso` integration is
+trim or flush tail is added. No DVD PES routing or DVD `play` integration is
 provided. Fixture commands and digests are in `testdata/mp2/manifest.json`.
 Manual streams cover all 17 quantizer classes and four scale-factor selection
 modes. Oracle comparison allows RMS below 2e-6 and peak below 2e-5; this is a

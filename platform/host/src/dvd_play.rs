@@ -353,7 +353,7 @@ fn worker(
         };
         output.route.clone_from(&request.route);
         let result = if let Some(route) = &request.route {
-            dvd_decode::decode_route_cached(&options.path, route, &mut output, &mut cache)
+            dvd_decode::decode_route_cached_source(&options.source, route, &mut output, &mut cache)
                 .and_then(|()| output.assembly.finish().map_err(Into::into))
         } else {
             dvd_decode::decode_cached(&options, &mut output, false, &mut cache)
@@ -940,7 +940,7 @@ pub(crate) fn run(options: &Options) -> Result<()> {
 #[allow(deprecated, clippy::too_many_lines)]
 fn run_mode(options: &Options, menus: bool) -> Result<()> {
     let mut navigation = if menus {
-        Some(Navigator::open(&options.path)?)
+        Some(Navigator::open_source(&options.source)?)
     } else {
         None
     };
@@ -1179,6 +1179,14 @@ fn run_mode(options: &Options, menus: bool) -> Result<()> {
 mod tests {
     use super::*;
 
+    fn image_from_env(name: &str) -> dvd_p4_host::drive::DriveSpec {
+        dvd_p4_host::drive::DriveSpec::Image(
+            std::env::var_os(name)
+                .expect("set generated ISO path")
+                .into(),
+        )
+    }
+
     #[test]
     fn caption_reset_clears_visible_and_hidden_channel_memories() {
         let control = Control::new(1);
@@ -1262,8 +1270,10 @@ mod tests {
     #[ignore = "requires the project-generated work/ac3-dvd/ac3.iso"]
     fn generated_dvd_switch_resumes_both_tracks_at_the_same_position() {
         let options = Options {
-            path: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../work/ac3-dvd/ac3.iso"),
+            source: dvd_p4_host::drive::DriveSpec::Image(
+                std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../work/ac3-dvd/ac3.iso"),
+            ),
             first_play: false,
             title: 1,
             chapter: 1,
@@ -1340,9 +1350,7 @@ mod tests {
     #[ignore = "requires generated subtitle disc: DVDP4_SUBTITLE_ISO"]
     fn generated_subtitle_worker_resumes_with_active_caption() {
         let options = Options {
-            path: std::env::var_os("DVDP4_SUBTITLE_ISO")
-                .expect("set DVDP4_SUBTITLE_ISO")
-                .into(),
+            source: image_from_env("DVDP4_SUBTITLE_ISO"),
             first_play: false,
             title: 1,
             chapter: 1,
@@ -1350,7 +1358,7 @@ mod tests {
             audio: 1,
             output: dvd_p4_host::audio::OutputPreference::Stereo,
         };
-        let mut nav = crate::dvd_navigation::Navigator::open(&options.path).unwrap();
+        let mut nav = crate::dvd_navigation::Navigator::open_source(&options.source).unwrap();
         nav.start().unwrap();
         let title = nav.activate([0x30, 2, 0, 0, 0, 1, 0, 0]).unwrap().unwrap();
         let control = Arc::new(Control::new(1));
@@ -1445,9 +1453,7 @@ mod tests {
     #[ignore = "requires generated caption disc: DVDP4_CC_ISO"]
     fn generated_caption_worker_restores_caption_on_resume() {
         let options = Options {
-            path: std::env::var_os("DVDP4_CC_ISO")
-                .expect("set DVDP4_CC_ISO")
-                .into(),
+            source: image_from_env("DVDP4_CC_ISO"),
             first_play: false,
             title: 1,
             chapter: 1,
@@ -1455,7 +1461,7 @@ mod tests {
             audio: 1,
             output: dvd_p4_host::audio::OutputPreference::Stereo,
         };
-        let mut nav = Navigator::open(&options.path).unwrap();
+        let mut nav = Navigator::open_source(&options.source).unwrap();
         nav.start().unwrap();
         let route = nav.activate([0x30, 2, 0, 0, 0, 1, 0, 0]).unwrap().unwrap();
         let control = Arc::new(Control::new(1));

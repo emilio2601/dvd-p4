@@ -112,9 +112,9 @@ remaining playback blockers.
 ```sh
 cargo build --release --locked --features playback-proxy
 XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=wayland-kiosk \
-  /tmp/dvd-p4-host-av play \
-  /dev/serial/by-id/usb-Espressif_Systems_Espressif_Device_123456-if00 \
-  /dev/bsg/1:0:0:0 --title 1 --chapter 9
+  /tmp/dvd-p4-host-av play /dev/bsg/1:0:0:0 \
+  --p4 /dev/serial/by-id/usb-Espressif_Systems_Espressif_Device_123456-if00 \
+  --title 1 --chapter 9
 ```
 
 After flashing, use `chapter N`, `audio N`, `subtitle N`, `seek SECONDS`,
@@ -122,9 +122,8 @@ After flashing, use `chapter N`, `audio N`, `subtitle N`, `seek SECONDS`,
 Rejected selections retain the active route. Link failure ends the DTR
 session generation; media failure retries after two seconds. A stalled write
 ends the link after ten seconds. Update host and firmware together because
-playback frames have no version field. For owned fixtures, `play usb
-iso:/path/to/test.iso` reads sectors on the host and performs all media work
-on the P4.
+playback frames have no version field. For owned fixtures, `play iso:/path/to/test.iso --p4 usb` reads sectors
+on the host. The P4 does DVD parsing and decoding.
 
 ## Verification
 

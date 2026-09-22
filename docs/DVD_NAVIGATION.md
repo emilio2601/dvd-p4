@@ -97,8 +97,8 @@ this subset.
 
 ## Menu route and commands
 
-`play-iso IMAGE.iso --first-play` starts at first-play. Without that option,
-`play-iso` selects a direct title.
+`play iso:IMAGE.iso --first-play` starts at first-play. Without that option,
+`play` selects a direct title. `play DRIVE` uses the same local controls.
 The host supports arrow and pointer button input, Enter activation, M menu
 call with title resume, and Escape close. An M request on a title-set without
 menus leaves playback and resume state unchanged. The shared navigator executes
@@ -149,8 +149,8 @@ Normal visibility follows SPRM 2 bit 6. A forced-display SPU remains visible
 when normal subtitles are off. `spumux` 0.7.2 [authoring options](https://dvdauthor.sourceforge.net/doc/spumux.html)
 (`force`, `start`/`end`, accessed 2026-09-18) corroborate this rule. SPRM 2
 value 62 means no stream; special value 63 is rejected. With
-`play-iso --first-play`, S cycles mapped subtitle tracks and T toggles normal visibility; menu
-subpictures remain enabled. A track change restarts at the played position and
+local `play SOURCE --first-play`, S cycles mapped subtitle tracks and T toggles
+normal visibility; menu subpictures remain enabled. A track change restarts at the played position and
 reconstructs active overlays during pre-roll.
 
 DVD GOP closed-caption packets use FCC [47 CFR 15.119 (2011)](https://www.govinfo.gov/content/pkg/CFR-2011-title47-vol1/pdf/CFR-2011-title47-vol1-sec15-119.pdf),

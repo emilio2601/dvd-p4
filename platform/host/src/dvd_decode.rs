@@ -4,14 +4,16 @@ use std::{
     error::Error,
     ffi::OsString,
     io::{self, Write},
-    path::PathBuf,
     time::Instant,
 };
 
 use crate::dvd_audio::{Audio, AudioOutput};
 use dvd_p4_dvd_ifo::AudioStream;
 use dvd_p4_dvd_ifo::{LinearTitle, TitleSet, VideoManager};
-use dvd_p4_host::{HostDecodedFrame, HostVideoEvent, IncrementalVideoDecoder, write_visible_frame};
+use dvd_p4_host::{
+    HostDecodedFrame, HostVideoEvent, IncrementalVideoDecoder, drive::DriveSpec,
+    write_visible_frame,
+};
 use dvd_p4_mpeg_ps::{Event, MAX_UNIT_BYTES, ProgramStreamParser, Status, VideoPtsAssociator};
 use dvd_p4_mpeg2::{VideoEvent, VideoFormat};
 use dvd_p4_player_core::{VideoTimeline, VideoTimestamp};
@@ -20,14 +22,14 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     dvd_probe::{read_ifo, vob_files},
-    udf_probe::FileBlockDevice,
+    dvd_source::DvdBlockDevice,
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 #[derive(Clone)]
 pub(crate) struct Options {
-    pub(crate) path: PathBuf,
+    pub(crate) source: DriveSpec,
     pub(crate) first_play: bool,
     pub(crate) title: u16,
     pub(crate) audio: u16,
@@ -38,6 +40,13 @@ pub(crate) struct Options {
 
 pub(crate) fn arguments(args: &mut impl Iterator<Item = OsString>) -> Result<Options> {
     let path = args.next().ok_or("missing ISO path")?.into();
+    arguments_for_source(DriveSpec::Image(path), args)
+}
+
+pub(crate) fn arguments_for_source(
+    source: DriveSpec,
+    args: &mut impl Iterator<Item = OsString>,
+) -> Result<Options> {
     let mut title = None;
     let mut audio = None;
     let mut chapter = None;
@@ -100,7 +109,7 @@ pub(crate) fn arguments(args: &mut impl Iterator<Item = OsString>) -> Result<Opt
         return Err("end chapter precedes start chapter".into());
     }
     Ok(Options {
-        path,
+        source,
         first_play,
         title: title.unwrap_or(1),
         audio,
@@ -163,10 +172,10 @@ impl Observer for () {}
 
 pub(crate) fn run(options: &Options) -> Result<()> {
     if options.first_play {
-        return Err("--first-play applies only to play-iso".into());
+        return Err("--first-play applies only to play".into());
     }
     if options.output != dvd_p4_host::audio::OutputPreference::Auto {
-        return Err("--stereo and --speaker-map apply only to play-iso".into());
+        return Err("--stereo and --speaker-map apply only to play".into());
     }
     decode(options, &mut (), true)
 }
@@ -215,7 +224,7 @@ pub(crate) fn decode_cached(
 ) -> Result<()> {
     observer.poll()?;
     let started = Instant::now();
-    let mut udf = UdfReader::mount(FileBlockDevice::open(&options.path)?).map_err(invalid)?;
+    let mut udf = UdfReader::mount(DvdBlockDevice::open(&options.source)?).map_err(invalid)?;
     let manager_bytes = read_ifo(&mut udf, "VIDEO_TS.IFO")?;
     let title = VideoManager::parse(&manager_bytes)
         .map_err(invalid)?
@@ -332,15 +341,30 @@ pub(crate) fn decode_route(
         &mut crate::dvd_seek::Cache::default(),
     )
 }
+#[cfg(test)]
 pub(crate) fn decode_route_cached(
     path: &std::path::Path,
     route: &crate::dvd_navigation::Route,
     observer: &mut dyn Observer,
     cache: &mut crate::dvd_seek::Cache,
 ) -> Result<()> {
+    decode_route_cached_source(
+        &DriveSpec::Image(path.to_path_buf()),
+        route,
+        observer,
+        cache,
+    )
+}
+
+pub(crate) fn decode_route_cached_source(
+    source: &DriveSpec,
+    route: &crate::dvd_navigation::Route,
+    observer: &mut dyn Observer,
+    cache: &mut crate::dvd_seek::Cache,
+) -> Result<()> {
     use crate::dvd_navigation::Domain;
     observer.poll()?;
-    let mut udf = UdfReader::mount(FileBlockDevice::open(path)?).map_err(invalid)?;
+    let mut udf = UdfReader::mount(DvdBlockDevice::open(source)?).map_err(invalid)?;
     let files = match route.position.domain {
         Domain::Title(n) => vob_files(&mut udf, n)?,
         domain => {

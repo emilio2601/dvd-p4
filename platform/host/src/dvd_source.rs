@@ -1,0 +1,138 @@
+//! Host block devices for ISO files and optical drives.
+use std::error::Error;
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::path::Path;
+
+use dvd_p4_host::drive::{DriveSpec, DriveTransport};
+use dvd_p4_media_io::{BlockDevice, DVD_SECTOR_SIZE};
+use dvd_p4_mmc::DvdMmcDevice;
+
+const SECTOR_BYTES: usize = 2_048;
+
+pub(crate) enum DvdBlockDevice {
+    Image(FileBlockDevice),
+    Drive(DvdMmcDevice<DriveTransport>),
+}
+
+impl DvdBlockDevice {
+    pub(crate) fn open(source: &DriveSpec) -> Result<Self, Box<dyn Error>> {
+        match source {
+            DriveSpec::Image(path) => Ok(Self::Image(FileBlockDevice::open(path)?)),
+            DriveSpec::Path(_) | DriveSpec::Usb(_) => {
+                let drive = DvdMmcDevice::probe(source.open()?)
+                    .map_err(|error| io::Error::other(format!("drive probe: {error:?}")))?;
+                Ok(Self::Drive(drive))
+            }
+        }
+    }
+}
+
+impl BlockDevice for DvdBlockDevice {
+    type Error = io::Error;
+
+    fn block_size(&self) -> u32 {
+        match self {
+            Self::Image(device) => device.block_size(),
+            Self::Drive(device) => device.block_size(),
+        }
+    }
+
+    fn block_count(&self) -> Option<u64> {
+        match self {
+            Self::Image(device) => device.block_count(),
+            Self::Drive(device) => device.block_count(),
+        }
+    }
+
+    fn read_exact_blocks(&mut self, first_lba: u64, dst: &mut [u8]) -> Result<(), Self::Error> {
+        match self {
+            Self::Image(device) => device.read_exact_blocks(first_lba, dst),
+            Self::Drive(device) => device
+                .read_exact_blocks(first_lba, dst)
+                .map_err(|error| io::Error::other(format!("drive read: {error:?}"))),
+        }
+    }
+}
+
+pub(crate) struct FileBlockDevice {
+    file: File,
+    blocks: u64,
+}
+
+impl FileBlockDevice {
+    pub(crate) fn open(path: &Path) -> io::Result<Self> {
+        let mut file = File::open(path)?;
+        // Linux reports a block device's metadata length as zero. Seeking to
+        // the end obtains its capacity without reading or copying the disc.
+        let length = file.seek(SeekFrom::End(0))?;
+        if length == 0 || !length.is_multiple_of(u64::from(DVD_SECTOR_SIZE)) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "disc or image must contain whole 2048-byte sectors",
+            ));
+        }
+        Ok(Self {
+            file,
+            blocks: length / u64::from(DVD_SECTOR_SIZE),
+        })
+    }
+}
+
+impl BlockDevice for FileBlockDevice {
+    type Error = io::Error;
+
+    fn block_size(&self) -> u32 {
+        DVD_SECTOR_SIZE
+    }
+
+    fn block_count(&self) -> Option<u64> {
+        Some(self.blocks)
+    }
+
+    fn read_exact_blocks(&mut self, first_lba: u64, dst: &mut [u8]) -> Result<(), Self::Error> {
+        if !dst.len().is_multiple_of(SECTOR_BYTES) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "read length is not sector-aligned",
+            ));
+        }
+        let offset = first_lba
+            .checked_mul(u64::from(DVD_SECTOR_SIZE))
+            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+        self.file.seek(SeekFrom::Start(offset))?;
+        self.file.read_exact(dst)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn image_and_mmc_block_paths_read_the_same_sector() {
+        let path = std::env::temp_dir().join(format!(
+            "dvd-p4-source-{}-{}.iso",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("test")
+        ));
+        let mut bytes = vec![0_u8; 257 * SECTOR_BYTES];
+        bytes[256 * SECTOR_BYTES..][..SECTOR_BYTES].fill(0x5a);
+        std::fs::write(&path, bytes).unwrap();
+
+        let source = DriveSpec::Image(path.clone());
+        let mut image = DvdBlockDevice::open(&source).unwrap();
+        let drive = DvdMmcDevice::probe(source.open().unwrap()).unwrap();
+        let mut mmc = DvdBlockDevice::Drive(drive);
+        let mut image_sector = [0_u8; SECTOR_BYTES];
+        let mut drive_sector = [0_u8; SECTOR_BYTES];
+        image.read_exact_blocks(256, &mut image_sector).unwrap();
+        mmc.read_exact_blocks(256, &mut drive_sector).unwrap();
+        assert_eq!(image_sector, drive_sector);
+        assert_eq!(drive_sector, [0x5a; SECTOR_BYTES]);
+
+        drop(image);
+        drop(mmc);
+        std::fs::remove_file(path).unwrap();
+    }
+}

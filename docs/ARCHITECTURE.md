@@ -2,8 +2,9 @@
 
 Platform crates own files, devices, allocation, tasks, clocks, and rendering.
 Portable format, codec, and player crates do not depend on a platform. The
-host can inspect or play an ISO locally. In proxy playback the ESP32-P4 owns
-DVD interpretation and decoding; the host supplies drive I/O and A/V sinks.
+host can inspect an ISO and play an ISO or optical drive locally. In proxy
+playback the ESP32-P4 owns DVD interpretation and decoding; the host supplies
+drive I/O and A/V sinks.
 A drive backend (`MmcTransport`) is independent of the output backend. The
 standalone P4 path will use DSI and I2S; those sinks are not implemented.
 

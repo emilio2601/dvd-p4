@@ -1,6 +1,8 @@
 //! Host I/O adapter for shared seek metadata. Sources and bounds: docs/SEEKING.md.
-use crate::{dvd_decode::Observer, udf_probe::FileBlockDevice};
+use crate::{dvd_decode::Observer, dvd_source::DvdBlockDevice};
 use dvd_p4_dvd_ifo::Cell;
+#[cfg(test)]
+use dvd_p4_host::drive::DriveSpec;
 use dvd_p4_playback::seek::{self, Index};
 use dvd_p4_udf::{UdfFile, UdfReader};
 use std::io;
@@ -16,7 +18,7 @@ pub(crate) struct Cache {
 impl Cache {
     pub fn prepare(
         &mut self,
-        udf: &mut UdfReader<FileBlockDevice>,
+        udf: &mut UdfReader<DvdBlockDevice>,
         files: &[UdfFile],
         cells: &[Cell],
         observer: &mut dyn Observer,
@@ -245,7 +247,9 @@ mod tests {
         let crate::dvd_navigation::Domain::Title(set) = route.position.domain else {
             panic!("fixture must select a title route");
         };
-        let mut udf = UdfReader::mount(FileBlockDevice::open(&path).unwrap()).unwrap();
+        let mut udf =
+            UdfReader::mount(DvdBlockDevice::open(&DriveSpec::Image(path.clone())).unwrap())
+                .unwrap();
         let files = crate::dvd_probe::vob_files(&mut udf, set).unwrap();
         let bounds = seek::scan_bounds(
             &route.cells,

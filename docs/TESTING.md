@@ -95,7 +95,8 @@ CSS, region lock, subtitle, or angle. Keep the image and decoded output outside
 the repository. Acceptance requires complete title playback, bounded storage,
 PTS and rendered-audio scheduling, recovery from short transfer/disconnect/
 sense failures, repeatable sector/video/PCM digests, and measured A/V offset
-and drift. A direct-drive backend must match proxy traces and digests.
+and drift. Compare local-drive and proxy playback with the same drive and
+authored disc. Record the results in a `Test:` trailer.
 
 `tools/ac3/`, `tools/mp2/`, and `tools/menus/` generate owned fixtures. Their
 manifests carry authoring commands and digests. To run the complete P4 engine

@@ -15,10 +15,10 @@ mod dvd_overlay;
 mod dvd_play;
 mod dvd_probe;
 mod dvd_seek;
+mod dvd_source;
 mod io_retry;
 mod ps_probe;
 mod scsi_probe;
-mod udf_probe;
 
 use io_retry::read_retrying_interrupted;
 
@@ -45,9 +45,6 @@ fn run() -> Result<(), Box<dyn Error>> {
     match command.as_deref().and_then(|value| value.to_str()) {
         Some("m2v") => run_m2v(&mut args),
         Some("probe") => run_probe(&mut args),
-        Some("play-iso") => {
-            dvd_decode::arguments(&mut args).and_then(|options| dvd_play::run(&options))
-        }
         Some("decode-dvd") => {
             dvd_decode::arguments(&mut args).and_then(|options| dvd_decode::run(&options))
         }
@@ -59,13 +56,21 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
         Some("serve") => exactly_two_paths(&mut args)
             .and_then(|(link, drive)| serve(&LinkSpec::parse(&link)?, &DriveSpec::parse(&drive)?)),
-        Some("play") => play_arguments(&mut args).and_then(|(link, drive, start, first_play)| {
-            play(
-                &LinkSpec::parse(&link)?,
-                &DriveSpec::parse(&drive)?,
-                start,
-                first_play,
-            )
+        Some("play") => play_arguments(&mut args).and_then(|(options, link)| {
+            if let Some(link) = link {
+                let start = dvd_p4_player_core::presentation::PlaybackStart {
+                    selection: dvd_p4_player_core::presentation::ChapterSelection {
+                        title: options.title,
+                        chapter: options.chapter,
+                    },
+                    audio: dvd_p4_player_core::presentation::AudioSelection {
+                        track: options.audio,
+                    },
+                };
+                play_p4(&link, &options.source, start, options.first_play)
+            } else {
+                dvd_play::run(&options)
+            }
         }),
         _ => {
             print_usage(Path::new(&program));
@@ -131,68 +136,31 @@ fn exactly_two_paths(
     Ok((first, second))
 }
 
-/// `LINK DRIVE [--first-play | --title N --chapter N --audio N]`.
+/// `SOURCE [--p4 LINK] [--first-play | --title N --chapter N --audio N]`.
 fn play_arguments(
     args: &mut impl Iterator<Item = std::ffi::OsString>,
-) -> Result<
-    (
-        std::ffi::OsString,
-        std::ffi::OsString,
-        dvd_p4_player_core::presentation::PlaybackStart,
-        bool,
-    ),
-    Box<dyn Error>,
-> {
-    let link = args.next().ok_or("missing link")?;
-    let drive = args.next().ok_or("missing drive")?;
-    let mut title = None;
-    let mut chapter = None;
-    let mut audio = None;
-    let mut first_play = false;
-    while let Some(flag) = args.next() {
-        if flag == "--first-play" {
-            if first_play {
-                return Err("duplicate first-play option".into());
+) -> Result<(dvd_decode::Options, Option<LinkSpec>), Box<dyn Error>> {
+    let source = DriveSpec::parse(&args.next().ok_or("missing source")?)?;
+    let mut link = None;
+    let mut selection = Vec::new();
+    while let Some(argument) = args.next() {
+        if argument == "--p4" {
+            if link.is_some() {
+                return Err("duplicate --p4 option".into());
             }
-            first_play = true;
-            continue;
+            link = Some(LinkSpec::parse(&args.next().ok_or("--p4 needs a link")?)?);
+        } else {
+            selection.push(argument);
         }
-        let slot = match flag.to_str() {
-            Some("--title") => &mut title,
-            Some("--chapter") => &mut chapter,
-            Some("--audio") => &mut audio,
-            _ => return Err(format!("unexpected argument {}", flag.to_string_lossy()).into()),
-        };
-        if slot.is_some() {
-            return Err("duplicate selection option".into());
-        }
-        let number = args.next().ok_or("selection needs a number")?;
-        let number: u16 = number.to_str().ok_or("selection is not UTF-8")?.parse()?;
-        if number == 0 {
-            return Err("title, chapter, and audio track start at 1".into());
-        }
-        *slot = Some(number);
     }
-    if audio.is_some_and(|track| track > 8) {
-        return Err("audio track must be from 1 through 8".into());
+    let options = dvd_decode::arguments_for_source(source, &mut selection.into_iter())?;
+    if link.is_some()
+        && (options.end_chapter.is_some()
+            || options.output != dvd_p4_host::audio::OutputPreference::Auto)
+    {
+        return Err("--end-chapter, --stereo, and --speaker-map need host decoding".into());
     }
-    if first_play && (title.is_some() || chapter.is_some() || audio.is_some()) {
-        return Err("first-play cannot select a title, chapter, or audio track".into());
-    }
-    Ok((
-        link,
-        drive,
-        dvd_p4_player_core::presentation::PlaybackStart {
-            selection: dvd_p4_player_core::presentation::ChapterSelection {
-                title: title.unwrap_or(1),
-                chapter: chapter.unwrap_or(1),
-            },
-            audio: dvd_p4_player_core::presentation::AudioSelection {
-                track: audio.unwrap_or(1),
-            },
-        },
-        first_play,
-    ))
+    Ok((options, link))
 }
 
 fn benchmark_arguments(
@@ -215,7 +183,7 @@ fn benchmark_arguments(
 fn print_usage(program: &Path) {
     let program = program.file_name().unwrap_or_default().to_string_lossy();
     eprintln!(
-        "usage:\n  {program} play-iso IMAGE.iso [--first-play] [--title N] [--chapter N] [--end-chapter N] [--audio N] [--stereo | --speaker-map FL,FR,FC,LFE,SL,SR]\n  {program} play LINK DRIVE [--first-play | --title N --chapter N --audio N]\n  {program} inspect-dvd IMAGE.iso\n  {program} decode-dvd IMAGE.iso [--title N] [--chapter N] [--end-chapter N] [--audio N]\n  {program} inspect-ps INPUT.mpg\n  {program} serve LINK DRIVE\n  {program} m2v {{inspect|decode|compare|benchmark}} ...\n  {program} probe {{audio|video|link|drive}} ...\n\n--first-play cannot be combined with title, chapter, or audio selection.\nLINK is a CDC ACM tty path, or usb[:VVVV:PPPP[:SERIAL]] for the raw USB CDC interface (default 303a:4001).\nDRIVE is iso:PATH for a read-only sector image, a Linux SCSI node (/dev/bsg/*, /dev/sg*, /dev/sr*), or usb[:VVVV:PPPP[:SERIAL]] for USB Bulk-Only Transport."
+        "usage:\n  {program} play SOURCE [--p4 LINK] [--first-play] [--title N] [--chapter N] [--end-chapter N] [--audio N] [--stereo | --speaker-map FL,FR,FC,LFE,SL,SR]\n  {program} inspect-dvd IMAGE.iso\n  {program} decode-dvd IMAGE.iso [--title N] [--chapter N] [--end-chapter N] [--audio N]\n  {program} inspect-ps INPUT.mpg\n  {program} serve LINK DRIVE\n  {program} m2v {{inspect|decode|compare|benchmark}} ...\n  {program} probe {{audio|video|link|drive}} ...\n\nSOURCE is iso:PATH for a read-only sector image, a Linux SCSI node (/dev/bsg/*, /dev/sg*, /dev/sr*), or usb[:VVVV:PPPP[:SERIAL]] for USB Bulk-Only Transport. Without --p4, decoding runs on the host.\n--p4 selects P4 decoding and needs a CDC ACM tty path or usb[:VVVV:PPPP[:SERIAL]] link (default 303a:4001). --end-chapter and speaker options need host decoding.\n--first-play cannot be combined with title, chapter, or audio selection."
     );
 }
 
@@ -339,7 +307,7 @@ fn serve(link_spec: &LinkSpec, drive_spec: &DriveSpec) -> Result<(), Box<dyn Err
     Ok(())
 }
 
-fn play(
+fn play_p4(
     link_spec: &LinkSpec,
     drive_spec: &DriveSpec,
     start: dvd_p4_player_core::presentation::PlaybackStart,
@@ -897,24 +865,38 @@ mod tests {
         assert_eq!(shared.as_ref(), shared.clone().as_ref());
     }
     #[test]
-    fn proxy_start_parses_audio_and_rejects_invalid_tracks() {
+    fn play_source_and_engine_are_independent() {
+        use dvd_p4_host::drive::DriveSpec;
+
         let parse = |options: &[&str]| {
             super::play_arguments(&mut options.iter().map(std::ffi::OsString::from))
         };
-        let (_, _, start, first_play) =
-            parse(&["usb", "usb", "--audio", "3", "--chapter", "2"]).unwrap();
-        assert!(!first_play);
-        assert_eq!(start.audio.track, 3);
-        assert_eq!(start.selection.chapter, 2);
-        assert_eq!(parse(&["usb", "usb"]).unwrap().2.audio.track, 1);
-        assert!(parse(&["usb", "usb", "--first-play"]).unwrap().3);
+        let (local_iso, link) = parse(&["iso:disc.iso", "--chapter", "2"]).unwrap();
+        assert!(matches!(local_iso.source, DriveSpec::Image(_)));
+        assert!(link.is_none());
+        assert_eq!(local_iso.chapter, 2);
+        let (local_drive, link) = parse(&["usb"]).unwrap();
+        assert!(matches!(local_drive.source, DriveSpec::Usb(_)));
+        assert!(link.is_none());
+        let (p4_iso, link) = parse(&["iso:disc.iso", "--p4", "usb"]).unwrap();
+        assert!(matches!(p4_iso.source, DriveSpec::Image(_)));
+        assert!(link.is_some());
+        let (p4_drive, link) = parse(&["usb", "--p4", "usb", "--first-play"]).unwrap();
+        assert!(matches!(p4_drive.source, DriveSpec::Usb(_)));
+        assert!(p4_drive.first_play);
+        assert!(link.is_some());
+        assert_eq!(parse(&["usb"]).unwrap().0.audio, 1);
         for options in [
-            vec!["usb", "usb", "--audio", "0"],
-            vec!["usb", "usb", "--audio", "9"],
-            vec!["usb", "usb", "--audio"],
-            vec!["usb", "usb", "--audio", "2", "--audio", "3"],
-            vec!["usb", "usb", "--first-play", "--chapter", "2"],
-            vec!["usb", "usb", "--first-play", "--first-play"],
+            vec!["usb", "--audio", "0"],
+            vec!["usb", "--audio", "9"],
+            vec!["usb", "--audio"],
+            vec!["usb", "--audio", "2", "--audio", "3"],
+            vec!["usb", "--first-play", "--chapter", "2"],
+            vec!["usb", "--first-play", "--first-play"],
+            vec!["usb", "--p4"],
+            vec!["usb", "--p4", "usb", "--p4", "usb"],
+            vec!["usb", "--p4", "usb", "--end-chapter", "2"],
+            vec!["usb", "--p4", "usb", "--stereo"],
         ] {
             assert!(parse(&options).is_err());
         }
