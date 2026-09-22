@@ -146,7 +146,7 @@ impl Decoder {
         if self.format.is_some_and(|previous| previous != format) {
             return Err(DecodeError::FormatChanged);
         }
-        work.state = FrameState::default();
+        work.state.reset();
         work.delay = self.delay;
         let mut random = self.random;
         for block in 0..6 {
@@ -191,6 +191,12 @@ impl Decoder {
 /// Caller-owned temporary storage. Reuse it across calls. Its contents after
 /// an error have no meaning. Platform code can place this on a heap or in static
 /// storage; the codec performs no allocation.
+///
+/// All-zero bytes are a valid initialized workspace, equivalent to `Default`.
+/// This is an allocation contract: platforms may initialize aligned storage
+/// directly to zero without a workspace-sized stack temporary. The workspace
+/// and its nested types contain only integers, floats, booleans, and arrays;
+/// they contain no references, pointers, enums, or drop obligations.
 pub struct Workspace {
     state: FrameState,
     delay: [[f64; 256]; MAX_CHANNELS],
@@ -339,6 +345,32 @@ impl Default for FrameState {
 }
 
 impl FrameState {
+    // Reset in place so no FrameState-sized temporary reaches an embedded stack.
+    fn reset(&mut self) {
+        for channel in &mut self.channels {
+            channel.reset();
+        }
+        self.bandwidth_end.fill(0);
+        self.parameters = Parameters::default();
+        self.has_parameters = false;
+        self.has_leak = false;
+        self.coupling = false;
+        self.coupled.fill(false);
+        self.coupling_start = 0;
+        self.coupling_end = 0;
+        self.band_map.fill(0);
+        self.bands = 0;
+        for coordinates in &mut self.coordinates {
+            coordinates.fill(0.0);
+        }
+        self.has_coordinates.fill(false);
+        self.phase_enabled = false;
+        self.phase.fill(false);
+        self.rematrix.fill(false);
+        self.short.fill(false);
+        self.dither.fill(false);
+    }
+
     #[allow(clippy::too_many_lines)] // Keep the ordered coupling syntax together.
     fn coupling_info(
         &mut self,

@@ -1,9 +1,10 @@
 //! Scalar transform from ETSI TS 102 366 V1.4.1, 6.9.4.1 and 6.9.4.2.
-use crate::numeric::{LONG_COS, LONG_SIN, ROOT_COS, ROOT_SIN, SHORT_COS, SHORT_SIN, WINDOW};
+#[cfg(test)]
+use crate::numeric::{LONG_COS, LONG_SIN, ROOT_COS, ROOT_SIN, SHORT_COS, SHORT_SIN};
 
-// Direct complex inverse transform is the reference kernel. An FFT can replace
-// this kernel later without changing window, sample order, or overlap state.
-fn inverse(
+// Direct complex inverse transform retained as the scalar reference.
+#[cfg(test)]
+fn inverse_reference(
     coeff: &[f64; 256],
     stride: usize,
     offset: usize,
@@ -37,49 +38,278 @@ fn inverse(
     }
 }
 
+// Both precisions use the same transform order. The scalar f64 path remains
+// the default and the independent direct-sum oracle remains below cfg(test).
+macro_rules! synthesis_kernel {
+    ($scalar:ty) => {
+        // Unnormalized radix-2 inverse DFT. The positive-angle roots match the
+        // reference sum above. Bit reversal gives natural-order output after the
+        // iterative butterflies. Counts are 128 (long) and 64 (short).
+        pub(super) fn inverse(
+            coeff: &[$scalar; 256],
+            stride: usize,
+            offset: usize,
+            re: &mut [$scalar; 128],
+            im: &mut [$scalar; 128],
+        ) {
+            let count = 128 / stride;
+            let (cos, sin): (&[$scalar], &[$scalar]) = if stride == 1 {
+                (&LONG_COS, &LONG_SIN)
+            } else {
+                (&SHORT_COS, &SHORT_SIN)
+            };
+            for k in 0..count {
+                let a = coeff[(2 * count - 2 * k - 1) * stride + offset];
+                let b = coeff[2 * k * stride + offset];
+                re[k] = a * cos[k] - b * sin[k];
+                im[k] = b * cos[k] + a * sin[k];
+            }
+            let bits = count.trailing_zeros();
+            for i in 0..count {
+                let reversed = i.reverse_bits() >> (usize::BITS - bits);
+                if i < reversed {
+                    re.swap(i, reversed);
+                    im.swap(i, reversed);
+                }
+            }
+            let mut width = 2;
+            while width <= count {
+                let half = width / 2;
+                for base in (0..count).step_by(width) {
+                    for j in 0..half {
+                        let phase = j * (128 / width);
+                        let odd = base + j + half;
+                        let even = base + j;
+                        let real = re[odd] * ROOT_COS[phase] - im[odd] * ROOT_SIN[phase];
+                        let imaginary = im[odd] * ROOT_COS[phase] + re[odd] * ROOT_SIN[phase];
+                        re[odd] = re[even] - real;
+                        im[odd] = im[even] - imaginary;
+                        re[even] += real;
+                        im[even] += imaginary;
+                    }
+                }
+                width *= 2;
+            }
+            for n in 0..count {
+                let real = re[n] * cos[n] - im[n] * sin[n];
+                im[n] = im[n] * cos[n] + re[n] * sin[n];
+                re[n] = real;
+            }
+        }
+
+        type Inverse = fn(&[$scalar; 256], usize, usize, &mut [$scalar; 128], &mut [$scalar; 128]);
+
+        pub(super) fn transform_with(
+            coeff: &[$scalar; 256],
+            short: bool,
+            delay: &mut [$scalar; 256],
+            output: &mut [f32; 256],
+            inverse: Inverse,
+        ) {
+            let mut re = [0.0; 128];
+            let mut im = [0.0; 128];
+            let mut time = [0.0; 512];
+            if short {
+                let mut re2 = [0.0; 128];
+                let mut im2 = [0.0; 128];
+                inverse(coeff, 2, 0, &mut re, &mut im);
+                inverse(coeff, 2, 1, &mut re2, &mut im2);
+                for n in 0..64 {
+                    time[2 * n] = -im[n] * WINDOW[2 * n];
+                    time[2 * n + 1] = re[63 - n] * WINDOW[2 * n + 1];
+                    time[128 + 2 * n] = -re[n] * WINDOW[128 + 2 * n];
+                    time[129 + 2 * n] = im[63 - n] * WINDOW[129 + 2 * n];
+                    time[256 + 2 * n] = -re2[n] * WINDOW[255 - 2 * n];
+                    time[257 + 2 * n] = im2[63 - n] * WINDOW[254 - 2 * n];
+                    time[384 + 2 * n] = im2[n] * WINDOW[127 - 2 * n];
+                    time[385 + 2 * n] = -re2[63 - n] * WINDOW[126 - 2 * n];
+                }
+            } else {
+                inverse(coeff, 1, 0, &mut re, &mut im);
+                for n in 0..64 {
+                    time[2 * n] = -im[64 + n] * WINDOW[2 * n];
+                    time[2 * n + 1] = re[63 - n] * WINDOW[2 * n + 1];
+                    time[128 + 2 * n] = -re[n] * WINDOW[128 + 2 * n];
+                    time[129 + 2 * n] = im[127 - n] * WINDOW[129 + 2 * n];
+                    time[256 + 2 * n] = -re[64 + n] * WINDOW[255 - 2 * n];
+                    time[257 + 2 * n] = im[63 - n] * WINDOW[254 - 2 * n];
+                    time[384 + 2 * n] = im[n] * WINDOW[127 - 2 * n];
+                    time[385 + 2 * n] = -re[127 - n] * WINDOW[126 - 2 * n];
+                }
+            }
+            for n in 0..256 {
+                // Output is bounded floating-point PCM. The overlap remains unclipped.
+                #[allow(clippy::cast_possible_truncation)]
+                {
+                    output[n] = (2.0 * (time[n] + delay[n])).clamp(-1.0, 1.0) as f32;
+                }
+                delay[n] = time[256 + n];
+            }
+        }
+    };
+}
+
+#[cfg(any(not(feature = "f32-synthesis"), test))]
+mod scalar {
+    use crate::numeric::{LONG_COS, LONG_SIN, ROOT_COS, ROOT_SIN, SHORT_COS, SHORT_SIN, WINDOW};
+    synthesis_kernel!(f64);
+}
+
+#[cfg(any(feature = "f32-synthesis", test))]
+mod single {
+    #[allow(clippy::cast_possible_truncation)]
+    const fn narrow<const N: usize>(source: &[f64; N]) -> [f32; N] {
+        let mut result = [0.0; N];
+        let mut i = 0;
+        while i < N {
+            result[i] = source[i] as f32;
+            i += 1;
+        }
+        result
+    }
+    const LONG_COS: [f32; 128] = narrow(&crate::numeric::LONG_COS);
+    const LONG_SIN: [f32; 128] = narrow(&crate::numeric::LONG_SIN);
+    const ROOT_COS: [f32; 128] = narrow(&crate::numeric::ROOT_COS);
+    const ROOT_SIN: [f32; 128] = narrow(&crate::numeric::ROOT_SIN);
+    const SHORT_COS: [f32; 64] = narrow(&crate::numeric::SHORT_COS);
+    const SHORT_SIN: [f32; 64] = narrow(&crate::numeric::SHORT_SIN);
+    const WINDOW: [f32; 256] = narrow(&crate::numeric::WINDOW);
+    synthesis_kernel!(f32);
+}
+
 pub(crate) fn transform(
     coeff: &[f64; 256],
     short: bool,
     delay: &mut [f64; 256],
     output: &mut [f32; 256],
 ) {
-    let mut re = [0.0; 128];
-    let mut im = [0.0; 128];
-    let mut time = [0.0; 512];
-    if short {
-        let mut re2 = [0.0; 128];
-        let mut im2 = [0.0; 128];
-        inverse(coeff, 2, 0, &mut re, &mut im);
-        inverse(coeff, 2, 1, &mut re2, &mut im2);
-        for n in 0..64 {
-            time[2 * n] = -im[n] * WINDOW[2 * n];
-            time[2 * n + 1] = re[63 - n] * WINDOW[2 * n + 1];
-            time[128 + 2 * n] = -re[n] * WINDOW[128 + 2 * n];
-            time[129 + 2 * n] = im[63 - n] * WINDOW[129 + 2 * n];
-            time[256 + 2 * n] = -re2[n] * WINDOW[255 - 2 * n];
-            time[257 + 2 * n] = im2[63 - n] * WINDOW[254 - 2 * n];
-            time[384 + 2 * n] = im2[n] * WINDOW[127 - 2 * n];
-            time[385 + 2 * n] = -re2[63 - n] * WINDOW[126 - 2 * n];
-        }
-    } else {
-        inverse(coeff, 1, 0, &mut re, &mut im);
-        for n in 0..64 {
-            time[2 * n] = -im[64 + n] * WINDOW[2 * n];
-            time[2 * n + 1] = re[63 - n] * WINDOW[2 * n + 1];
-            time[128 + 2 * n] = -re[n] * WINDOW[128 + 2 * n];
-            time[129 + 2 * n] = im[127 - n] * WINDOW[129 + 2 * n];
-            time[256 + 2 * n] = -re[64 + n] * WINDOW[255 - 2 * n];
-            time[257 + 2 * n] = im[63 - n] * WINDOW[254 - 2 * n];
-            time[384 + 2 * n] = im[n] * WINDOW[127 - 2 * n];
-            time[385 + 2 * n] = -re[127 - n] * WINDOW[126 - 2 * n];
+    #[cfg(feature = "f32-synthesis")]
+    transform_single(coeff, short, delay, output);
+    #[cfg(not(feature = "f32-synthesis"))]
+    scalar::transform_with(coeff, short, delay, output, scalar::inverse);
+}
+
+#[cfg(any(feature = "f32-synthesis", test))]
+#[allow(clippy::cast_possible_truncation)]
+fn transform_single(
+    coeff: &[f64; 256],
+    short: bool,
+    delay: &mut [f64; 256],
+    output: &mut [f32; 256],
+) {
+    let coefficients = coeff.map(|value| value as f32);
+    let mut overlap = delay.map(|value| value as f32);
+    single::transform_with(&coefficients, short, &mut overlap, output, single::inverse);
+    for (target, value) in delay.iter_mut().zip(overlap) {
+        *target = f64::from(value);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use scalar::{inverse, transform_with};
+    #[test]
+    fn fft_matches_reference_for_every_coefficient_and_block_mode() {
+        for short in [false, true] {
+            for index in 0..256 {
+                let mut coefficients = [0.0; 256];
+                coefficients[index] = 0.125;
+                compare(&coefficients, short, &mut [0.0; 256], &mut [0.0; 256]);
+            }
         }
     }
-    for n in 0..256 {
-        // Output is bounded floating-point PCM. The overlap remains unclipped.
-        #[allow(clippy::cast_possible_truncation)]
-        {
-            output[n] = (2.0 * (time[n] + delay[n])).clamp(-1.0, 1.0) as f32;
+    fn compare(
+        coefficients: &[f64; 256],
+        short: bool,
+        fast_delay: &mut [f64; 256],
+        reference_delay: &mut [f64; 256],
+    ) {
+        let mut fast = [0.0; 256];
+        let mut reference = [0.0; 256];
+        transform_with(coefficients, short, fast_delay, &mut fast, inverse);
+        transform_with(
+            coefficients,
+            short,
+            reference_delay,
+            &mut reference,
+            inverse_reference,
+        );
+        for (actual, expected) in fast.iter().zip(reference) {
+            assert!(
+                (actual - expected).abs() <= 1e-7,
+                "PCM {actual} != {expected}"
+            );
         }
-        delay[n] = time[256 + n];
+        for (actual, expected) in fast_delay.iter().zip(reference_delay.iter()) {
+            assert!(
+                (actual - expected).abs() <= 1e-12,
+                "overlap {actual} != {expected}"
+            );
+        }
+    }
+    #[test]
+    fn fft_preserves_overlap_across_long_short_transitions() {
+        let mut seed = 0x1659_29abu32;
+        let mut fast_delay = [0.0; 256];
+        let mut reference_delay = [0.0; 256];
+        for block in 0..64 {
+            let mut coefficients = [0.0; 256];
+            for coefficient in &mut coefficients {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                *coefficient = (f64::from(seed) / f64::from(u32::MAX) - 0.5) / 64.0;
+            }
+            compare(
+                &coefficients,
+                block % 3 == 0,
+                &mut fast_delay,
+                &mut reference_delay,
+            );
+        }
+    }
+    #[test]
+    fn single_precision_matches_scalar_through_overlap_and_block_switches() {
+        let mut seed = 0x8519_729bu32;
+        let mut single_delay = [0.0; 256];
+        let mut scalar_delay = [0.0; 256];
+        let mut peak_pcm = 0.0_f32;
+        let mut peak_overlap = 0.0_f64;
+        for block in 0..2048 {
+            let mut coefficients = [0.0; 256];
+            for coefficient in &mut coefficients {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                *coefficient = (f64::from(seed) / f64::from(u32::MAX) - 0.5) / 16.0;
+            }
+            // Include single-coefficient impulses and clipping-scale input.
+            if block < 512 {
+                coefficients.fill(0.0);
+                coefficients[block / 2] = 1.0;
+            }
+            if block >= 1792 {
+                for value in &mut coefficients {
+                    *value *= 16.0;
+                }
+            }
+            let mut actual = [0.0; 256];
+            let mut expected = [0.0; 256];
+            let short = block % 2 == 0;
+            transform_single(&coefficients, short, &mut single_delay, &mut actual);
+            transform_with(
+                &coefficients,
+                short,
+                &mut scalar_delay,
+                &mut expected,
+                inverse_reference,
+            );
+            for (a, b) in actual.iter().zip(expected) {
+                peak_pcm = peak_pcm.max((a - b).abs());
+            }
+            for (a, b) in single_delay.iter().zip(scalar_delay) {
+                peak_overlap = peak_overlap.max((a - b).abs());
+            }
+        }
+        // Less than one quarter of an s16 output step, including clipped input.
+        assert!(peak_pcm <= 1.0 / 131_072.0, "PCM error {peak_pcm}");
+        assert!(peak_overlap <= 4e-6, "overlap error {peak_overlap}");
     }
 }

@@ -44,6 +44,22 @@ impl Default for Channel {
     }
 }
 
+impl Channel {
+    pub(crate) fn reset(&mut self) {
+        self.start = 0;
+        self.end = 0;
+        self.exponents.fill(0);
+        self.bap.fill(0);
+        self.coeff.fill(0.0);
+        self.fine_snr = 0;
+        self.fast_gain = 0;
+        self.delta.fill(0);
+        self.has_exponents = false;
+        self.has_snr = false;
+        self.has_delta = false;
+    }
+}
+
 // Thresholds in units of 16 from Table 6.15. This small set of normative
 // constants is not replaced by a psychoacoustic approximation.
 const HEARING: [[u8; 50]; 3] = [
