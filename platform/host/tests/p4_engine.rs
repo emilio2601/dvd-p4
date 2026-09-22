@@ -1,0 +1,191 @@
+//! Execute the P4 pipeline on the host with scalar kernels and host storage.
+//! The test uses no board, USB connection, display, or audio device.
+#![allow(unexpected_cfgs)]
+
+mod idct_pie {
+    pub use dvd_p4_mpeg2::ScalarQ15InverseDct as PieQ15InverseDct;
+}
+mod motion_pie {
+    pub use dvd_p4_mpeg2::ScalarMotionCompensation as PieMotionCompensation;
+}
+mod quant_pie {
+    pub use dvd_p4_mpeg2::ScalarInverseQuantization as PieInverseQuantization;
+}
+mod psram {
+    pub struct PsramArray<T> {
+        values: Vec<T>,
+        capacity: usize,
+    }
+    impl<T> PsramArray<T> {
+        pub fn try_allocate(capacity: usize) -> Result<Self, std::collections::TryReserveError> {
+            let mut values = Vec::new();
+            values.try_reserve_exact(capacity)?;
+            Ok(Self { values, capacity })
+        }
+        pub fn push(&mut self, value: T) -> Result<(), T> {
+            if self.values.len() == self.capacity {
+                return Err(value);
+            }
+            self.values.push(value);
+            Ok(())
+        }
+        pub fn clear(&mut self) {
+            self.values.clear();
+        }
+    }
+    impl<T> AsRef<[T]> for PsramArray<T> {
+        fn as_ref(&self) -> &[T] {
+            &self.values
+        }
+    }
+    impl<T> AsMut<[T]> for PsramArray<T> {
+        fn as_mut(&mut self) -> &mut [T] {
+            &mut self.values
+        }
+    }
+
+    pub struct PsramCaptionDecoder(Box<dvd_p4_cea608::Decoder>);
+    impl PsramCaptionDecoder {
+        #[allow(clippy::unnecessary_wraps)]
+        pub fn try_allocate() -> std::io::Result<Self> {
+            Ok(Self(Box::default()))
+        }
+    }
+    impl std::ops::Deref for PsramCaptionDecoder {
+        type Target = dvd_p4_cea608::Decoder;
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+    impl std::ops::DerefMut for PsramCaptionDecoder {
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            &mut self.0
+        }
+    }
+    pub struct PsramCaptionScreens(dvd_p4_playback::captions::CaptionScreens);
+    impl PsramCaptionScreens {
+        pub fn try_snapshot(decoder: &dvd_p4_cea608::Decoder) -> std::io::Result<Self> {
+            dvd_p4_playback::captions::snapshot(decoder).map(Self)
+        }
+    }
+    impl std::ops::Deref for PsramCaptionScreens {
+        type Target = [dvd_p4_cea608::Screen; 4];
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+
+    pub struct Ac3Workspace(Box<dvd_p4_ac3::Workspace>);
+    #[allow(clippy::unnecessary_wraps)]
+    impl Ac3Workspace {
+        pub fn try_allocate() -> Result<Self, std::collections::TryReserveError> {
+            Ok(Self(Box::default()))
+        }
+    }
+    impl std::ops::Deref for Ac3Workspace {
+        type Target = dvd_p4_ac3::Workspace;
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+    impl std::ops::DerefMut for Ac3Workspace {
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            &mut self.0
+        }
+    }
+
+    use dvd_p4_frame_pool::FrameBufferFactory;
+    use std::collections::TryReserveError;
+    pub struct PsramBuffer(Vec<u8>);
+    impl PsramBuffer {
+        pub fn try_allocate(len: usize) -> Result<Self, TryReserveError> {
+            let mut bytes = Vec::new();
+            bytes.try_reserve_exact(len)?;
+            bytes.resize(len, 0);
+            Ok(Self(bytes))
+        }
+    }
+    impl AsRef<[u8]> for PsramBuffer {
+        fn as_ref(&self) -> &[u8] {
+            &self.0
+        }
+    }
+    impl AsMut<[u8]> for PsramBuffer {
+        fn as_mut(&mut self) -> &mut [u8] {
+            &mut self.0
+        }
+    }
+    #[derive(Clone, Copy)]
+    pub struct PsramFrameFactory;
+    impl FrameBufferFactory for PsramFrameFactory {
+        type Buffer = PsramBuffer;
+        type Error = TryReserveError;
+        fn try_allocate(&mut self, len: usize) -> Result<Self::Buffer, Self::Error> {
+            PsramBuffer::try_allocate(len)
+        }
+    }
+}
+
+// Keep the ESP module's lint policy when compiling it in the host test crate.
+// The scalar test quantizer is a unit type; the P4 quantizer owns scratch data.
+#[allow(
+    dead_code,
+    clippy::pedantic,
+    clippy::default_constructed_unit_structs,
+    clippy::while_let_loop
+)]
+#[path = "../../esp32p4/src/playback_engine.rs"]
+mod playback_engine;
+
+// The production adapter is compiled here; opening a real USB device is an error.
+#[allow(
+    dead_code,
+    clippy::unnecessary_wraps,
+    clippy::unused_self,
+    clippy::trivially_copy_pass_by_ref
+)]
+mod usb_cdc {
+    use std::io::{self, Read, Write};
+    #[derive(Clone, Copy)]
+    pub struct UsbCdc;
+    impl UsbCdc {
+        pub fn install() -> io::Result<Self> {
+            panic!("board access is forbidden in host tests")
+        }
+        pub fn wait_connected(&self) {
+            panic!("board access")
+        }
+        pub fn wait_session_end(&self) {
+            panic!("board access")
+        }
+        pub fn discard_input(&self) -> io::Result<usize> {
+            panic!("board access")
+        }
+        pub fn discard_output(&self) {
+            panic!("board access")
+        }
+        pub fn drain_output(&self, _: u32) -> bool {
+            panic!("board access")
+        }
+        pub fn stall_millis() -> u32 {
+            0
+        }
+    }
+    impl Read for UsbCdc {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            panic!("board access")
+        }
+    }
+    impl Write for UsbCdc {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            panic!("board access")
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            panic!("board access")
+        }
+    }
+}
+
+#[allow(dead_code, clippy::pedantic)]
+#[path = "../../esp32p4/src/playback_proxy.rs"]
+mod playback_proxy;

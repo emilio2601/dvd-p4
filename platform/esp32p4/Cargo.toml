@@ -35,6 +35,11 @@ debug = true
 opt-level = 1
 
 [dependencies]
+dvd-p4-cea608 = { path = "../../crates/cea608" }
+dvd-p4-ac3 = { path = "../../crates/ac3", features = ["f32-synthesis"] }
+dvd-p4-playback = { path = "../playback" }
+dvd-p4-dvd-menu = { path = "../../crates/dvd-menu" }
+dvd-p4-dvd-ifo = { path = "../../crates/dvd-ifo" }
 dvd-p4-companion-protocol = { path = "../../crates/companion-protocol" }
 dvd-p4-dvd-lpcm = { path = "../../crates/dvd-lpcm" }
 dvd-p4-frame-pool = { path = "../../crates/frame-pool" }

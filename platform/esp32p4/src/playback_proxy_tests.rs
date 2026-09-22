@@ -1,0 +1,597 @@
+use super::*;
+use std::io::{self, Cursor};
+
+#[derive(Default)]
+struct MemoryLink {
+    input: Cursor<Vec<u8>>,
+    output: Vec<u8>,
+}
+impl Read for MemoryLink {
+    fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+        self.input.read(dst)
+    }
+}
+impl Write for MemoryLink {
+    fn write(&mut self, src: &[u8]) -> io::Result<usize> {
+        self.output.extend_from_slice(src);
+        Ok(src.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+fn ready() -> (RemoteMmcTransport<MemoryLink>, PlaybackControl) {
+    let mut peer = RemoteMmcTransport::new(MemoryLink::default());
+    let mut control = PlaybackControl::new(ChapterSelection::BEGINNING);
+    control.install_route(&[true, true]).unwrap();
+    control.commit_epoch(1).unwrap();
+    peer.audio_epoch = Some(1);
+    peer.video_epoch = Some(1);
+    (peer, control)
+}
+fn pause_request(id: u8, epoch: u8, paused: u8) -> Vec<u8> {
+    vec![
+        b'D', b'4', b'A', b'V', 0x52, 0, 1, 0, id, 0, 0, 0, 8, 0, 0, 0, epoch, 0, 0, 0, paused, 0,
+        0, 0,
+    ]
+}
+#[test]
+fn pause_commands_cross_the_actual_adapter_without_board_access() {
+    let (mut remote, mut control) = ready();
+    let mut peer = RemotePorts {
+        remote: &mut remote,
+        control: &mut control,
+    };
+    for (id, paused) in [(1, 1), (2, 0)] {
+        peer.link.input = Cursor::new(pause_request(id, 1, paused));
+        let frame = read_frame(&mut peer.link).unwrap();
+        assert!(peer.accept_async(&frame).unwrap());
+        assert_eq!(peer.control.paused(), paused == 1);
+        assert_eq!(peer.control.result(true).unwrap().epoch, 1);
+        let mut expected = pause_request(id, 1, paused);
+        expected[4] = 0x53;
+        assert_eq!(peer.link.output, expected);
+        peer.link.output.clear();
+    }
+    peer.link.input = Cursor::new(pause_request(3, 2, 1));
+    let frame = read_frame(&mut peer.link).unwrap();
+    assert!(peer.accept_async(&frame).is_err());
+    assert!(!peer.control.paused());
+    assert!(peer.link.output.is_empty());
+}
+#[test]
+fn paused_end_waits_for_resume_before_sending_end_stream() {
+    let (mut remote, mut control) = ready();
+    let mut peer = RemotePorts {
+        remote: &mut remote,
+        control: &mut control,
+    };
+    peer.control.set_paused(true).unwrap();
+    peer.link.input = Cursor::new(pause_request(1, 1, 0));
+    peer.finish().unwrap();
+    assert_eq!(peer.link.output[4], 0x53);
+    assert_eq!(peer.link.output[20], 0);
+    assert_eq!(peer.link.output[28], 0x42);
+    assert!(!peer.control.paused());
+}
+
+#[test]
+fn audio_requests_reject_unavailable_tracks_and_acknowledge_after_restart() {
+    let (mut remote, mut control) = ready();
+    let mut peer = RemotePorts {
+        remote: &mut remote,
+        control: &mut control,
+    };
+    peer.control.install_audio(5).unwrap();
+    for (id, track) in [(1, 2), (2, 3)] {
+        peer.link.input = Cursor::new(vec![
+            b'D', b'4', b'A', b'V', 0x54, 0, 1, 0, id, 0, 0, 0, 2, 0, 0, 0, track, 0,
+        ]);
+        let request = read_frame(&mut peer.link).unwrap();
+        assert!(peer.accept_async(&request).unwrap());
+        if track == 2 {
+            assert_eq!(peer.link.output[4], 0x55);
+            assert_eq!(&peer.link.output[16..], &[1, 0, 0, 0, 1, 0, 5, 0]);
+            assert!(!peer.control.restart_pending());
+            peer.link.output.clear();
+        } else {
+            assert!(peer.link.output.is_empty());
+            assert!(peer.control.restart_pending());
+        }
+    }
+    peer.control.take_restart().unwrap();
+    peer.audio_epoch = Some(2);
+    peer.video_epoch = Some(2);
+    peer.control.commit_epoch(2).unwrap();
+    let token = peer.control.take_acknowledgement();
+    ControlBackend::report_selection(&mut peer, token, true).unwrap();
+    assert_eq!(peer.link.output[4], 0x51);
+    assert_eq!(peer.link.output[8], 0);
+    assert_eq!(peer.link.output[32], 0x55);
+    assert_eq!(peer.link.output[36], 2);
+    assert_eq!(&peer.link.output[44..52], &[2, 0, 0, 0, 3, 0, 5, 1]);
+}
+
+#[test]
+fn handshake_applies_initial_audio_selection_without_track_one() {
+    let mut input = vec![b'D', b'4', b'A', b'V', 2, 0, 1, 0, 0, 0, 0, 0, 32, 0, 0, 0];
+    input.extend_from_slice(&[
+        0, 0x40, 0, 0, 0, 0, 2, 0, 15, 0, 0, 0, 0, 0x77, 1, 0, 35, 0, 0xd0, 2, 0x40, 2, 3, 0, 1, 0,
+        2, 0, 0, 0, 0, 0,
+    ]);
+    let mut peer = RemoteMmcTransport::new(MemoryLink {
+        input: Cursor::new(input),
+        output: Vec::new(),
+    });
+    let (mut control, first_play) = peer.handshake().unwrap();
+    assert!(!first_play);
+    assert_eq!(
+        control.selection(),
+        ChapterSelection {
+            title: 1,
+            chapter: 2
+        }
+    );
+    assert_eq!(control.audio_track(), 3);
+    control.install_audio(4).unwrap();
+}
+
+#[test]
+fn video_metadata_transports_caption_snapshot_with_the_same_frame_id() {
+    use dvd_p4_mpeg2::{
+        AspectRatio, DecodeLimits, FrameRate, IntraQuantizerMatrix, NonIntraQuantizerMatrix,
+        SequenceParameters, StreamPosition,
+    };
+    let layout = FrameLayout::for_sequence(
+        SequenceParameters {
+            position: StreamPosition::byte(0),
+            width: 16,
+            height: 16,
+            bit_rate_value: 1,
+            vbv_buffer_size_value: 1,
+            intra_quantizer_matrix: IntraQuantizerMatrix::DEFAULT,
+            non_intra_quantizer_matrix: NonIntraQuantizerMatrix::DEFAULT,
+            aspect_ratio: AspectRatio::Ratio4By3,
+            progressive_sequence: true,
+            frame_rate: FrameRate::Fps25,
+            frame_rate_extension_n: 0,
+            frame_rate_extension_d: 0,
+            low_delay: false,
+        },
+        DecodeLimits::default(),
+    )
+    .unwrap();
+    let (mut remote, mut control) = ready();
+    let mut peer = RemotePorts {
+        remote: &mut remote,
+        control: &mut control,
+    };
+    peer.video_credit = 1;
+    let metadata = VideoFrame {
+        epoch: 1,
+        pts_90khz: 0,
+        duration_90khz: 3600,
+        data_len: 384,
+        picture_flags: VideoFrame::HAS_DVD_OVERLAY | VideoFrame::FORCED_DVD_OVERLAY,
+    };
+    let mut screens = [[dvd_p4_cea608::Cell::EMPTY; 480]; 4];
+    screens[0][0].glyph = 'H';
+    peer.send_video(
+        metadata,
+        layout,
+        &vec![128; layout.allocation_len()],
+        Some(&screens),
+        &[255; 16 * 16 * 4],
+    )
+    .unwrap();
+    let mut wire = Cursor::new(std::mem::take(&mut peer.link.output));
+    let header = read_frame(&mut wire).unwrap();
+    assert_eq!(header.header.kind, FrameKind::VideoFrame);
+    assert_eq!(header.payload.len(), 32 + 11520);
+    assert_eq!(&header.payload[24..32], &[0, 0, 0, 0, 16, 0, 16, 0]);
+    assert_eq!(&header.payload[32..38], &[b'H', 0, 0, 0, 0, 0]);
+    let data = read_frame(&mut wire).unwrap();
+    assert_eq!(data.header.kind, FrameKind::VideoData);
+    assert_eq!(data.header.id, header.header.id);
+    assert_eq!(data.header.flags, FLAG_END);
+    let overlay = read_frame(&mut wire).unwrap();
+    assert_eq!(overlay.header.kind, FrameKind::OverlayData);
+    assert_eq!(overlay.header.id, header.header.id);
+    assert_eq!(overlay.header.flags, FLAG_END);
+    assert_eq!(&overlay.payload[..4], &[0; 4]);
+    assert_eq!(&overlay.payload[4..], &[255; 16 * 16 * 4]);
+    assert_eq!(peer.video_credit, 0);
+
+    let mut sparse = [0; 16 * 16 * 4];
+    sparse[200..212].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    sparse[264..276].copy_from_slice(&[13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24]);
+    peer.video_credit = 1;
+    peer.send_video(
+        metadata,
+        layout,
+        &vec![128; layout.allocation_len()],
+        None,
+        &sparse,
+    )
+    .unwrap();
+    let mut wire = Cursor::new(std::mem::take(&mut peer.link.output));
+    let header = read_frame(&mut wire).unwrap();
+    assert_eq!(&header.payload[24..], &[2, 0, 3, 0, 3, 0, 2, 0]);
+    assert_eq!(
+        read_frame(&mut wire).unwrap().header.kind,
+        FrameKind::VideoData
+    );
+    let overlay = read_frame(&mut wire).unwrap();
+    assert_eq!(overlay.header.flags, FLAG_END);
+    assert_eq!(&overlay.payload[4..], &(1..=24).collect::<Vec<u8>>());
+    assert_eq!(wire.position() as usize, wire.get_ref().len());
+
+    peer.video_credit = 1;
+    peer.send_video(
+        metadata,
+        layout,
+        &vec![128; layout.allocation_len()],
+        None,
+        &[0; 16 * 16 * 4],
+    )
+    .unwrap();
+    let mut wire = Cursor::new(std::mem::take(&mut peer.link.output));
+    let header = read_frame(&mut wire).unwrap();
+    assert_eq!(header.payload.len(), 24);
+    assert_eq!(
+        VideoFrame::decode(&header.payload).unwrap().picture_flags,
+        0
+    );
+    assert_eq!(
+        read_frame(&mut wire).unwrap().header.kind,
+        FrameKind::VideoData
+    );
+    assert_eq!(wire.position() as usize, wire.get_ref().len());
+}
+
+#[test]
+fn failed_route_setup_releases_decoder_start_wait() {
+    let (completed, result) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let peer = RemoteMmcTransport::new(MemoryLink::default());
+        completed
+            .send(run_session(PlaybackSession::new(
+                peer,
+                PlaybackControl::new(ChapterSelection::BEGINNING),
+            )))
+            .unwrap();
+    });
+    let failure = result
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    assert!(matches!(
+        failure,
+        Err(SessionFailure::Link(RemoteError::Io(_)))
+    ));
+    worker.join().unwrap();
+}
+
+#[test]
+fn seek_request_acknowledges_resolved_target_after_new_epoch() {
+    let (mut remote, mut control) = ready();
+    let mut peer = RemotePorts {
+        remote: &mut remote,
+        control: &mut control,
+    };
+    peer.control.set_paused(true).unwrap();
+    let mut request = vec![
+        b'D', b'4', b'A', b'V', 0x56, 0, 1, 0, 1, 0, 0, 0, 16, 0, 0, 0,
+    ];
+    request.extend([1, 0, 0, 0, 0, 0, 0, 0, 0x81, 0xfc, 0x0a, 0, 0, 0, 0, 0]);
+    peer.link.input = Cursor::new(request.clone());
+    let frame = read_frame(&mut peer.link).unwrap();
+    peer.accept_async(&frame).unwrap();
+    assert!(peer.control.restart_pending());
+    assert!(peer.link.output.is_empty());
+    assert!(peer.accept_async(&frame).is_err());
+    assert_eq!(peer.control.take_restart().unwrap().token, 1);
+    peer.control.resolve_time(720_000).unwrap();
+    peer.audio_epoch = Some(2);
+    peer.video_epoch = Some(2);
+    peer.control.commit_epoch(2).unwrap();
+    let token = peer.control.take_acknowledgement();
+    ControlBackend::report_selection(&mut peer, token, true).unwrap();
+    let mut output = Cursor::new(std::mem::take(&mut peer.link.output));
+    for kind in [
+        FrameKind::SelectionResult,
+        FrameKind::AudioSelectionResult,
+        FrameKind::SubtitleSelectionResult,
+        FrameKind::PauseState,
+        FrameKind::OverlayState,
+    ] {
+        let frame = read_frame(&mut output).unwrap();
+        assert_eq!(frame.header.kind, kind);
+        assert_eq!(frame.header.id, 0);
+    }
+    let result = read_frame(&mut output).unwrap();
+    assert_eq!(result.header.kind, FrameKind::SeekResult);
+    assert_eq!(result.header.id, 1);
+    assert_eq!(
+        &result.payload[..],
+        &[2, 0, 0, 0, 0, 0, 0, 0, 0x80, 0xfc, 0x0a, 0, 0, 0, 0, 0]
+    );
+    assert!(peer.control.paused());
+    // A fresh id with the previous epoch must still fail.
+    request[8] = 2;
+    peer.link.input = Cursor::new(request);
+    let stale = read_frame(&mut peer.link).unwrap();
+    assert!(peer.accept_async(&stale).is_err());
+}
+
+#[test]
+fn rendered_clock_selects_audio_restart_position_through_adapter() {
+    use dvd_p4_player_core::presentation::{AudioData, SampleFormat};
+    let (mut remote, mut control) = ready();
+    let mut peer = RemotePorts {
+        remote: &mut remote,
+        control: &mut control,
+    };
+    peer.control.install_audio(5).unwrap();
+    peer.control.configure_output_clock(AudioConfig {
+        epoch: 1,
+        sample_rate: 48_000,
+        channels: 2,
+        format: SampleFormat::Signed16LittleEndian,
+    });
+    let samples = vec![0; 48_000 * 4];
+    peer.control
+        .record_output_audio(&AudioData {
+            epoch: 1,
+            pts_90khz: 90_000,
+            first_sample: 0,
+            frames: 48_000,
+            samples_le: &samples,
+        })
+        .unwrap();
+    let clock = Clock {
+        epoch: 1,
+        sample_rate: 48_000,
+        rendered_frames: 12_000,
+        monotonic_ns: 1,
+        queued_frames: 36_000,
+        underruns: 0,
+    };
+    let incoming = IncomingFrame {
+        header: FrameHeader {
+            kind: FrameKind::Clock,
+            flags: FLAG_END,
+            id: 0,
+            payload_len: Clock::LEN as u32,
+        },
+        payload: clock.encode().to_vec(),
+    };
+    peer.accept_async(&incoming).unwrap();
+    peer.link.input = Cursor::new(vec![
+        b'D', b'4', b'A', b'V', 0x54, 0, 1, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0,
+    ]);
+    let request = read_frame(&mut peer.link).unwrap();
+    peer.accept_async(&request).unwrap();
+    assert!(peer.link.output.is_empty());
+    peer.control.take_restart().unwrap();
+    assert_eq!(peer.control.resume_tick(), Some(900_000));
+    assert_eq!(peer.control.audio_track(), 3);
+}
+
+#[test]
+fn subtitle_requests_reject_unmapped_tracks_and_report_new_epoch() {
+    let (mut remote, mut control) = ready();
+    let mut peer = RemotePorts {
+        remote: &mut remote,
+        control: &mut control,
+    };
+    peer.control.install_subtitles(0x8000_0001);
+    for (id, track) in [(1, 2), (2, 32)] {
+        peer.link.input = Cursor::new(vec![
+            b'D', b'4', b'A', b'V', 0x58, 0, 1, 0, id, 0, 0, 0, 2, 0, 0, 0, track, 0,
+        ]);
+        let request = read_frame(&mut peer.link).unwrap();
+        peer.accept_async(&request).unwrap();
+        if track == 2 {
+            let mut output = Cursor::new(std::mem::take(&mut peer.link.output));
+            let result = read_frame(&mut output).unwrap();
+            assert_eq!(result.header.kind, FrameKind::SubtitleSelectionResult);
+            assert_eq!(result.header.id, 1);
+            assert_eq!(
+                result.payload,
+                [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 128, 0, 0, 0, 0]
+            );
+            assert!(!peer.control.restart_pending());
+        } else {
+            assert!(peer.link.output.is_empty());
+            assert!(peer.control.restart_pending());
+        }
+    }
+    peer.control.take_restart().unwrap();
+    peer.audio_epoch = Some(2);
+    peer.video_epoch = Some(2);
+    peer.control.commit_epoch(2).unwrap();
+    let token = peer.control.take_acknowledgement();
+    ControlBackend::report_selection(&mut peer, token, true).unwrap();
+    let mut output = Cursor::new(std::mem::take(&mut peer.link.output));
+    for _ in 0..2 {
+        assert_eq!(read_frame(&mut output).unwrap().header.id, 0);
+    }
+    let result = read_frame(&mut output).unwrap();
+    assert_eq!(result.header.kind, FrameKind::SubtitleSelectionResult);
+    assert_eq!(result.header.id, 2);
+    assert_eq!(
+        SubtitleSelectionResult::decode(&result.payload).unwrap(),
+        SubtitleSelectionResult {
+            epoch: 2,
+            track: 32,
+            available: 0x8000_0001,
+            applied: true,
+        }
+    );
+}
+
+#[test]
+fn engine_owned_state_survives_adapter_operations_and_restart() {
+    let (mut remote, control) = ready();
+    let mut input = pause_request(1, 1, 1);
+    // Independent chapter-2 request followed by resume in the next epoch.
+    input.extend_from_slice(&[
+        b'D', b'4', b'A', b'V', 0x50, 0, 1, 0, 2, 0, 0, 0, 4, 0, 0, 0, 1, 0, 2, 0,
+    ]);
+    input.extend_from_slice(&pause_request(3, 2, 0));
+    remote.link.input = Cursor::new(input);
+    let mut session = PlaybackSession::new(remote, control);
+    session.receive_async().unwrap();
+    assert!(session.control().paused());
+    assert!(matches!(
+        session.receive_async(),
+        Err(RemoteError::SelectionChanged)
+    ));
+    assert_eq!(session.control_mut().take_restart().unwrap().token, 2);
+    assert_eq!(session.control().selection().chapter, 2);
+    assert!(session.control().paused());
+    session.control_mut().install_route(&[true, true]).unwrap();
+    session
+        .configure_audio(AudioConfig {
+            epoch: 2,
+            sample_rate: 48_000,
+            channels: 2,
+            format: dvd_p4_player_core::presentation::SampleFormat::Signed16LittleEndian,
+        })
+        .unwrap();
+    session
+        .configure_video(VideoConfig {
+            epoch: 2,
+            width: 720,
+            height: 480,
+            pixel_format: dvd_p4_player_core::presentation::PixelFormat::Yuv420Planar,
+            range: dvd_p4_player_core::presentation::VideoRange::Limited,
+            matrix: dvd_p4_player_core::presentation::ColourMatrix::Bt601,
+            frame_rate_num: 30000,
+            frame_rate_den: 1001,
+            display_aspect_num: 16,
+            display_aspect_den: 9,
+        })
+        .unwrap();
+    session.control_mut().commit_epoch(2).unwrap();
+    let token = session.control_mut().take_acknowledgement();
+    session.report_selection(token, true).unwrap();
+    // Finish borrows the same state and must process resume before END_STREAM.
+    session.finish().unwrap();
+    assert!(!session.control().paused());
+    assert_eq!(session.control().result(true).unwrap().epoch, 2);
+    assert_eq!(session.control().selection().chapter, 2);
+}
+
+#[test]
+fn silent_position_crosses_wire_and_freezes_track_restart_target() {
+    let (mut remote, mut control) = ready();
+    control.install_audio(5).unwrap();
+    let mut peer = RemotePorts {
+        remote: &mut remote,
+        control: &mut control,
+    };
+    // Independent wire fixture: epoch 1, PTS 90000, monotonic time 100 ns.
+    let mut bytes = vec![
+        b'D', b'4', b'A', b'V', 0x43, 0, 1, 0, 0, 0, 0, 0, 20, 0, 0, 0, 1, 0, 0, 0, 0x90, 0x5f, 1,
+        0, 0, 0, 0, 0, 100, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    peer.link.input = Cursor::new(bytes.clone());
+    let frame = read_frame(&mut peer.link).unwrap();
+    assert!(peer.accept_async(&frame).unwrap());
+    peer.control.request_audio(1, 3).unwrap();
+    bytes[20] = 0x91;
+    bytes[28] = 101;
+    peer.link.input = Cursor::new(bytes.clone());
+    let frame = read_frame(&mut peer.link).unwrap();
+    assert!(peer.accept_async(&frame).unwrap());
+    bytes[28] = 99;
+    peer.link.input = Cursor::new(bytes);
+    let frame = read_frame(&mut peer.link).unwrap();
+    assert!(peer.accept_async(&frame).is_err());
+    peer.control.take_restart().unwrap();
+    assert_eq!(peer.control.resume_tick(), Some(720_000));
+}
+
+#[test]
+fn silent_setup_clears_audio_credit_and_advances_the_adapter_epoch() {
+    let (mut remote, mut control) = ready();
+    let mut peer = RemotePorts {
+        remote: &mut remote,
+        control: &mut control,
+    };
+    peer.audio_credit = 100;
+    peer.configure_silent(2).unwrap();
+    assert_eq!(peer.audio_epoch, Some(2));
+    assert_eq!(peer.audio_capacity(), 0);
+    assert_eq!(peer.link.output[4], 0x20);
+    assert_eq!(
+        &peer.link.output[16..],
+        &[2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    );
+    assert!(peer.configure_silent(2).is_err());
+}
+
+#[test]
+fn audio_completion_has_literal_epoch_and_final_sample_bytes() {
+    let (mut remote, mut control) = ready();
+    let mut peer = RemotePorts {
+        remote: &mut remote,
+        control: &mut control,
+    };
+    peer.finish_audio(dvd_p4_player_core::presentation::AudioEnd {
+        epoch: 1,
+        end_sample: 48_000,
+    })
+    .unwrap();
+    assert_eq!(
+        peer.link.output,
+        vec![
+            b'D', b'4', b'A', b'V', 0x22, 0, 1, 0, 0, 0, 0, 0, 12, 0, 0, 0, 1, 0, 0, 0, 0x80, 0xbb,
+            0, 0, 0, 0, 0, 0
+        ]
+    );
+}
+
+#[test]
+fn overlay_preferences_cross_adapter_and_survive_restart() {
+    let (mut remote, mut control) = ready();
+    let mut peer = RemotePorts {
+        remote: &mut remote,
+        control: &mut control,
+    };
+    let request = vec![
+        b'D', b'4', b'A', b'V', 0x5a, 0, 1, 0, 1, 0, 0, 0, 8, 0, 0, 0, 1, 0, 0, 0, 3, 0, 0, 0,
+    ];
+    peer.link.input = Cursor::new(request.clone());
+    let command = read_frame(&mut peer.link).unwrap();
+    assert!(peer.accept_async(&command).unwrap());
+    assert_eq!(peer.control.caption_channel().number(), 3);
+    assert!(!peer.control.subtitles_enabled());
+    let mut expected = request.clone();
+    expected[4] = 0x5b;
+    assert_eq!(peer.link.output, expected);
+    peer.link.output.clear();
+    assert!(peer.accept_async(&command).is_err());
+    let mut stale = request;
+    stale[8] = 2;
+    stale[16] = 2;
+    stale[20] = 0;
+    stale[21] = 1;
+    peer.link.input = Cursor::new(stale);
+    let command = read_frame(&mut peer.link).unwrap();
+    assert!(peer.accept_async(&command).is_err());
+    assert_eq!(peer.control.caption_channel().number(), 3);
+    assert!(!peer.control.subtitles_enabled());
+    peer.control.request(2, PlayerCommand::Seek(0)).unwrap();
+    peer.control.take_restart().unwrap();
+    peer.control.resolve_time(0).unwrap();
+    peer.control.commit_epoch(2).unwrap();
+    peer.video_epoch = Some(2);
+    peer.audio_epoch = Some(2);
+    peer.report_overlay(0).unwrap();
+    let frame = read_frame(&mut Cursor::new(&peer.link.output)).unwrap();
+    assert_eq!(frame.header.kind, FrameKind::OverlayState);
+    assert_eq!(frame.header.id, 0);
+    assert_eq!(frame.payload, [2, 0, 0, 0, 3, 0, 0, 0]);
+}

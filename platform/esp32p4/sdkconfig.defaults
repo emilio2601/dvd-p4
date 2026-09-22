@@ -2,7 +2,9 @@
 # silicon before the first slice. The complete scalar-Q15 stream oracle also
 # exceeded 24 KiB after residual blocks gained the required SIMD alignment.
 # Keep the canary enabled and retain enough room for correctness fallbacks.
-CONFIG_ESP_MAIN_TASK_STACK_SIZE=32768
+# Caption decoder construction adds a bounded initialization frame. Static
+# release inspection requires more than 32 KiB for the combined call path.
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=65536
 CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE=4096
 CONFIG_FREERTOS_IDLE_TASK_STACKSIZE=4096
 CONFIG_FREERTOS_HZ=1000

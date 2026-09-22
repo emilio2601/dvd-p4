@@ -26,6 +26,7 @@ unsafe extern "C" {
     fn dvd_p4_tinyusb_write(buffer: *const u8, length: usize) -> usize;
     fn dvd_p4_tinyusb_kick();
     fn dvd_p4_tinyusb_wait_writable(timeout_us: u32) -> i32;
+    #[cfg(feature = "playback-proxy")]
     fn dvd_p4_tinyusb_flush(timeout_ticks: u32) -> i32;
     fn dvd_p4_tinyusb_discard_output();
     fn dvd_p4_tinyusb_connected() -> bool;
@@ -55,6 +56,7 @@ impl UsbCdc {
     }
 
     /// Total milliseconds writes have spent waiting for TX FIFO space.
+    #[cfg(feature = "playback-proxy")]
     pub(crate) fn stall_millis() -> u32 {
         STALL_MILLIS.load(Ordering::Relaxed)
     }
@@ -89,6 +91,7 @@ impl UsbCdc {
     }
 
     /// Waits up to `timeout_ticks` for queued output to reach the host.
+    #[cfg(feature = "playback-proxy")]
     pub(crate) fn drain_output(&self, timeout_ticks: u32) -> bool {
         // SAFETY: The installed interface owns the TX FIFO; this only starts
         // pending transfers and waits, bounded by the tick budget.

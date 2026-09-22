@@ -19,6 +19,8 @@ mod mmc_proxy;
 #[cfg(not(feature = "mmc-proxy"))]
 mod motion_pie;
 #[cfg(feature = "playback-proxy")]
+mod playback_engine;
+#[cfg(feature = "playback-proxy")]
 mod playback_proxy;
 #[cfg(not(feature = "mmc-proxy"))]
 mod psram;
