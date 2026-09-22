@@ -24,6 +24,25 @@ use dvd_p4_player_core::{
     AudioTimeline, CreditError, CreditWindow, PresentationClock, PresentationError,
 };
 
+/// Host-window input resolved against acknowledged proxy playback state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProxyControl {
+    Direct(PlayerCommand),
+    TogglePause,
+    SeekBySeconds(i64),
+    ChapterBy(i8),
+    FirstChapter,
+    RestartChapter,
+    NextAudio,
+    NextSubtitle,
+}
+
+impl From<PlayerCommand> for ProxyControl {
+    fn from(command: PlayerCommand) -> Self {
+        Self::Direct(command)
+    }
+}
+
 /// Fatal framing or session-state failure.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PlaybackProtocolError {
@@ -1528,8 +1547,8 @@ mod runtime {
 
     use super::{
         Capabilities, Credit, DataDirection, Error, ErrorCode, FLAG_END, FrameKind,
-        PlaybackProtocolError, PlaybackSession, PlayerCommand, PresentationError, ProtocolError,
-        SessionAction, fmt,
+        PlaybackProtocolError, PlaybackSession, PlayerCommand, PresentationClock,
+        PresentationError, ProtocolError, ProxyControl, SessionAction, fmt,
     };
     use crate::{
         audio::{AudioSink, AudioSinkError, CpalAudioSink},
@@ -1597,6 +1616,8 @@ mod runtime {
         Scsi(String),
         /// Video event loop failed or disconnected.
         Video(String),
+        /// The user closed the video window.
+        Closed,
         /// The peer explicitly terminated with a structured error.
         Peer { code: ErrorCode, diagnostic: String },
         /// A worker failed to return a required result.
@@ -1613,6 +1634,7 @@ mod runtime {
                 Self::Audio(error) => write!(formatter, "audio sink failed: {error}"),
                 Self::Scsi(error) => write!(formatter, "SCSI backend failed: {error}"),
                 Self::Video(error) => write!(formatter, "video sink failed: {error}"),
+                Self::Closed => formatter.write_str("video window closed"),
                 Self::Peer { code, diagnostic } => {
                     write!(formatter, "P4 ended session ({code:?}): {diagnostic}")
                 }
@@ -1628,7 +1650,8 @@ mod runtime {
                 Self::Io(error) => Some(error),
                 Self::Protocol(error) => Some(error),
                 Self::Audio(error) => Some(error),
-                Self::Scsi(_)
+                Self::Closed
+                | Self::Scsi(_)
                 | Self::Video(_)
                 | Self::Peer { .. }
                 | Self::WorkerStopped
@@ -1785,7 +1808,7 @@ mod runtime {
         drive: &DriveSpec,
         start: dvd_p4_player_core::presentation::PlaybackStart,
         first_play: bool,
-        controls: &mpsc::Receiver<PlayerCommand>,
+        controls: &mpsc::Receiver<ProxyControl>,
         video_commands: &mpsc::SyncSender<VideoCommand>,
         video_feedback: &mpsc::Receiver<VideoFeedback>,
     ) -> Result<(), PlaybackRunError> {
@@ -1809,7 +1832,7 @@ mod runtime {
         drive: &DriveSpec,
         start: dvd_p4_player_core::presentation::PlaybackStart,
         first_play: bool,
-        controls: &mpsc::Receiver<PlayerCommand>,
+        controls: &mpsc::Receiver<ProxyControl>,
         video_commands: &mpsc::SyncSender<VideoCommand>,
         video_feedback: &mpsc::Receiver<VideoFeedback>,
     ) -> Result<(), PlaybackRunError> {
@@ -1870,7 +1893,7 @@ mod runtime {
         writer: &LinkWriter,
         drive: &DriveSpec,
         capabilities: Capabilities,
-        controls: &mpsc::Receiver<PlayerCommand>,
+        controls: &mpsc::Receiver<ProxyControl>,
         video_commands: &mpsc::SyncSender<VideoCommand>,
         video_feedback: &mpsc::Receiver<VideoFeedback>,
     ) -> Result<(), PlaybackRunError> {
@@ -1923,84 +1946,105 @@ mod runtime {
                 && session.pending_subtitle.is_none()
                 && session.subtitle_selection.is_some()
                 && session.audio_selection.is_some()
-                && let Ok(command) = controls.try_recv()
+                && let Ok(input) = controls.try_recv()
             {
-                match command {
-                    PlayerCommand::Chapter(selection) => {
-                        let id = session.request_chapter(selection)?;
-                        send_payload(
-                            writer,
-                            FrameKind::SelectChapter,
-                            FLAG_END,
-                            id,
-                            &selection.encode(),
-                        )?;
-                        eprintln!(
-                            "chapter request id={id} title={} chapter={}",
-                            selection.title, selection.chapter
-                        );
-                    }
-                    PlayerCommand::Seek(tick) => {
-                        let (id, position) = session.request_seek(tick)?;
-                        send_payload(writer, FrameKind::Seek, FLAG_END, id, &position.encode())?;
-                    }
-                    PlayerCommand::Audio(selection) => {
-                        send_output_clock(
-                            writer,
-                            &mut session,
-                            audio.as_deref(),
-                            &mut fallback_video_clock,
-                            &silent_clock,
-                        )?;
-                        let id = session.request_audio(selection)?;
-                        send_payload(
-                            writer,
-                            FrameKind::SelectAudio,
-                            FLAG_END,
-                            id,
-                            &selection.encode(),
-                        )?;
-                    }
-                    PlayerCommand::Subtitle(selection) => {
-                        send_output_clock(
-                            writer,
-                            &mut session,
-                            audio.as_deref(),
-                            &mut fallback_video_clock,
-                            &silent_clock,
-                        )?;
-                        let id = session.request_subtitle(selection)?;
-                        send_payload(
-                            writer,
-                            FrameKind::SelectSubtitle,
-                            FLAG_END,
-                            id,
-                            &selection.encode(),
-                        )?;
-                    }
-                    PlayerCommand::Subtitles(enabled) => {
-                        let (id, state) = session.request_overlay(None, Some(enabled))?;
-                        send_payload(
-                            writer,
-                            FrameKind::SetOverlayState,
-                            FLAG_END,
-                            id,
-                            &state.encode(),
-                        )?;
-                    }
-                    PlayerCommand::Captions(channel) => {
-                        let (id, state) = session.request_overlay(Some(channel), None)?;
-                        send_payload(
-                            writer,
-                            FrameKind::SetOverlayState,
-                            FLAG_END,
-                            id,
-                            &state.encode(),
-                        )?;
-                    }
-                    PlayerCommand::Pause(paused) => {
-                        let (id, state) = session.request_pause(paused)?;
-                        send_payload(writer, FrameKind::SetPaused, FLAG_END, id, &state.encode())?;
+                let command = resolve_proxy_control(
+                    input,
+                    &mut session,
+                    audio.as_deref(),
+                    &silent_clock,
+                    &mut fallback_video_clock,
+                )?;
+                if let Some(command) = command {
+                    match command {
+                        PlayerCommand::Chapter(selection) => {
+                            let id = session.request_chapter(selection)?;
+                            send_payload(
+                                writer,
+                                FrameKind::SelectChapter,
+                                FLAG_END,
+                                id,
+                                &selection.encode(),
+                            )?;
+                            eprintln!(
+                                "chapter request id={id} title={} chapter={}",
+                                selection.title, selection.chapter
+                            );
+                        }
+                        PlayerCommand::Seek(tick) => {
+                            let (id, position) = session.request_seek(tick)?;
+                            send_payload(
+                                writer,
+                                FrameKind::Seek,
+                                FLAG_END,
+                                id,
+                                &position.encode(),
+                            )?;
+                        }
+                        PlayerCommand::Audio(selection) => {
+                            send_output_clock(
+                                writer,
+                                &mut session,
+                                audio.as_deref(),
+                                &mut fallback_video_clock,
+                                &silent_clock,
+                            )?;
+                            let id = session.request_audio(selection)?;
+                            send_payload(
+                                writer,
+                                FrameKind::SelectAudio,
+                                FLAG_END,
+                                id,
+                                &selection.encode(),
+                            )?;
+                        }
+                        PlayerCommand::Subtitle(selection) => {
+                            send_output_clock(
+                                writer,
+                                &mut session,
+                                audio.as_deref(),
+                                &mut fallback_video_clock,
+                                &silent_clock,
+                            )?;
+                            let id = session.request_subtitle(selection)?;
+                            send_payload(
+                                writer,
+                                FrameKind::SelectSubtitle,
+                                FLAG_END,
+                                id,
+                                &selection.encode(),
+                            )?;
+                        }
+                        PlayerCommand::Subtitles(enabled) => {
+                            let (id, state) = session.request_overlay(None, Some(enabled))?;
+                            send_payload(
+                                writer,
+                                FrameKind::SetOverlayState,
+                                FLAG_END,
+                                id,
+                                &state.encode(),
+                            )?;
+                        }
+                        PlayerCommand::Captions(channel) => {
+                            let (id, state) = session.request_overlay(Some(channel), None)?;
+                            send_payload(
+                                writer,
+                                FrameKind::SetOverlayState,
+                                FLAG_END,
+                                id,
+                                &state.encode(),
+                            )?;
+                        }
+                        PlayerCommand::Pause(paused) => {
+                            let (id, state) = session.request_pause(paused)?;
+                            send_payload(
+                                writer,
+                                FrameKind::SetPaused,
+                                FLAG_END,
+                                id,
+                                &state.encode(),
+                            )?;
+                        }
                     }
                 }
             }
@@ -2538,6 +2582,115 @@ mod runtime {
         }
     }
 
+    fn resolve_proxy_control(
+        input: ProxyControl,
+        session: &mut PlaybackSession,
+        audio: Option<&CpalAudioSink>,
+        silent: &crate::presentation_clock::HostVideoClock,
+        fallback: &mut VideoClockFallback,
+    ) -> Result<Option<PlayerCommand>, PlaybackRunError> {
+        use dvd_p4_player_core::presentation::{
+            AudioSelection, ChapterSelection, SubtitleSelection,
+        };
+
+        let command = match input {
+            ProxyControl::Direct(command) => Some(command),
+            ProxyControl::TogglePause => {
+                Some(PlayerCommand::Pause(!output_is_paused(audio, silent)))
+            }
+            ProxyControl::SeekBySeconds(seconds) => {
+                if session
+                    .selection
+                    .is_some_and(|selection| selection.chapters == 0)
+                {
+                    None
+                } else {
+                    current_tick(session, audio, silent, fallback)?.map(|tick| {
+                        PlayerCommand::Seek(
+                            tick.saturating_add_signed(seconds.saturating_mul(720_000)),
+                        )
+                    })
+                }
+            }
+            ProxyControl::ChapterBy(delta) => session.selection.and_then(|current| {
+                let chapter = i32::from(current.selection.chapter) + i32::from(delta);
+                if current.chapters == 0 || !(1..=i32::from(current.chapters)).contains(&chapter) {
+                    return None;
+                }
+                Some(PlayerCommand::Chapter(ChapterSelection {
+                    title: current.selection.title,
+                    chapter: u16::try_from(chapter).ok()?,
+                }))
+            }),
+            ProxyControl::FirstChapter | ProxyControl::RestartChapter => {
+                session.selection.and_then(|current| {
+                    (current.chapters != 0).then_some(PlayerCommand::Chapter(ChapterSelection {
+                        title: current.selection.title,
+                        chapter: if matches!(input, ProxyControl::FirstChapter) {
+                            1
+                        } else {
+                            current.selection.chapter
+                        },
+                    }))
+                })
+            }
+            ProxyControl::NextAudio => session.audio_selection.and_then(|current| {
+                next_available_track(current.track, u32::from(current.available), 8)
+                    .filter(|&track| track != current.track)
+                    .map(|track| PlayerCommand::Audio(AudioSelection { track }))
+            }),
+            ProxyControl::NextSubtitle => session.subtitle_selection.and_then(|current| {
+                next_available_track(current.track, current.available, 32)
+                    .filter(|&track| track != current.track)
+                    .map(|track| PlayerCommand::Subtitle(SubtitleSelection { track }))
+            }),
+        };
+        Ok(command)
+    }
+
+    fn next_available_track(current: u16, available: u32, count: u16) -> Option<u16> {
+        (1..=count).find_map(|step| {
+            let track = (u32::from(current) + u32::from(step) - 1) % u32::from(count) + 1;
+            if available & (1 << (track - 1)) != 0 {
+                u16::try_from(track).ok()
+            } else {
+                None
+            }
+        })
+    }
+
+    fn current_tick(
+        session: &mut PlaybackSession,
+        audio: Option<&CpalAudioSink>,
+        silent: &crate::presentation_clock::HostVideoClock,
+        fallback: &mut VideoClockFallback,
+    ) -> Result<Option<u64>, PlaybackRunError> {
+        let fallback_position = |fallback: &mut VideoClockFallback,
+                                 now,
+                                 paused|
+         -> Result<Option<PresentationClock>, PlaybackRunError> {
+            match fallback.position(now, paused) {
+                Ok(position) => Ok(Some(position)),
+                Err(PresentationError::MissingVideoAnchor) => Ok(None),
+                Err(error) => Err(PlaybackProtocolError::Presentation(error).into()),
+            }
+        };
+        let position = if let Some(audio) = audio {
+            let (clock, paused) = audio.clock_with_pause();
+            match session.observe_presentation_clock(clock, paused) {
+                Ok(position) => Some(position),
+                Err(PlaybackProtocolError::Presentation(PresentationError::MissingAudioAnchor)) => {
+                    fallback_position(fallback, clock.monotonic_ns, paused)?
+                }
+                Err(error) => return Err(error.into()),
+            }
+        } else {
+            let (now, paused) = silent.snapshot();
+            fallback_position(fallback, now, paused)?
+        };
+        Ok(position.map(|position| position.pts_90khz.saturating_mul(8)))
+    }
+
     fn output_is_paused(
         audio: Option<&CpalAudioSink>,
         silent: &crate::presentation_clock::HostVideoClock,
@@ -2665,6 +2818,7 @@ mod runtime {
                         send_credit(writer, session.release_video(frames)?)?;
                     }
                 }
+                Ok(VideoFeedback::Closed) => return Err(PlaybackRunError::Closed),
                 Ok(VideoFeedback::Failed(error)) => return Err(PlaybackRunError::Video(error)),
                 Ok(
                     VideoFeedback::Configured(_)
@@ -2704,6 +2858,7 @@ mod runtime {
                     send_credit(writer, session.release_video(frames)?)?;
                 }
                 Ok(VideoFeedback::Released { .. }) => {}
+                Ok(VideoFeedback::Closed) => return Err(PlaybackRunError::Closed),
                 Ok(VideoFeedback::Failed(error)) => return Err(PlaybackRunError::Video(error)),
                 Ok(
                     VideoFeedback::Configured(_)
@@ -2738,6 +2893,7 @@ mod runtime {
             match feedback.recv_timeout(remaining) {
                 Ok(VideoFeedback::Flushed(actual)) if actual == epoch => return Ok(()),
                 Ok(VideoFeedback::Released { .. }) => {}
+                Ok(VideoFeedback::Closed) => return Err(PlaybackRunError::Closed),
                 Ok(VideoFeedback::Failed(error)) => return Err(PlaybackRunError::Video(error)),
                 Ok(
                     VideoFeedback::Configured(_)
@@ -2785,6 +2941,7 @@ mod runtime {
                     }
                 }
                 Ok(VideoFeedback::Drained) => video_drained = true,
+                Ok(VideoFeedback::Closed) => return Err(PlaybackRunError::Closed),
                 Ok(VideoFeedback::Failed(error)) => return Err(PlaybackRunError::Video(error)),
                 Ok(VideoFeedback::Configured(_) | VideoFeedback::Flushed(_))
                 | Err(mpsc::TryRecvError::Empty) => {}
@@ -2973,6 +3130,102 @@ mod runtime {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn proxy_keys_use_acknowledged_selection_and_track_masks() {
+            use dvd_p4_player_core::presentation::{
+                AudioSelection, AudioSelectionResult, ChapterSelection, SelectionResult,
+                SubtitleSelection, SubtitleSelectionResult,
+            };
+
+            let mut session = PlaybackSession::new();
+            session.selection = Some(SelectionResult {
+                epoch: 1,
+                selection: ChapterSelection {
+                    title: 2,
+                    chapter: 3,
+                },
+                chapters: 5,
+                applied: true,
+            });
+            session.audio_selection = Some(AudioSelectionResult {
+                epoch: 1,
+                track: 3,
+                available: 0b0000_0101,
+                applied: true,
+            });
+            session.subtitle_selection = Some(SubtitleSelectionResult {
+                epoch: 1,
+                track: 2,
+                available: 0b0000_1010,
+                applied: true,
+            });
+            let silent = crate::presentation_clock::HostVideoClock::new();
+            let mut fallback = VideoClockFallback::default();
+            let mut resolve = |input| {
+                resolve_proxy_control(input, &mut session, None, &silent, &mut fallback).unwrap()
+            };
+
+            assert_eq!(
+                resolve(ProxyControl::ChapterBy(1)),
+                Some(PlayerCommand::Chapter(ChapterSelection {
+                    title: 2,
+                    chapter: 4
+                }))
+            );
+            assert_eq!(
+                resolve(ProxyControl::FirstChapter),
+                Some(PlayerCommand::Chapter(ChapterSelection {
+                    title: 2,
+                    chapter: 1
+                }))
+            );
+            assert_eq!(
+                resolve(ProxyControl::NextAudio),
+                Some(PlayerCommand::Audio(AudioSelection { track: 1 }))
+            );
+            assert_eq!(
+                resolve(ProxyControl::NextSubtitle),
+                Some(PlayerCommand::Subtitle(SubtitleSelection { track: 4 }))
+            );
+            assert_eq!(resolve(ProxyControl::SeekBySeconds(10)), None);
+            let (now, paused) = silent.snapshot();
+            fallback.observe(1, 90_000, now, paused).unwrap();
+            let Some(PlayerCommand::Seek(tick)) = resolve_proxy_control(
+                ProxyControl::SeekBySeconds(10),
+                &mut session,
+                None,
+                &silent,
+                &mut fallback,
+            )
+            .unwrap() else {
+                panic!("a video clock anchor must resolve relative seeking");
+            };
+            assert!(tick >= 11 * 720_000);
+            session.selection.as_mut().unwrap().chapters = 0;
+            assert_eq!(
+                resolve_proxy_control(
+                    ProxyControl::ChapterBy(1),
+                    &mut session,
+                    None,
+                    &silent,
+                    &mut fallback,
+                )
+                .unwrap(),
+                None
+            );
+            assert_eq!(
+                resolve_proxy_control(
+                    ProxyControl::SeekBySeconds(10),
+                    &mut session,
+                    None,
+                    &silent,
+                    &mut fallback,
+                )
+                .unwrap(),
+                None
+            );
+        }
 
         #[test]
         #[allow(clippy::too_many_lines)] // Exercise configuration, preferences, pause, frames, and drain in one session.

@@ -34,17 +34,21 @@ start at a chapter instead. `--audio N` selects the initial audio track.
 
 ### Controls
 
-With host decoding, Space pauses playback, J/L seek by 10 seconds, and
-Left/Right change chapters. Home selects chapter 1, R restarts the chapter,
-and A changes audio tracks. With `--first-play`, use arrows or the mouse and
-Enter for menu buttons. M opens the root menu; S, T, and C control subtitles
-and captions. Escape quits. The window also shows the available keys.
+With either decoder, Space pauses playback, J/L seek by 10 seconds, and
+Shift+J/L seek by 60 seconds. In direct title playback, Left/Right change
+chapters, Home selects chapter 1, R restarts the chapter, and A changes audio
+tracks. Escape quits.
 
-With P4 decoding, type `pause`, `resume`, `seek SECONDS`, `chapter N`, `audio N`,
-or `subtitle N` in the host terminal. Use Enter in the video window for the
-default menu button. See [DVD navigation and controls](docs/DVD_NAVIGATION.md)
-for seek and menu limits. See [audio formats](docs/AUDIO_FORMATS.md) for
-supported tracks and speaker options.
+With host decoding and `--first-play`, use arrows or the mouse and Enter for
+menu buttons. M opens the root menu; S, T, and C control subtitles and
+captions. With P4 decoding, S, T, and C also work in the video window. Enter
+activates the default menu button. P4 menu arrows, pointer input, and M are
+not connected. The P4 host terminal also accepts `pause`, `seek SECONDS`,
+`chapter N`, `audio N`, and `subtitle N`.
+
+See [DVD navigation and controls](docs/DVD_NAVIGATION.md) for seek and menu
+limits. See [audio formats](docs/AUDIO_FORMATS.md) for supported tracks and
+speaker options.
 
 ## Test and inspect
 

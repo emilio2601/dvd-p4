@@ -3,7 +3,9 @@
 pub use crate::caption_text::paint_captions;
 use dvd_p4_playback::captions::CaptionScreens;
 use dvd_p4_player_core::output::{VideoGate, VideoPermit};
-use dvd_p4_player_core::presentation::CaptionChannel;
+use dvd_p4_player_core::presentation::{CaptionChannel, PlayerCommand};
+
+use crate::playback::ProxyControl;
 
 use std::{
     borrow::Cow,
@@ -395,8 +397,51 @@ pub enum VideoFeedback {
     Released { epoch: u32, frames: u32 },
     /// All accepted frames have reached a presentation boundary.
     Drained,
-    /// The display backend failed or the user closed the window.
+    /// The user closed the window or pressed Escape.
+    Closed,
+    /// The display backend failed.
     Failed(String),
+}
+
+fn proxy_key_input(
+    key: &glium::winit::keyboard::Key,
+    captions: CaptionChannel,
+    subtitles: bool,
+) -> Option<ProxyControl> {
+    use glium::winit::keyboard::{Key, NamedKey};
+
+    match key {
+        Key::Named(NamedKey::Space) => Some(ProxyControl::TogglePause),
+        Key::Named(NamedKey::ArrowLeft) => Some(ProxyControl::ChapterBy(-1)),
+        Key::Named(NamedKey::ArrowRight) => Some(ProxyControl::ChapterBy(1)),
+        Key::Named(NamedKey::Home) => Some(ProxyControl::FirstChapter),
+        Key::Character(text) if text.eq_ignore_ascii_case("j") => {
+            Some(ProxyControl::SeekBySeconds(if text.as_str() == "J" {
+                -60
+            } else {
+                -10
+            }))
+        }
+        Key::Character(text) if text.eq_ignore_ascii_case("l") => {
+            Some(ProxyControl::SeekBySeconds(if text.as_str() == "L" {
+                60
+            } else {
+                10
+            }))
+        }
+        Key::Character(text) if text.eq_ignore_ascii_case("r") => {
+            Some(ProxyControl::RestartChapter)
+        }
+        Key::Character(text) if text.eq_ignore_ascii_case("a") => Some(ProxyControl::NextAudio),
+        Key::Character(text) if text.eq_ignore_ascii_case("s") => Some(ProxyControl::NextSubtitle),
+        Key::Character(text) if text.eq_ignore_ascii_case("t") => {
+            Some(PlayerCommand::Subtitles(!subtitles).into())
+        }
+        Key::Character(text) if text.eq_ignore_ascii_case("c") => {
+            Some(PlayerCommand::Captions(captions.next()).into())
+        }
+        _ => None,
+    }
 }
 
 /// Runs the production video event loop on the process main thread.
@@ -410,7 +455,7 @@ pub enum VideoFeedback {
 pub fn run_video_session(
     commands: mpsc::Receiver<VideoCommand>,
     feedback: mpsc::SyncSender<VideoFeedback>,
-    controls: mpsc::SyncSender<dvd_p4_player_core::presentation::PlayerCommand>,
+    controls: mpsc::SyncSender<ProxyControl>,
 ) -> Result<(), VideoSinkError> {
     use glium::winit::{
         event::{Event, WindowEvent},
@@ -450,10 +495,7 @@ pub fn run_video_session(
                     event: WindowEvent::CloseRequested,
                     ..
                 } => {
-                    send_feedback(
-                        &feedback,
-                        VideoFeedback::Failed("video window closed".into()),
-                    );
+                    send_feedback(&feedback, VideoFeedback::Closed);
                     target.exit();
                 }
                 Event::WindowEvent {
@@ -467,24 +509,20 @@ pub fn run_video_session(
                 Event::WindowEvent {
                     event: WindowEvent::KeyboardInput { event, .. },
                     ..
-                } if event.state == glium::winit::event::ElementState::Pressed
-                    && !event.repeat
-                    && matches!(
-                        event.physical_key,
-                        glium::winit::keyboard::PhysicalKey::Code(
-                            glium::winit::keyboard::KeyCode::KeyC
-                                | glium::winit::keyboard::KeyCode::KeyT
+                } if event.state == glium::winit::event::ElementState::Pressed && !event.repeat => {
+                    if event.logical_key
+                        == glium::winit::keyboard::Key::Named(
+                            glium::winit::keyboard::NamedKey::Escape,
                         )
-                    ) =>
-                {
-                    use dvd_p4_player_core::presentation::PlayerCommand;
-                    let command = if event.physical_key
-                        == glium::winit::keyboard::PhysicalKey::Code(
-                            glium::winit::keyboard::KeyCode::KeyT,
-                        ) {
-                        PlayerCommand::Subtitles(!subtitles_enabled)
-                    } else {
-                        PlayerCommand::Captions(caption_channel.next())
+                    {
+                        send_feedback(&feedback, VideoFeedback::Closed);
+                        target.exit();
+                        return;
+                    }
+                    let Some(command) =
+                        proxy_key_input(&event.logical_key, caption_channel, subtitles_enabled)
+                    else {
+                        return;
                     };
                     // The renderer changes only after the engine acknowledges
                     // the request. Never block the event loop on the link.
@@ -1064,6 +1102,37 @@ fn proxy_overlay_canvas(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proxy_window_keys_match_local_playback_controls() {
+        use glium::winit::keyboard::{Key, NamedKey};
+
+        let input = |key| proxy_key_input(&key, CaptionChannel::OFF, true);
+        assert_eq!(
+            input(Key::Named(NamedKey::Space)),
+            Some(ProxyControl::TogglePause)
+        );
+        assert_eq!(
+            input(Key::Named(NamedKey::ArrowRight)),
+            Some(ProxyControl::ChapterBy(1))
+        );
+        assert_eq!(
+            input(Key::Character("j".into())),
+            Some(ProxyControl::SeekBySeconds(-10))
+        );
+        assert_eq!(
+            input(Key::Character("J".into())),
+            Some(ProxyControl::SeekBySeconds(-60))
+        );
+        assert_eq!(
+            input(Key::Character("a".into())),
+            Some(ProxyControl::NextAudio)
+        );
+        assert_eq!(
+            input(Key::Character("s".into())),
+            Some(ProxyControl::NextSubtitle)
+        );
+    }
 
     #[test]
     fn normal_overlay_can_be_hidden_but_forced_overlay_remains() {

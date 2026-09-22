@@ -331,7 +331,8 @@ fn play_p4(
     let video_capacity = usize::from(Capabilities::M3.video_credit_frames);
     let (video_sender, video_receiver) = mpsc::sync_channel::<VideoCommand>(video_capacity);
     let (feedback_sender, feedback_receiver) = mpsc::sync_channel::<VideoFeedback>(video_capacity);
-    let (control_sender, control_receiver) = mpsc::sync_channel(1);
+    let (control_sender, control_receiver) =
+        mpsc::sync_channel::<dvd_p4_host::playback::ProxyControl>(1);
     let keyboard_controls = control_sender.clone();
     thread::spawn(move || {
         use dvd_p4_player_core::presentation::{AudioSelection, ChapterSelection, PlayerCommand};
@@ -388,7 +389,7 @@ fn play_p4(
                 );
                 continue;
             };
-            if control_sender.send(command).is_err() {
+            if control_sender.send(command.into()).is_err() {
                 break;
             }
         }
@@ -410,8 +411,10 @@ fn play_p4(
         .join()
         .map_err(|_| "playback session worker panicked")?;
     video_result?;
-    session_result?;
-    Ok(())
+    match session_result {
+        Ok(()) | Err(dvd_p4_host::playback::PlaybackRunError::Closed) => Ok(()),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn decode_to_raw(input_path: &Path, output_path: &Path) -> Result<(), Box<dyn Error>> {
