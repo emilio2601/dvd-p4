@@ -18,6 +18,7 @@ pub enum SelectionError {
     CellOrder,
     StreamAttributes,
     AudioSelection,
+    SubtitleSelection,
 }
 
 impl From<Error> for SelectionError {
@@ -50,6 +51,13 @@ impl AudioStream {
     }
 }
 
+/// One logical subtitle track mapped to a native-presentation SPU stream.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SubtitleStream {
+    pub stream_number: u8,
+    pub language: Option<[u8; 2]>,
+}
+
 /// Validated cell route for an inclusive range of chapters in one title.
 #[derive(Clone, Copy, Debug)]
 pub struct LinearTitle<'a> {
@@ -57,7 +65,7 @@ pub struct LinearTitle<'a> {
     pgc_number: u16,
     first_cell: u8,
     last_cell: u8,
-    audio: AudioStream,
+    audio: Option<AudioStream>,
 }
 
 impl<'a> LinearTitle<'a> {
@@ -112,7 +120,14 @@ impl<'a> LinearTitle<'a> {
             previous = chapter.program;
         }
         validate_navigation(pgc)?;
-        let audio = validate_streams(set, pgc, audio_number)?;
+        if set.file.byte(0x200)? & 0xc0 != 0x40 || set.file.word(0x254)? > 32 {
+            return Err(SelectionError::StreamAttributes);
+        }
+        let audio = if set.file.word(0x202)? == 0 {
+            None
+        } else {
+            Some(validate_streams(set, pgc, audio_number)?)
+        };
         let first_cell = pgc.program_cell(set.chapter(local, first_chapter)?.program)?;
         let last_cell = if last_chapter < count {
             pgc.program_cell(set.chapter(local, last_chapter + 1)?.program)? - 1
@@ -164,8 +179,37 @@ impl<'a> LinearTitle<'a> {
         Ok((stream, language))
     }
 
+    /// Resolves a one-based logical subtitle track for the title's native aspect.
+    /// # Errors
+    /// Rejects undeclared tracks, unsupported coding, and absent PGC mappings.
+    pub fn subtitle_track(
+        self,
+        set: TitleSet<'a>,
+        number: u16,
+    ) -> Result<SubtitleStream, SelectionError> {
+        if !(1..=32).contains(&number) {
+            return Err(SelectionError::SubtitleSelection);
+        }
+        let logical = u8::try_from(number - 1).map_err(|_| SelectionError::SubtitleSelection)?;
+        let attributes = set.subtitle(logical)?;
+        let stream_number = self
+            .pgc
+            .subpicture(logical, set.video(false)?.aspect)?
+            .ok_or(SelectionError::SubtitleSelection)?;
+        Ok(SubtitleStream {
+            stream_number,
+            language: attributes.language,
+        })
+    }
+
+    /// Returns the selected program chain's DVD Y/Cr/Cb palette.
     #[must_use]
-    pub const fn audio(self) -> AudioStream {
+    pub fn subtitle_palette(self) -> [u32; 16] {
+        self.pgc.palette()
+    }
+
+    #[must_use]
+    pub const fn audio(self) -> Option<AudioStream> {
         self.audio
     }
 
@@ -227,15 +271,7 @@ fn validate_streams(
     if count == 0 || count > 8 || number == 0 || number > count {
         return Err(SelectionError::AudioSelection);
     }
-    if file.byte(0x200)? & 0xc0 != 0x40
-        || file.word(0x254)? != 0
-        || pgc
-            .view
-            .slice(0x1c, 128)?
-            .bytes
-            .iter()
-            .any(|&byte| byte != 0)
-    {
+    if file.byte(0x200)? & 0xc0 != 0x40 || file.word(0x254)? > 32 {
         return Err(SelectionError::StreamAttributes);
     }
     let index = usize::from(number - 1);

@@ -346,7 +346,7 @@ fn selection_rejects_unsupported_navigation_before_reading_media() {
         (4408, 2, SelectionError::ClockDiscontinuity),
         (512, 0, SelectionError::StreamAttributes),
         (517, 0x41, SelectionError::StreamAttributes),
-        (597, 1, SelectionError::StreamAttributes),
+        (597, 33, SelectionError::StreamAttributes),
         (4140, 0x88, SelectionError::StreamAttributes),
     ] {
         let mut bytes = sequential_set();
@@ -457,12 +457,14 @@ fn audio_selection_uses_pgc_mapping_and_selected_attributes() {
     let set = TitleSet::parse(&bytes).unwrap();
     let first = LinearTitle::select(sequential_title(), set, 1, None)
         .unwrap()
-        .audio();
+        .audio()
+        .unwrap();
     assert_eq!(first.codec, AudioCodec::Lpcm);
     assert_eq!(first.substream_id(), 0xa0);
     let second = LinearTitle::select_audio(sequential_title(), set, 1, None, 2)
         .unwrap()
-        .audio();
+        .audio()
+        .unwrap();
     assert_eq!(second.codec, AudioCodec::Ac3);
     assert_eq!(second.substream_id(), 0x83);
     assert_eq!(second.channels, 6);
@@ -535,4 +537,66 @@ fn subtitle_attributes_and_native_stream_mapping() {
     word(&mut b, 0x254, 2);
     b[0x256] = 0x20;
     assert!(TitleSet::parse(&b).unwrap().subtitle(0).is_err());
+}
+
+#[test]
+fn linear_subtitles_use_declared_tracks_native_aspect_and_pgc_palette() {
+    use dvd_p4_dvd_ifo::{LinearTitle, SelectionError};
+    for (video, physical) in [(0x40, 3), (0x4c, 7)] {
+        let mut bytes = sequential_set();
+        bytes[0x200] = video;
+        word(&mut bytes, 0x254, 2);
+        bytes[0x256..0x25c].copy_from_slice(&[1, 0, b'e', b'n', 0, 1]);
+        bytes[4128 + 0x1c..4128 + 0x20].copy_from_slice(&[0x83, 7, 9, 11]);
+        bytes[4128 + 0xa4..4128 + 0xa8].copy_from_slice(&[0, 235, 128, 128]);
+        let set = TitleSet::parse(&bytes).unwrap();
+        let route = LinearTitle::select(sequential_title(), set, 1, None).unwrap();
+        let stream = route.subtitle_track(set, 1).unwrap();
+        assert_eq!(stream.stream_number, physical);
+        assert_eq!(stream.language, Some(*b"en"));
+        assert_eq!(route.subtitle_palette()[0], 0x00eb_8080);
+        assert_eq!(
+            route.subtitle_track(set, 2),
+            Err(SelectionError::SubtitleSelection)
+        );
+        for track in [0, 33, u16::MAX] {
+            assert_eq!(
+                route.subtitle_track(set, track),
+                Err(SelectionError::SubtitleSelection)
+            );
+        }
+        assert!(route.subtitle_track(set, 3).is_err());
+    }
+    let mut bytes = sequential_set();
+    word(&mut bytes, 0x254, 1);
+    bytes[0x256] = 0x20; // Unsupported subtitle coding mode.
+    bytes[4128 + 0x1c] = 0x80;
+    let set = TitleSet::parse(&bytes).unwrap();
+    let route = LinearTitle::select(sequential_title(), set, 1, None).unwrap();
+    assert!(route.subtitle_track(set, 1).is_err());
+}
+
+#[test]
+fn silent_linear_route_has_no_selected_audio_but_keeps_stream_validation() {
+    use dvd_p4_dvd_ifo::{LinearTitle, SelectionError};
+    let mut bytes = sequential_set();
+    word(&mut bytes, 514, 0);
+    let set = TitleSet::parse(&bytes).unwrap();
+    let route = LinearTitle::select(sequential_title(), set, 1, None).unwrap();
+    assert_eq!(route.audio(), None);
+    assert_eq!(
+        route.audio_track(set, 1),
+        Err(SelectionError::AudioSelection)
+    );
+    bytes[512] = 0;
+    assert_eq!(
+        LinearTitle::select(
+            sequential_title(),
+            TitleSet::parse(&bytes).unwrap(),
+            1,
+            None
+        )
+        .unwrap_err(),
+        SelectionError::StreamAttributes
+    );
 }
