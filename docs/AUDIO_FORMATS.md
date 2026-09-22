@@ -54,22 +54,6 @@ input bytes remain buffered. `finish` rejects a trailing partial sample. The
 unavailable Book leaves the zero-frame pointer and discontinuous-PTS behavior
 ambiguous; the project uses pointer zero and a continuous timeline.
 
-Black-box corroboration used FFmpeg 8.1.1, mplex 2.2.1, and dvdauthor 0.7.2
-on project-owned signals. Both mux paths reproduced 1,920,000 source PCM bytes
-and zero-distance PTS. mplex wrote 957 phase-consistent packets. FFmpeg wrote
-953 packets, reused header `a0 07 00 04 0c 01 80`, and triggered 940 header
-reports on 952 continuation packets. Oracle commands, versions, and these
-artifact SHA-256 values were recorded:
-
-| Artifact | SHA-256 |
-| --- | --- |
-| `tone10.s16le` | `30dc3b578c1e8709cecbb0d0d80bd01f04424f245441e22f741439f39761fb6b` |
-| `tone10.lpcm` | `eff0a0ad87641c748d476c9cce20f89f0db1c8a27de2dabbf3beded767417e07` |
-| `tone10.m2v` | `08406fcf851d2d8d6ef05ea731e0805800c6d4c308b7eb72ffd6f6cc57f28f49` |
-| `mplex_av.mpg` | `95a127a0f9ab5ee6ac0670570d5c0afa6280b2c6903563e06a068abdcb0efc5c` |
-| `ff_av.mpg` | `fa88e530898732583f62d439fb38b7096977ab2e0d2e74f4529c670da4c98c04` |
-| mplex/FFmpeg `VTS_01_1.VOB` | `6914c7433dc24d0df9c419cc1392c4471e6d870db815ab1ce5b9c87f7c3c7edd` / `5f4b6fcd420c7fd2e0cdbf7e8df9d2f8f528a40bb24138c2363ee90647f33af6` |
-
 ## AC-3
 
 `dvd-p4-ac3` returns native-channel interleaved `f32` PCM: 1,536 samples per

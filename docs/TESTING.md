@@ -10,7 +10,7 @@ physical playback, real-time output, or DVD-Video conformance.
 | --- | --- |
 | `testdata/generated/recipes/` | independent vector descriptions |
 | `testdata/generated/streams/`, `testdata/generated/malformed/` | redistributable positive and negative streams |
-| `testdata/manifests/`, `testdata/expected/` | source records, traces, hashes, metrics |
+| `testdata/manifests/`, `testdata/expected/` | source records, traces, tested hashes |
 | `testdata/restricted/`, `testdata/commercial/` | local-only inputs; never commit or upload |
 | `testdata/oracle-cache/` | disposable, untracked oracle output |
 
@@ -20,13 +20,11 @@ incomplete, or inconsistent fields and verifies input digests. A manifest
 records path, layout, SHA-256, supported-subset expectation, coded and output
 orders, frame count, redistribution class, and one source kind:
 `source_kind=manual` needs `source_description`; `source_kind=tool-generated`
-needs generator, version, executable SHA-256, arguments, and input digest.
+needs generator, version, and arguments.
 `expected_trace` is parser evidence. `expected_video_events` with
 `expected_error` and position is decoder evidence. Sample evidence uses
 `visible_dimensions`, `sample_evidence_order=presentation`, and keyed
-`expected_frame_sha256` and/or aggregate `decoder_output_sha256`. Keep
-`oracle_output_sha256`, metrics, command, and comparison details separate from
-decoder output.
+`expected_frame_sha256` and/or aggregate `decoder_output_sha256`.
 
 Frame identities use `g<group-index>:<coding-type>:<temporal-reference>`;
 fields append `:T` or `:B`. `none` means an empty order. Event tokens include
@@ -42,12 +40,12 @@ Geometry follows ITU-T H.262 (02/2000), second edition, 6.1.1.2, 6.1.1.8,
 samples, maximum absolute error, MAE, RMSE, and PSNR by plane and overall.
 Do not assume a tolerance. Use a conformance vector's prescribed procedure.
 
-Record an oracle's name, version, executable digest, exact command, input
-digest, output layout, coded and presentation orders, dimensions, frame count,
-and outcome. The oracle is a binary-only behavioral reference. Do not commit
-restricted input or decoded derivatives. Record hardware identity, firmware
-image digest, host binary digest, fixture digest, commands, and observed result
-for board checks. A `Test:` trailer records manual checks that CI does not run.
+An automated oracle comparison records the binary name and version, command,
+input digest, output layout, and outcome. The oracle is a binary-only
+behavioral reference. Do not commit restricted input or decoded derivatives.
+For board checks, record hardware, firmware and fixture identities, commands,
+and observed results in a `Test:` trailer. Do not keep standalone output hashes
+or comparison tables without an automated check that regenerates them.
 
 ## Host and fuzz commands
 
@@ -89,10 +87,6 @@ the repository. Acceptance requires complete title playback, bounded storage,
 PTS and rendered-audio scheduling, recovery from short transfer/disconnect/
 sense failures, repeatable sector/video/PCM digests, and measured A/V offset
 and drift. A direct-drive backend must match proxy traces and digests.
-
-The 2026-09-18 local ISO coverage and input/output digests are in
-`testdata/compatibility/2026-09-18.json`. They are regression evidence, not a
-compatibility claim.
 
 `tools/ac3/`, `tools/mp2/`, and `tools/menus/` generate owned fixtures. Their
 manifests carry authoring commands and digests. To run the complete P4 engine

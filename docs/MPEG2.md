@@ -13,8 +13,6 @@ information: Video*, identical to ISO/IEC 13818-2:2000.
 - Publisher record: <https://www.itu.int/rec/T-REC-H.262-200002-S/en>
 - Catalogue record: <https://handle.itu.int/11.1002/1000/5143>
 - Approval date: 2000-02-17
-- Reviewed English PDF SHA-256:
-  `3d38fcd0096da6d27b4c63f3483cc65e55bbd61e254c9213fccf8f0d2df23617`
 - Not checked in.
 
 Annexes A and B are normative. Annex E is informative, and clause 8 takes

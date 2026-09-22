@@ -28,8 +28,9 @@ and observed behavior. No existing DVD, player, or codec source was inspected.
   `docs/DVD_NAVIGATION.md`, and `docs/COMPANION.md`.
 - Test manifests tag manual and tool-generated sources. Each kind needs only
   its applicable provenance fields.
-- Keep frame hashes, regression digests, parser traces, typed errors, and
-  oracle comparisons as distinct evidence facets.
+- Keep frame hashes, regression digests, parser traces, and typed errors as
+  distinct evidence facets. Retain oracle output records only when an
+  automated check can reproduce them.
 - Do not commit restricted standards, commercial discs, or ISO inserts.
 - Do not copy substantial specification prose or tables. Record concise notes
   and clause links.
