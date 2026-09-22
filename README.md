@@ -1,9 +1,9 @@
 # dvd-p4
 
-`dvd-p4` is an experimental DVD-Video player written in Rust. It plays an ISO
-image or a connected DVD drive. The decoder can run on your computer or on an
-ESP32-P4. In both cases, the computer reads the disc and provides audio and
-video output.
+`dvd-p4` is an experimental DVD-Video player written from scratch in Rust,
+exploring what a modern, lightweight player can look like on inexpensive
+hardware. It targets both desktop systems and the ESP32-P4, with an emphasis on
+portability, correctness, and modest hardware requirements.
 
 ## Play a DVD
 
