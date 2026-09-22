@@ -30,6 +30,6 @@ elementary-stream muxer did not emit a terminal sequence end, so the normative
 bytes `00 00 01 b7` were appended to each output. This transformation and its
 effect are fully stated rather than attributed to the generator.
 
-`inspect-m2v` confirmed Main Profile/Main Level, progressive 4:2:0 I frame
+`m2v inspect` confirmed Main Profile/Main Level, progressive 4:2:0 I frame
 pictures, frame DCT, normal scan, the default intra VLC table, 8-bit intra DC
 precision, linear quantizer scale, and one slice per macroblock row.

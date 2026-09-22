@@ -67,27 +67,10 @@ cargo test --workspace --all-targets --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 # Read titles, chapters, program chains, and cell ranges from an ISO:
 cargo run --release -p dvd-p4-host -- inspect-dvd path/to/disc.iso
-# Decode a chapter range locally; report hashes and timestamps, without A/V output:
-cargo run --release -p dvd-p4-host -- decode-dvd path/to/disc.iso --title 1 --chapter 9 --end-chapter 10
 # Follow first-play and authored menus (supported subset):
-cargo run --release -p dvd-p4-host -- play-disc path/to/disc.iso
+cargo run --release -p dvd-p4-host -- play-iso path/to/disc.iso --first-play
 # Play an ISO locally with audio and chapter controls:
-cargo run --release -p dvd-p4-host -- play-dvd path/to/disc.iso --chapter 1
-cargo run -p dvd-p4-host -- inspect-m2v path/to/stream.m2v
-cargo run --release -p dvd-p4-host -- decode-m2v input.m2v output.yuv
-cargo run --release -p dvd-p4-host -- compare-m2v input.m2v reference.yuv
-cargo run --release -p dvd-p4-host -- benchmark-m2v input.m2v 5
-# Decode an AC-3 elementary stream to native-channel interleaved f32le:
-cargo run --release -p dvd-p4-host --bin decode-ac3 -- input.ac3 output.f32
-
-# Decode an MPEG-1 Layer II elementary stream to mono/stereo f32le:
-cargo run --release -p dvd-p4-host --bin decode-mp2 -- input.mp2 output.f32
-# Cross-platform default audio and window/EGL deployment probes:
-cargo run --release -p dvd-p4-host -- probe-audio
-cargo run --release -p dvd-p4-host -- probe-video
-# Optical-drive identification (Linux BSG v4, SG v3, or sr node; or USB Bulk-Only):
-cargo run --release -p dvd-p4-host -- probe-drive /dev/bsg/1:0:0:0
-cargo run --release -p dvd-p4-host -- probe-drive usb
+cargo run --release -p dvd-p4-host -- play-iso path/to/disc.iso --chapter 1
 # Unified drive and A/V companion (LINK: tty path or usb[:VVVV:PPPP]):
 cargo run --release -p dvd-p4-host -- play LINK /dev/bsg/1:0:0:0
 cargo run --release -p dvd-p4-host -- play usb usb
@@ -95,25 +78,27 @@ cargo run --release -p dvd-p4-host -- play usb usb
 cargo run --release -p dvd-p4-host -- play usb usb --title 1 --chapter 9
 ```
 
-`play-dvd` uses Left/Right for chapters, Home for chapter 1, R to restart the
+`play-iso` uses Left/Right for chapters, Home for chapter 1, R to restart the
 current chapter, A to cycle supported audio tracks, and Escape to quit.
-Both local players use Space to pause/resume, J/L to seek by 10 seconds, and
+Both local playback modes use Space to pause/resume, J/L to seek by 10 seconds, and
 Shift+J/L to seek by 60 seconds. Seeking while paused shows a preview and
 keeps playback paused. See [pause and seeking](docs/DVD_NAVIGATION.md) for limits.
 A track change holds the picture briefly and resumes at the same timestamp.
 `--audio N` selects an IFO audio track
-(default 1). Both DVD commands accept 48 kHz AC-3 with up to six channels,
+(default 1). Both playback paths accept 48 kHz AC-3 with up to six channels,
 or 16-bit stereo LPCM. Local playback selects 5.1 when the macOS device
 reports a supported speaker layout; otherwise it falls back to stereo.
 Use `--speaker-map FL,FR,FC,LFE,SL,SR` for an explicit device channel order,
 or `--stereo` to force downmix. See `docs/TESTING.md` for limits.
 
-`play-disc` uses arrows and Enter for DVD buttons, the mouse for selection,
-M for the root menu, S to cycle title subtitles, T to toggle them, and Escape
+`play-iso --first-play` uses arrows, Enter, and the mouse for DVD buttons.
+Use M for the root menu, S to cycle title subtitles, T to toggle them, and Escape
 to quit. C cycles closed captions off/CC1–CC4. Subtitle off still permits
 forced captions on the selected track. See [closed captions](docs/DVD_NAVIGATION.md)
 for the supported DVD packet and timing subset. See [menu support](docs/DVD_NAVIGATION.md)
 for the supported command and presentation subset.
+
+See [testing](docs/TESTING.md) for decoder commands and device probes.
 
 ## Documents
 

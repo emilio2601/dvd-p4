@@ -1,51 +1,10 @@
-use std::error::Error;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use dvd_p4_media_io::{BlockDevice, DVD_SECTOR_SIZE};
-use dvd_p4_udf::UdfReader;
 
 const SECTOR_BYTES: usize = 2_048;
-
-pub(crate) fn inspect(path: &Path) -> Result<(), Box<dyn Error>> {
-    let device = FileBlockDevice::open(path)?;
-    let mut udf = UdfReader::mount(device).map_err(debug_error)?;
-    for components in [&["VIDEO_TS"][..], &["VIDEO_TS", "VIDEO_TS.IFO"][..]] {
-        let file = udf.find(components).map_err(debug_error)?;
-        println!(
-            "path=/{} type={} lba={} bytes={} extent_bytes={}",
-            components.join("/"),
-            if file.is_directory() {
-                "directory"
-            } else {
-                "file"
-            },
-            file.first_lba.0,
-            file.information_length,
-            file.extent_length
-        );
-        if !file.is_directory() {
-            let mut sector = [0; SECTOR_BYTES];
-            udf.read_file_blocks(file, 0, &mut sector)
-                .map_err(debug_error)?;
-            println!("first_sector_fnv1a64={:#018x}", fnv1a64(&sector));
-        }
-    }
-    Ok(())
-}
-
-fn debug_error(error: impl std::fmt::Debug) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, format!("{error:?}"))
-}
-
-fn fnv1a64(bytes: &[u8]) -> u64 {
-    let mut digest = 0xcbf2_9ce4_8422_2325_u64;
-    for &byte in bytes {
-        digest = (digest ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    digest
-}
 
 pub(crate) struct FileBlockDevice {
     file: File,

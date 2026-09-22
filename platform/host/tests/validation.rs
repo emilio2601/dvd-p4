@@ -232,7 +232,7 @@ fn command_line_decodes_compares_and_benchmarks() {
 
     let binary = env!("CARGO_BIN_EXE_dvd-p4-host");
     let decode = Command::new(binary)
-        .args(["decode-m2v"])
+        .args(["m2v", "decode"])
         .arg(&input)
         .arg(&decoded)
         .output()
@@ -244,7 +244,7 @@ fn command_line_decodes_compares_and_benchmarks() {
     );
 
     let compare = Command::new(binary)
-        .args(["compare-m2v"])
+        .args(["m2v", "compare"])
         .arg(&input)
         .arg(&reference)
         .output()
@@ -255,7 +255,7 @@ fn command_line_decodes_compares_and_benchmarks() {
     assert!(comparison_stdout.contains("plane=all samples=486 differing=0"));
 
     let benchmark = Command::new(binary)
-        .args(["benchmark-m2v"])
+        .args(["m2v", "benchmark"])
         .arg(&input)
         .arg("1")
         .output()

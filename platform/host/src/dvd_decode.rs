@@ -28,6 +28,7 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 #[derive(Clone)]
 pub(crate) struct Options {
     pub(crate) path: PathBuf,
+    pub(crate) first_play: bool,
     pub(crate) title: u16,
     pub(crate) audio: u16,
     pub(crate) output: dvd_p4_host::audio::OutputPreference,
@@ -42,7 +43,15 @@ pub(crate) fn arguments(args: &mut impl Iterator<Item = OsString>) -> Result<Opt
     let mut chapter = None;
     let mut end_chapter = None;
     let mut output = None;
+    let mut first_play = false;
     while let Some(flag) = args.next() {
+        if flag == "--first-play" {
+            if first_play {
+                return Err("duplicate first-play option".into());
+            }
+            first_play = true;
+            continue;
+        }
         if matches!(flag.to_str(), Some("--stereo" | "--speaker-map")) {
             if output.is_some() {
                 return Err("duplicate audio output option".into());
@@ -77,6 +86,11 @@ pub(crate) fn arguments(args: &mut impl Iterator<Item = OsString>) -> Result<Opt
         }
         *slot = Some(number);
     }
+    if first_play
+        && (title.is_some() || chapter.is_some() || end_chapter.is_some() || audio.is_some())
+    {
+        return Err("first-play cannot select a title, chapter, or audio track".into());
+    }
     let audio = audio.unwrap_or(1);
     if audio > 8 {
         return Err("audio selection must be in 1..=8".into());
@@ -87,6 +101,7 @@ pub(crate) fn arguments(args: &mut impl Iterator<Item = OsString>) -> Result<Opt
     }
     Ok(Options {
         path,
+        first_play,
         title: title.unwrap_or(1),
         audio,
         output: output.unwrap_or_default(),
@@ -147,8 +162,11 @@ pub(crate) trait Observer {
 impl Observer for () {}
 
 pub(crate) fn run(options: &Options) -> Result<()> {
+    if options.first_play {
+        return Err("--first-play applies only to play-iso".into());
+    }
     if options.output != dvd_p4_host::audio::OutputPreference::Auto {
-        return Err("--stereo and --speaker-map apply only to play-dvd".into());
+        return Err("--stereo and --speaker-map apply only to play-iso".into());
     }
     decode(options, &mut (), true)
 }
@@ -685,6 +703,21 @@ mod tests {
             vec!["disc.iso", "--title", "1", "--title", "2"],
             vec!["disc.iso", "--wat", "1"],
             vec!["disc.iso", "--chapter", "9", "--end-chapter", "8"],
+        ] {
+            assert!(options(&args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn first_play_excludes_direct_selection() {
+        assert!(!options(&["disc.iso"]).unwrap().first_play);
+        assert!(options(&["disc.iso", "--first-play"]).unwrap().first_play);
+        for args in [
+            vec!["disc.iso", "--first-play", "--first-play"],
+            vec!["disc.iso", "--first-play", "--title", "1"],
+            vec!["disc.iso", "--first-play", "--chapter", "1"],
+            vec!["disc.iso", "--first-play", "--end-chapter", "2"],
+            vec!["disc.iso", "--first-play", "--audio", "1"],
         ] {
             assert!(options(&args).is_err(), "{args:?}");
         }

@@ -935,17 +935,7 @@ impl Drop for Player {
 
 #[allow(deprecated, clippy::too_many_lines)]
 pub(crate) fn run(options: &Options) -> Result<()> {
-    run_mode(options, false)
-}
-pub(crate) fn run_menus(options: &Options) -> Result<()> {
-    if options.title != 1
-        || options.chapter != 1
-        || options.end_chapter.is_some()
-        || options.audio != 1
-    {
-        return Err("play-disc starts at first-play; use play-dvd for direct title, chapter, or audio selection".into());
-    }
-    run_mode(options, true)
+    run_mode(options, options.first_play)
 }
 #[allow(deprecated, clippy::too_many_lines)]
 fn run_mode(options: &Options, menus: bool) -> Result<()> {
@@ -1274,6 +1264,7 @@ mod tests {
         let options = Options {
             path: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("../../work/ac3-dvd/ac3.iso"),
+            first_play: false,
             title: 1,
             chapter: 1,
             end_chapter: None,
@@ -1352,6 +1343,7 @@ mod tests {
             path: std::env::var_os("DVDP4_SUBTITLE_ISO")
                 .expect("set DVDP4_SUBTITLE_ISO")
                 .into(),
+            first_play: false,
             title: 1,
             chapter: 1,
             end_chapter: None,
@@ -1456,6 +1448,7 @@ mod tests {
             path: std::env::var_os("DVDP4_CC_ISO")
                 .expect("set DVDP4_CC_ISO")
                 .into(),
+            first_play: false,
             title: 1,
             chapter: 1,
             end_chapter: None,

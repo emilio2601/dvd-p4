@@ -50,13 +50,22 @@ or comparison tables without an automated check that regenerates them.
 ## Host and fuzz commands
 
 ```sh
-cargo run --release -p dvd-p4-host -- decode-m2v input.m2v decoded.yuv
-cargo run --release -p dvd-p4-host -- compare-m2v input.m2v reference.yuv
-cargo run --release -p dvd-p4-host -- benchmark-m2v input.m2v 5
+cargo run --release -p dvd-p4-host -- m2v inspect input.m2v
+cargo run --release -p dvd-p4-host -- m2v decode input.m2v decoded.yuv
+cargo run --release -p dvd-p4-host -- m2v compare input.m2v reference.yuv
+cargo run --release -p dvd-p4-host -- m2v benchmark input.m2v 5
+cargo run --release -p dvd-p4-host -- decode-dvd disc.iso --title 1 --chapter 9 --end-chapter 10
+cargo run --release -p dvd-p4-host -- probe audio
+cargo run --release -p dvd-p4-host -- probe video
+cargo run --release -p dvd-p4-host -- probe link LINK
+cargo run --release -p dvd-p4-host -- probe drive DRIVE
 ```
 
-`decode-m2v` writes packed, visible, presentation-order YUV420. Get dimensions
-and frame rate from `inspect-m2v`; raw output contains neither. Success needs
+`decode-dvd` decodes a selected chapter range and prints hashes and timestamps.
+It produces no audio or video file.
+
+`m2v decode` writes packed, visible, presentation-order YUV420. Get dimensions
+and frame rate from `m2v inspect`; raw output contains neither. Success needs
 `sequence_end_code` or clean EOF after a complete frame. For a black-box
 comparison, make `reference.yuv` with a separately installed decoder and record
 its identity and command. One untimed warm-up precedes benchmark iterations.

@@ -43,27 +43,9 @@ fn run() -> Result<(), Box<dyn Error>> {
     let program = args.next().unwrap_or_default();
     let command = args.next();
     match command.as_deref().and_then(|value| value.to_str()) {
-        Some("inspect-m2v") => {
-            exactly_one_path(&mut args).and_then(|input| inspect_m2v(Path::new(&input)))
-        }
-        Some("decode-m2v") => exactly_two_paths(&mut args)
-            .and_then(|(input, output)| decode_to_raw(Path::new(&input), Path::new(&output))),
-        Some("compare-m2v") => exactly_two_paths(&mut args).and_then(|(input, reference)| {
-            compare_to_raw(Path::new(&input), Path::new(&reference))
-        }),
-        Some("benchmark-m2v") => benchmark_arguments(&mut args)
-            .and_then(|(input, iterations)| benchmark_path(Path::new(&input), iterations)),
-        Some("probe-drive") => exactly_one_path(&mut args)
-            .and_then(|device| scsi_probe::probe_drive(&DriveSpec::parse(&device)?)),
-        Some("trace-drive") => exactly_one_path(&mut args)
-            .and_then(|device| scsi_probe::trace_drive(&DriveSpec::parse(&device)?)),
-        Some("probe-link") => {
-            exactly_one_path(&mut args).and_then(|link| probe_link(&LinkSpec::parse(&link)?))
-        }
-        Some("play-disc") => {
-            dvd_decode::arguments(&mut args).and_then(|options| dvd_play::run_menus(&options))
-        }
-        Some("play-dvd") => {
+        Some("m2v") => run_m2v(&mut args),
+        Some("probe") => run_probe(&mut args),
+        Some("play-iso") => {
             dvd_decode::arguments(&mut args).and_then(|options| dvd_play::run(&options))
         }
         Some("decode-dvd") => {
@@ -72,14 +54,9 @@ fn run() -> Result<(), Box<dyn Error>> {
         Some("inspect-dvd") => {
             exactly_one_path(&mut args).and_then(|image| dvd_probe::inspect(Path::new(&image)))
         }
-        Some("inspect-udf") => {
-            exactly_one_path(&mut args).and_then(|image| udf_probe::inspect(Path::new(&image)))
-        }
         Some("inspect-ps") => {
             exactly_one_path(&mut args).and_then(|input| ps_probe::inspect(Path::new(&input)))
         }
-        Some("probe-audio") => no_more_arguments(&mut args).and_then(|()| probe_audio()),
-        Some("probe-video") => no_more_arguments(&mut args).and_then(|()| probe_video()),
         Some("serve") => exactly_two_paths(&mut args)
             .and_then(|(link, drive)| serve(&LinkSpec::parse(&link)?, &DriveSpec::parse(&drive)?)),
         Some("play") => play_arguments(&mut args).and_then(|(link, drive, start, first_play)| {
@@ -94,6 +71,33 @@ fn run() -> Result<(), Box<dyn Error>> {
             print_usage(Path::new(&program));
             Err("invalid arguments".into())
         }
+    }
+}
+
+fn run_m2v(args: &mut impl Iterator<Item = std::ffi::OsString>) -> Result<(), Box<dyn Error>> {
+    match args.next().as_deref().and_then(|value| value.to_str()) {
+        Some("inspect") => exactly_one_path(args).and_then(|input| inspect_m2v(Path::new(&input))),
+        Some("decode") => exactly_two_paths(args)
+            .and_then(|(input, output)| decode_to_raw(Path::new(&input), Path::new(&output))),
+        Some("compare") => exactly_two_paths(args).and_then(|(input, reference)| {
+            compare_to_raw(Path::new(&input), Path::new(&reference))
+        }),
+        Some("benchmark") => benchmark_arguments(args)
+            .and_then(|(input, iterations)| benchmark_path(Path::new(&input), iterations)),
+        _ => Err("m2v needs inspect, decode, compare, or benchmark".into()),
+    }
+}
+
+fn run_probe(args: &mut impl Iterator<Item = std::ffi::OsString>) -> Result<(), Box<dyn Error>> {
+    match args.next().as_deref().and_then(|value| value.to_str()) {
+        Some("audio") => no_more_arguments(args).and_then(|()| probe_audio()),
+        Some("video") => no_more_arguments(args).and_then(|()| probe_video()),
+        Some("link") => {
+            exactly_one_path(args).and_then(|link| probe_link(&LinkSpec::parse(&link)?))
+        }
+        Some("drive") => exactly_one_path(args)
+            .and_then(|drive| scsi_probe::probe_drive(&DriveSpec::parse(&drive)?)),
+        _ => Err("probe needs audio, video, link, or drive".into()),
     }
 }
 
@@ -203,7 +207,7 @@ fn benchmark_arguments(
         None => 3,
     };
     if args.next().is_some() {
-        return Err("benchmark-m2v accepts a path and optional iteration count".into());
+        return Err("m2v benchmark accepts a path and optional iteration count".into());
     }
     Ok((path, iterations))
 }
@@ -211,7 +215,7 @@ fn benchmark_arguments(
 fn print_usage(program: &Path) {
     let program = program.file_name().unwrap_or_default().to_string_lossy();
     eprintln!(
-        "usage:\n  {program} inspect-m2v INPUT.m2v\n  {program} decode-m2v INPUT.m2v OUTPUT.yuv\n  {program} compare-m2v INPUT.m2v REFERENCE.yuv\n  {program} benchmark-m2v INPUT.m2v [ITERATIONS]\n  {program} inspect-ps INPUT.mpg\n  {program} play-disc IMAGE.iso\n  {program} play-dvd IMAGE.iso [--title N] [--chapter N] [--end-chapter N] [--audio N] [--stereo | --speaker-map FL,FR,FC,LFE,SL,SR]\n  {program} decode-dvd IMAGE.iso [--title N] [--chapter N] [--end-chapter N] [--audio N]\n  {program} inspect-dvd IMAGE.iso\n  {program} inspect-udf IMAGE.iso\n  {program} probe-audio\n  {program} probe-video\n  {program} probe-link LINK\n  {program} probe-drive DRIVE\n  {program} trace-drive DRIVE\n  {program} serve LINK DRIVE\n  {program} play LINK DRIVE [--title N] [--chapter N] [--audio N]\n\nLINK is a CDC ACM tty path, or usb[:VVVV:PPPP[:SERIAL]] for the raw USB CDC interface (default 303a:4001).\nDRIVE is iso:PATH for a read-only sector image, a Linux SCSI node (/dev/bsg/*, /dev/sg*, /dev/sr*), or usb[:VVVV:PPPP[:SERIAL]] for USB Bulk-Only Transport."
+        "usage:\n  {program} play-iso IMAGE.iso [--first-play] [--title N] [--chapter N] [--end-chapter N] [--audio N] [--stereo | --speaker-map FL,FR,FC,LFE,SL,SR]\n  {program} play LINK DRIVE [--first-play | --title N --chapter N --audio N]\n  {program} inspect-dvd IMAGE.iso\n  {program} decode-dvd IMAGE.iso [--title N] [--chapter N] [--end-chapter N] [--audio N]\n  {program} inspect-ps INPUT.mpg\n  {program} serve LINK DRIVE\n  {program} m2v {{inspect|decode|compare|benchmark}} ...\n  {program} probe {{audio|video|link|drive}} ...\n\n--first-play cannot be combined with title, chapter, or audio selection.\nLINK is a CDC ACM tty path, or usb[:VVVV:PPPP[:SERIAL]] for the raw USB CDC interface (default 303a:4001).\nDRIVE is iso:PATH for a read-only sector image, a Linux SCSI node (/dev/bsg/*, /dev/sg*, /dev/sr*), or usb[:VVVV:PPPP[:SERIAL]] for USB Bulk-Only Transport."
     );
 }
 

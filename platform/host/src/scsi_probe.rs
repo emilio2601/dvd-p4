@@ -1,12 +1,6 @@
-use std::error::Error;
-use std::fmt;
-use std::io;
-
 use dvd_p4_host::drive::DriveSpec;
-use dvd_p4_media_io::BlockDevice;
-use dvd_p4_mmc::{
-    DataDirection, DvdMmcDevice, InquiryData, MmcDeviceError, MmcRequest, MmcTransport, commands,
-};
+use dvd_p4_mmc::{DataDirection, InquiryData, MmcRequest, MmcTransport, commands};
+use std::error::Error;
 
 const INQUIRY_LEN: usize = 36;
 const INQUIRY_TRANSFER_LEN: u32 = 36;
@@ -53,51 +47,6 @@ pub(crate) fn probe_drive(spec: &DriveSpec) -> Result<(), Box<dyn Error>> {
     println!("revision={}", escaped_ascii(&data[32..36]));
     println!("duration_ms={}", completion.duration_ms);
     Ok(())
-}
-
-pub(crate) fn trace_drive(spec: &DriveSpec) -> Result<(), Box<dyn Error>> {
-    let transport = spec.open()?;
-    let description = transport.description();
-    let mut drive = DvdMmcDevice::probe(transport).map_err(debug_error)?;
-    let blocks = drive.block_count().ok_or("drive did not report capacity")?;
-    println!("device={spec}");
-    println!("transport={description}");
-    println!("block_size={}", drive.block_size());
-    println!("block_count={blocks}");
-    trace_sector(&mut drive, 0)?;
-    if blocks > 256 {
-        trace_sector(&mut drive, 256)?;
-    }
-    Ok(())
-}
-
-fn trace_sector<E: fmt::Debug>(
-    drive: &mut impl BlockDevice<Error = MmcDeviceError<E>>,
-    lba: u64,
-) -> Result<(), Box<dyn Error>> {
-    let mut sector = [0_u8; 2_048];
-    drive
-        .read_exact_blocks(lba, &mut sector)
-        .map_err(debug_error)?;
-    println!(
-        "lba={lba} bytes={} fnv1a64={:#018x} prefix={:02x?}",
-        sector.len(),
-        fnv1a64(&sector),
-        &sector[..16]
-    );
-    Ok(())
-}
-
-fn fnv1a64(bytes: &[u8]) -> u64 {
-    let mut digest = 0xcbf2_9ce4_8422_2325_u64;
-    for &byte in bytes {
-        digest = (digest ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    digest
-}
-
-fn debug_error(error: impl std::fmt::Debug) -> io::Error {
-    io::Error::other(format!("{error:?}"))
 }
 
 fn escaped_ascii(bytes: &[u8]) -> String {
