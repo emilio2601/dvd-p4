@@ -15,7 +15,4 @@ frame_count=1
 visible_dimensions=16x16
 expected_result=first eight samples of top eight Y rows are 197 187 167 142 114 89 69 59; all other samples equal 128
 expected_frame_sha256=g0:I:0@1b2dcef218c5d81f169c30718e85e58030a6ac869a8bde29cc50e116f9c0ba56
-hash_oracle=OpenSSL 3.6.2 /opt/homebrew/bin/openssl binary sha256 eeda83433814f804ccf24e07056a583be0c2b177a8aff655bb11b889a23812f6
-hash_oracle_command=perl -e '@r=(197,187,167,142,114,89,69,59); for (1..8) { print pack("C*", @r), chr(128) x 8 } print chr(128) x 256' | openssl dgst -sha256
-comparison_details=exact reconstructed samples across deterministic and arbitrary streaming chunks
 redistribution_classification=project-authored redistributable fixture

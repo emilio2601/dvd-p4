@@ -12,5 +12,4 @@ expected_error=stream.malformed.picture-data.overlapping-slice
 expected_error_position=54:6
 frame_count=0
 expected_result=typed overlapping-slice coverage error and no frame emission
-comparison_details=exact typed error class and coverage addresses
 redistribution_classification=project-authored redistributable fixture

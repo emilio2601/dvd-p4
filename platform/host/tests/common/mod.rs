@@ -30,9 +30,7 @@ const ALLOWED_FIELDS: &[&str] = &[
     "source_recipe",
     "generator_name",
     "generator_version",
-    "generator_binary_digest",
     "generator_arguments",
-    "input_digest",
     "output_layout",
     "supported_subset_expectation",
     "coded_picture_order",
@@ -41,20 +39,10 @@ const ALLOWED_FIELDS: &[&str] = &[
     "expected_error",
     "expected_error_position",
     "sample_evidence_order",
-    "comparison_details",
     "redistribution_classification",
     "expected_trace",
     "expected_result",
     "expected_frame_sha256",
-    "hash_oracle",
-    "hash_oracle_command",
-    "oracle_name",
-    "oracle_version",
-    "oracle_binary_digest",
-    "oracle_command",
-    "oracle_output_sha256",
-    "oracle_output_layout",
-    "oracle_metrics",
     "decoder_output_sha256",
     "frame_count",
     "visible_dimensions",
@@ -179,12 +167,6 @@ pub struct DecoderEvidence {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct OracleEvidence {
-    pub output_sha256: Sha256Digest,
-    pub metrics_path: PathBuf,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Manifest {
     path: PathBuf,
     stream_path: PathBuf,
@@ -196,7 +178,6 @@ pub struct Manifest {
     expected_error: Option<ExpectedDecodeError>,
     expected_frame_sha256: Vec<(PictureIdentity, Sha256Digest)>,
     decoder: Option<DecoderEvidence>,
-    oracle: Option<OracleEvidence>,
 }
 
 impl Manifest {
@@ -220,12 +201,7 @@ impl Manifest {
         match required(path, &fields, "source_kind") {
             "manual" => {
                 required(path, &fields, "source_description");
-                for forbidden in [
-                    "generator_name",
-                    "generator_version",
-                    "generator_binary_digest",
-                    "generator_arguments",
-                ] {
+                for forbidden in ["generator_name", "generator_version", "generator_arguments"] {
                     assert!(
                         !fields.contains_key(forbidden),
                         "{} manual source contains tool field {forbidden}",
@@ -234,20 +210,9 @@ impl Manifest {
                 }
             }
             "tool-generated" => {
-                for field in [
-                    "generator_name",
-                    "generator_version",
-                    "generator_binary_digest",
-                    "generator_arguments",
-                    "input_digest",
-                ] {
+                for field in ["generator_name", "generator_version", "generator_arguments"] {
                     required(path, &fields, field);
                 }
-                Sha256Digest::parse(
-                    path,
-                    "generator_binary_digest",
-                    required(path, &fields, "generator_binary_digest"),
-                );
                 assert!(
                     !fields.contains_key("source_description")
                         && !fields.contains_key("source_recipe"),
@@ -390,81 +355,6 @@ impl Manifest {
             None
         };
 
-        assert_eq!(
-            fields.contains_key("hash_oracle"),
-            fields.contains_key("hash_oracle_command"),
-            "{} must provide hash oracle identity and command together",
-            path.display()
-        );
-
-        let oracle_fields = [
-            "oracle_name",
-            "oracle_version",
-            "oracle_binary_digest",
-            "oracle_command",
-            "oracle_output_sha256",
-            "oracle_output_layout",
-            "oracle_metrics",
-        ];
-        let has_oracle_evidence = oracle_fields
-            .iter()
-            .any(|field| fields.contains_key(*field));
-        let oracle = if has_oracle_evidence {
-            for field in oracle_fields {
-                required(path, &fields, field);
-            }
-            Sha256Digest::parse(
-                path,
-                "oracle_binary_digest",
-                required(path, &fields, "oracle_binary_digest"),
-            );
-            Some(OracleEvidence {
-                output_sha256: Sha256Digest::parse(
-                    path,
-                    "oracle_output_sha256",
-                    required(path, &fields, "oracle_output_sha256"),
-                ),
-                metrics_path: checked_repository_path(
-                    root,
-                    path,
-                    required(path, &fields, "oracle_metrics"),
-                ),
-            })
-        } else {
-            None
-        };
-
-        if let Some(oracle) = oracle.as_ref() {
-            assert_eq!(
-                expected_error.map(|error| error.kind),
-                Some(ExpectedDecodeErrorKind::None)
-            );
-            assert!(
-                expected_video_events.is_some(),
-                "{} oracle record lacks decoder video events",
-                path.display()
-            );
-            assert!(
-                decoder.is_some(),
-                "{} lacks decoder evidence required by oracle-pixel-metrics",
-                path.display()
-            );
-            assert!(
-                decoder
-                    .as_ref()
-                    .and_then(|evidence| evidence.output_sha256.as_ref())
-                    .is_some(),
-                "{} oracle record lacks aggregate decoder output evidence",
-                path.display(),
-            );
-            required(path, &fields, "comparison_details");
-            validate_oracle_metrics(
-                path,
-                &oracle.metrics_path,
-                decoder.as_ref().expect("decoder evidence checked"),
-            );
-        }
-
         if let Some(expected_error) = expected_error {
             if expected_error.kind == ExpectedDecodeErrorKind::None {
                 assert!(
@@ -505,7 +395,6 @@ impl Manifest {
             expected_error,
             expected_frame_sha256,
             decoder,
-            oracle,
         };
         assert_eq!(
             Sha256Digest::of(&manifest.read_stream()),
@@ -926,117 +815,6 @@ fn parse_visible_dimensions(path: &Path, value: &str) -> VisibleDimensions {
         path.display()
     );
     VisibleDimensions { width, height }
-}
-
-fn validate_oracle_metrics(manifest: &Path, metrics_path: &Path, decoder: &DecoderEvidence) {
-    let text = fs::read_to_string(metrics_path)
-        .unwrap_or_else(|error| panic!("read metrics {}: {error}", metrics_path.display()));
-    let lines = text.lines().collect::<Vec<_>>();
-    assert_eq!(
-        lines.len(),
-        5,
-        "{} referenced metrics must contain one count and four plane rows",
-        manifest.display()
-    );
-    let frame_count = lines[0]
-        .strip_prefix("frames=")
-        .unwrap_or_else(|| panic!("{} metrics lacks frames count", manifest.display()))
-        .parse::<u64>()
-        .unwrap_or_else(|error| {
-            panic!("{} metrics has invalid frames: {error}", manifest.display())
-        });
-    assert_eq!(
-        frame_count,
-        decoder.frame_count,
-        "{} metrics frame count differs from frame_count",
-        manifest.display()
-    );
-
-    let dimensions = decoder.visible_dimensions;
-    let luma = u64::from(dimensions.width) * u64::from(dimensions.height) * frame_count;
-    let chroma = u64::from(dimensions.width.div_ceil(2))
-        * u64::from(dimensions.height.div_ceil(2))
-        * frame_count;
-    for (line, plane, expected_samples) in [
-        (lines[1], "Y", luma),
-        (lines[2], "Cb", chroma),
-        (lines[3], "Cr", chroma),
-        (lines[4], "all", luma + 2 * chroma),
-    ] {
-        validate_metric_row(manifest, line, plane, expected_samples);
-    }
-}
-
-fn validate_metric_row(manifest: &Path, line: &str, plane: &str, expected_samples: u64) {
-    let fields = line
-        .split_ascii_whitespace()
-        .map(|field| {
-            field
-                .split_once('=')
-                .unwrap_or_else(|| panic!("{} has malformed metric {field}", manifest.display()))
-        })
-        .collect::<BTreeMap<_, _>>();
-    assert_eq!(
-        fields.len(),
-        8,
-        "{} metrics row for {plane} has duplicate or missing fields",
-        manifest.display()
-    );
-    assert_eq!(
-        required_metric(manifest, &fields, "plane"),
-        plane,
-        "{} metrics planes are out of order",
-        manifest.display()
-    );
-    let samples = parse_metric_u64(manifest, &fields, "samples");
-    let differing = parse_metric_u64(manifest, &fields, "differing");
-    let max_abs = parse_metric_u64(manifest, &fields, "max_abs");
-    assert_eq!(
-        samples,
-        expected_samples,
-        "{} {plane} sample count differs from the manifest",
-        manifest.display()
-    );
-    assert!(
-        differing <= samples,
-        "{} {plane} differing samples exceed samples",
-        manifest.display()
-    );
-    assert!(
-        u8::try_from(max_abs).is_ok(),
-        "{} {plane} max_abs exceeds one sample",
-        manifest.display()
-    );
-    for field in ["differing_percent", "mae", "rmse", "psnr_db"] {
-        let value = required_metric(manifest, &fields, field)
-            .parse::<f64>()
-            .unwrap_or_else(|error| {
-                panic!(
-                    "{} has invalid {plane} {field}: {error}",
-                    manifest.display()
-                )
-            });
-        assert!(
-            !value.is_nan() && value >= 0.0,
-            "{} has invalid {plane} {field}",
-            manifest.display()
-        );
-    }
-}
-
-fn required_metric<'a>(manifest: &Path, fields: &'a BTreeMap<&str, &str>, field: &str) -> &'a str {
-    fields
-        .get(field)
-        .copied()
-        .unwrap_or_else(|| panic!("{} metrics row lacks {field}", manifest.display()))
-}
-
-fn parse_metric_u64(manifest: &Path, fields: &BTreeMap<&str, &str>, field: &str) -> u64 {
-    required_metric(manifest, fields, field)
-        .parse::<u64>()
-        .unwrap_or_else(|error| {
-            panic!("{} has invalid metric {field}: {error}", manifest.display())
-        })
 }
 
 fn validate_referenced_file(

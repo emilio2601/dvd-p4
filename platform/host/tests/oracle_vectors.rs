@@ -72,7 +72,6 @@ fn manifests_reject_unknown_duplicate_missing_and_inconsistent_facets() {
             "redistribution_classification=unknown",
             1,
         ),
-        text.replacen("hash_oracle_command=", "removed_hash_oracle_command=", 1),
         text.replacen("expected_error_position=none\n", "", 1),
         text.replacen(
             "expected_frame_sha256=g0:I:0@",

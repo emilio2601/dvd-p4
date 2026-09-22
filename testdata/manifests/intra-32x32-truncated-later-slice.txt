@@ -12,5 +12,4 @@ expected_error=intra-slice.syntax.incomplete.block
 expected_error_position=55:5
 frame_count=0
 expected_result=typed incomplete slice error and no frame emission
-comparison_details=exact typed error class
 redistribution_classification=project-authored redistributable fixture

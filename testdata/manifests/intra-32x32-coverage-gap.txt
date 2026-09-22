@@ -12,5 +12,4 @@ expected_error=stream.malformed.picture-data.missing-macroblocks
 expected_error_position=54:6
 frame_count=0
 expected_result=typed missing-macroblock coverage error and no frame emission
-comparison_details=exact typed error class and coverage interval
 redistribution_classification=project-authored redistributable fixture

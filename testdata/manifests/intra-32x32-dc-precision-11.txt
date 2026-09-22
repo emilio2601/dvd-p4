@@ -4,9 +4,7 @@ stream_sha256=ffbc41db9eb664b0c1c7da0b29e34e3ba39d1d793a93c9c32bd397aab31420d8
 source_kind=tool-generated
 generator_name=FFmpeg lavfi geq and mpeg2video encoder used only as a black-box generator
 generator_version=8.1.1
-generator_binary_digest=29a7b15655bd9dfe03c924700291acea7237802b93881b471fd4d715190fdc33
 generator_arguments=/opt/homebrew/bin/ffmpeg -hide_banner -loglevel error -f lavfi -i 'nullsrc=size=32x32:rate=25,format=yuv420p,geq=lum=100:cb=110:cr=120' -frames:v 1 -an -pix_fmt yuv420p -c:v mpeg2video -profile:v main -level:v main -g 1 -bf 0 -b:v 500k -maxrate:v 500k -minrate:v 500k -bufsize:v 1835008 -intra_dc_precision 3 -f mpeg2video -y /tmp/intra-32x32-dc-precision-11-base.m2v; append hexadecimal sequence_end_code 00 00 01 b7 to testdata/generated/streams/intra-32x32-dc-precision-11.m2v
-input_digest=not applicable; deterministic lavfi source has no file input
 output_layout=one progressive 32x32 MPEG-2 Main Profile/Main Level I frame, two slices, constant planar 8-bit YUV420 samples
 supported_subset_expectation=one complete progressive 4:2:0 frame I picture exercising 11-bit intra DC precision and nonzero luma and chroma DC predictor differentials
 coded_picture_order=g0:I:0
@@ -19,7 +17,4 @@ frame_count=1
 visible_dimensions=32x32
 expected_result=all 1024 visible Y samples equal 100, all 256 Cb samples equal 110, and all 256 Cr samples equal 120
 expected_frame_sha256=g0:I:0@9ed519a70c7d4cfc1310832b23ebc6526fa6ac5725adc0f88a961407c8637d10
-hash_oracle=OpenSSL 3.6.2 /opt/homebrew/bin/openssl binary sha256 eeda83433814f804ccf24e07056a583be0c2b177a8aff655bb11b889a23812f6; independently confirmed by FFmpeg 8.1.1 black-box decode
-hash_oracle_command=perl -e 'print chr(100) x 1024, chr(110) x 256, chr(120) x 256' | /opt/homebrew/bin/openssl dgst -sha256
-comparison_details=exact reconstructed samples and visible-frame SHA-256
 redistribution_classification=synthetic black-box-generated redistributable fixture

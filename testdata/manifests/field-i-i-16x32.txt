@@ -16,7 +16,4 @@ frame_count=1
 visible_dimensions=16x32
 expected_result=all 768 visible Y Cb and Cr samples equal 128; exactly one complete frame event
 expected_frame_sha256=g0:I:0@7f3e5e4e65eca4390e9242558012bc9bdad133d7ac9f6aed53fa156a2288f73b
-hash_oracle=OpenSSL 3.6.2 /opt/homebrew/bin/openssl binary sha256 eeda83433814f804ccf24e07056a583be0c2b177a8aff655bb11b889a23812f6
-hash_oracle_command=perl -e 'print chr(128) x 768' | openssl dgst -sha256
-comparison_details=literal neutral samples and visible-frame SHA-256; FFmpeg 8.1.1 binary sha256 29a7b15655bd9dfe03c924700291acea7237802b93881b471fd4d715190fdc33 decoded the input with command recorded in the literal recipe to one 768-byte frame of sha256 7f3e5e4e65eca4390e9242558012bc9bdad133d7ac9f6aed53fa156a2288f73b; project compare-m2v reported zero differing Y Cb or Cr samples
 redistribution_classification=project-authored redistributable fixture

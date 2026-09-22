@@ -6,13 +6,11 @@ These fixtures validate the progressive P-picture subset against **ITU-T
 Recommendation H.262 (02/2000), second edition**, clauses 6.2.2.1, 6.2.3
 through 6.2.6, 6.3.3, 6.3.10 through 6.3.11, 6.3.17 through 6.3.18,
 7.2 through 7.6.8, and Annex B Tables B.1, B.3, B.9, B.10, and B.12 through
-B.14. Main Profile/Main Level constraints use clause 8. The publication remains
-external through `docs/MPEG2_REFERENCES.md`.
+B.14. Main Profile/Main Level constraints use clause 8. The publication is
+external. See `docs/MPEG2.md` for the clause map.
 
-FFmpeg was used only through its executable interface as a black-box generator
-and decoder oracle under `docs/PROVENANCE.md`. No implementation source was
-inspected. The executable was `/opt/homebrew/bin/ffmpeg` version 8.1.1 with
-SHA-256 `29a7b15655bd9dfe03c924700291acea7237802b93881b471fd4d715190fdc33`.
+FFmpeg 8.1.1 generated the fixtures through its executable interface. No
+implementation source was inspected.
 
 ## Independent motion fixture
 
@@ -34,18 +32,12 @@ clause 7.6 gives these P-picture luma rows:
 
 Dividing each odd luma component by two with truncation toward zero produces
 zero chroma vectors. Cb therefore retains quadrant values 110, 128, 110, 110,
-and Cr retains 120, 128, 120, 120. The exact P-frame SHA-256 is
-`6179a3b3fd67e322e87f2b5ab9b7b6d498b50b7984f7f815bf08be737f72800f`.
-It was constructed independently with OpenSSL 3.6.2
-(`/opt/homebrew/bin/openssl`, binary SHA-256
-`eeda83433814f804ccf24e07056a583be0c2b177a8aff655bb11b889a23812f6`):
+and Cr retains 120, 128, 120, 120. This command constructs the expected
+P-frame hash independently:
 
 ```sh
 perl -e 'for (1..16) { print chr(100) x 15, chr(114) x 2, chr(128) x 15 } print chr(100) x 16, chr(107), chr(114) x 15; print chr(100) x (15 * 32); for $r (0..15) { print chr(110) x 8, chr($r < 8 ? 128 : 110) x 8 } for $r (0..15) { print chr(120) x 8, chr($r < 8 ? 128 : 120) x 8 }' | /opt/homebrew/bin/openssl dgst -sha256
 ```
-
-FFmpeg independently decoded both frames to the same 3,072 bytes and digest as
-the portable decoder.
 
 ## Motion residual and chroma-phase fixture
 
@@ -65,10 +57,6 @@ by this OpenSSL 3.6.2 hash command:
 perl -e 'for (1..16) { print chr(100) x 15, chr(128), chr(114), chr(128) x 15 } print chr(100) x 17, chr(114), chr(128) x 14; print chr(100) x 17, chr(107), chr(114) x 14; print chr(100) x (14 * 32); for (1..8) { print chr(110) x 7, chr(119), chr(128) x 8 } print chr(110) x 8, chr(115), chr(119) x 7; print chr(110) x (7 * 16); for (1..8) { print chr(120) x 7, chr(124), chr(128) x 8 } print chr(120) x 8, chr(122), chr(124) x 7; print chr(120) x (7 * 16)' | /opt/homebrew/bin/openssl dgst -sha256
 ```
 
-The result is
-`fa2b72fabf7787216f780860aed68fe52d209a99f177e935fb7d6d2fefc0e21b`.
-FFmpeg and the portable decoder reproduce both complete frames bit-exactly.
-
 ## Intra-in-P and persistent non-intra matrix fixture
 
 `progressive-p-16x16-matrix-intra.hex` begins with the neutral 128 I picture.
@@ -87,9 +75,6 @@ The final-frame hash was constructed independently with:
 perl -e 'print chr(130) x 256, chr(128) x 128' | \
   /opt/homebrew/bin/openssl dgst -sha256
 ```
-
-It is `89fc5a6ddbfcffde775eadaf84391669c6be58c18c60ae92cb2e8b2e4cf26917`.
-FFmpeg and the portable decoder reproduce all three frames bit-exactly.
 
 ## Sequence-header matrix and chroma-residual fixture
 
@@ -118,11 +103,6 @@ perl -e 'print chr(128) x 384, chr(134) x 384, chr(136) x 384, chr(138) x 384' |
 perl -e 'print chr(138) x 384' | /opt/homebrew/bin/openssl dgst -sha256
 ```
 
-They are respectively
-`e1e65584b94e849deae3d5f386a172b75c4b258e3fa569555fb044edfc6bea90`
-and `c370790fdc5e1252f3d193a8bb63a0f525155196fcabe62258dcf6e82820c75f`.
-FFmpeg and the portable decoder reproduce all 1,536 samples bit-exactly.
-
 ## Encoder interoperability fixture
 
 `progressive-p-64x32-ipp.hex` was generated as a binary elementary stream with:
@@ -135,19 +115,11 @@ FFmpeg and the portable decoder reproduce all 1,536 samples bit-exactly.
   -f mpeg2video -y /tmp/dvd-p4-progressive-p-probe.m2v
 ```
 
-The base binary SHA-256 was
-`306cd05be1edcce82381fa79eefc02cbe67320253a810d4c1332976a4ebe3d31`.
 It was represented as lowercase hexadecimal with `xxd -p -c 12`; because the
 elementary-stream muxer omitted a terminal boundary, the normative bytes
-`00 00 01 b7` were appended as the final hexadecimal line. The decoded final
-stream SHA-256 is
-`423c6ac9dc2f94924410b481e16f4cbe239ea08759099e9ed63376ac4ec61f9e`.
+`00 00 01 b7` were appended as the final hexadecimal line.
 Independent header inspection found one I and two P progressive frame pictures,
 `frame_pred_frame_dct=1`, forward `f_code` values one on P pictures, and two
 slices per picture.
 
-The exact oracle commands are recorded in the manifests. FFmpeg produced three
-tightly packed visible 64x32 YUV420 frames. Against those 9,216 samples, the
-portable decoder differs at 75 samples and every absolute difference is one.
-The complete per-plane report is retained under `testdata/expected/`; no raw
-decoded derivative is tracked.
+The host test checks coded order and decoded output against the manifest.

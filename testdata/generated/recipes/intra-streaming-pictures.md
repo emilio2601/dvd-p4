@@ -79,10 +79,8 @@ and row are excluded.
 
 ## Independent visible-hash oracle
 
-Expected SHA-256 values were computed from the sample runs documented above,
-without decoder output, using OpenSSL 3.6.2 (`/opt/homebrew/bin/openssl`, binary
-SHA-256 `eeda83433814f804ccf24e07056a583be0c2b177a8aff655bb11b889a23812f6`).
-The exact commands were:
+The expected values come from the sample runs above, without decoder output.
+These commands produce the values checked by the tests:
 
 ```sh
 perl -e 'print chr(128) x 384' | openssl dgst -sha256
