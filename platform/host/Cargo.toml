@@ -11,6 +11,7 @@ ab_glyph = "0.2.32"
 dvd-p4-cea608 = { path = "../../crates/cea608" }
 dvd-p4-dvd-menu = { path = "../../crates/dvd-menu" }
 dvd-p4-ac3 = { path = "../../crates/ac3" }
+dvd-p4-mp2 = { path = "../../crates/mp2" }
 cpal = "0.18.2"
 dvd-p4-dvd-ifo = { path = "../../crates/dvd-ifo" }
 dvd-p4-dvd-lpcm = { path = "../../crates/dvd-lpcm" }

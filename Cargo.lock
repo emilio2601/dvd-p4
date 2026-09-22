@@ -499,6 +499,7 @@ dependencies = [
  "dvd-p4-linux-scsi",
  "dvd-p4-media-io",
  "dvd-p4-mmc",
+ "dvd-p4-mp2",
  "dvd-p4-mpeg-ps",
  "dvd-p4-mpeg2",
  "dvd-p4-player-core",
