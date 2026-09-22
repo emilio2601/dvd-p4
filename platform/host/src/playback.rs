@@ -798,8 +798,7 @@ impl PlaybackSession {
         require_end(&frame, FrameKind::SelectionResult)?;
         let result = SelectionResult::decode(frame.payload)?;
         if result.chapters == 0
-            && self.host_capabilities.features
-                & dvd_p4_companion_protocol::features::FIRST_PLAY
+            && self.host_capabilities.features & dvd_p4_companion_protocol::features::FIRST_PLAY
                 == 0
         {
             return Err(PlaybackProtocolError::InvalidState(
@@ -1790,8 +1789,15 @@ mod runtime {
         video_commands: &mpsc::SyncSender<VideoCommand>,
         video_feedback: &mpsc::Receiver<VideoFeedback>,
     ) -> Result<(), PlaybackRunError> {
-        let result =
-            run_session_on_link(link, drive, start, first_play, controls, video_commands, video_feedback);
+        let result = run_session_on_link(
+            link,
+            drive,
+            start,
+            first_play,
+            controls,
+            video_commands,
+            video_feedback,
+        );
         if result.is_err() {
             let _ = video_commands.send(VideoCommand::End { drain: false });
         }

@@ -504,12 +504,9 @@ fn load_navigator<B: SessionAdapter + Send + 'static>(
             sets.push(metadata.load(&mut udf, set)?);
         }
         let generation = udf.device_mut().transport_mut().media_generation();
-        let navigator = dvd_p4_playback::navigation::Navigator::from_metadata(
-            manager,
-            sets,
-            2 * 1024 * 1024,
-        )
-        .map_err(|error| SessionFailure::Selection(format!("DVD navigation: {error}")))?;
+        let navigator =
+            dvd_p4_playback::navigation::Navigator::from_metadata(manager, sets, 2 * 1024 * 1024)
+                .map_err(|error| SessionFailure::Selection(format!("DVD navigation: {error}")))?;
         Ok((navigator, generation))
     })();
     transport.metadata = metadata;
