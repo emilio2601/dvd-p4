@@ -48,6 +48,8 @@ if [ "$#" -ne 4 ] || [ "$1" -ne 45 ] || [ "$2" -ne 1 ] \
     exit 1
 fi
 
+"$python" "$script_dir/check_flash_size.py" "$partition_table" "$application"
+
 "$python" -m esptool --chip esp32p4 --port "$port" \
     --before default_reset --after hard_reset write_flash \
     --flash_mode dio --flash_freq 80m --flash_size 16MB \

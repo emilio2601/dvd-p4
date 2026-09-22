@@ -22,6 +22,9 @@ CONFIG_ESP_MAIN_TASK_AFFINITY_CPU0=y
 # through the capability allocator.
 CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
 CONFIG_ESPTOOLPY_FLASHSIZE="16MB"
+# The proxy image exceeds the default 1 MiB app partition. The ESP-IDF
+# large-app layout provides 1500 KiB at the same 0x10000 app offset.
+CONFIG_PARTITION_TABLE_SINGLE_APP_LARGE=y
 CONFIG_SPIRAM=y
 CONFIG_SPIRAM_MODE_HEX=y
 CONFIG_SPIRAM_SPEED_250M=y
