@@ -1,0 +1,675 @@
+{
+  "oracle": "ffmpeg version 8.1.1 Copyright (c) 2000-2026 the FFmpeg developers\nbuilt with Apple clang version 17.0.0 (clang-1700.6.4.2)\nconfiguration: --prefix=/opt/homebrew/Cellar/ffmpeg/8.1.1 --enable-shared --enable-pthreads --enable-version3 --cc=clang --host-cflags= --host-ldflags= --enable-ffplay --enable-gpl --enable-libsvtav1 --enable-libopus --enable-libx264 --enable-libmp3lame --enable-libdav1d --enable-libvmaf --enable-libvpx --enable-libx265 --enable-openssl --enable-videotoolbox --enable-audiotoolbox --enable-neon\nlibavutil      60. 26.101 / 60. 26.101\nlibavcodec     62. 28.101 / 62. 28.101\nlibavformat    62. 12.101 / 62. 12.101\nlibavdevice    62.  3.101 / 62.  3.101\nlibavfilter    11. 14.101 / 11. 14.101\nlibswscale      9.  5.101 /  9.  5.101\nlibswresample   6.  3.101 /  6.  3.101\n\nExiting with exit code 0\n",
+  "sources": [
+    {
+      "name": "mono48",
+      "kind": "tool-generated",
+      "sample_rate": 48000,
+      "channels": 1,
+      "source_sha256": "47f4f13b26b50b87c68cc59d0673b4013bfd25dcd422a50b7bc6b397e7201105",
+      "encode": {
+        "command": [
+          "ffmpeg",
+          "-y",
+          "-v",
+          "error",
+          "-f",
+          "s16le",
+          "-ar",
+          "48000",
+          "-ac",
+          "1",
+          "-i",
+          "/var/folders/fh/rlvcm5tn4b7dwmnw31wrgt0w0000gn/T/dvd-p4-mp2-v339h57d/mono48.s16",
+          "-c:a",
+          "mp2",
+          "-b:a",
+          "96k",
+          "-f",
+          "mp2",
+          "/Users/emilio/dvd-p4/testdata/mp2/mono48.mp2"
+        ],
+        "exit_code": 0,
+        "stderr": ""
+      },
+      "input_sha256": "d2cd054bcc75888609a388f14430d494189acab13be383110eb824df27cad114",
+      "decode": {
+        "command": [
+          "ffmpeg",
+          "-y",
+          "-v",
+          "error",
+          "-c:a",
+          "mp2float",
+          "-i",
+          "/Users/emilio/dvd-p4/testdata/mp2/mono48.mp2",
+          "-f",
+          "f32le",
+          "-c:a",
+          "pcm_f32le",
+          "/Users/emilio/dvd-p4/testdata/mp2/mono48.f32"
+        ],
+        "exit_code": 0,
+        "stderr": ""
+      },
+      "reference_sha256": "ac7592a1c696e4405e2039f1f7da436a269732c12c3c0f22c68097ca52eecddf",
+      "reference_values": 5760
+    },
+    {
+      "name": "stereo48",
+      "kind": "tool-generated",
+      "sample_rate": 48000,
+      "channels": 2,
+      "source_sha256": "75ff46b2ac096a01c1dd0f09a13f13b81406d7117d5986414dda597076e2397b",
+      "encode": {
+        "command": [
+          "ffmpeg",
+          "-y",
+          "-v",
+          "error",
+          "-f",
+          "s16le",
+          "-ar",
+          "48000",
+          "-ac",
+          "2",
+          "-i",
+          "/var/folders/fh/rlvcm5tn4b7dwmnw31wrgt0w0000gn/T/dvd-p4-mp2-v339h57d/stereo48.s16",
+          "-c:a",
+          "mp2",
+          "-b:a",
+          "192k",
+          "-f",
+          "mp2",
+          "/Users/emilio/dvd-p4/testdata/mp2/stereo48.mp2"
+        ],
+        "exit_code": 0,
+        "stderr": ""
+      },
+      "input_sha256": "bc9f20853697a23491994e11ce8489aedf2ad28bcaf79f690fd912dc5ced1806",
+      "decode": {
+        "command": [
+          "ffmpeg",
+          "-y",
+          "-v",
+          "error",
+          "-c:a",
+          "mp2float",
+          "-i",
+          "/Users/emilio/dvd-p4/testdata/mp2/stereo48.mp2",
+          "-f",
+          "f32le",
+          "-c:a",
+          "pcm_f32le",
+          "/Users/emilio/dvd-p4/testdata/mp2/stereo48.f32"
+        ],
+        "exit_code": 0,
+        "stderr": ""
+      },
+      "reference_sha256": "92ce9f3f8e373355290a843e5b126f95c2d97fb055d7108a71ba30d4b2c3350d",
+      "reference_values": 11520
+    },
+    {
+      "name": "stereo44",
+      "kind": "tool-generated",
+      "sample_rate": 44100,
+      "channels": 2,
+      "source_sha256": "340169181a1dbdc566cb90c15f528d776a23c5cd4342e884316882a1beb119f5",
+      "encode": {
+        "command": [
+          "ffmpeg",
+          "-y",
+          "-v",
+          "error",
+          "-f",
+          "s16le",
+          "-ar",
+          "44100",
+          "-ac",
+          "2",
+          "-i",
+          "/var/folders/fh/rlvcm5tn4b7dwmnw31wrgt0w0000gn/T/dvd-p4-mp2-v339h57d/stereo44.s16",
+          "-c:a",
+          "mp2",
+          "-b:a",
+          "256k",
+          "-f",
+          "mp2",
+          "/Users/emilio/dvd-p4/testdata/mp2/stereo44.mp2"
+        ],
+        "exit_code": 0,
+        "stderr": ""
+      },
+      "input_sha256": "8c988016dbabddffe729ec239ae8f575415585d068f19b98954b24d2afba9df0",
+      "decode": {
+        "command": [
+          "ffmpeg",
+          "-y",
+          "-v",
+          "error",
+          "-c:a",
+          "mp2float",
+          "-i",
+          "/Users/emilio/dvd-p4/testdata/mp2/stereo44.mp2",
+          "-f",
+          "f32le",
+          "-c:a",
+          "pcm_f32le",
+          "/Users/emilio/dvd-p4/testdata/mp2/stereo44.f32"
+        ],
+        "exit_code": 0,
+        "stderr": ""
+      },
+      "reference_sha256": "e535ef466f8d2d8ce3bfab4268a3413e98df2fb9561c4c7f4859f5f91f98fb03",
+      "reference_values": 11520
+    },
+    {
+      "name": "mono32",
+      "kind": "tool-generated",
+      "sample_rate": 32000,
+      "channels": 1,
+      "source_sha256": "7cadb905b61dd311ccae4467263ce84e27ad70c9ba5dc50c75ed9ed23a65b48c",
+      "encode": {
+        "command": [
+          "ffmpeg",
+          "-y",
+          "-v",
+          "error",
+          "-f",
+          "s16le",
+          "-ar",
+          "32000",
+          "-ac",
+          "1",
+          "-i",
+          "/var/folders/fh/rlvcm5tn4b7dwmnw31wrgt0w0000gn/T/dvd-p4-mp2-v339h57d/mono32.s16",
+          "-c:a",
+          "mp2",
+          "-b:a",
+          "48k",
+          "-f",
+          "mp2",
+          "/Users/emilio/dvd-p4/testdata/mp2/mono32.mp2"
+        ],
+        "exit_code": 0,
+        "stderr": ""
+      },
+      "input_sha256": "2bab24fd38586328fde688b58a086b0d38f3d495d7cf6d94e0f6f5c035b96b8c",
+      "decode": {
+        "command": [
+          "ffmpeg",
+          "-y",
+          "-v",
+          "error",
+          "-c:a",
+          "mp2float",
+          "-i",
+          "/Users/emilio/dvd-p4/testdata/mp2/mono32.mp2",
+          "-f",
+          "f32le",
+          "-c:a",
+          "pcm_f32le",
+          "/Users/emilio/dvd-p4/testdata/mp2/mono32.f32"
+        ],
+        "exit_code": 0,
+        "stderr": ""
+      },
+      "reference_sha256": "1f2b1733461b7a446e4d136bc88a3ef6e7d72d7c5ed042d240066dffef310b99",
+      "reference_values": 5760
+    },
+    {
+      "name": "low48",
+      "kind": "tool-generated",
+      "sample_rate": 48000,
+      "channels": 2,
+      "source_sha256": "75ff46b2ac096a01c1dd0f09a13f13b81406d7117d5986414dda597076e2397b",
+      "encode": {
+        "command": [
+          "ffmpeg",
+          "-y",
+          "-v",
+          "error",
+          "-f",
+          "s16le",
+          "-ar",
+          "48000",
+          "-ac",
+          "2",
+          "-i",
+          "/var/folders/fh/rlvcm5tn4b7dwmnw31wrgt0w0000gn/T/dvd-p4-mp2-v339h57d/low48.s16",
+          "-c:a",
+          "mp2",
+          "-b:a",
+          "64k",
+          "-f",
+          "mp2",
+          "/Users/emilio/dvd-p4/testdata/mp2/low48.mp2"
+        ],
+        "exit_code": 0,
+        "stderr": ""
+      },
+      "input_sha256": "1108c6f17c9657d42ab33276eae86792e820a80b9899b6660da82edb59d15e0f",
+      "decode": {
+        "command": [
+          "ffmpeg",
+          "-y",
+          "-v",
+          "error",
+          "-c:a",
+          "mp2float",
+          "-i",
+          "/Users/emilio/dvd-p4/testdata/mp2/low48.mp2",
+          "-f",
+          "f32le",
+          "-c:a",
+          "pcm_f32le",
+          "/Users/emilio/dvd-p4/testdata/mp2/low48.f32"
+        ],
+        "exit_code": 0,
+        "stderr": ""
+      },
+      "reference_sha256": "a9b0466c020c896744b1dca9931a5f08098f08589cf796dd839cb152f5ccc060",
+      "reference_values": 11520
+    },
+    {
+      "name": "medium44",
+      "kind": "tool-generated",
+      "sample_rate": 44100,
+      "channels": 2,
+      "source_sha256": "340169181a1dbdc566cb90c15f528d776a23c5cd4342e884316882a1beb119f5",
+      "encode": {
+        "command": [
+          "ffmpeg",
+          "-y",
+          "-v",
+          "error",
+          "-f",
+          "s16le",
+          "-ar",
+          "44100",
+          "-ac",
+          "2",
+          "-i",
+          "/var/folders/fh/rlvcm5tn4b7dwmnw31wrgt0w0000gn/T/dvd-p4-mp2-v339h57d/medium44.s16",
+          "-c:a",
+          "mp2",
+          "-b:a",
+          "128k",
+          "-f",
+          "mp2",
+          "/Users/emilio/dvd-p4/testdata/mp2/medium44.mp2"
+        ],
+        "exit_code": 0,
+        "stderr": ""
+      },
+      "input_sha256": "15817d9f2440d0d80a80e374a0ff135898a0900cac000e63f9e20f2406de068a",
+      "decode": {
+        "command": [
+          "ffmpeg",
+          "-y",
+          "-v",
+          "error",
+          "-c:a",
+          "mp2float",
+          "-i",
+          "/Users/emilio/dvd-p4/testdata/mp2/medium44.mp2",
+          "-f",
+          "f32le",
+          "-c:a",
+          "pcm_f32le",
+          "/Users/emilio/dvd-p4/testdata/mp2/medium44.f32"
+        ],
+        "exit_code": 0,
+        "stderr": ""
+      },
+      "reference_sha256": "350be27d9af7ab7e5e6e55c8771727b0396a9f62a94bea97f116713dc56ff47f",
+      "reference_values": 11520
+    },
+    {
+      "name": "silence",
+      "kind": "tool-generated",
+      "sample_rate": 48000,
+      "channels": 2,
+      "source_sha256": "46e2096b907947368d310929303a04005b39c4a278e3a7de2225c355b4522694",
+      "encode": {
+        "command": [
+          "ffmpeg",
+          "-y",
+          "-v",
+          "error",
+          "-f",
+          "s16le",
+          "-ar",
+          "48000",
+          "-ac",
+          "2",
+          "-i",
+          "/var/folders/fh/rlvcm5tn4b7dwmnw31wrgt0w0000gn/T/dvd-p4-mp2-v339h57d/silence.s16",
+          "-c:a",
+          "mp2",
+          "-b:a",
+          "384k",
+          "-f",
+          "mp2",
+          "/Users/emilio/dvd-p4/testdata/mp2/silence.mp2"
+        ],
+        "exit_code": 0,
+        "stderr": ""
+      },
+      "input_sha256": "0f8f63d9d334018fd11127dfd5511cbb9dea4f92e97225a8b1205b2feadd8503",
+      "decode": {
+        "command": [
+          "ffmpeg",
+          "-y",
+          "-v",
+          "error",
+          "-c:a",
+          "mp2float",
+          "-i",
+          "/Users/emilio/dvd-p4/testdata/mp2/silence.mp2",
+          "-f",
+          "f32le",
+          "-c:a",
+          "pcm_f32le",
+          "/Users/emilio/dvd-p4/testdata/mp2/silence.f32"
+        ],
+        "exit_code": 0,
+        "stderr": ""
+      },
+      "reference_sha256": "7e36bec0af80ff78cd2cba3643b862a6c0e3ec56e52acabe92b246dcd6ad4816",
+      "reference_values": 11520
+    },
+    {
+      "name": "quantizers",
+      "kind": "manual",
+      "writer": "tools/mp2/generate-fixtures.py",
+      "specification": "ISO/IEC 11172-3:1993, 2.4.1.6, 2.4.3.1, Tables B.2/B.4/B.5",
+      "input_sha256": "5753a88b0defd529fd11e164ed3afb71a7b8f8e79b1e348035dd4535192ebbe7",
+      "decode": {
+        "command": [
+          "ffmpeg",
+          "-y",
+          "-v",
+          "error",
+          "-c:a",
+          "mp2float",
+          "-i",
+          "/Users/emilio/dvd-p4/testdata/mp2/quantizers.mp2",
+          "-f",
+          "f32le",
+          "-c:a",
+          "pcm_f32le",
+          "/Users/emilio/dvd-p4/testdata/mp2/quantizers.f32"
+        ],
+        "exit_code": 0,
+        "stderr": ""
+      },
+      "reference_sha256": "86921713195c1743b8acb4594945c856113eb5e5cc4b0948c1b77c62a6d74280",
+      "reference_values": 20736
+    },
+    {
+      "name": "joint",
+      "kind": "manual",
+      "writer": "tools/mp2/generate-fixtures.py",
+      "specification": "ISO/IEC 11172-3:1993, 2.4.1.6, 2.4.3.1, Tables B.2/B.4/B.5",
+      "input_sha256": "7070aa3fd9f6ae84c82c375bdd218b6942e7f36b3353fbdf3317ebbb1303b965",
+      "decode": {
+        "command": [
+          "ffmpeg",
+          "-y",
+          "-v",
+          "error",
+          "-c:a",
+          "mp2float",
+          "-i",
+          "/Users/emilio/dvd-p4/testdata/mp2/joint.mp2",
+          "-f",
+          "f32le",
+          "-c:a",
+          "pcm_f32le",
+          "/Users/emilio/dvd-p4/testdata/mp2/joint.f32"
+        ],
+        "exit_code": 0,
+        "stderr": ""
+      },
+      "reference_sha256": "004e63d34234ca0c11779b95c88792b20f92e4bcf480674c457baabadb4ee5ed",
+      "reference_values": 9216
+    },
+    {
+      "name": "joint32",
+      "kind": "manual",
+      "writer": "tools/mp2/generate-fixtures.py",
+      "specification": "ISO/IEC 11172-3:1993, 2.4.1.6, 2.4.3.1, Tables B.2/B.4/B.5",
+      "input_sha256": "dbc7277c04023bc07785259eb071a7a74fd0eed86d5804eff360c0673a1d8e42",
+      "decode": {
+        "command": [
+          "ffmpeg",
+          "-y",
+          "-v",
+          "error",
+          "-c:a",
+          "mp2float",
+          "-i",
+          "/Users/emilio/dvd-p4/testdata/mp2/joint32.mp2",
+          "-f",
+          "f32le",
+          "-c:a",
+          "pcm_f32le",
+          "/Users/emilio/dvd-p4/testdata/mp2/joint32.f32"
+        ],
+        "exit_code": 0,
+        "stderr": ""
+      },
+      "reference_sha256": "92e110dbad2533558779bdaae3b7b16cdce46fe9ab656c910c025c0b91495f84",
+      "reference_values": 9216
+    },
+    {
+      "name": "dual",
+      "kind": "manual",
+      "writer": "tools/mp2/generate-fixtures.py",
+      "specification": "ISO/IEC 11172-3:1993, 2.4.1.6, 2.4.3.1, Tables B.2/B.4/B.5",
+      "input_sha256": "8d6edc0cde3b454c89e381716501804fa37f4fa2ffab8daaf2e8f7f322f2131a",
+      "decode": {
+        "command": [
+          "ffmpeg",
+          "-y",
+          "-v",
+          "error",
+          "-c:a",
+          "mp2float",
+          "-i",
+          "/Users/emilio/dvd-p4/testdata/mp2/dual.mp2",
+          "-f",
+          "f32le",
+          "-c:a",
+          "pcm_f32le",
+          "/Users/emilio/dvd-p4/testdata/mp2/dual.f32"
+        ],
+        "exit_code": 0,
+        "stderr": ""
+      },
+      "reference_sha256": "c8dfd05c196d16e69b54f5cc53f9727ed0ae2cc2f0c428edffda76581af2f7d0",
+      "reference_values": 9216
+    }
+  ],
+  "manual": [
+    {
+      "name": "quantizers",
+      "frame": 0,
+      "band": 0,
+      "allocation": 1,
+      "levels": 3,
+      "bits": 5,
+      "side_end_bit": 138
+    },
+    {
+      "name": "quantizers",
+      "frame": 1,
+      "band": 3,
+      "allocation": 2,
+      "levels": 5,
+      "bits": 7,
+      "side_end_bit": 138
+    },
+    {
+      "name": "quantizers",
+      "frame": 2,
+      "band": 0,
+      "allocation": 2,
+      "levels": 7,
+      "bits": 3,
+      "side_end_bit": 138
+    },
+    {
+      "name": "quantizers",
+      "frame": 3,
+      "band": 3,
+      "allocation": 4,
+      "levels": 9,
+      "bits": 10,
+      "side_end_bit": 138
+    },
+    {
+      "name": "quantizers",
+      "frame": 4,
+      "band": 0,
+      "allocation": 3,
+      "levels": 15,
+      "bits": 4,
+      "side_end_bit": 138
+    },
+    {
+      "name": "quantizers",
+      "frame": 5,
+      "band": 0,
+      "allocation": 4,
+      "levels": 31,
+      "bits": 5,
+      "side_end_bit": 138
+    },
+    {
+      "name": "quantizers",
+      "frame": 6,
+      "band": 0,
+      "allocation": 5,
+      "levels": 63,
+      "bits": 6,
+      "side_end_bit": 138
+    },
+    {
+      "name": "quantizers",
+      "frame": 7,
+      "band": 0,
+      "allocation": 6,
+      "levels": 127,
+      "bits": 7,
+      "side_end_bit": 138
+    },
+    {
+      "name": "quantizers",
+      "frame": 8,
+      "band": 0,
+      "allocation": 7,
+      "levels": 255,
+      "bits": 8,
+      "side_end_bit": 138
+    },
+    {
+      "name": "quantizers",
+      "frame": 9,
+      "band": 0,
+      "allocation": 8,
+      "levels": 511,
+      "bits": 9,
+      "side_end_bit": 138
+    },
+    {
+      "name": "quantizers",
+      "frame": 10,
+      "band": 0,
+      "allocation": 9,
+      "levels": 1023,
+      "bits": 10,
+      "side_end_bit": 138
+    },
+    {
+      "name": "quantizers",
+      "frame": 11,
+      "band": 0,
+      "allocation": 10,
+      "levels": 2047,
+      "bits": 11,
+      "side_end_bit": 138
+    },
+    {
+      "name": "quantizers",
+      "frame": 12,
+      "band": 0,
+      "allocation": 11,
+      "levels": 4095,
+      "bits": 12,
+      "side_end_bit": 138
+    },
+    {
+      "name": "quantizers",
+      "frame": 13,
+      "band": 0,
+      "allocation": 12,
+      "levels": 8191,
+      "bits": 13,
+      "side_end_bit": 138
+    },
+    {
+      "name": "quantizers",
+      "frame": 14,
+      "band": 0,
+      "allocation": 13,
+      "levels": 16383,
+      "bits": 14,
+      "side_end_bit": 138
+    },
+    {
+      "name": "quantizers",
+      "frame": 15,
+      "band": 0,
+      "allocation": 14,
+      "levels": 32767,
+      "bits": 15,
+      "side_end_bit": 138
+    },
+    {
+      "name": "quantizers",
+      "frame": 16,
+      "band": 0,
+      "allocation": 15,
+      "levels": 65535,
+      "bits": 16,
+      "side_end_bit": 138
+    },
+    {
+      "name": "joint",
+      "mode": 1,
+      "rate32": false,
+      "band": 24,
+      "allocation": 3,
+      "levels": 65535
+    },
+    {
+      "name": "joint32",
+      "mode": 1,
+      "rate32": true,
+      "band": 29,
+      "allocation": 3,
+      "levels": 65535
+    },
+    {
+      "name": "dual",
+      "mode": 2,
+      "rate32": false,
+      "band": 3,
+      "allocation": 4,
+      "levels": 9
+    }
+  ],
+  "writer_sha256": "a9e428d726521758c64b6d6cffe594731c311ee7ed5626cbdfaa5ced3e0a70c5"
+}

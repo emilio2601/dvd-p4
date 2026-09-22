@@ -9,6 +9,7 @@ members = [
     "crates/frame-pool",
     "crates/media-io",
     "crates/mmc",
+    "crates/mp2",
     "crates/mpeg-ps",
     "crates/mpeg2",
     "crates/player-core",
