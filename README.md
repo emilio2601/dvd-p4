@@ -1,12 +1,66 @@
 # dvd-p4
 
-`dvd-p4` is an experimental DVD-Video player written from scratch in Rust,
-exploring what a modern, lightweight player can look like on inexpensive
-hardware. It targets both desktop systems and the ESP32-P4, with an emphasis on
-portability, correctness, and modest hardware requirements.
+`dvd-p4` is an experimental DVD-Video player written in Rust. It plays an ISO
+image or a connected DVD drive. The decoder can run on your computer or on an
+ESP32-P4. In both cases, the computer reads the disc and provides audio and
+video output.
 
-The core decoder is `no_std`. Platform crates own I/O and frame allocation. No
-existing DVD, player, or codec source was inspected.
+## Play a DVD
+
+Build the host program from the repository root:
+
+```sh
+cargo build --release --locked -p dvd-p4-host
+```
+
+Choose the DVD source and decoder:
+
+| DVD source | Decoder | Command |
+| --- | --- | --- |
+| ISO image | Computer | `./target/release/dvd-p4-host play iso:/path/to/disc.iso` |
+| DVD drive | Computer | `./target/release/dvd-p4-host play` |
+| ISO image | ESP32-P4 | `./target/release/dvd-p4-host play iso:/path/to/disc.iso --p4 LINK` |
+| DVD drive | ESP32-P4 | `./target/release/dvd-p4-host play --p4 LINK` |
+
+With no source, `play` selects a USB drive if it is the only USB storage
+candidate. Playback then checks that it is an optical drive. If several USB
+storage devices match, specify `usb:VVVV:PPPP[:SERIAL]`. On Linux, you can also
+use a drive path such as `/dev/bsg/1:0:0:0`. `LINK` is the P4 connection: a CDC
+ACM tty path or `usb[:VVVV:PPPP[:SERIAL]]`. The P4 must have playback firmware;
+see the [ESP32-P4 setup](platform/esp32p4/README.md).
+
+Add `--first-play` to start with the DVD's menus. Use `--title N --chapter N` to
+start at a chapter instead. `--audio N` selects the initial audio track.
+
+### Controls
+
+With host decoding, Space pauses playback, J/L seek by 10 seconds, and
+Left/Right change chapters. Home selects chapter 1, R restarts the chapter,
+and A changes audio tracks. With `--first-play`, use arrows or the mouse and
+Enter for menu buttons. M opens the root menu; S, T, and C control subtitles
+and captions. Escape quits. The window also shows the available keys.
+
+With P4 decoding, type `pause`, `resume`, `seek SECONDS`, `chapter N`, `audio N`,
+or `subtitle N` in the host terminal. Use Enter in the video window for the
+default menu button. See [DVD navigation and controls](docs/DVD_NAVIGATION.md)
+for seek and menu limits. See [audio formats](docs/AUDIO_FORMATS.md) for
+supported tracks and speaker options.
+
+## Test and inspect
+
+```sh
+cargo test --workspace --all-targets --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo run --release -p dvd-p4-host -- inspect-dvd path/to/disc.iso
+```
+
+See [testing](docs/TESTING.md) for decoder commands and device probes.
+
+## Development
+
+The core decoder is `no_std`. Platform crates own I/O and frame allocation.
+No existing DVD, player, or codec source was inspected. See
+[source provenance](docs/PROVENANCE.md) for the implementation rules.
 
 ## Toolchain pins
 
@@ -59,48 +113,6 @@ espflash --version; clang --version; cmake --version; python3 --version
 
 `platform/esp32p4/components/dvd_p4_tinyusb/tinyusb_shim.c` works around the
 `esp-idf-sys` TinyUSB bindgen include mismatch. Its interface can change.
-
-## Host commands
-
-```sh
-cargo test --workspace --all-targets --locked
-cargo clippy --workspace --all-targets --locked -- -D warnings
-# Read titles, chapters, program chains, and cell ranges from an ISO:
-cargo run --release -p dvd-p4-host -- inspect-dvd path/to/disc.iso
-# Host decode from an ISO or a connected drive:
-cargo run --release -p dvd-p4-host -- play iso:path/to/disc.iso --first-play
-cargo run --release -p dvd-p4-host -- play usb --chapter 1
-# P4 decode from an ISO or drive; LINK is a tty path or usb[:VVVV:PPPP]:
-cargo run --release -p dvd-p4-host -- play iso:path/to/disc.iso --p4 LINK
-cargo run --release -p dvd-p4-host -- play /dev/bsg/1:0:0:0 --p4 LINK --title 1 --chapter 9
-```
-
-Without `--p4`, the host decodes and displays the disc. With `--p4`, the P4
-decodes and the host supplies drive I/O and A/V output. A Linux drive can use
-`/dev/bsg/*`, `/dev/sg*`, or `/dev/sr*`. A USB Bulk-Only drive can use `usb` or
-`usb:VVVV:PPPP[:SERIAL]`.
-
-Host playback uses Left/Right for chapters, Home for chapter 1, R to restart the
-current chapter, A to cycle supported audio tracks, and Escape to quit.
-Both local playback modes use Space to pause/resume, J/L to seek by 10 seconds, and
-Shift+J/L to seek by 60 seconds. Seeking while paused shows a preview and
-keeps playback paused. See [pause and seeking](docs/DVD_NAVIGATION.md) for limits.
-A track change holds the picture briefly and resumes at the same timestamp.
-`--audio N` selects an IFO audio track
-(default 1). Both playback paths accept 48 kHz AC-3 with up to six channels,
-or 16-bit stereo LPCM. Local playback selects 5.1 when the macOS device
-reports a supported speaker layout; otherwise it falls back to stereo.
-Use `--speaker-map FL,FR,FC,LFE,SL,SR` for an explicit device channel order,
-or `--stereo` to force downmix. See `docs/TESTING.md` for limits.
-
-Host playback with `--first-play` uses arrows, Enter, and the mouse for DVD buttons.
-Use M for the root menu, S to cycle title subtitles, T to toggle them, and Escape
-to quit. C cycles closed captions off/CC1–CC4. Subtitle off still permits
-forced captions on the selected track. See [closed captions](docs/DVD_NAVIGATION.md)
-for the supported DVD packet and timing subset. See [menu support](docs/DVD_NAVIGATION.md)
-for the supported command and presentation subset.
-
-See [testing](docs/TESTING.md) for decoder commands and device probes.
 
 ## Documents
 
