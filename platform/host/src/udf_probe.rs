@@ -54,12 +54,14 @@ pub(crate) struct FileBlockDevice {
 
 impl FileBlockDevice {
     pub(crate) fn open(path: &Path) -> io::Result<Self> {
-        let file = File::open(path)?;
-        let length = file.metadata()?.len();
-        if !length.is_multiple_of(u64::from(DVD_SECTOR_SIZE)) {
+        let mut file = File::open(path)?;
+        // Linux reports a block device's metadata length as zero. Seeking to
+        // the end obtains its capacity without reading or copying the disc.
+        let length = file.seek(SeekFrom::End(0))?;
+        if length == 0 || !length.is_multiple_of(u64::from(DVD_SECTOR_SIZE)) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "image length is not a multiple of 2048 bytes",
+                "disc or image must contain whole 2048-byte sectors",
             ));
         }
         Ok(Self {
