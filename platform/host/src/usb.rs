@@ -166,10 +166,7 @@ pub fn find_device(
     role: &'static str,
     accept: impl Fn(&DeviceInfo) -> bool,
 ) -> Result<DeviceInfo, UsbFindError> {
-    let devices: Vec<DeviceInfo> = nusb::list_devices()
-        .wait()
-        .map_err(UsbFindError::List)?
-        .collect();
+    let devices = list_devices()?;
     devices
         .iter()
         .find(|info| selector.matches(info) && accept(info))
@@ -179,6 +176,16 @@ pub fn find_device(
             selector: selector.clone(),
             connected: devices.iter().map(describe).collect(),
         })
+}
+
+/// Lists connected USB devices for callers that must inspect every match.
+///
+/// # Errors
+///
+/// Returns [`UsbFindError`] if USB enumeration fails.
+pub fn list_devices() -> Result<Vec<DeviceInfo>, UsbFindError> {
+    let devices = nusb::list_devices().wait().map_err(UsbFindError::List)?;
+    Ok(devices.collect())
 }
 
 /// Describes a device by identifiers, bus location, and product string.

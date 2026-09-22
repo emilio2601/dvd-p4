@@ -24,7 +24,7 @@ use io_retry::read_retrying_interrupted;
 
 use dvd_p4_host::{
     DEFAULT_CHUNK_BYTES, PlaneMetrics, benchmark_m2v, compare_m2v, decode_m2v, drive::DriveSpec,
-    link::LinkSpec, write_visible_frame,
+    link::LinkSpec, usb::UsbSelector, write_visible_frame,
 };
 use dvd_p4_mpeg2::{
     AspectRatio, ChromaFormat, DecodeError, DecodeLimits, FrameRate, HeaderTraceEvent,
@@ -136,11 +136,19 @@ fn exactly_two_paths(
     Ok((first, second))
 }
 
-/// `SOURCE [--p4 LINK] [--first-play | --title N --chapter N --audio N]`.
+/// `[SOURCE] [--p4 LINK] [--first-play | --title N --chapter N --audio N]`.
 fn play_arguments(
     args: &mut impl Iterator<Item = std::ffi::OsString>,
 ) -> Result<(dvd_decode::Options, Option<LinkSpec>), Box<dyn Error>> {
-    let source = DriveSpec::parse(&args.next().ok_or("missing source")?)?;
+    let mut args = args.peekable();
+    let source = if args
+        .peek()
+        .is_some_and(|argument| !argument.to_string_lossy().starts_with("--"))
+    {
+        DriveSpec::parse(&args.next().expect("source is present"))?
+    } else {
+        DriveSpec::Usb(UsbSelector::default())
+    };
     let mut link = None;
     let mut selection = Vec::new();
     while let Some(argument) = args.next() {
@@ -183,7 +191,7 @@ fn benchmark_arguments(
 fn print_usage(program: &Path) {
     let program = program.file_name().unwrap_or_default().to_string_lossy();
     eprintln!(
-        "usage:\n  {program} play SOURCE [--p4 LINK] [--first-play] [--title N] [--chapter N] [--end-chapter N] [--audio N] [--stereo | --speaker-map FL,FR,FC,LFE,SL,SR]\n  {program} inspect-dvd IMAGE.iso\n  {program} decode-dvd IMAGE.iso [--title N] [--chapter N] [--end-chapter N] [--audio N]\n  {program} inspect-ps INPUT.mpg\n  {program} serve LINK DRIVE\n  {program} m2v {{inspect|decode|compare|benchmark}} ...\n  {program} probe {{audio|video|link|drive}} ...\n\nSOURCE is iso:PATH for a read-only sector image, a Linux SCSI node (/dev/bsg/*, /dev/sg*, /dev/sr*), or usb[:VVVV:PPPP[:SERIAL]] for USB Bulk-Only Transport. Without --p4, decoding runs on the host.\n--p4 selects P4 decoding and needs a CDC ACM tty path or usb[:VVVV:PPPP[:SERIAL]] link (default 303a:4001). --end-chapter and speaker options need host decoding.\n--first-play cannot be combined with title, chapter, or audio selection."
+        "usage:\n  {program} play [SOURCE] [--p4 LINK] [--first-play] [--title N] [--chapter N] [--end-chapter N] [--audio N] [--stereo | --speaker-map FL,FR,FC,LFE,SL,SR]\n  {program} inspect-dvd IMAGE.iso\n  {program} decode-dvd IMAGE.iso [--title N] [--chapter N] [--end-chapter N] [--audio N]\n  {program} inspect-ps INPUT.mpg\n  {program} serve LINK DRIVE\n  {program} m2v {{inspect|decode|compare|benchmark}} ...\n  {program} probe {{audio|video|link|drive}} ...\n\nWithout SOURCE, play selects a USB mass-storage device only when one matches. Playback checks that it is an optical drive. SOURCE can be iso:PATH, a Linux SCSI node (/dev/bsg/*, /dev/sg*, /dev/sr*), or usb[:VVVV:PPPP[:SERIAL]]. Without --p4, decoding runs on the host.\n--p4 selects P4 decoding and needs a CDC ACM tty path or usb[:VVVV:PPPP[:SERIAL]] link (default 303a:4001). --end-chapter and speaker options need host decoding.\n--first-play cannot be combined with title, chapter, or audio selection."
     );
 }
 
@@ -878,6 +886,13 @@ mod tests {
         let (local_drive, link) = parse(&["usb"]).unwrap();
         assert!(matches!(local_drive.source, DriveSpec::Usb(_)));
         assert!(link.is_none());
+        let (automatic_drive, link) = parse(&[]).unwrap();
+        assert!(matches!(automatic_drive.source, DriveSpec::Usb(_)));
+        assert!(link.is_none());
+        let (automatic_p4_drive, link) = parse(&["--p4", "usb", "--chapter", "2"]).unwrap();
+        assert!(matches!(automatic_p4_drive.source, DriveSpec::Usb(_)));
+        assert_eq!(automatic_p4_drive.chapter, 2);
+        assert!(link.is_some());
         let (p4_iso, link) = parse(&["iso:disc.iso", "--p4", "usb"]).unwrap();
         assert!(matches!(p4_iso.source, DriveSpec::Image(_)));
         assert!(link.is_some());
