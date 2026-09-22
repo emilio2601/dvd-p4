@@ -80,6 +80,10 @@ name = "dvd-p4-dvd-menu"
 version = "0.1.0"
 
 [[package]]
+name = "dvd-p4-mp2"
+version = "0.1.0"
+
+[[package]]
 name = "dvd-p4-mpeg2"
 version = "0.1.0"
 dependencies = [
@@ -94,6 +98,7 @@ dependencies = [
  "dvd-p4-cea608",
  "dvd-p4-dvd-ifo",
  "dvd-p4-dvd-menu",
+ "dvd-p4-mp2",
  "dvd-p4-mpeg2",
  "libfuzzer-sys",
 ]
