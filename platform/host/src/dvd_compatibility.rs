@@ -1,9 +1,6 @@
 //! Optional local-media checks. No media bytes enter the repository.
 use super::*;
-use crate::{
-    dvd_decode::{self, Observer},
-    dvd_overlay::{Assembly, Overlays},
-};
+use crate::dvd_decode::{self, Observer};
 use dvd_p4_host::HostDecodedFrame;
 use dvd_p4_player_core::VideoTimestamp;
 
@@ -12,8 +9,7 @@ struct Sample<'a> {
     frames: usize,
     audio: usize,
     last: Option<u64>,
-    overlays: Overlays,
-    assembly: Assembly,
+    subtitles: dvd_p4_playback::overlay::SubtitlePipeline,
 }
 impl Observer for Sample<'_> {
     fn poll(&mut self) -> io::Result<()> {
@@ -27,30 +23,20 @@ impl Observer for Sample<'_> {
         }
     }
     fn nav(&mut self, nav: dvd_p4_dvd_menu::nav::Nav) -> io::Result<()> {
-        self.overlays.nav.push_back(nav);
-        Ok(())
+        self.subtitles.push_nav(nav)
     }
     fn subpicture(&mut self, pts: Option<u64>, payload: &[u8]) -> io::Result<()> {
-        if self
-            .route
-            .subpicture
-            .is_some_and(|s| payload.first() == Some(&(0x20 + s)))
-        {
-            self.assembly.push(pts, &payload[1..], |pts, bytes| {
-                self.overlays.spu.push_back((pts, bytes));
-                Ok(())
-            })?;
-        }
-        Ok(())
+        self.subtitles.push(pts, payload)
     }
+
     fn video(&mut self, frame: HostDecodedFrame, pts: VideoTimestamp, _: u16) -> io::Result<()> {
         if self.last.is_some_and(|last| last >= pts.pts_90khz) {
             return Err(io::Error::other("non-increasing presentation timestamps"));
         }
         self.last = Some(pts.pts_90khz);
         self.frames += 1;
-        self.overlays.update(pts.pts_90khz, 1);
-        self.overlays.render(
+        self.subtitles.update(pts.pts_90khz, 1);
+        self.subtitles.render(
             pts.pts_90khz,
             (frame.layout.visible_width, frame.layout.visible_height),
             &self.route.palette,
@@ -70,8 +56,7 @@ fn sample(path: &Path, route: &Route) -> Result<()> {
         frames: 0,
         audio: 0,
         last: None,
-        overlays: Overlays::default(),
-        assembly: Assembly::default(),
+        subtitles: dvd_p4_playback::overlay::SubtitlePipeline::new(route.subpicture, 128 * 1024)?,
     };
     let outcome = dvd_decode::decode_route(path, route, &mut capture);
     let complete = outcome.is_ok();
@@ -83,7 +68,7 @@ fn sample(path: &Path, route: &Route) -> Result<()> {
         return Err(error);
     }
     if complete {
-        capture.assembly.finish()?;
+        capture.subtitles.finish()?;
     }
     if capture.frames == 0 {
         return Err("no decoded pictures".into());
@@ -147,66 +132,7 @@ fn local_iso_menu_return_is_optional() {
         assert_eq!(nav.resume_tick, Some(720_000));
     } else {
         assert_eq!(nav.position.domain, title.position.domain);
-        assert!(nav.resume.is_none());
+        assert!(nav.resume_point().is_none());
         assert!(nav.resume_tick.is_none());
-    }
-}
-
-#[test]
-fn absent_menu_preserves_title_and_resume_state() {
-    // Independent literal IFO offsets; docs/DVD_FORMATS.md, IFO source clauses.
-    let mut bytes = vec![0; 6144];
-    bytes[..12].copy_from_slice(b"DVDVIDEO-VTS");
-    for (at, value) in [
-        (28, 2_u32),
-        (128, 1023),
-        (200, 1),
-        (204, 2),
-        (2052, 15),
-        (2056, 12),
-        (4100, 283),
-        (4108, 16),
-    ] {
-        bytes[at..at + 4].copy_from_slice(&value.to_be_bytes());
-    }
-    for (at, value) in [
-        (2048, 1_u16),
-        (2060, 1),
-        (2062, 1),
-        (4096, 1),
-        (4342, 236),
-        (4344, 240),
-        (4346, 264),
-        (4376, 1),
-    ] {
-        bytes[at..at + 2].copy_from_slice(&value.to_be_bytes());
-    }
-    bytes[4114] = 1; // Program count.
-    bytes[4115] = 1; // Cell count.
-    bytes[4348] = 1; // Program enters cell 1.
-    bytes[4379] = 1; // Cell identity.
-    TitleSet::parse(&bytes).unwrap();
-    let position = Position {
-        domain: Domain::Title(1),
-        pgc: 1,
-        first_cell: 1,
-        title: 1,
-        chapter: 1,
-    };
-    let mut nav = Navigator {
-        manager: Vec::new(),
-        sets: vec![bytes],
-        machine: Machine::default(),
-        stopped: false,
-        position,
-        resume: Some((position, 123)),
-        resume_tick: Some(456),
-    };
-    for _ in 0..2 {
-        assert!(nav.menu(720_000).unwrap().is_none());
-        assert_eq!(format!("{:?}", nav.position), format!("{position:?}"));
-        assert_eq!(nav.resume.unwrap().1, 123);
-        assert_eq!(nav.resume_tick, Some(456));
-        assert!(!nav.stopped);
     }
 }

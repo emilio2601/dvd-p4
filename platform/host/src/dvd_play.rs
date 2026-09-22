@@ -17,10 +17,6 @@ use std::{
 use crate::dvd_audio::AudioOutput;
 use crate::dvd_navigation::{Navigator, Route};
 use crate::dvd_overlay::{Assembly, Overlays};
-use dvd_p4_companion_protocol::{
-    AudioConfig, AudioData, ColourMatrix, PixelFormat, SampleFormat, VideoConfig, VideoFrame,
-    VideoRange,
-};
 use dvd_p4_host::{
     HostDecodedFrame,
     audio::{AudioSink, AudioSinkError, CpalAudioSink},
@@ -28,6 +24,10 @@ use dvd_p4_host::{
     write_visible_frame,
 };
 use dvd_p4_mpeg2::{AspectRatio, MatrixCoefficients, VideoFormat};
+use dvd_p4_player_core::presentation::{
+    AudioConfig, AudioData, ColourMatrix, PixelFormat, SampleFormat, VideoConfig, VideoFrame,
+    VideoRange,
+};
 use dvd_p4_player_core::{AudioTimeline, PresentationPolicy, VideoDecision, VideoTimestamp};
 use glium::{
     Surface,
@@ -298,7 +298,7 @@ impl Observer for Output<'_> {
             picture_flags,
         };
         self.emit(Media::Video(Picture {
-            captions: Box::new(self.captions.screens()),
+            captions: dvd_p4_playback::captions::snapshot(&self.captions)?,
             config,
             frame: metadata,
             pixels,
@@ -324,13 +324,7 @@ impl Observer for Output<'_> {
 // Stereo output uses 15 ticks per sample at 720 kHz. Round up so no
 // old samples enter the new epoch, including a cut inside an AC-3 frame.
 fn resume_skip(output: AudioOutput, tick: Option<u64>) -> usize {
-    let count = tick
-        .unwrap_or(0)
-        .saturating_sub(output.first_tick_720khz)
-        .div_ceil(15);
-    usize::try_from(count)
-        .unwrap_or(usize::MAX)
-        .min(output.sample_frames)
+    dvd_p4_playback::preroll::audio_skip(output.first_tick_720khz, output.sample_frames, tick)
 }
 
 fn worker(
@@ -472,9 +466,8 @@ struct Player {
     route: Option<Arc<Route>>,
     overlays: Overlays,
     silent_start: Option<(Instant, u64)>,
-    still_deadline: Option<Instant>,
-    completion_handled: bool,
-    action_pending: Option<(Instant, [u8; 8])>,
+    menu_timing: dvd_p4_player_core::menu_timing::MenuTiming,
+    menu_time_origin: Instant,
     cursor: (f64, f64),
     framebuffer: (u32, u32),
     buffers: Buffers,
@@ -517,19 +510,17 @@ impl Player {
             {
                 time.0 += elapsed;
             }
-            for time in [&mut self.still_deadline, &mut self.notice_until]
-                .into_iter()
-                .flatten()
-            {
+            if let Some(time) = &mut self.notice_until {
                 *time += elapsed;
             }
-            if let Some((deadline, _)) = &mut self.action_pending {
-                *deadline += elapsed;
-            }
+            self.menu_timing
+                .set_paused(self.menu_time_origin.elapsed(), false);
             self.last_motion = Instant::now();
             self.audio.set_paused(false)?;
         } else {
             self.audio.set_paused(true)?;
+            self.menu_timing
+                .set_paused(self.menu_time_origin.elapsed(), true);
             self.paused_at = Some(Instant::now());
         }
         eprintln!(
@@ -965,7 +956,7 @@ fn run_mode(options: &Options, menus: bool) -> Result<()> {
     };
     let route = navigation
         .as_mut()
-        .map(Navigator::start)
+        .map(|nav| nav.start())
         .transpose()?
         .flatten()
         .map(Arc::new);
@@ -1011,9 +1002,8 @@ fn run_mode(options: &Options, menus: bool) -> Result<()> {
         route,
         overlays: Overlays::default(),
         silent_start: None,
-        still_deadline: None,
-        completion_handled: false,
-        action_pending: None,
+        menu_timing: dvd_p4_player_core::menu_timing::MenuTiming::default(),
+        menu_time_origin: Instant::now(),
         cursor: (-1.0, -1.0),
         framebuffer: window.inner_size().into(),
         buffers: Buffers::new(1),

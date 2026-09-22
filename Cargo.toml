@@ -15,6 +15,7 @@ members = [
     "crates/player-core",
     "crates/udf",
     "platform/host",
+    "platform/playback",
     "platform/linux-scsi",
     "platform/usb-bot",
 ]

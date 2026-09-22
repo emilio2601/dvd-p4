@@ -16,7 +16,9 @@ use cpal::{
     StreamConfig, StreamInstant,
     traits::{DeviceTrait, HostTrait, StreamTrait},
 };
-use dvd_p4_companion_protocol::{AudioConfig, AudioData, Clock, SampleFormat as WireSampleFormat};
+use dvd_p4_player_core::presentation::{
+    AudioConfig, AudioData, Clock, SampleFormat as WireSampleFormat,
+};
 
 mod layout;
 pub use layout::{OutputPreference, SurroundMap};
@@ -59,30 +61,7 @@ impl fmt::Display for AudioSinkError {
 
 impl Error for AudioSinkError {}
 
-/// Project-owned host audio boundary used by the companion session.
-pub trait AudioSink {
-    /// Sink-specific failure.
-    type Error: Error + Send + Sync + 'static;
-
-    /// Adds a complete, already validated canonical PCM packet to the bounded
-    /// callback queue. Sample positions skipped since the previous packet are
-    /// queued as silence so the packet keeps its device position.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the packet cannot be accepted atomically.
-    fn enqueue(&self, packet: AudioData<'_>) -> Result<(), Self::Error>;
-
-    /// Returns the audio-master rendered-sample observation.
-    fn clock(&self) -> Clock;
-
-    /// Takes sample-frame capacity released by the audio callback since the
-    /// prior call.
-    fn take_released_frames(&self) -> u32;
-
-    /// Discards queued and pending clock state for a disconnected session.
-    fn reset(&self);
-}
+pub use dvd_p4_player_core::output::AudioSink;
 
 /// Cumulative callback outcomes for end-to-end playback diagnostics.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -105,7 +84,7 @@ pub struct CpalAudioSink {
     shared: Arc<Mutex<CallbackState>>,
     underrun_events: Arc<AtomicU32>,
     started: AtomicBool,
-    monotonic_origin: Instant,
+    monotonic_origin: StreamInstant,
     device_description: String,
     channels: u8,
 }
@@ -216,12 +195,13 @@ impl CpalAudioSink {
             Arc::clone(&shared),
             Arc::clone(&underrun_events),
         )?;
+        let monotonic_origin = stream.now();
         Ok(Self {
             stream,
             shared,
             underrun_events,
             started: AtomicBool::new(false),
-            monotonic_origin: Instant::now(),
+            monotonic_origin,
             device_description,
             channels: config.channels,
         })
@@ -304,11 +284,41 @@ impl CpalAudioSink {
         Ok(())
     }
 
+    /// Whether playback is currently held by a user pause.
+    #[must_use]
+    pub fn is_paused(&self) -> bool {
+        lock_recover(&self.shared).paused_at.is_some()
+    }
+
+    /// Total pause time in this epoch, including an active pause. Presentation
+    /// queues use the difference from their scheduling snapshot to shift deadlines.
+    #[must_use]
+    pub fn pause_offset_ns(&self) -> u64 {
+        let state = lock_recover(&self.shared);
+        state.pause_offset_ns(self.stream.now())
+    }
+
+    /// Samples output time and pause duration from one device-clock instant.
+    /// This keeps silent-video position fixed during an active pause.
+    #[must_use]
+    pub fn clock_with_pause(&self) -> (Clock, u64) {
+        let mut state = lock_recover(&self.shared);
+        let now = self.stream.now();
+        let underruns = self.underrun_events.load(Ordering::Relaxed);
+        state.clock_with_pause(now, self.monotonic_origin, underruns)
+    }
+
     /// Converts a sink-clock deadline into a duration from the current host
     /// monotonic instant.
     #[must_use]
     pub fn remaining_until(&self, monotonic_ns: u64) -> Duration {
-        let now = u64::try_from(self.monotonic_origin.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let now = u64::try_from(
+            self.stream
+                .now()
+                .duration_since(self.monotonic_origin)
+                .as_nanos(),
+        )
+        .unwrap_or(u64::MAX);
         Duration::from_nanos(monotonic_ns.saturating_sub(now))
     }
 
@@ -331,6 +341,24 @@ impl CpalAudioSink {
 impl AudioSink for CpalAudioSink {
     type Error = AudioSinkError;
 
+    fn start_epoch(&self, config: AudioConfig) -> Result<(), Self::Error> {
+        Self::start_epoch(self, config)
+    }
+
+    fn set_paused(&self, paused: bool) -> Result<(), Self::Error> {
+        Self::set_paused(self, paused)
+    }
+
+    fn available_frames(&self) -> u32 {
+        let shared = lock_recover(&self.shared);
+        let queued = u32::try_from(shared.samples.len() / shared.channels).unwrap_or(u32::MAX);
+        shared.capacity_frames.saturating_sub(queued)
+    }
+
+    fn play_pending(&self) -> Result<(), Self::Error> {
+        Self::play_pending(self)
+    }
+
     fn enqueue(&self, packet: AudioData<'_>) -> Result<(), Self::Error> {
         let ready = {
             let mut shared = lock_recover(&self.shared);
@@ -352,11 +380,7 @@ impl AudioSink for CpalAudioSink {
     }
 
     fn clock(&self) -> Clock {
-        let stream_now = self.stream.now();
-        let monotonic_ns =
-            u64::try_from(self.monotonic_origin.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        let underrun_events = self.underrun_events.load(Ordering::Relaxed);
-        lock_recover(&self.shared).clock(stream_now, monotonic_ns, underrun_events)
+        self.clock_with_pause().0
     }
 
     fn take_released_frames(&self) -> u32 {
@@ -491,6 +515,7 @@ fn write_callback<T>(
 #[derive(Debug)]
 struct CallbackState {
     paused_at: Option<StreamInstant>,
+    paused_total_ns: u64,
     channels: usize,
     map: Option<SurroundMap>,
     epoch: u32,
@@ -520,6 +545,7 @@ impl CallbackState {
     ) -> Self {
         Self {
             paused_at: None,
+            paused_total_ns: 0,
             channels,
             map,
             epoch,
@@ -745,8 +771,29 @@ impl CallbackState {
         }
     }
 
+    fn clock_with_pause(
+        &mut self,
+        now: StreamInstant,
+        origin: StreamInstant,
+        underruns: u32,
+    ) -> (Clock, u64) {
+        let monotonic_ns = u64::try_from(now.duration_since(origin).as_nanos()).unwrap_or(u64::MAX);
+        let paused_ns = self.pause_offset_ns(now);
+        (self.clock(now, monotonic_ns, underruns), paused_ns)
+    }
+
+    fn pause_offset_ns(&self, now: StreamInstant) -> u64 {
+        self.paused_total_ns
+            .saturating_add(self.paused_at.map_or(0, |paused| {
+                u64::try_from(now.duration_since(paused).as_nanos()).unwrap_or(u64::MAX)
+            }))
+    }
+
     fn resume_clock(&mut self, now: StreamInstant) {
         if let Some(paused) = self.paused_at.take() {
+            self.paused_total_ns = self.paused_total_ns.saturating_add(
+                u64::try_from(now.duration_since(paused).as_nanos()).unwrap_or(u64::MAX),
+            );
             let elapsed = now.duration_since(paused);
             for segment in &mut self.segments {
                 segment.starts_at += elapsed;
@@ -759,6 +806,7 @@ impl CallbackState {
 
     fn reset(&mut self) {
         self.paused_at = None;
+        self.paused_total_ns = 0;
         self.samples.clear();
         self.next_enqueue_sample = None;
         self.next_output_sample = None;
@@ -771,8 +819,10 @@ impl CallbackState {
     }
 
     fn start_epoch(&mut self, epoch: u32) {
+        let paused_at = self.paused_at;
         self.epoch = epoch;
         self.reset();
+        self.paused_at = paused_at;
     }
 }
 
@@ -799,6 +849,18 @@ fn lock_recover<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+impl dvd_p4_player_core::output::VideoTiming for CpalAudioSink {
+    fn is_paused(&self) -> bool {
+        self.is_paused()
+    }
+    fn pause_offset_ns(&self) -> u64 {
+        self.pause_offset_ns()
+    }
+    fn remaining_until(&self, monotonic_ns: u64) -> Duration {
+        self.remaining_until(monotonic_ns)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -811,6 +873,39 @@ mod tests {
             frames,
             samples_le: samples,
         }
+    }
+
+    #[test]
+    fn silent_position_uses_one_clock_snapshot_across_pause_and_resume() {
+        use dvd_p4_player_core::video_clock::SilentVideoClock;
+        let mut state = CallbackState::new(1, 4800, 9600);
+        let origin = StreamInstant::ZERO;
+        let mut video = SilentVideoClock::default();
+        let (clock, paused) = state.clock_with_pause(origin, origin, 0);
+        video
+            .observe(1, 90_000, clock.monotonic_ns, paused)
+            .unwrap();
+        state.paused_at = Some(origin + Duration::from_secs(1));
+        for seconds in [1, 2, 5, 10] {
+            let (clock, paused) =
+                state.clock_with_pause(origin + Duration::from_secs(seconds), origin, 0);
+            assert_eq!(
+                video
+                    .position(clock.monotonic_ns, paused)
+                    .unwrap()
+                    .pts_90khz,
+                180_000
+            );
+        }
+        state.resume_clock(origin + Duration::from_secs(10));
+        let (clock, paused) = state.clock_with_pause(origin + Duration::from_secs(11), origin, 0);
+        assert_eq!(
+            video
+                .position(clock.monotonic_ns, paused)
+                .unwrap()
+                .pts_90khz,
+            270_000
+        );
     }
 
     #[test]
@@ -833,7 +928,15 @@ mod tests {
                 .rendered_frames,
             before.rendered_frames
         );
+        assert_eq!(
+            state.pause_offset_ns(paused + Duration::from_secs(10)),
+            10_000_000_000
+        );
         state.resume_clock(paused + Duration::from_secs(10));
+        assert_eq!(
+            state.pause_offset_ns(paused + Duration::from_secs(15)),
+            10_000_000_000
+        );
         assert_eq!(
             state
                 .clock(paused + Duration::from_secs(10), 0, 0)
@@ -853,6 +956,44 @@ mod tests {
         );
         state.start_epoch(2);
         assert!(state.paused_at.is_none());
+    }
+
+    #[test]
+    fn paused_seek_epoch_shows_one_preview_without_consuming_audio() {
+        use dvd_p4_player_core::output::{VideoGate, VideoPermit};
+        let mut state = CallbackState::new(1, 4, 8);
+        state.enqueue(packet(1, 0, 1, &[9, 0, 9, 0])).unwrap();
+        let paused = StreamInstant::ZERO + Duration::from_secs(1);
+        state.paused_at = Some(paused);
+        state.start_epoch(2);
+        assert_eq!(state.paused_at, Some(paused));
+        assert!(state.samples.is_empty());
+        state
+            .enqueue(packet(2, 0, 2, &[1, 0, 2, 0, 3, 0, 4, 0]))
+            .unwrap();
+        let mut gate = VideoGate::new(2);
+        assert_eq!(
+            gate.permit(2, state.paused_at.is_some()),
+            Ok(VideoPermit::Preview)
+        );
+        gate.presented(2).unwrap();
+        let samples = state.samples.clone();
+        let later = paused + Duration::from_secs(10);
+        let mut output = [99_i16; 4];
+        state.write_output(&mut output, later, 0);
+        assert_eq!(output, [0; 4]);
+        assert_eq!(state.samples, samples);
+        assert_eq!(state.clock(later, 0, 0).rendered_frames, 0);
+        assert!(!state.ready_to_start());
+        assert_eq!(gate.permit(2, true), Ok(VideoPermit::Hold));
+        state.resume_clock(later);
+        assert_eq!(
+            gate.permit(2, state.paused_at.is_some()),
+            Ok(VideoPermit::Timed)
+        );
+        state.write_output(&mut output, later, 0);
+        assert_eq!(output, [1, 2, 3, 4]);
+        assert!(state.samples.is_empty());
     }
 
     #[test]

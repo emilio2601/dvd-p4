@@ -13,6 +13,7 @@ pub mod image_drive;
 mod io_retry;
 pub mod link;
 pub mod playback;
+mod presentation_clock;
 pub mod usb;
 pub mod video;
 

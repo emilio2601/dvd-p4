@@ -239,6 +239,12 @@ impl Decoder {
     pub fn screens(&self) -> [Screen; 4] {
         core::array::from_fn(|n| self.channels[n].shown)
     }
+    /// Borrows one displayed caption memory without copying all four screens.
+    #[must_use]
+    pub fn screen(&self, channel: usize) -> Option<&Screen> {
+        self.channels.get(channel).map(|channel| &channel.shown)
+    }
+
     /// Consumes one field pair. Bad parity is discarded; text and XDS are suppressed.
     pub fn push(&mut self, field: usize, bytes: [u8; 2]) {
         if field > 1 {

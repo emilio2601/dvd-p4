@@ -1,0 +1,1064 @@
+//! Platform-owned queues and pixels for portable DVD overlay decoders.
+use dvd_p4_dvd_menu::{
+    nav::{Highlights, Nav},
+    spu::{MAX_BYTES, Unit},
+};
+use std::{collections::VecDeque, io};
+fn invalid(e: impl std::fmt::Debug) -> io::Error {
+    io::Error::other(format!("DVD overlay {e:?}"))
+}
+#[derive(Default)]
+pub struct Assembly {
+    bytes: Vec<u8>,
+    pts: Option<u64>,
+}
+impl Assembly {
+    /// Assembles complete, timestamped SPU units.
+    /// # Errors
+    /// Rejects missing timestamps, invalid lengths, malformed units, or delivery failure.
+    pub fn push(
+        &mut self,
+        pts: Option<u64>,
+        mut bytes: &[u8],
+        mut emit: impl FnMut(u64, Vec<u8>) -> io::Result<()>,
+    ) -> io::Result<()> {
+        while !bytes.is_empty() {
+            if self.bytes.is_empty() {
+                self.pts = Some(pts.ok_or_else(|| invalid("SPU has no timestamp"))?);
+            }
+            let target = if self.bytes.len() < 2 {
+                2
+            } else {
+                usize::from(u16::from_be_bytes([self.bytes[0], self.bytes[1]]))
+            };
+            if !(2..=MAX_BYTES).contains(&target) || target < self.bytes.len() {
+                return Err(invalid("SPU length"));
+            }
+            let count = (target - self.bytes.len()).min(bytes.len());
+            self.bytes.extend_from_slice(&bytes[..count]);
+            bytes = &bytes[count..];
+            if target > 2 && self.bytes.len() == target {
+                Unit::parse(&self.bytes).map_err(invalid)?;
+                emit(
+                    self.pts.take().ok_or_else(|| invalid("SPU timestamp"))?,
+                    std::mem::take(&mut self.bytes),
+                )?;
+            }
+            if target == 2
+                && self.bytes.len() == 2
+                && u16::from_be_bytes([self.bytes[0], self.bytes[1]]) < 4
+            {
+                return Err(invalid("SPU length"));
+            }
+        }
+        Ok(())
+    }
+    /// Checks that no partial unit remains.
+    /// # Errors
+    /// Rejects a truncated SPU.
+    pub fn finish(&self) -> io::Result<()> {
+        if self.bytes.is_empty() {
+            Ok(())
+        } else {
+            Err(invalid("truncated SPU"))
+        }
+    }
+}
+type RenderKey = (
+    u64,
+    Option<dvd_p4_dvd_menu::spu::State>,
+    u8,
+    bool,
+    bool,
+    bool,
+    (u16, u16),
+    [u32; 16],
+);
+#[derive(Default)]
+pub struct Overlays {
+    pub nav: VecDeque<Nav>,
+    pub spu: VecDeque<(u64, Vec<u8>)>,
+    pub highlights: Option<Highlights>,
+    pub selected: u8,
+    current: Option<(u64, Vec<u8>)>,
+    revision: u64,
+    forced_fired: bool,
+    last_key: Option<RenderKey>,
+}
+/// Native DVD menu directions, in authored neighbour order.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MenuDirection {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+/// Input after a platform maps keys or pointer coordinates to DVD space.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MenuInput {
+    Move(MenuDirection),
+    Activate,
+    Select { button: u8, activate: bool },
+    Point { x: f64, y: f64, activate: bool },
+}
+
+/// Presentation state relevant to authored button input.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MenuInputContext {
+    pub pts_90khz: u64,
+    pub pgc_prohibited: u32,
+    pub paused: bool,
+    pub action_pending: bool,
+}
+
+/// Applied highlight selection and optional authored action.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MenuSelection {
+    pub button: u8,
+    pub action: Option<[u8; 8]>,
+}
+
+/// Platforms show the activation highlight before they execute its command.
+pub const BUTTON_ACTION_DELAY_MS: u64 = 120;
+
+impl Overlays {
+    /// Applies authored neighbour, hit-test, activation, and UOP rules.
+    /// Returns no selection while paused, while an action is pending, outside
+    /// the highlight interval, or when button selection is prohibited.
+    pub fn input(&mut self, context: MenuInputContext, input: MenuInput) -> Option<MenuSelection> {
+        if context.paused || context.action_pending {
+            return None;
+        }
+        let highlights = self.active(context.pts_90khz)?;
+        if (highlights.prohibited | context.pgc_prohibited) & (1 << 17) != 0 {
+            return None;
+        }
+        let (button, activate) = match input {
+            MenuInput::Move(direction) => {
+                let index = match direction {
+                    MenuDirection::Up => 0,
+                    MenuDirection::Down => 1,
+                    MenuDirection::Left => 2,
+                    MenuDirection::Right => 3,
+                };
+                (highlights.button(self.selected)?.neighbours[index], false)
+            }
+            MenuInput::Activate => (self.selected, true),
+            MenuInput::Select { button, activate } => (button, activate),
+            MenuInput::Point { x, y, activate } => (highlights.hit(x, y)?, activate),
+        };
+        let target = highlights.button(button)?;
+        let action =
+            (activate || self.selected != button && target.auto_action).then_some(target.command);
+        self.selected = button;
+        Some(MenuSelection { button, action })
+    }
+
+    pub fn invalidate(&mut self) {
+        self.last_key = None;
+    }
+    pub fn update(&mut self, pts: u64, preferred: u8) -> Option<[u8; 8]> {
+        while self.nav.front().is_some_and(|n| u64::from(n.start) <= pts) {
+            let nav = self.nav.pop_front()?;
+            let h = nav.highlights;
+            self.revision = self.revision.wrapping_add(1);
+            if h.status == 2 {
+                if let Some(old) = &mut self.highlights {
+                    old.prohibited = h.prohibited;
+                }
+            } else if h.status == 3 {
+                if let Some(old) = &mut self.highlights {
+                    for (a, b) in old.buttons.iter_mut().zip(h.buttons) {
+                        a.command = b.command;
+                    }
+                    old.prohibited = h.prohibited;
+                }
+            } else {
+                let chosen = if h.forced_select != 0 {
+                    h.forced_select
+                } else if h.button(preferred).is_some() {
+                    preferred
+                } else if h.button(self.selected).is_some() {
+                    self.selected
+                } else {
+                    1
+                };
+                self.selected = chosen;
+                self.forced_fired = false;
+                self.highlights = Some(h);
+            }
+        }
+        while self.spu.front().is_some_and(|(start, _)| *start <= pts) {
+            self.current = self.spu.pop_front();
+            self.revision = self.revision.wrapping_add(1);
+        }
+        if !self.forced_fired
+            && let Some(h) = self.highlights.as_ref().filter(|h| h.active(pts))
+            && h.forced_action != 0
+        {
+            self.forced_fired = true;
+            self.selected = h.forced_action;
+            return h.button(h.forced_action).map(|b| b.command);
+        }
+        None
+    }
+    #[must_use]
+    pub fn active(&self, pts: u64) -> Option<&Highlights> {
+        self.highlights.as_ref().filter(|h| {
+            h.active(pts) && (h.selection_end == u32::MAX || pts < u64::from(h.selection_end))
+        })
+    }
+    fn render_key(
+        &self,
+        pts: u64,
+        size: (u16, u16),
+        palette: &[u32; 16],
+        action: bool,
+        enabled: bool,
+    ) -> io::Result<RenderKey> {
+        if size.0 == 0 || size.1 == 0 || size.0 > 720 || size.1 > 576 {
+            return Err(invalid("video dimensions"));
+        }
+        let state = self
+            .current
+            .as_ref()
+            .map(|(start, bytes)| {
+                Unit::parse(bytes).and_then(|unit| unit.state(pts.saturating_sub(*start)))
+            })
+            .transpose()
+            .map_err(invalid)?;
+        Ok((
+            self.revision,
+            state,
+            self.selected,
+            action,
+            self.highlights.as_ref().is_some_and(|h| h.active(pts)),
+            enabled,
+            size,
+            *palette,
+        ))
+    }
+
+    /// Renders changed overlays into an owned native-coordinate RGBA canvas.
+    /// # Errors
+    /// Rejects invalid dimensions, malformed SPU data, or allocation failure.
+    pub fn render(
+        &mut self,
+        pts: u64,
+        size: (u16, u16),
+        palette: &[u32; 16],
+        action: bool,
+        enabled: bool,
+    ) -> io::Result<Option<Vec<u8>>> {
+        if self.last_key == Some(self.render_key(pts, size, palette, action, enabled)?) {
+            return Ok(None);
+        }
+        let mut rgba = Vec::new();
+        let count = usize::from(size.0) * usize::from(size.1) * 4;
+        rgba.try_reserve_exact(count).map_err(invalid)?;
+        rgba.resize(count, 0);
+        let mut codes = Vec::new();
+        codes.try_reserve_exact(720 * 576).map_err(invalid)?;
+        codes.resize(720 * 576, 0);
+        self.render_into(pts, size, palette, action, enabled, &mut rgba, &mut codes)?;
+        Ok(Some(rgba))
+    }
+
+    /// Renders into platform storage without allocation. Returns false when
+    /// the canvas is unchanged. The code buffer holds at least 720 x 576 bytes.
+    /// # Errors
+    /// Rejects invalid dimensions, buffer lengths, or malformed SPU data.
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )]
+    pub fn render_into(
+        &mut self,
+        pts: u64,
+        size: (u16, u16),
+        palette: &[u32; 16],
+        action: bool,
+        enabled: bool,
+        rgba: &mut [u8],
+        codes: &mut [u8],
+    ) -> io::Result<bool> {
+        let key = self.render_key(pts, size, palette, action, enabled)?;
+        if rgba.len() != usize::from(size.0) * usize::from(size.1) * 4 || codes.len() < 720 * 576 {
+            return Err(invalid("overlay buffer length"));
+        }
+        if self.last_key == Some(key) {
+            return Ok(false);
+        }
+        rgba.fill(0);
+        if let Some((start, bytes)) = &self.current {
+            let unit = Unit::parse(bytes).map_err(invalid)?;
+            let state = unit.state(pts.saturating_sub(*start)).map_err(invalid)?;
+            if state.visible && (enabled || state.forced) {
+                if state.area.right >= size.0 || state.area.bottom >= size.1 {
+                    return Err(invalid("SPU exceeds video dimensions"));
+                }
+                let count = unit.pixels(state, codes).map_err(invalid)?;
+                let width = usize::from(state.area.right - state.area.left) + 1;
+                let highlight = self
+                    .highlights
+                    .as_ref()
+                    .filter(|h| h.active(pts))
+                    .and_then(|h| {
+                        h.button(self.selected)
+                            .filter(|b| b.colour != 0)
+                            .map(|b| (b, h.colours[usize::from(b.colour - 1)][usize::from(action)]))
+                    });
+                for (i, &code) in codes[..count].iter().enumerate() {
+                    let x = usize::from(state.area.left) + i % width;
+                    let y = usize::from(state.area.top) + i / width;
+                    let (colours, alpha) = highlight
+                        .filter(|(b, _)| {
+                            x >= usize::from(b.bounds.left)
+                                && x <= usize::from(b.bounds.right)
+                                && y >= usize::from(b.bounds.top)
+                                && y <= usize::from(b.bounds.bottom)
+                        })
+                        .map_or((state.colours, state.alpha), |(_, v)| {
+                            ((v >> 16) as u16, v as u16)
+                        });
+                    let index = usize::from((colours >> (code * 4)) & 15);
+                    let a = ((alpha >> (code * 4)) & 15) as u8 * 17;
+                    let p = palette[index];
+                    let luma = f64::from((p >> 16) & 255) - 16.0;
+                    let cr = f64::from((p >> 8) & 255) - 128.0;
+                    let cb = f64::from(p & 255) - 128.0;
+                    let rgb = [
+                        1.164_383 * luma + 1.596_027 * cr,
+                        1.164_383 * luma - 0.391_762 * cb - 0.812_968 * cr,
+                        1.164_383 * luma + 2.017_232 * cb,
+                    ];
+                    let at = (y * usize::from(size.0) + x) * 4;
+                    for c in 0..3 {
+                        rgba[at + c] = rgb[c].clamp(0.0, 255.0) as u8;
+                    }
+                    rgba[at + 3] = a;
+                }
+            }
+        }
+        self.last_key = Some(key);
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn subtitle_visibility_timing_and_cached_toggle() {
+        // Independent two-field SPU: start at zero, stop at 1024 ticks.
+        let mut bytes = vec![
+            0, 36, 0, 6, 0x90, 0xa0, 0, 0, 0, 30, 1, 3, 0x32, 0x10, 4, 0xff, 0xff, 5, 0, 0, 1, 0,
+            0, 1, 6, 0, 4, 0, 5, 0xff, 0, 1, 0, 30, 2, 0xff,
+        ];
+        let mut overlays = Overlays::default();
+        overlays.spu.push_back((90_000, bytes.clone()));
+        let visible = |pixels: Vec<u8>| pixels.as_chunks::<4>().0.iter().any(|p| p[3] != 0);
+        overlays.update(89_999, 1);
+        assert!(!visible(
+            overlays
+                .render(89_999, (2, 2), &[0; 16], false, true)
+                .unwrap()
+                .unwrap()
+        ));
+        overlays.update(90_000, 1);
+        assert!(visible(
+            overlays
+                .render(90_000, (2, 2), &[0; 16], false, true)
+                .unwrap()
+                .unwrap()
+        ));
+        assert!(!visible(
+            overlays
+                .render(90_000, (2, 2), &[0; 16], false, false)
+                .unwrap()
+                .unwrap()
+        ));
+        assert!(visible(
+            overlays
+                .render(90_000, (2, 2), &[0; 16], false, true)
+                .unwrap()
+                .unwrap()
+        ));
+        assert!(!visible(
+            overlays
+                .render(91_024, (2, 2), &[0; 16], false, true)
+                .unwrap()
+                .unwrap()
+        ));
+        bytes[10] = 0; // Forced start, not normal start.
+        overlays.spu.push_back((92_000, bytes));
+        overlays.update(92_000, 1);
+        assert!(visible(
+            overlays
+                .render(92_000, (2, 2), &[0; 16], false, false)
+                .unwrap()
+                .unwrap()
+        ));
+        assert!(!visible(
+            overlays
+                .render(93_024, (2, 2), &[0; 16], false, false)
+                .unwrap()
+                .unwrap()
+        ));
+        let mut cleared = Overlays::default();
+        assert!(!visible(
+            cleared
+                .render(92_000, (2, 2), &[0; 16], false, true)
+                .unwrap()
+                .unwrap()
+        ));
+    }
+    #[test]
+    fn assembly_preserves_first_pts_across_every_split() {
+        let bytes = [0, 10, 0, 4, 0, 0, 0, 4, 1, 255];
+        for split in 1..bytes.len() {
+            let mut assembly = Assembly::default();
+            let mut output = Vec::new();
+            assembly
+                .push(Some(90000), &bytes[..split], |t, b| {
+                    output.push((t, b));
+                    Ok(())
+                })
+                .unwrap();
+            assert!(assembly.finish().is_err());
+            assembly
+                .push(None, &bytes[split..], |t, b| {
+                    output.push((t, b));
+                    Ok(())
+                })
+                .unwrap();
+            assembly.finish().unwrap();
+            assert_eq!(output, [(90000, bytes.to_vec())]);
+        }
+        assert!(
+            Assembly::default()
+                .push(Some(0), &[0, 2], |_, _| Ok(()))
+                .is_err()
+        );
+        assert!(
+            Assembly::default()
+                .push(None, &bytes, |_, _| Ok(()))
+                .is_err()
+        );
+    }
+    #[test]
+    fn forced_actions_wait_for_highlight_time_and_fire_once() {
+        let mut bytes = [0; 979];
+        bytes[0x61] = 1;
+        bytes[0x6e] = 0x10;
+        bytes[0x71] = 1;
+        bytes[0x75] = 1;
+        bytes[0x62..0x66].copy_from_slice(&90000_u32.to_be_bytes());
+        bytes[0x66..0x6e].fill(255);
+        bytes[0x98..0xa0].copy_from_slice(&[0x30, 1, 0, 0, 0, 0, 0, 0]);
+        let h = Highlights::parse(&bytes).unwrap();
+        let mut overlays = Overlays::default();
+        overlays.nav.push_back(Nav {
+            sector: 0,
+            end_sector: 1,
+            vob: 1,
+            cell: 1,
+            start: 45000,
+            end: 180_000,
+            highlights: h,
+        });
+        assert_eq!(overlays.update(45000, 1), None);
+        assert_eq!(overlays.update(90000, 1), Some([0x30, 1, 0, 0, 0, 0, 0, 0]));
+        assert_eq!(overlays.update(90001, 1), None);
+    }
+}
+
+#[cfg(test)]
+mod buffer_tests {
+    use super::*;
+
+    #[test]
+    fn caller_buffers_match_owned_render_and_palette_changes_redraw() {
+        // Independent two-field, 2x2 SPU with opaque palette entries.
+        let unit = vec![
+            0, 36, 0, 6, 0x90, 0xa0, 0, 0, 0, 30, 1, 3, 0x32, 0x10, 4, 0xff, 0xff, 5, 0, 0, 1, 0,
+            0, 1, 6, 0, 4, 0, 5, 0xff, 0, 1, 0, 30, 2, 0xff,
+        ];
+        let mut owned = Overlays::default();
+        let mut borrowed = Overlays::default();
+        for overlay in [&mut owned, &mut borrowed] {
+            overlay.spu.push_back((0, unit.clone()));
+            overlay.update(0, 1);
+        }
+        let black = [0x0010_8080; 16];
+        let white = [0x00eb_8080; 16];
+        let mut pixels = [0xa5; 16];
+        let mut codes = vec![0; 720 * 576];
+        assert!(
+            borrowed
+                .render_into(0, (2, 2), &black, false, true, &mut pixels, &mut codes)
+                .unwrap()
+        );
+        assert_eq!(
+            pixels.as_slice(),
+            owned
+                .render(0, (2, 2), &black, false, true)
+                .unwrap()
+                .unwrap()
+        );
+        let before = pixels;
+        assert!(
+            !borrowed
+                .render_into(0, (2, 2), &black, false, true, &mut pixels, &mut codes)
+                .unwrap()
+        );
+        assert_eq!(pixels, before);
+        assert!(
+            borrowed
+                .render_into(0, (2, 2), &white, false, true, &mut pixels, &mut codes)
+                .unwrap()
+        );
+        assert_ne!(pixels, before);
+        assert_eq!(
+            pixels.as_slice(),
+            owned
+                .render(0, (2, 2), &white, false, true)
+                .unwrap()
+                .unwrap()
+        );
+        assert!(
+            borrowed
+                .render_into(
+                    0,
+                    (2, 2),
+                    &white,
+                    false,
+                    true,
+                    &mut pixels[..15],
+                    &mut codes
+                )
+                .is_err()
+        );
+        assert!(
+            borrowed
+                .render_into(0, (2, 2), &white, false, true, &mut pixels, &mut codes[..3])
+                .is_err()
+        );
+        assert!(borrowed.render(0, (721, 576), &white, false, true).is_err());
+    }
+}
+
+fn align_subtitle_pts(time: u64, reference: u64) -> u64 {
+    const WRAP: u64 = 1 << 33;
+    let value = (reference & !(WRAP - 1)) | (time & (WRAP - 1));
+    if value > reference && value - reference > WRAP / 2 {
+        value.checked_sub(WRAP).unwrap_or(value)
+    } else if reference > value && reference - value > WRAP / 2 {
+        value.saturating_add(WRAP)
+    } else {
+        value
+    }
+}
+
+/// Bounded selected-substream assembly and presentation state. Platforms own
+/// the output canvas.
+pub struct SubtitlePipeline {
+    assembly: Assembly,
+    overlays: Overlays,
+    selected: Option<u8>,
+    max_queued_bytes: usize,
+    max_queued_nav: usize,
+}
+impl SubtitlePipeline {
+    /// Creates a pipeline for a physical DVD subpicture stream (0 through 31).
+    /// # Errors
+    /// Rejects invalid streams or a queue budget smaller than one maximum SPU.
+    pub fn new(selected: Option<u8>, max_queued_bytes: usize) -> io::Result<Self> {
+        Self::with_nav_limit(selected, max_queued_bytes, 64)
+    }
+    /// Creates a pipeline with a platform-specific NAV queue bound.
+    /// # Errors
+    /// Rejects invalid streams, SPU budgets, or NAV limits outside 1 through 64.
+    pub fn with_nav_limit(
+        selected: Option<u8>,
+        max_queued_bytes: usize,
+        max_queued_nav: usize,
+    ) -> io::Result<Self> {
+        if selected.is_some_and(|stream| stream > 31)
+            || max_queued_bytes < MAX_BYTES
+            || !(1..=64).contains(&max_queued_nav)
+        {
+            return Err(invalid("subtitle pipeline limits"));
+        }
+        Ok(Self {
+            assembly: Assembly::default(),
+            overlays: Overlays::default(),
+            selected,
+            max_queued_bytes,
+            max_queued_nav,
+        })
+    }
+    /// Adds a private-stream PES payload, including its substream identifier.
+    /// Timestamps must use the same unwrapped timeline as `update`.
+    /// Unselected substreams do not affect partial selected-stream assembly.
+    /// # Errors
+    /// Rejects malformed selected packets or a queue over its byte/unit bound.
+    pub fn push(&mut self, pts: Option<u64>, payload: &[u8]) -> io::Result<()> {
+        let Some(selected) = self.selected else {
+            return Ok(());
+        };
+        if payload.first() != Some(&(0x20 + selected)) {
+            return Ok(());
+        }
+        let mut queued_bytes: usize = self.overlays.spu.iter().map(|(_, bytes)| bytes.len()).sum();
+        let current_pts = self.overlays.current.as_ref().map(|(pts, _)| *pts);
+        let queue = &mut self.overlays.spu;
+        let limit = self.max_queued_bytes;
+        self.assembly.push(pts, &payload[1..], |pts, bytes| {
+            let pts = queue
+                .back()
+                .map(|(pts, _)| *pts)
+                .or(current_pts)
+                .map_or(pts, |reference| align_subtitle_pts(pts, reference));
+            if queue.len() >= 64 || bytes.len() > limit.saturating_sub(queued_bytes) {
+                return Err(invalid("subtitle queue budget"));
+            }
+            if queue.back().is_some_and(|(previous, _)| *previous > pts) {
+                return Err(invalid("subtitle timestamp order"));
+            }
+            queued_bytes += bytes.len();
+            queue.push_back((pts, bytes));
+            Ok(())
+        })
+    }
+    /// Checks that the selected substream ends at a complete SPU boundary.
+    /// # Errors
+    /// Rejects a truncated selected unit.
+    pub fn finish(&self) -> io::Result<()> {
+        self.assembly.finish()
+    }
+    /// Advances subtitle and navigation state to a decoded picture time.
+    /// Returns a forced navigation action, if one becomes active.
+    pub fn update(&mut self, pts: u64, preferred: u8) -> Option<[u8; 8]> {
+        self.overlays.update(pts, preferred)
+    }
+    /// Aligns raw 33-bit PES times to the current unwrapped video clock.
+    /// A subtitle must be within half a PTS wrap of the picture reference.
+    pub fn align_pts(&mut self, reference: u64) {
+        for (time, _) in &mut self.overlays.spu {
+            *time = align_subtitle_pts(*time, reference);
+        }
+        if let Some((time, _)) = &mut self.overlays.current {
+            *time = align_subtitle_pts(*time, reference);
+        }
+    }
+    /// Returns whether the current SPU is visible at the picture time.
+    /// # Errors
+    /// Rejects malformed control sequences.
+    pub fn visible(&self, pts: u64) -> io::Result<bool> {
+        self.overlays
+            .current
+            .as_ref()
+            .map_or(Ok(false), |(start, bytes)| {
+                Unit::parse(bytes)
+                    .and_then(|unit| unit.state(pts.saturating_sub(*start)))
+                    .map(|state| state.visible)
+                    .map_err(invalid)
+            })
+    }
+    /// Reports whether composition changed without allocating an output canvas.
+    /// # Errors
+    /// Rejects invalid dimensions or malformed control sequences.
+    pub fn needs_render(
+        &self,
+        pts: u64,
+        size: (u16, u16),
+        palette: &[u32; 16],
+        action: bool,
+        enabled: bool,
+    ) -> io::Result<bool> {
+        Ok(self.overlays.last_key
+            != Some(
+                self.overlays
+                    .render_key(pts, size, palette, action, enabled)?,
+            ))
+    }
+
+    /// Reports the selected unit's forced-display state at this picture time.
+    /// # Errors
+    /// Rejects malformed SPU control sequences.
+    pub fn forced(&self, pts: u64) -> io::Result<bool> {
+        self.overlays
+            .current
+            .as_ref()
+            .map_or(Ok(false), |(start, bytes)| {
+                let state = Unit::parse(bytes)
+                    .and_then(|unit| unit.state(pts.saturating_sub(*start)))
+                    .map_err(invalid)?;
+                Ok(state.visible && state.forced)
+            })
+    }
+    /// Active menu buttons must remain visible when ordinary subtitles are off.
+    #[must_use]
+    pub fn highlight_active(&self, pts: u64) -> bool {
+        self.overlays
+            .highlights
+            .as_ref()
+            .is_some_and(|h| h.active(pts) && h.count != 0)
+    }
+
+    /// Adds navigation state without exceeding the bounded presentation queue.
+    /// # Errors
+    /// Rejects a full queue or navigation packets in decreasing time order.
+    pub fn push_nav(&mut self, nav: Nav) -> io::Result<()> {
+        if self.overlays.nav.len() >= self.max_queued_nav
+            || self
+                .overlays
+                .nav
+                .back()
+                .is_some_and(|previous| previous.start > nav.start)
+        {
+            return Err(invalid("navigation queue budget or order"));
+        }
+        self.overlays.nav.push_back(nav);
+        Ok(())
+    }
+    /// Renders changed selected subtitles into an owned canvas.
+    /// # Errors
+    /// Rejects invalid dimensions, malformed units, or allocation failure.
+    pub fn render(
+        &mut self,
+        pts: u64,
+        size: (u16, u16),
+        palette: &[u32; 16],
+        action: bool,
+        enabled: bool,
+    ) -> io::Result<Option<Vec<u8>>> {
+        self.overlays.render(pts, size, palette, action, enabled)
+    }
+    /// Renders into platform-owned storage without allocation.
+    /// # Errors
+    /// Rejects invalid dimensions, buffer lengths, or malformed units.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_into(
+        &mut self,
+        pts: u64,
+        size: (u16, u16),
+        palette: &[u32; 16],
+        action: bool,
+        enabled: bool,
+        pixels: &mut [u8],
+        codes: &mut [u8],
+    ) -> io::Result<bool> {
+        self.overlays
+            .render_into(pts, size, palette, action, enabled, pixels, codes)
+    }
+}
+
+#[cfg(test)]
+mod subtitle_pipeline_tests {
+    use super::*;
+    #[test]
+    fn platform_nav_budget_releases_slots_after_presentation() {
+        assert!(SubtitlePipeline::with_nav_limit(None, MAX_BYTES, 0).is_err());
+        assert!(SubtitlePipeline::with_nav_limit(None, MAX_BYTES, 65).is_err());
+        let mut pipeline = SubtitlePipeline::with_nav_limit(None, MAX_BYTES, 2).unwrap();
+        let nav = |start| Nav {
+            sector: start,
+            end_sector: start,
+            vob: 1,
+            cell: 1,
+            start,
+            end: start + 1,
+            highlights: Highlights::parse(&[0; 979]).unwrap(),
+        };
+        pipeline.push_nav(nav(1)).unwrap();
+        pipeline.push_nav(nav(2)).unwrap();
+        assert!(pipeline.push_nav(nav(3)).is_err());
+        assert_eq!(pipeline.update(1, 1), None);
+        pipeline.push_nav(nav(3)).unwrap();
+        assert!(pipeline.push_nav(nav(2)).is_err());
+        assert_eq!(pipeline.update(3, 1), None);
+        pipeline.push_nav(nav(4)).unwrap();
+        assert!(!pipeline.highlight_active(4));
+    }
+
+    fn unit(forced: bool) -> Vec<u8> {
+        vec![
+            0,
+            36,
+            0,
+            6,
+            0x90,
+            0xa0,
+            0,
+            0,
+            0,
+            30,
+            u8::from(!forced),
+            3,
+            0x32,
+            0x10,
+            4,
+            0xff,
+            0xff,
+            5,
+            0,
+            0,
+            1,
+            0,
+            0,
+            1,
+            6,
+            0,
+            4,
+            0,
+            5,
+            0xff,
+            0,
+            1,
+            0,
+            30,
+            2,
+            0xff,
+        ]
+    }
+    #[test]
+    fn selected_stream_survives_every_split_and_unselected_interleaving() {
+        let bytes = unit(true);
+        for split in 0..=bytes.len() {
+            let mut pipeline = SubtitlePipeline::new(Some(2), MAX_BYTES).unwrap();
+            let mut first = vec![0x22];
+            first.extend_from_slice(&bytes[..split]);
+            pipeline.push(Some(90_000), &first).unwrap();
+            pipeline.push(None, &[0x21, 0xff, 0xff]).unwrap();
+            let mut last = vec![0x22];
+            last.extend_from_slice(&bytes[split..]);
+            pipeline.push(Some(90_000), &last).unwrap();
+            pipeline.finish().unwrap();
+            pipeline.update(89_999, 1);
+            assert!(!pipeline.forced(89_999).unwrap());
+            pipeline.update(90_000, 1);
+            assert!(pipeline.forced(90_000).unwrap());
+            let pixels = pipeline
+                .render(90_000, (2, 2), &[0; 16], false, false)
+                .unwrap()
+                .unwrap();
+            assert!(pixels.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 0));
+            assert!(!pipeline.forced(91_024).unwrap());
+        }
+    }
+    #[test]
+    fn queued_subtitles_cross_the_pes_timestamp_wrap() {
+        let wrap = 1_u64 << 33;
+        let mut packet = vec![0x20];
+        packet.extend(unit(true));
+        let mut pipeline = SubtitlePipeline::new(Some(0), MAX_BYTES).unwrap();
+        pipeline.push(Some(wrap - 512), &packet).unwrap();
+        pipeline.push(Some(512), &packet).unwrap();
+        pipeline.align_pts(wrap + 512);
+        pipeline.update(wrap + 512, 1);
+        assert!(pipeline.visible(wrap + 512).unwrap());
+        assert!(pipeline.forced(wrap + 512).unwrap());
+        assert!(!pipeline.visible(wrap + 1536).unwrap());
+    }
+
+    #[test]
+    fn queue_limits_and_truncated_selected_units_fail_explicitly() {
+        assert!(SubtitlePipeline::new(Some(32), MAX_BYTES).is_err());
+        assert!(SubtitlePipeline::new(None, MAX_BYTES - 1).is_err());
+        let mut pipeline = SubtitlePipeline::new(Some(0), MAX_BYTES).unwrap();
+        let mut packet = vec![0x20];
+        packet.extend(unit(false));
+        for time in 0..64 {
+            pipeline.push(Some(time), &packet).unwrap();
+        }
+        assert!(pipeline.push(Some(64), &packet).is_err());
+        let mut large = unit(false);
+        large.resize(MAX_BYTES, 0);
+        large[..2].copy_from_slice(&u16::try_from(MAX_BYTES).unwrap().to_be_bytes());
+        let mut large_packet = vec![0x20];
+        large_packet.extend(large);
+        let mut byte_limited = SubtitlePipeline::new(Some(0), MAX_BYTES).unwrap();
+        byte_limited.push(Some(0), &large_packet).unwrap();
+        assert!(byte_limited.push(Some(1), &packet).is_err());
+        pipeline.update(64, 1);
+        pipeline.push(Some(65), &packet).unwrap();
+        pipeline.push(Some(66), &[0x20, 0, 36]).unwrap();
+        assert!(pipeline.finish().is_err());
+    }
+}
+
+#[cfg(test)]
+mod menu_input_tests {
+    use super::*;
+    use dvd_p4_dvd_menu::nav::{Button, Rect};
+
+    fn menu() -> Overlays {
+        let mut buttons = [Button::default(); 36];
+        buttons[0] = Button {
+            bounds: Rect {
+                left: 100,
+                right: 199,
+                top: 100,
+                bottom: 149,
+            },
+            neighbours: [1, 2, 1, 2],
+            auto_action: false,
+            colour: 1,
+            command: [1; 8],
+        };
+        buttons[1] = Button {
+            bounds: Rect {
+                left: 300,
+                right: 399,
+                top: 100,
+                bottom: 149,
+            },
+            neighbours: [1, 2, 1, 2],
+            auto_action: true,
+            colour: 1,
+            command: [2; 8],
+        };
+        Overlays {
+            selected: 1,
+            highlights: Some(Highlights {
+                status: 1,
+                start: 100,
+                end: 1000,
+                selection_end: 900,
+                count: 2,
+                forced_select: 0,
+                forced_action: 0,
+                buttons,
+                colours: [[0; 2]; 3],
+                prohibited: 0,
+            }),
+            ..Overlays::default()
+        }
+    }
+    fn context() -> MenuInputContext {
+        MenuInputContext {
+            pts_90khz: 500,
+            pgc_prohibited: 0,
+            paused: false,
+            action_pending: false,
+        }
+    }
+    #[test]
+    fn authored_neighbours_auto_action_and_explicit_activation() {
+        let mut menu = menu();
+        assert_eq!(
+            menu.input(context(), MenuInput::Move(MenuDirection::Right)),
+            Some(MenuSelection {
+                button: 2,
+                action: Some([2; 8])
+            })
+        );
+        assert_eq!(
+            menu.input(context(), MenuInput::Move(MenuDirection::Down)),
+            Some(MenuSelection {
+                button: 2,
+                action: None
+            })
+        );
+        assert_eq!(
+            menu.input(context(), MenuInput::Move(MenuDirection::Left)),
+            Some(MenuSelection {
+                button: 1,
+                action: None
+            })
+        );
+        assert_eq!(
+            menu.input(context(), MenuInput::Activate),
+            Some(MenuSelection {
+                button: 1,
+                action: Some([1; 8])
+            })
+        );
+        assert_eq!(
+            menu.input(
+                context(),
+                MenuInput::Select {
+                    button: 3,
+                    activate: true
+                }
+            ),
+            None
+        );
+        assert_eq!(menu.selected, 1);
+    }
+    #[test]
+    fn pointer_input_uses_native_pixel_bounds_and_rejects_nonfinite_points() {
+        let mut menu = menu();
+        assert_eq!(
+            menu.input(
+                context(),
+                MenuInput::Point {
+                    x: 199.9,
+                    y: 149.9,
+                    activate: true
+                }
+            ),
+            Some(MenuSelection {
+                button: 1,
+                action: Some([1; 8])
+            })
+        );
+        for x in [200.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(
+                menu.input(
+                    context(),
+                    MenuInput::Point {
+                        x,
+                        y: 100.0,
+                        activate: true
+                    }
+                ),
+                None
+            );
+        }
+        assert_eq!(menu.selected, 1);
+    }
+    #[test]
+    fn timing_pause_pending_actions_and_prohibitions_leave_selection_unchanged() {
+        let mut menu = menu();
+        for context in [
+            MenuInputContext {
+                pts_90khz: 99,
+                ..context()
+            },
+            MenuInputContext {
+                pts_90khz: 900,
+                ..context()
+            },
+            MenuInputContext {
+                pts_90khz: 1000,
+                ..context()
+            },
+            MenuInputContext {
+                paused: true,
+                ..context()
+            },
+            MenuInputContext {
+                action_pending: true,
+                ..context()
+            },
+            MenuInputContext {
+                pgc_prohibited: 1 << 17,
+                ..context()
+            },
+        ] {
+            assert_eq!(
+                menu.input(context, MenuInput::Move(MenuDirection::Right)),
+                None
+            );
+            assert_eq!(menu.selected, 1);
+        }
+        menu.highlights.as_mut().unwrap().prohibited = 1 << 17;
+        assert_eq!(menu.input(context(), MenuInput::Activate), None);
+        assert_eq!(menu.selected, 1);
+    }
+}

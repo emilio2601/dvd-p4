@@ -1,0 +1,765 @@
+//! DVD audio routing and PCM output. See `docs/DVD_FORMATS.md` and `docs/AC3.md`.
+use dvd_p4_ac3::{AudioFormat, Decoder, FrameHeader, MixMetadata, Workspace};
+use dvd_p4_dvd_ifo::{AudioCodec, AudioStream};
+use dvd_p4_dvd_lpcm::Decoder as LpcmDecoder;
+use dvd_p4_mpeg_ps::MAX_UNIT_BYTES;
+use std::io;
+
+/// Codec-independent metadata for 48 kHz S16LE samples.
+#[derive(Clone, Copy, Debug)]
+pub struct AudioOutput {
+    pub first_sample: u64,
+    pub sample_frames: usize,
+    pub first_tick_720khz: u64,
+}
+fn invalid(message: impl std::fmt::Debug) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, format!("{message:?}"))
+}
+
+enum Codec {
+    Lpcm(LpcmDecoder, Vec<u8>),
+    Ac3(Box<Ac3Packets>),
+}
+pub struct Audio {
+    selected: AudioStream,
+    codec: Codec,
+    output_channels: u8,
+    expanded: Vec<u8>,
+}
+impl Audio {
+    #[cfg(test)]
+    /// # Errors
+    /// Rejects unsupported stream configuration.
+    pub fn new(selected: AudioStream) -> io::Result<Self> {
+        Self::with_channels(selected, 2)
+    }
+    /// # Errors
+    /// Rejects unsupported streams, channel counts, or failed storage allocation.
+    pub fn with_channels(selected: AudioStream, output_channels: u8) -> io::Result<Self> {
+        if !matches!(output_channels, 2 | 6) {
+            return Err(invalid("output channels"));
+        }
+        if selected.stream_number > 7 || !(1..=6).contains(&selected.channels) {
+            return Err(invalid("audio stream number"));
+        }
+        let codec = match selected.codec {
+            AudioCodec::Lpcm => Codec::Lpcm(
+                LpcmDecoder::new(selected.stream_number).map_err(invalid)?,
+                vec![0; MAX_UNIT_BYTES + 4],
+            ),
+            AudioCodec::Ac3 => Codec::Ac3(Box::new(Ac3Packets::new(
+                selected.channels,
+                output_channels,
+            )?)),
+        };
+        Ok(Self {
+            selected,
+            codec,
+            output_channels,
+            expanded: if output_channels == 6 && selected.codec == AudioCodec::Lpcm {
+                vec![0; (MAX_UNIT_BYTES + 4) * 3]
+            } else {
+                Vec::new()
+            },
+        })
+    }
+    /// # Errors
+    /// Rejects malformed media or a failed output callback.
+    /// Returns LPCM header disagreement count. Unselected streams are ignored.
+    /// A failure is fatal for this selection; earlier complete frames may have
+    /// been delivered. The caller creates fresh state after a seek or error.
+    pub fn push(
+        &mut self,
+        payload: &[u8],
+        pts: Option<u64>,
+        mut emit: impl FnMut(AudioOutput, &[u8]) -> io::Result<()>,
+    ) -> io::Result<u64> {
+        let id = *payload
+            .first()
+            .ok_or_else(|| invalid("empty private_stream_1"))?;
+        if id != self.selected.substream_id() {
+            return Ok(0);
+        }
+        match &mut self.codec {
+            Codec::Lpcm(decoder, pcm) => {
+                let output = decoder.push_packet(payload, pts, pcm).map_err(invalid)?;
+                if output.bytes_written != 0 {
+                    let samples = if self.output_channels == 6 {
+                        for (frame, stereo) in pcm[..output.bytes_written]
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .enumerate()
+                        {
+                            let surround = &mut self.expanded[frame * 12..frame * 12 + 12];
+                            surround.fill(0);
+                            surround[..4].copy_from_slice(stereo);
+                        }
+                        &self.expanded[..output.bytes_written * 3]
+                    } else {
+                        &pcm[..output.bytes_written]
+                    };
+                    emit(
+                        AudioOutput {
+                            first_sample: output.first_sample,
+                            sample_frames: output.sample_frames,
+                            first_tick_720khz: output
+                                .first_timestamp
+                                .ok_or_else(|| invalid("LPCM has no initial PTS"))?
+                                .ticks_720khz(),
+                        },
+                        samples,
+                    )?;
+                }
+                Ok(u64::from(output.header_disagreement.is_some()))
+            }
+            Codec::Ac3(decoder) => {
+                decoder.push(payload, pts, &mut emit)?;
+                Ok(0)
+            }
+        }
+    }
+    /// A selected chapter range can end within a coded frame. Discard only that
+    /// bounded tail when the caller explicitly identifies a cut selection.
+    /// # Errors
+    /// Rejects an incomplete final audio unit unless the selection was cut.
+    pub fn finish(&self, cut_selection: bool) -> io::Result<usize> {
+        match &self.codec {
+            Codec::Lpcm(decoder, _) => {
+                decoder.finish().map_err(invalid)?;
+                Ok(0)
+            }
+            Codec::Ac3(decoder) if decoder.filled != 0 && !cut_selection => {
+                Err(invalid("incomplete final AC-3 frame"))
+            }
+            Codec::Ac3(decoder) => Ok(decoder.filled),
+        }
+    }
+}
+
+/// Bounded DVD AC-3 packet assembly and PCM conversion.
+pub struct Ac3Packets<W = Box<Workspace>> {
+    decoder: Box<Decoder>,
+    work: W,
+    native: Vec<f32>,
+    pcm: Vec<u8>,
+    output_channels: u8,
+    encoded: [u8; 3840],
+    filled: usize,
+    required: usize,
+    synced: bool,
+    anchor: Option<u64>,
+    sample: u64,
+    channels: u8,
+}
+// Keep the decoder's overlap initialization off the caller's stack frame.
+#[inline(never)]
+fn allocate_decoder() -> Box<Decoder> {
+    Box::new(Decoder::new())
+}
+
+impl Ac3Packets {
+    fn new(channels: u8, output_channels: u8) -> io::Result<Self> {
+        Self::with_workspace(channels, output_channels, Box::new(Workspace::default()))
+    }
+}
+impl<W: core::ops::DerefMut<Target = Workspace>> Ac3Packets<W> {
+    /// Uses platform-owned workspace. `channels` is the IFO source channel count;
+    /// `output_channels` selects stereo or six-channel PCM.
+    /// # Errors
+    /// Rejects unsupported channel counts or a failed bounded allocation.
+    #[inline(never)]
+    pub fn with_workspace(channels: u8, output_channels: u8, work: W) -> io::Result<Self> {
+        if !(1..=6).contains(&channels) || !matches!(output_channels, 2 | 6) {
+            return Err(invalid("audio channels"));
+        }
+        let mut native = Vec::new();
+        native.try_reserve_exact(9216).map_err(io::Error::other)?;
+        native.resize(9216, 0.0);
+        let mut pcm = Vec::new();
+        let pcm_len = 1536 * usize::from(output_channels) * 2;
+        pcm.try_reserve_exact(pcm_len).map_err(io::Error::other)?;
+        pcm.resize(pcm_len, 0);
+        Ok(Self {
+            decoder: allocate_decoder(),
+            work,
+            native,
+            pcm,
+            output_channels,
+            encoded: [0; 3840],
+            filled: 0,
+            required: 6,
+            synced: false,
+            anchor: None,
+            sample: 0,
+            channels,
+        })
+    }
+    /// Number of encoded bytes retained at a cut or incomplete final frame.
+    #[must_use]
+    pub const fn pending_bytes(&self) -> usize {
+        self.filled
+    }
+
+    fn timestamp(&mut self, pts: Option<u64>) -> io::Result<u64> {
+        const MODULUS: u64 = 1 << 33;
+        if pts.is_some_and(|raw| raw >= MODULUS) {
+            return Err(invalid("PTS exceeds 33 bits"));
+        }
+        let elapsed = self
+            .sample
+            .checked_mul(15)
+            .ok_or_else(|| invalid("audio time overflow"))?;
+        let base = if let Some(base) = self.anchor {
+            base
+        } else {
+            let base = pts.ok_or_else(|| invalid("AC-3 has no initial PTS"))? * 8;
+            self.anchor = Some(base);
+            base
+        };
+        let expected = base
+            .checked_add(elapsed)
+            .ok_or_else(|| invalid("audio time overflow"))?;
+        if let Some(raw) = pts {
+            let delta = raw.wrapping_sub((expected / 8) % MODULUS) & (MODULUS - 1);
+            if delta > 1 && delta < MODULUS - 1 {
+                return Err(invalid("AC-3 timestamp discontinuity"));
+            }
+        }
+        Ok(expected)
+    }
+    /// Routes complete bounded DVD AC-3 units to PCM.
+    /// # Errors
+    /// Rejects malformed packets, codec errors, or a failed output callback.
+    pub fn push(
+        &mut self,
+        payload: &[u8],
+        pts: Option<u64>,
+        emit: &mut impl FnMut(AudioOutput, &[u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        if payload.len() < 4 {
+            return Err(invalid("truncated AC-3 DVD header"));
+        }
+        let count = usize::from(payload[1]);
+        let pointer = usize::from(u16::from_be_bytes([payload[2], payload[3]]));
+        let data = &payload[4..];
+        let first = if count == 0 {
+            if pts.is_some() {
+                return Err(invalid("AC-3 PTS without frame start"));
+            }
+            None
+        } else {
+            if pointer == 0 || pointer > data.len() {
+                return Err(invalid("AC-3 first-access-unit pointer"));
+            }
+            Some(pointer - 1)
+        };
+        let mut cursor = 0;
+        if !self.synced {
+            let Some(offset) = first else {
+                return Ok(());
+            };
+            cursor = offset;
+            self.synced = true;
+        }
+        let mut starts = 0;
+        while cursor < data.len() {
+            if self.filled == 0 {
+                if starts == 0 && first != Some(cursor) {
+                    return Err(invalid("AC-3 pointer disagrees with frame boundary"));
+                }
+                self.timestamp(if starts == 0 { pts } else { None })?;
+                starts += 1;
+                self.required = 6;
+            }
+            let copy = (self.required - self.filled).min(data.len() - cursor);
+            self.encoded[self.filled..self.filled + copy]
+                .copy_from_slice(&data[cursor..cursor + copy]);
+            self.filled += copy;
+            cursor += copy;
+            if self.filled < self.required {
+                break;
+            }
+            if self.required == 6 {
+                let header = FrameHeader::parse(&self.encoded[..6]).map_err(invalid)?;
+                if header.sample_rate_hz != 48_000 || header.bit_rate_bps > 448_000 {
+                    return Err(invalid("AC-3 outside DVD rate limits"));
+                }
+                self.required = header.frame_len;
+                // A PES can end exactly after the six-byte prefix.
+                if self.filled < self.required {
+                    continue;
+                }
+            }
+            let info = self
+                .decoder
+                .decode_frame(
+                    &self.encoded[..self.required],
+                    &mut self.native,
+                    &mut self.work,
+                )
+                .map_err(invalid)?;
+            if info.format.channels() != usize::from(self.channels) {
+                return Err(invalid("AC-3 channel count differs from IFO"));
+            }
+            let convert = if self.output_channels == 6 {
+                surround
+            } else {
+                downmix
+            };
+            convert(
+                info.format,
+                info.mix,
+                &self.native[..info.samples_written],
+                &mut self.pcm,
+            );
+            let output = AudioOutput {
+                first_sample: self.sample,
+                sample_frames: 1536,
+                first_tick_720khz: self.timestamp(None)?,
+            };
+            emit(output, &self.pcm)?;
+            self.sample = self
+                .sample
+                .checked_add(1536)
+                .ok_or_else(|| invalid("audio sample overflow"))?;
+            self.filled = 0;
+        }
+        if starts != count {
+            return Err(invalid("AC-3 frame count disagrees with packet"));
+        }
+        Ok(())
+    }
+}
+
+/// Route AC-3 Table 4.3 channel order into FL, FR, FC, LFE, SL, SR.
+/// Dialogue gain applies to every source channel, including LFE. No downmix
+/// headroom or bass-management gain is applied to native surround output.
+fn surround(format: AudioFormat, mix: MixMetadata, native: &[f32], output: &mut [u8]) {
+    let gain = mix
+        .dialogue_normalization
+        .map(|level| 10_f64.powf((f64::from(level) - 31.0) / 20.0));
+    for (index, frame) in native.chunks_exact(format.channels()).enumerate() {
+        let mut speakers = [0_f64; 6];
+        let mut take = |to: usize, from: usize| {
+            speakers[to] = f64::from(frame[from]) * gain[0];
+        };
+        match format.audio_coding_mode {
+            1 => take(2, 0),
+            3 | 5 | 7 => {
+                take(0, 0);
+                take(2, 1);
+                take(1, 2);
+            }
+            _ => {
+                take(0, 0);
+                take(1, 1);
+            }
+        }
+        match format.audio_coding_mode {
+            4 | 5 => {
+                let mono = f64::from(frame[format.full_bandwidth_channels() - 1])
+                    * gain[0]
+                    * core::f64::consts::FRAC_1_SQRT_2;
+                speakers[4] = mono;
+                speakers[5] = mono;
+            }
+            6 | 7 => {
+                speakers[4] = f64::from(frame[format.full_bandwidth_channels() - 2]) * gain[0];
+                speakers[5] = f64::from(frame[format.full_bandwidth_channels() - 1]) * gain[0];
+            }
+            _ => (),
+        }
+        if format.audio_coding_mode == 0 {
+            speakers[1] = f64::from(frame[1]) * gain[1];
+        }
+        if format.lfe {
+            speakers[3] = f64::from(frame[format.full_bandwidth_channels()]) * gain[0];
+        }
+        for (speaker, sample) in speakers.into_iter().enumerate() {
+            #[allow(clippy::cast_possible_truncation)]
+            let pcm = (sample * 32768.0).round().clamp(-32768.0, 32767.0) as i16;
+            let at = index * 12 + speaker * 2;
+            output[at..at + 2].copy_from_slice(&pcm.to_le_bytes());
+        }
+    }
+}
+
+/// Lo/Ro with legacy BSI levels, dialogue normalization, and constant headroom.
+/// ETSI TS 102 366 V1.4.1, 4.4.2.4/5/8, 6.6 and 6.8.1. LFE is omitted.
+fn downmix(format: AudioFormat, mix: MixMetadata, native: &[f32], output: &mut [u8]) {
+    let mut weights = [[0.0_f64; 6]; 2];
+    let center = match mix.center_level {
+        0 => core::f64::consts::FRAC_1_SQRT_2,
+        2 => 0.5,
+        _ => 10_f64.powf(-4.5 / 20.0),
+    };
+    let surround = match mix.surround_level {
+        0 => core::f64::consts::FRAC_1_SQRT_2,
+        2 => 0.0,
+        _ => 0.5,
+    };
+    match format.audio_coding_mode {
+        1 => {
+            weights[0][0] = core::f64::consts::FRAC_1_SQRT_2;
+            weights[1][0] = weights[0][0];
+        }
+        3 | 5 | 7 => {
+            weights[0][0] = 1.0;
+            weights[1][2] = 1.0;
+            weights[0][1] = center;
+            weights[1][1] = center;
+        }
+        _ => {
+            weights[0][0] = 1.0;
+            weights[1][1] = 1.0;
+        }
+    }
+    match format.audio_coding_mode {
+        4 | 5 => {
+            let index = format.full_bandwidth_channels() - 1;
+            weights[0][index] = surround * core::f64::consts::FRAC_1_SQRT_2;
+            weights[1][index] = weights[0][index];
+        }
+        6 | 7 => {
+            let index = format.full_bandwidth_channels() - 2;
+            weights[0][index] = surround;
+            weights[1][index + 1] = surround;
+        }
+        _ => (),
+    }
+    let headroom = weights[0]
+        .iter()
+        .sum::<f64>()
+        .max(weights[1].iter().sum::<f64>())
+        .max(1.0);
+    for (side, row) in weights.iter_mut().enumerate() {
+        let programme = if format.audio_coding_mode == 0 {
+            side
+        } else {
+            0
+        };
+        let gain = 10_f64.powf((f64::from(mix.dialogue_normalization[programme]) - 31.0) / 20.0)
+            / headroom;
+        for weight in row {
+            *weight *= gain;
+        }
+    }
+    for (index, frame) in native.chunks_exact(format.channels()).enumerate() {
+        for (side, row) in weights.iter().enumerate() {
+            let sample: f64 = frame
+                .iter()
+                .zip(row)
+                .map(|(&x, &weight)| f64::from(x) * weight)
+                .sum();
+            // Saturating, rounded conversion to the player's S16LE format.
+            #[allow(clippy::cast_possible_truncation)]
+            let quantized = (sample * 32768.0).round().clamp(-32768.0, 32767.0) as i16;
+            output[index * 4 + side * 2..index * 4 + side * 2 + 2]
+                .copy_from_slice(&quantized.to_le_bytes());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Audio, AudioOutput, downmix, surround};
+    use dvd_p4_ac3::{AudioFormat, MixMetadata};
+    use dvd_p4_dvd_ifo::{AudioCodec, AudioStream};
+
+    const MONO: &[u8] = include_bytes!("../../../testdata/ac3/mono48.ac3");
+    fn audio() -> Audio {
+        Audio::new(AudioStream {
+            codec: AudioCodec::Ac3,
+            stream_number: 2,
+            channels: 1,
+        })
+        .unwrap()
+    }
+    // The independent source fixture has four 768-byte frames. No production
+    // header parser or packet builder is used to derive these packet headers.
+    fn packet(start: usize, end: usize) -> (Vec<u8>, Option<u64>) {
+        let starts: Vec<_> = (0..4)
+            .map(|n| n * 768)
+            .filter(|&at| at >= start && at < end)
+            .collect();
+        let pointer = starts.first().map_or(0, |&at| at - start + 1);
+        let mut data = vec![0x82, u8::try_from(starts.len()).unwrap()];
+        data.extend(u16::try_from(pointer).unwrap().to_be_bytes());
+        data.extend_from_slice(&MONO[start..end]);
+        (
+            data,
+            starts
+                .first()
+                .map(|&at| 90_000 + u64::try_from(at / 768).unwrap() * 2880),
+        )
+    }
+    #[test]
+    fn packet_splits_preserve_pcm_and_frame_pts() {
+        let mut baseline = None;
+        for chunk in [1, 2, 3, 5, 6, 7, 127, 767, 768, 769, 1537, 4096] {
+            let mut decoder = audio();
+            let mut samples = Vec::new();
+            let mut times = Vec::new();
+            for start in (0..MONO.len()).step_by(chunk) {
+                let (payload, pts) = packet(start, (start + chunk).min(MONO.len()));
+                decoder
+                    .push(&payload, pts, |metadata, pcm| {
+                        times.push((metadata.first_sample, metadata.first_tick_720khz));
+                        samples.extend_from_slice(pcm);
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+            assert_eq!(
+                times,
+                [
+                    (0, 720_000),
+                    (1536, 743_040),
+                    (3072, 766_080),
+                    (4608, 789_120)
+                ]
+            );
+            assert_eq!(decoder.finish(false).unwrap(), 0);
+            assert_eq!(samples.len(), 4 * 1536 * 4);
+            if let Some(expected) = &baseline {
+                assert_eq!(&samples, expected);
+            } else {
+                baseline = Some(samples);
+            }
+        }
+    }
+    #[test]
+    fn skips_initial_continuation_and_unselected_tracks() {
+        let mut decoder = audio();
+        decoder
+            .push(&[0x80], Some(0), |_, _| panic!("unselected stream"))
+            .unwrap();
+        let (payload, pts) = packet(123, 1800);
+        let mut frames = Vec::new();
+        decoder
+            .push(&payload, pts, |output, _| {
+                frames.push(output);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].first_sample, 0);
+        assert_eq!(frames[0].first_tick_720khz, 743_040);
+        assert!(decoder.finish(false).is_err());
+        assert_eq!(decoder.finish(true).unwrap(), 264);
+    }
+    #[test]
+    fn validates_counts_pointers_pts_and_selected_format() {
+        let (valid, pts) = packet(0, 768);
+        let mut corrupt = valid.clone();
+        corrupt[100] ^= 1;
+        assert!(
+            audio()
+                .push(&corrupt, pts, |_, _| panic!("corrupt frame was delivered"))
+                .is_err()
+        );
+        for index in [1, 2, 3] {
+            let mut bad = valid.clone();
+            bad[index] ^= 1;
+            assert!(audio().push(&bad, pts, |_, _| Ok(())).is_err());
+        }
+        assert!(audio().push(&valid, None, |_, _| Ok(())).is_err());
+        assert!(audio().push(&valid, Some(1 << 33), |_, _| Ok(())).is_err());
+        let mut decoder = audio();
+        decoder.push(&valid, pts, |_, _| Ok(())).unwrap();
+        assert!(decoder.push(&valid, Some(90_001), |_, _| Ok(())).is_err());
+        let mut mismatch = Audio::new(AudioStream {
+            codec: AudioCodec::Ac3,
+            stream_number: 2,
+            channels: 2,
+        })
+        .unwrap();
+        assert!(
+            mismatch
+                .push(&valid, pts, |_, _| panic!("wrong IFO format"))
+                .is_err()
+        );
+        let mut no_start = vec![0x82, 0, 0, 0];
+        no_start.extend_from_slice(&MONO[..100]);
+        assert!(audio().push(&no_start, pts, |_, _| Ok(())).is_err());
+    }
+    #[test]
+    fn pts_wrap_is_extended_on_the_sample_clock() {
+        let (packet, _) = packet(0, 768);
+        let start = (1_u64 << 33) - 2880;
+        let mut decoder = audio();
+        let mut times = Vec::<AudioOutput>::new();
+        decoder
+            .push(&packet, Some(start), |out, _| {
+                times.push(out);
+                Ok(())
+            })
+            .unwrap();
+        decoder
+            .push(&packet, Some(0), |out, _| {
+                times.push(out);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(times[1].first_tick_720khz, 1_u64 << 36);
+        assert_eq!(times[1].first_sample, 1536);
+    }
+    #[test]
+    fn downmix_keeps_center_and_surround_and_omits_lfe() {
+        let format = AudioFormat {
+            sample_rate_hz: 48_000,
+            audio_coding_mode: 7,
+            lfe: true,
+        };
+        let mix = MixMetadata {
+            center_level: 2,
+            surround_level: 1,
+            dialogue_normalization: [31; 2],
+        };
+        for (channel, expected) in [
+            (0, [16384, 0]),
+            (1, [8192, 8192]),
+            (2, [0, 16384]),
+            (3, [8192, 0]),
+            (4, [0, 8192]),
+            (5, [0, 0]),
+        ] {
+            let mut native = [0.0; 6];
+            native[channel] = 1.0;
+            let mut output = [0; 4];
+            downmix(format, mix, &native, &mut output);
+            assert_eq!(
+                [
+                    i16::from_le_bytes([output[0], output[1]]),
+                    i16::from_le_bytes([output[2], output[3]])
+                ],
+                expected
+            );
+        }
+    }
+    #[test]
+    fn lpcm_fills_only_front_channels_in_surround_output() {
+        let mut audio = Audio::with_channels(
+            AudioStream {
+                codec: AudioCodec::Lpcm,
+                stream_number: 0,
+                channels: 2,
+            },
+            6,
+        )
+        .unwrap();
+        let mut payload = vec![0xa0, 1, 0, 4, 0, 1, 0x80];
+        payload.extend([0x12, 0x34, 0xfe, 0xdc].repeat(80));
+        let mut count = 0;
+        audio
+            .push(&payload, Some(90_000), |info, samples| {
+                assert_eq!(samples.len(), info.sample_frames * 12);
+                for frame in samples.as_chunks::<12>().0 {
+                    assert_eq!(frame, &[0x34, 0x12, 0xdc, 0xfe, 0, 0, 0, 0, 0, 0, 0, 0]);
+                }
+                count += info.sample_frames;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(count, 80);
+    }
+
+    #[test]
+    fn native_surround_preserves_each_speaker_and_lfe_without_downmix_gain() {
+        let format = AudioFormat {
+            sample_rate_hz: 48_000,
+            audio_coding_mode: 7,
+            lfe: true,
+        };
+        let mix = MixMetadata {
+            center_level: 0,
+            surround_level: 0,
+            dialogue_normalization: [31; 2],
+        };
+        // Independent one-channel impulses: AC-3 order is L,C,R,Ls,Rs,LFE.
+        for (source, target) in [(0, 0), (1, 2), (2, 1), (3, 4), (4, 5), (5, 3)] {
+            let mut native = [0.; 6];
+            native[source] = 0.5;
+            let mut pcm = [0; 12];
+            surround(format, mix, &native, &mut pcm);
+            let values: Vec<_> = pcm
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|bytes| i16::from_le_bytes(*bytes))
+                .collect();
+            for (speaker, value) in values.into_iter().enumerate() {
+                assert_eq!(value, if speaker == target { 16384 } else { 0 });
+            }
+        }
+        let mut pcm = [0; 12];
+        surround(
+            format,
+            MixMetadata {
+                dialogue_normalization: [11; 2],
+                ..mix
+            },
+            &[1., 0., 0., 0., 0., 1.],
+            &mut pcm,
+        );
+        assert_eq!(i16::from_le_bytes([pcm[0], pcm[1]]), 3277);
+        assert_eq!(i16::from_le_bytes([pcm[6], pcm[7]]), 3277);
+    }
+
+    #[test]
+    fn mono_stereo_and_single_surround_have_explicit_routes() {
+        let mix = MixMetadata {
+            center_level: 0,
+            surround_level: 0,
+            dialogue_normalization: [31; 2],
+        };
+        for (mode, input, expected) in [
+            (1, vec![0.5], [0, 0, 16384, 0, 0, 0]),
+            (2, vec![0.5, -0.5], [16384, -16384, 0, 0, 0, 0]),
+            (4, vec![0., 0., 0.5], [0, 0, 0, 0, 11585, 11585]),
+        ] {
+            let mut pcm = [0; 12];
+            surround(
+                AudioFormat {
+                    sample_rate_hz: 48_000,
+                    audio_coding_mode: mode,
+                    lfe: false,
+                },
+                mix,
+                &input,
+                &mut pcm,
+            );
+            assert_eq!(
+                pcm.as_chunks::<2>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(i16::from_le_bytes)
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn dialogue_gain_and_stereo_saturation_are_defined() {
+        let format = AudioFormat {
+            sample_rate_hz: 48_000,
+            audio_coding_mode: 2,
+            lfe: false,
+        };
+        let mut mix = MixMetadata {
+            center_level: 0,
+            surround_level: 0,
+            dialogue_normalization: [31; 2],
+        };
+        let mut output = [0; 4];
+        downmix(format, mix, &[1.0, -1.0], &mut output);
+        assert_eq!(output, [255, 127, 0, 128]);
+        mix.dialogue_normalization = [11; 2];
+        downmix(format, mix, &[1.0, -1.0], &mut output);
+        assert_eq!(i16::from_le_bytes([output[0], output[1]]), 3277);
+        assert_eq!(i16::from_le_bytes([output[2], output[3]]), -3277);
+    }
+}

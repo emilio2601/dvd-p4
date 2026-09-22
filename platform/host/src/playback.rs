@@ -1,4 +1,7 @@
-//! Validated state machine for the multiplexed version-2 companion session.
+//! Validated state machine for the multiplexed companion session.
+use dvd_p4_companion_protocol::PayloadCodec;
+use dvd_p4_companion_protocol::overlay::OverlayRect;
+use dvd_p4_playback::captions::CaptionScreens;
 
 use std::{
     error::Error,
@@ -7,20 +10,24 @@ use std::{
 };
 
 use dvd_p4_companion_protocol::{
-    AudioConfig, AudioData, Capabilities, Clock, Credit, CreditStream, EndStream, ErrorCode,
-    FLAG_END, Frame, FrameHeader, FrameKind, HEADER_LEN, MAGIC, MmcWireError, ProtocolError,
-    StartPosition, VideoConfig, VideoFrame, WireMmcRequest, decode_audio_data, decode_error,
-    decode_mmc_data,
+    AudioConfig, AudioData, Capabilities, ChapterSelection, Clock, Credit, CreditStream, EndStream,
+    ErrorCode, FLAG_END, Frame, FrameHeader, FrameKind, HEADER_LEN, MAGIC, MmcWireError,
+    ProtocolError, SelectionResult, VideoConfig, VideoFrame, WireMmcRequest, decode_audio_data,
+    decode_error, decode_mmc_data,
 };
 use dvd_p4_mmc::DataDirection;
+use dvd_p4_player_core::presentation::{
+    AudioSelection, AudioSelectionResult, CaptionChannel, OverlayState, PauseState, PlayerCommand,
+    SeekPosition, SubtitleSelection, SubtitleSelectionResult,
+};
 use dvd_p4_player_core::{
     AudioTimeline, CreditError, CreditWindow, PresentationClock, PresentationError,
 };
 
-/// Fatal v2 framing or session-state failure.
+/// Fatal framing or session-state failure.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PlaybackProtocolError {
-    /// A version-2 frame or payload was malformed.
+    /// A frame or payload was malformed.
     Wire(ProtocolError),
     /// An embedded frozen MMC payload was malformed.
     MmcWire(MmcWireError),
@@ -87,6 +94,7 @@ const fn is_resync_target(kind: FrameKind) -> bool {
         FrameKind::MmcRequest
             | FrameKind::AudioConfig
             | FrameKind::AudioData
+            | FrameKind::AudioEnd
             | FrameKind::VideoConfig
             | FrameKind::VideoFrame
             | FrameKind::EndStream
@@ -170,6 +178,31 @@ pub enum SessionAction<'a> {
     None,
     /// The handshake completed and the host should return its capabilities.
     Hello(Capabilities),
+    /// An acknowledged chapter request or initial route.
+    Selection {
+        id: u32,
+        result: SelectionResult,
+    },
+    Seek {
+        id: u32,
+        position: SeekPosition,
+    },
+    SubtitleSelection {
+        id: u32,
+        result: SubtitleSelectionResult,
+    },
+    AudioSelection {
+        id: u32,
+        result: AudioSelectionResult,
+    },
+    Overlay {
+        id: u32,
+        state: OverlayState,
+    },
+    Pause {
+        id: u32,
+        state: PauseState,
+    },
     /// A complete MMC request and optional outbound data phase is ready.
     MmcReady {
         /// Nonzero request identifier.
@@ -181,12 +214,20 @@ pub enum SessionAction<'a> {
     },
     /// Configure or replace the audio sink for an epoch.
     AudioConfig(AudioConfig),
+    SilentConfig(u32),
+    /// Start draining the declared final PCM samples.
+    AudioEnd,
     /// Submit one complete canonical PCM packet.
     AudioData(AudioData<'a>),
     /// Configure or replace the video sink for an epoch.
     VideoConfig(VideoConfig),
     /// Submit one completely assembled visible YUV420 frame.
-    VideoReady { frame: VideoFrame, pixels: Vec<u8> },
+    VideoReady {
+        frame: VideoFrame,
+        pixels: Vec<u8>,
+        captions: Option<CaptionScreens>,
+        overlay: Vec<u8>,
+    },
     /// Return the credit of pictures the peer sent but a link drop destroyed
     /// before this frame, so the peer's window matches the receiver's.
     LostCredit(Credit),
@@ -224,8 +265,30 @@ struct VideoState {
     pending: Option<PendingVideo>,
 }
 
+fn decode_video_captions(bytes: &[u8]) -> Result<Option<CaptionScreens>, PlaybackProtocolError> {
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    let mut screens = Vec::new();
+    screens
+        .try_reserve_exact(4)
+        .map_err(|_| PlaybackProtocolError::Allocation)?;
+    screens.resize_with(4, || [dvd_p4_cea608::Cell::EMPTY; 480]);
+    dvd_p4_companion_protocol::captions::decode(bytes, &mut screens)?;
+    Ok(Some(
+        screens
+            .into_boxed_slice()
+            .try_into()
+            .map_err(|_| PlaybackProtocolError::Allocation)?,
+    ))
+}
+
 #[derive(Debug)]
 struct PendingVideo {
+    rectangle: Option<OverlayRect>,
+    overlay: Vec<u8>,
+    overlay_len: usize,
+    captions: Option<CaptionScreens>,
     id: u32,
     frame: VideoFrame,
     pixels: Vec<u8>,
@@ -248,9 +311,21 @@ enum MmcState {
 pub struct PlaybackSession {
     phase: Phase,
     audio: Option<AudioState>,
+    audio_epoch: Option<u32>,
     video: Option<VideoState>,
     mmc: Option<MmcState>,
     host_capabilities: Capabilities,
+    selection: Option<SelectionResult>,
+    pending_selection: Option<(u32, ChapterSelection)>,
+    pending_pause: Option<(u32, PauseState)>,
+    pending_overlay: Option<(u32, OverlayState)>,
+    overlay_state: Option<OverlayState>,
+    pending_audio: Option<(u32, u16, u32)>,
+    pending_subtitle: Option<(u32, u16, u32)>,
+    subtitle_selection: Option<SubtitleSelectionResult>,
+    pending_seek: Option<(u32, u32)>,
+    audio_selection: Option<AudioSelectionResult>,
+    next_control_id: u32,
 }
 
 impl Default for PlaybackSession {
@@ -260,7 +335,7 @@ impl Default for PlaybackSession {
 }
 
 impl PlaybackSession {
-    /// Creates a session awaiting a version-2 HELLO that answers with the
+    /// Creates a session awaiting a HELLO that answers with the
     /// complete M3 capabilities.
     #[must_use]
     pub const fn new() -> Self {
@@ -273,9 +348,21 @@ impl PlaybackSession {
         Self {
             phase: Phase::AwaitHello,
             audio: None,
+            audio_epoch: None,
             video: None,
             mmc: None,
             host_capabilities: capabilities,
+            selection: None,
+            pending_selection: None,
+            pending_pause: None,
+            pending_overlay: None,
+            overlay_state: None,
+            pending_audio: None,
+            pending_subtitle: None,
+            subtitle_selection: None,
+            pending_seek: None,
+            audio_selection: None,
+            next_control_id: 1,
         }
     }
 
@@ -306,6 +393,20 @@ impl PlaybackSession {
             FrameKind::Hello | FrameKind::Capabilities => Err(PlaybackProtocolError::InvalidState(
                 "handshake message after HELLO",
             )),
+            FrameKind::SelectChapter
+            | FrameKind::SetPaused
+            | FrameKind::SelectAudio
+            | FrameKind::Seek
+            | FrameKind::SetOverlayState
+            | FrameKind::SelectSubtitle => Err(PlaybackProtocolError::InvalidState(
+                "host received chapter command",
+            )),
+            FrameKind::SelectionResult => self.accept_selection(frame),
+            FrameKind::SeekResult => self.accept_seek(frame),
+            FrameKind::SubtitleSelectionResult => self.accept_subtitle_selection(frame),
+            FrameKind::PauseState => self.accept_pause(frame),
+            FrameKind::OverlayState => self.accept_overlay(frame),
+            FrameKind::AudioSelectionResult => self.accept_audio_selection(frame),
             FrameKind::MmcRequest => self.accept_mmc_request(frame),
             FrameKind::MmcData => self.accept_mmc_data(frame),
             FrameKind::MmcComplete => Err(PlaybackProtocolError::InvalidState(
@@ -313,15 +414,446 @@ impl PlaybackSession {
             )),
             FrameKind::AudioConfig => self.accept_audio_config(frame),
             FrameKind::AudioData => self.accept_audio_data(frame),
+            FrameKind::AudioEnd => self.accept_audio_end(frame),
             FrameKind::VideoConfig => self.accept_video_config(frame),
             FrameKind::VideoFrame => self.accept_video_frame(frame),
             FrameKind::VideoData => self.accept_video_data(frame),
-            FrameKind::Credit | FrameKind::Clock => Err(PlaybackProtocolError::InvalidState(
-                "host received receiver telemetry",
-            )),
+            FrameKind::OverlayData => self.accept_overlay_data(frame),
+            FrameKind::Credit | FrameKind::Clock | FrameKind::VideoClock => Err(
+                PlaybackProtocolError::InvalidState("host received receiver telemetry"),
+            ),
             FrameKind::EndStream => self.accept_end(frame),
             FrameKind::Error => self.accept_peer_error(frame),
         }
+    }
+
+    /// Registers one chapter command after the initial route is ready.
+    /// # Errors
+    /// Rejects a busy session or exhausted request identifiers.
+    pub fn request_chapter(
+        &mut self,
+        selection: ChapterSelection,
+    ) -> Result<u32, PlaybackProtocolError> {
+        if self.selection.is_none()
+            || self.pending_selection.is_some()
+            || self.pending_pause.is_some()
+            || self.pending_overlay.is_some()
+            || self.pending_audio.is_some()
+            || self.pending_seek.is_some()
+            || self.pending_subtitle.is_some()
+            || self.phase != Phase::Active
+        {
+            return Err(PlaybackProtocolError::InvalidState(
+                "chapter control is not ready",
+            ));
+        }
+        ChapterSelection::decode(&selection.encode())?;
+        let id = self.next_control_id;
+        self.next_control_id = id
+            .checked_add(1)
+            .ok_or(PlaybackProtocolError::InvalidState(
+                "chapter request ID overflow",
+            ))?;
+        self.pending_selection = Some((id, selection));
+        Ok(id)
+    }
+
+    /// Registers an absolute seek against the active epoch.
+    /// # Errors
+    /// Rejects commands while another control is pending or output is not ready.
+    pub fn request_seek(
+        &mut self,
+        tick_720khz: u64,
+    ) -> Result<(u32, SeekPosition), PlaybackProtocolError> {
+        let selection = self
+            .selection
+            .ok_or(PlaybackProtocolError::InvalidState("seek before selection"))?;
+        // Use the same control serialization and identifier allocation as chapter input.
+        let id = self.request_chapter(selection.selection)?;
+        self.pending_selection = None;
+        self.pending_seek = Some((id, selection.epoch));
+        Ok((
+            id,
+            SeekPosition {
+                epoch: selection.epoch,
+                tick_720khz,
+            },
+        ))
+    }
+
+    fn accept_seek(
+        &mut self,
+        frame: Frame<'_>,
+    ) -> Result<SessionAction<'static>, PlaybackProtocolError> {
+        require_end(&frame, FrameKind::SeekResult)?;
+        let position = SeekPosition::decode(frame.payload)?;
+        let (id, previous_epoch) = self
+            .pending_seek
+            .ok_or(PlaybackProtocolError::InvalidState(
+                "unsolicited seek result",
+            ))?;
+        if frame.header.id != id
+            || position.epoch <= previous_epoch
+            || self.audio_epoch != Some(position.epoch)
+            || self.video.as_ref().map(|video| video.config.epoch) != Some(position.epoch)
+            || self
+                .selection
+                .is_none_or(|selection| selection.epoch != position.epoch)
+        {
+            return Err(PlaybackProtocolError::InvalidState(
+                "seek result does not match configured restart",
+            ));
+        }
+        self.pending_seek = None;
+        Ok(SessionAction::Seek { id, position })
+    }
+
+    /// Registers a pause command against the active output epoch.
+    /// # Errors
+    /// Rejects commands before configuration or while another control is pending.
+    pub fn request_pause(
+        &mut self,
+        paused: bool,
+    ) -> Result<(u32, PauseState), PlaybackProtocolError> {
+        if self.phase != Phase::Active
+            || self.pending_selection.is_some()
+            || self.pending_pause.is_some()
+            || self.pending_overlay.is_some()
+            || self.pending_audio.is_some()
+            || self.pending_seek.is_some()
+            || self.pending_subtitle.is_some()
+        {
+            return Err(PlaybackProtocolError::InvalidState(
+                "pause control is not ready",
+            ));
+        }
+        let epoch = self
+            .selection
+            .ok_or(PlaybackProtocolError::InvalidState(
+                "pause before selection",
+            ))?
+            .epoch;
+        let id = self.next_control_id;
+        self.next_control_id = id
+            .checked_add(1)
+            .ok_or(PlaybackProtocolError::InvalidState("control ID overflow"))?;
+        let state = PauseState { epoch, paused };
+        self.pending_pause = Some((id, state));
+        Ok((id, state))
+    }
+
+    /// Requests presentation preferences while preserving the other preference.
+    /// # Errors
+    /// Rejects requests before the initial state or while another command is pending.
+    pub fn request_overlay(
+        &mut self,
+        captions: Option<CaptionChannel>,
+        subtitles: Option<bool>,
+    ) -> Result<(u32, OverlayState), PlaybackProtocolError> {
+        if self.phase != Phase::Active
+            || self.pending_selection.is_some()
+            || self.pending_pause.is_some()
+            || self.pending_overlay.is_some()
+            || self.pending_audio.is_some()
+            || self.pending_seek.is_some()
+            || self.pending_subtitle.is_some()
+        {
+            return Err(PlaybackProtocolError::InvalidState(
+                "overlay control is not ready",
+            ));
+        }
+        let mut state = self
+            .overlay_state
+            .ok_or(PlaybackProtocolError::InvalidState(
+                "overlay state is absent",
+            ))?;
+        if self
+            .selection
+            .is_none_or(|selection| selection.epoch != state.epoch)
+        {
+            return Err(PlaybackProtocolError::InvalidState(
+                "overlay epoch is not ready",
+            ));
+        }
+        if let Some(channel) = captions {
+            state.captions = channel;
+        }
+        if let Some(enabled) = subtitles {
+            state.subtitles = enabled;
+        }
+        let id = self.next_control_id;
+        self.next_control_id = id
+            .checked_add(1)
+            .ok_or(PlaybackProtocolError::InvalidState("control ID overflow"))?;
+        self.pending_overlay = Some((id, state));
+        Ok((id, state))
+    }
+
+    fn accept_overlay(
+        &mut self,
+        frame: Frame<'_>,
+    ) -> Result<SessionAction<'static>, PlaybackProtocolError> {
+        require_end(&frame, FrameKind::OverlayState)?;
+        let state = OverlayState::decode(frame.payload)?;
+        if self
+            .selection
+            .is_none_or(|selection| selection.epoch != state.epoch)
+        {
+            return Err(PlaybackProtocolError::InvalidState(
+                "overlay state epoch mismatch",
+            ));
+        }
+        if frame.header.id != 0 {
+            if self.pending_overlay != Some((frame.header.id, state)) {
+                return Err(PlaybackProtocolError::InvalidState(
+                    "unsolicited overlay result",
+                ));
+            }
+            self.pending_overlay = None;
+        } else if self.pending_overlay.is_some() {
+            return Err(PlaybackProtocolError::InvalidState(
+                "overlay announcement while pending",
+            ));
+        }
+        self.overlay_state = Some(state);
+        Ok(SessionAction::Overlay {
+            id: frame.header.id,
+            state,
+        })
+    }
+
+    fn accept_pause(
+        &mut self,
+        frame: Frame<'_>,
+    ) -> Result<SessionAction<'static>, PlaybackProtocolError> {
+        require_end(&frame, FrameKind::PauseState)?;
+        let state = PauseState::decode(frame.payload)?;
+        if self
+            .selection
+            .is_none_or(|selection| selection.epoch != state.epoch)
+        {
+            return Err(PlaybackProtocolError::InvalidState(
+                "pause state epoch mismatch",
+            ));
+        }
+        if frame.header.id != 0 {
+            if self.pending_pause != Some((frame.header.id, state)) {
+                return Err(PlaybackProtocolError::InvalidState(
+                    "unsolicited pause result",
+                ));
+            }
+            self.pending_pause = None;
+        }
+        Ok(SessionAction::Pause {
+            id: frame.header.id,
+            state,
+        })
+    }
+
+    /// Registers an audio-track request for the active title.
+    /// # Errors
+    /// Rejects a busy session or a request before initial audio state.
+    pub fn request_audio(
+        &mut self,
+        selection: AudioSelection,
+    ) -> Result<u32, PlaybackProtocolError> {
+        if self.phase != Phase::Active
+            || self.pending_selection.is_some()
+            || self.pending_pause.is_some()
+            || self.pending_overlay.is_some()
+            || self.pending_audio.is_some()
+            || self.pending_seek.is_some()
+            || self.pending_subtitle.is_some()
+        {
+            return Err(PlaybackProtocolError::InvalidState(
+                "audio control not ready",
+            ));
+        }
+        let previous = self
+            .audio_selection
+            .ok_or(PlaybackProtocolError::InvalidState(
+                "audio selection before ready",
+            ))?;
+        let id = self.next_control_id;
+        self.next_control_id = id
+            .checked_add(1)
+            .ok_or(PlaybackProtocolError::InvalidState("control ID overflow"))?;
+        self.pending_audio = Some((id, selection.track, previous.epoch));
+        Ok(id)
+    }
+    fn accept_audio_selection(
+        &mut self,
+        frame: Frame<'_>,
+    ) -> Result<SessionAction<'static>, PlaybackProtocolError> {
+        require_end(&frame, FrameKind::AudioSelectionResult)?;
+        let result = AudioSelectionResult::decode(frame.payload)?;
+        if self.selection.is_none_or(|s| s.epoch != result.epoch) {
+            return Err(PlaybackProtocolError::InvalidState(
+                "audio result epoch mismatch",
+            ));
+        }
+        if frame.header.id != 0 {
+            let (id, track, epoch) =
+                self.pending_audio
+                    .ok_or(PlaybackProtocolError::InvalidState(
+                        "unsolicited audio result",
+                    ))?;
+            if id != frame.header.id
+                || (result.applied && (result.track != track || result.epoch <= epoch))
+                || (!result.applied
+                    && self.audio_selection.is_none_or(|old| {
+                        old.track != result.track
+                            || old.epoch != result.epoch
+                            || old.available != result.available
+                    }))
+            {
+                return Err(PlaybackProtocolError::InvalidState(
+                    "audio result does not match request",
+                ));
+            }
+            self.pending_audio = None;
+        }
+        self.audio_selection = Some(result);
+        Ok(SessionAction::AudioSelection {
+            id: frame.header.id,
+            result,
+        })
+    }
+
+    /// Registers an subtitle-track request for the active title.
+    /// # Errors
+    /// Rejects a busy session or a request before initial subtitle state.
+    pub fn request_subtitle(
+        &mut self,
+        selection: SubtitleSelection,
+    ) -> Result<u32, PlaybackProtocolError> {
+        if self.phase != Phase::Active
+            || self.pending_selection.is_some()
+            || self.pending_pause.is_some()
+            || self.pending_overlay.is_some()
+            || self.pending_audio.is_some()
+            || self.pending_seek.is_some()
+            || self.pending_subtitle.is_some()
+        {
+            return Err(PlaybackProtocolError::InvalidState(
+                "subtitle control not ready",
+            ));
+        }
+        SubtitleSelection::decode(&selection.encode())?;
+        let previous = self
+            .subtitle_selection
+            .ok_or(PlaybackProtocolError::InvalidState(
+                "subtitle selection before ready",
+            ))?;
+        let id = self.next_control_id;
+        self.next_control_id = id
+            .checked_add(1)
+            .ok_or(PlaybackProtocolError::InvalidState("control ID overflow"))?;
+        self.pending_subtitle = Some((id, selection.track, previous.epoch));
+        Ok(id)
+    }
+    fn accept_subtitle_selection(
+        &mut self,
+        frame: Frame<'_>,
+    ) -> Result<SessionAction<'static>, PlaybackProtocolError> {
+        require_end(&frame, FrameKind::SubtitleSelectionResult)?;
+        let result = SubtitleSelectionResult::decode(frame.payload)?;
+        if self.selection.is_none_or(|s| s.epoch != result.epoch) {
+            return Err(PlaybackProtocolError::InvalidState(
+                "subtitle result epoch mismatch",
+            ));
+        }
+        if frame.header.id != 0 {
+            let (id, track, epoch) =
+                self.pending_subtitle
+                    .ok_or(PlaybackProtocolError::InvalidState(
+                        "unsolicited subtitle result",
+                    ))?;
+            if id != frame.header.id
+                || (result.applied && (result.track != track || result.epoch <= epoch))
+                || (!result.applied
+                    && self.subtitle_selection.is_none_or(|old| {
+                        old.track != result.track
+                            || old.epoch != result.epoch
+                            || old.available != result.available
+                    }))
+            {
+                return Err(PlaybackProtocolError::InvalidState(
+                    "subtitle result does not match request",
+                ));
+            }
+            self.pending_subtitle = None;
+        }
+        self.subtitle_selection = Some(result);
+        Ok(SessionAction::SubtitleSelection {
+            id: frame.header.id,
+            result,
+        })
+    }
+
+    fn accept_selection(
+        &mut self,
+        frame: Frame<'_>,
+    ) -> Result<SessionAction<'static>, PlaybackProtocolError> {
+        require_end(&frame, FrameKind::SelectionResult)?;
+        let result = SelectionResult::decode(frame.payload)?;
+        if result.chapters == 0
+            && self.host_capabilities.features
+                & dvd_p4_companion_protocol::features::FIRST_PLAY
+                == 0
+        {
+            return Err(PlaybackProtocolError::InvalidState(
+                "menu route without first-play negotiation",
+            ));
+        }
+        if self.audio_epoch != Some(result.epoch)
+            || self.video.as_ref().map(|video| video.config.epoch) != Some(result.epoch)
+        {
+            return Err(PlaybackProtocolError::InvalidState(
+                "selection epoch does not match A/V",
+            ));
+        }
+        if frame.header.id != 0 {
+            let (id, selected) =
+                self.pending_selection
+                    .ok_or(PlaybackProtocolError::InvalidState(
+                        "unsolicited chapter result",
+                    ))?;
+            if id != frame.header.id || (result.applied && selected != result.selection) {
+                return Err(PlaybackProtocolError::InvalidState(
+                    "chapter result does not match request",
+                ));
+            }
+            if result.applied && self.selection.is_none_or(|old| result.epoch <= old.epoch) {
+                return Err(PlaybackProtocolError::InvalidState(
+                    "chapter result did not advance epoch",
+                ));
+            }
+            if !result.applied
+                && self.selection.is_none_or(|old| {
+                    old.selection != result.selection || old.epoch != result.epoch
+                })
+            {
+                return Err(PlaybackProtocolError::InvalidState(
+                    "rejection changed playback selection",
+                ));
+            }
+            self.pending_selection = None;
+        } else {
+            let expected = self
+                .selection
+                .map_or(self.host_capabilities.selection, |old| old.selection);
+            if !result.applied || result.selection != expected {
+                return Err(PlaybackProtocolError::InvalidState(
+                    "unsolicited selection change",
+                ));
+            }
+        }
+        self.selection = Some(result);
+        Ok(SessionAction::Selection {
+            id: frame.header.id,
+            result,
+        })
     }
 
     /// Marks a dispatched MMC command complete so the next request may start.
@@ -557,17 +1089,57 @@ impl PlaybackSession {
         frame: Frame<'a>,
     ) -> Result<SessionAction<'a>, PlaybackProtocolError> {
         require_fixed(&frame, FrameKind::AudioConfig, AudioConfig::LEN)?;
-        let config = AudioConfig::decode(frame.payload)?;
-        require_new_epoch(
-            self.audio.as_ref().map(|state| state.timeline.epoch()),
-            config.epoch,
-        )?;
+        let setup = dvd_p4_companion_protocol::AudioSetup::decode(frame.payload)?;
+        require_new_epoch(self.audio_epoch, setup.epoch())?;
+        self.audio_epoch = Some(setup.epoch());
+        let dvd_p4_companion_protocol::AudioSetup::Pcm(config) = setup else {
+            self.audio = None;
+            return Ok(SessionAction::SilentConfig(setup.epoch()));
+        };
         self.audio = Some(AudioState {
             timeline: AudioTimeline::new(config),
             credit: CreditWindow::new(Capabilities::M3.audio_credit_frames),
             last_id: 0,
         });
         Ok(SessionAction::AudioConfig(config))
+    }
+
+    fn accept_audio_end(
+        &mut self,
+        frame: Frame<'_>,
+    ) -> Result<SessionAction<'static>, PlaybackProtocolError> {
+        use dvd_p4_companion_protocol::AudioEnd;
+        require_fixed(&frame, FrameKind::AudioEnd, AudioEnd::LEN)?;
+        let end = AudioEnd::decode(frame.payload)?;
+        self.audio
+            .as_mut()
+            .ok_or(PlaybackProtocolError::InvalidState(
+                "audio end without PCM configuration",
+            ))?
+            .timeline
+            .finish_audio_at(end)?;
+        Ok(SessionAction::AudioEnd)
+    }
+
+    fn audio_is_drained(&self) -> bool {
+        self.audio
+            .as_ref()
+            .is_some_and(|audio| audio.timeline.is_finished_and_drained())
+    }
+
+    fn observe_presentation_clock(
+        &mut self,
+        clock: Clock,
+        paused_ns: u64,
+    ) -> Result<PresentationClock, PlaybackProtocolError> {
+        self.audio
+            .as_mut()
+            .ok_or(PlaybackProtocolError::InvalidState(
+                "clock before audio configuration",
+            ))?
+            .timeline
+            .observe_presentation_clock(clock, paused_ns)
+            .map_err(Into::into)
     }
 
     fn accept_audio_data<'a>(
@@ -621,7 +1193,23 @@ impl PlaybackSession {
         frame: Frame<'a>,
     ) -> Result<SessionAction<'a>, PlaybackProtocolError> {
         require_flags(&frame, FrameKind::VideoFrame, 0)?;
-        let metadata = VideoFrame::decode(frame.payload)?;
+        let prefix = frame
+            .payload
+            .get(..VideoFrame::LEN)
+            .ok_or(ProtocolError::InvalidValue("video metadata length"))?;
+        let metadata = VideoFrame::decode(prefix)?;
+        let rectangle = if metadata.picture_flags & VideoFrame::HAS_DVD_OVERLAY != 0 {
+            Some(OverlayRect::decode(
+                frame
+                    .payload
+                    .get(VideoFrame::LEN..VideoFrame::LEN + OverlayRect::LEN)
+                    .ok_or(ProtocolError::InvalidValue("overlay rectangle length"))?,
+            )?)
+        } else {
+            None
+        };
+        let prefix_len = VideoFrame::LEN + rectangle.map_or(0, |_| OverlayRect::LEN);
+        let captions = decode_video_captions(&frame.payload[prefix_len..])?;
         let video = self
             .video
             .as_mut()
@@ -670,7 +1258,21 @@ impl PlaybackSession {
             video.credit.release(1)?;
             return Err(PlaybackProtocolError::Allocation);
         }
+        if rectangle.is_some_and(|r| !r.fits(video.config.width, video.config.height)) {
+            video.credit.release(1)?;
+            return Err(ProtocolError::InvalidValue("overlay rectangle bounds").into());
+        }
+        let overlay_len = rectangle.map_or(0, OverlayRect::byte_len);
+        let mut overlay = Vec::new();
+        if overlay.try_reserve_exact(overlay_len).is_err() {
+            video.credit.release(1)?;
+            return Err(PlaybackProtocolError::Allocation);
+        }
         video.pending = Some(PendingVideo {
+            rectangle,
+            overlay,
+            overlay_len,
+            captions,
             id: frame.header.id,
             frame: metadata,
             pixels,
@@ -724,17 +1326,86 @@ impl PlaybackSession {
                 "video data END does not mark the final byte",
             ));
         }
-        if !complete {
+        if !complete || pending.overlay_len != 0 {
             return Ok(SessionAction::None);
         }
+        Self::take_ready_video(video)
+    }
+
+    fn take_ready_video<'a>(
+        video: &mut VideoState,
+    ) -> Result<SessionAction<'a>, PlaybackProtocolError> {
         let Some(pending) = video.pending.take() else {
             return Err(PlaybackProtocolError::InvalidState("lost video frame"));
+        };
+        let overlay = if let Some(rectangle) = pending.rectangle {
+            let stride = usize::from(video.config.width) * 4;
+            let length = stride * usize::from(video.config.height);
+            let mut canvas = Vec::new();
+            canvas
+                .try_reserve_exact(length)
+                .map_err(|_| PlaybackProtocolError::Allocation)?;
+            canvas.resize(length, 0);
+            for (row, pixels) in pending
+                .overlay
+                .chunks_exact(usize::from(rectangle.width) * 4)
+                .enumerate()
+            {
+                let offset =
+                    (usize::from(rectangle.y) + row) * stride + usize::from(rectangle.x) * 4;
+                canvas[offset..offset + pixels.len()].copy_from_slice(pixels);
+            }
+            canvas
+        } else {
+            pending.overlay
         };
         video.last_id = pending.id;
         Ok(SessionAction::VideoReady {
             frame: pending.frame,
             pixels: pending.pixels,
+            captions: pending.captions,
+            overlay,
         })
+    }
+
+    fn accept_overlay_data<'a>(
+        &mut self,
+        frame: Frame<'a>,
+    ) -> Result<SessionAction<'a>, PlaybackProtocolError> {
+        let chunk = decode_mmc_data(frame.payload)?;
+        let video = self
+            .video
+            .as_mut()
+            .ok_or(PlaybackProtocolError::InvalidState(
+                "overlay before configuration",
+            ))?;
+        let pending = video
+            .pending
+            .as_mut()
+            .ok_or(PlaybackProtocolError::InvalidState("overlay without frame"))?;
+        if pending.overlay_len == 0
+            || pending.pixels.len() != pending.frame.data_len as usize
+            || pending.id != frame.header.id
+            || usize::try_from(chunk.offset).ok() != Some(pending.overlay.len())
+        {
+            return Err(PlaybackProtocolError::InvalidState(
+                "overlay identifier, order, or offset",
+            ));
+        }
+        if chunk.data.is_empty() || chunk.data.len() > pending.overlay_len - pending.overlay.len() {
+            return Err(PlaybackProtocolError::InvalidState("overlay chunk length"));
+        }
+        let complete = pending.overlay.len() + chunk.data.len() == pending.overlay_len;
+        if (frame.header.flags == FLAG_END) != complete {
+            return Err(PlaybackProtocolError::InvalidState(
+                "overlay END does not mark final byte",
+            ));
+        }
+        pending.overlay.extend_from_slice(chunk.data);
+        if !complete {
+            return Ok(SessionAction::None);
+        }
+        Self::take_ready_video(video)
     }
 
     fn accept_end<'a>(
@@ -758,9 +1429,7 @@ impl PlaybackSession {
             ));
         }
         let active_epoch = self
-            .audio
-            .as_ref()
-            .map(|audio| audio.timeline.epoch())
+            .audio_epoch
             .or_else(|| self.video.as_ref().map(|video| video.config.epoch));
         if active_epoch.is_some_and(|epoch| epoch != end.epoch) {
             return Err(PresentationError::StaleEpoch {
@@ -843,6 +1512,7 @@ fn require_next_id(previous: u32, next: u32) -> Result<(), PlaybackProtocolError
 }
 
 mod runtime {
+    use dvd_p4_companion_protocol::PayloadCodec;
     use std::{
         io::{self, Read, Write},
         sync::{Arc, Mutex, PoisonError, mpsc},
@@ -859,8 +1529,8 @@ mod runtime {
 
     use super::{
         Capabilities, Credit, DataDirection, Error, ErrorCode, FLAG_END, FrameKind,
-        PlaybackProtocolError, PlaybackSession, PresentationError, ProtocolError, SessionAction,
-        StartPosition, fmt,
+        PlaybackProtocolError, PlaybackSession, PlayerCommand, PresentationError, ProtocolError,
+        SessionAction, fmt,
     };
     use crate::{
         audio::{AudioSink, AudioSinkError, CpalAudioSink},
@@ -888,29 +1558,7 @@ mod runtime {
     const AUDIO_STALL_LIMIT: Duration = Duration::from_secs(15);
     const LINK_DIAGNOSTICS_INTERVAL: Duration = Duration::from_secs(5);
 
-    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-    struct VideoClockFallback {
-        anchor: Option<super::PresentationClock>,
-    }
-
-    impl VideoClockFallback {
-        fn observe(
-            &mut self,
-            epoch: u32,
-            pts_90khz: u64,
-            monotonic_ns: u64,
-        ) -> super::PresentationClock {
-            *self.anchor.get_or_insert(super::PresentationClock {
-                epoch,
-                pts_90khz,
-                monotonic_ns,
-            })
-        }
-
-        fn reset(&mut self) {
-            self.anchor = None;
-        }
-    }
+    use dvd_p4_player_core::video_clock::SilentVideoClock as VideoClockFallback;
 
     #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
     struct RecentLinkBytes {
@@ -942,7 +1590,7 @@ mod runtime {
     pub enum PlaybackRunError {
         /// Serial link or local channel I/O failed.
         Io(io::Error),
-        /// Peer input violated the version-2 protocol.
+        /// Peer input violated the protocol.
         Protocol(PlaybackProtocolError),
         /// CPAL configuration or queue submission failed.
         Audio(AudioSinkError),
@@ -1123,7 +1771,7 @@ mod runtime {
         }
     }
 
-    /// Runs a complete v2 link session while the caller owns the main-thread
+    /// Runs a complete playback link session while the caller owns the main-thread
     /// Winit presentation loop.
     ///
     /// Dedicated reader and writer threads drain both link directions while
@@ -1136,11 +1784,14 @@ mod runtime {
     pub fn run_session(
         link: &LinkSpec,
         drive: &DriveSpec,
-        start: StartPosition,
+        start: dvd_p4_player_core::presentation::PlaybackStart,
+        first_play: bool,
+        controls: &mpsc::Receiver<PlayerCommand>,
         video_commands: &mpsc::SyncSender<VideoCommand>,
         video_feedback: &mpsc::Receiver<VideoFeedback>,
     ) -> Result<(), PlaybackRunError> {
-        let result = run_session_on_link(link, drive, start, video_commands, video_feedback);
+        let result =
+            run_session_on_link(link, drive, start, first_play, controls, video_commands, video_feedback);
         if result.is_err() {
             let _ = video_commands.send(VideoCommand::End { drain: false });
         }
@@ -1150,7 +1801,9 @@ mod runtime {
     fn run_session_on_link(
         link: &LinkSpec,
         drive: &DriveSpec,
-        start: StartPosition,
+        start: dvd_p4_player_core::presentation::PlaybackStart,
+        first_play: bool,
+        controls: &mpsc::Receiver<PlayerCommand>,
         video_commands: &mpsc::SyncSender<VideoCommand>,
         video_feedback: &mpsc::Receiver<VideoFeedback>,
     ) -> Result<(), PlaybackRunError> {
@@ -1158,11 +1811,23 @@ mod runtime {
         eprintln!("link {}", link.description());
         let reader = LinkReader::spawn(Arc::clone(&link));
         let writer = LinkWriter::spawn(Arc::clone(&link));
+        let capabilities = Capabilities {
+            selection: start.selection,
+            audio_track: start.audio.track,
+            features: Capabilities::M3.features
+                | if first_play {
+                    dvd_p4_companion_protocol::features::FIRST_PLAY
+                } else {
+                    0
+                },
+            ..Capabilities::M3
+        };
         let result = run_session_inner(
             &reader,
             &writer,
             drive,
-            start,
+            capabilities,
+            controls,
             video_commands,
             video_feedback,
         );
@@ -1198,7 +1863,8 @@ mod runtime {
         reader: &LinkReader,
         writer: &LinkWriter,
         drive: &DriveSpec,
-        start: StartPosition,
+        capabilities: Capabilities,
+        controls: &mpsc::Receiver<PlayerCommand>,
         video_commands: &mpsc::SyncSender<VideoCommand>,
         video_feedback: &mpsc::Receiver<VideoFeedback>,
     ) -> Result<(), PlaybackRunError> {
@@ -1210,11 +1876,9 @@ mod runtime {
         let (result_sender, scsi_results) = mpsc::sync_channel::<ScsiResult>(1);
         thread::spawn(move || scsi_worker(drive, job_receiver, result_sender));
 
-        let mut session = PlaybackSession::announcing(Capabilities {
-            start,
-            ..Capabilities::M3
-        });
+        let mut session = PlaybackSession::announcing(capabilities);
         let mut audio: Option<Arc<CpalAudioSink>> = None;
+        let silent_clock = Arc::new(crate::presentation_clock::HostVideoClock::new());
         let mut scratch = vec![0_u8; MAX_FRAME_PAYLOAD as usize];
         let mut decoder = FrameDecoder::new(&mut scratch);
         let mut fallback_video_clock = VideoClockFallback::default();
@@ -1239,12 +1903,109 @@ mod runtime {
             timing.loop_max = timing.loop_max.max(loop_started.elapsed());
             loop_started = Instant::now();
             poll_scsi(writer, &mut session, &scsi_results)?;
+            if session.selection.is_some()
+                && session.pending_selection.is_none()
+                && session.pending_pause.is_none()
+                && session.pending_overlay.is_none()
+                && session.overlay_state.is_some_and(|state| {
+                    session
+                        .selection
+                        .is_some_and(|selection| selection.epoch == state.epoch)
+                })
+                && session.pending_audio.is_none()
+                && session.pending_seek.is_none()
+                && session.pending_subtitle.is_none()
+                && session.subtitle_selection.is_some()
+                && session.audio_selection.is_some()
+                && let Ok(command) = controls.try_recv()
+            {
+                match command {
+                    PlayerCommand::Chapter(selection) => {
+                        let id = session.request_chapter(selection)?;
+                        send_payload(
+                            writer,
+                            FrameKind::SelectChapter,
+                            FLAG_END,
+                            id,
+                            &selection.encode(),
+                        )?;
+                        eprintln!(
+                            "chapter request id={id} title={} chapter={}",
+                            selection.title, selection.chapter
+                        );
+                    }
+                    PlayerCommand::Seek(tick) => {
+                        let (id, position) = session.request_seek(tick)?;
+                        send_payload(writer, FrameKind::Seek, FLAG_END, id, &position.encode())?;
+                    }
+                    PlayerCommand::Audio(selection) => {
+                        send_output_clock(
+                            writer,
+                            &mut session,
+                            audio.as_deref(),
+                            &mut fallback_video_clock,
+                            &silent_clock,
+                        )?;
+                        let id = session.request_audio(selection)?;
+                        send_payload(
+                            writer,
+                            FrameKind::SelectAudio,
+                            FLAG_END,
+                            id,
+                            &selection.encode(),
+                        )?;
+                    }
+                    PlayerCommand::Subtitle(selection) => {
+                        send_output_clock(
+                            writer,
+                            &mut session,
+                            audio.as_deref(),
+                            &mut fallback_video_clock,
+                            &silent_clock,
+                        )?;
+                        let id = session.request_subtitle(selection)?;
+                        send_payload(
+                            writer,
+                            FrameKind::SelectSubtitle,
+                            FLAG_END,
+                            id,
+                            &selection.encode(),
+                        )?;
+                    }
+                    PlayerCommand::Subtitles(enabled) => {
+                        let (id, state) = session.request_overlay(None, Some(enabled))?;
+                        send_payload(
+                            writer,
+                            FrameKind::SetOverlayState,
+                            FLAG_END,
+                            id,
+                            &state.encode(),
+                        )?;
+                    }
+                    PlayerCommand::Captions(channel) => {
+                        let (id, state) = session.request_overlay(Some(channel), None)?;
+                        send_payload(
+                            writer,
+                            FrameKind::SetOverlayState,
+                            FLAG_END,
+                            id,
+                            &state.encode(),
+                        )?;
+                    }
+                    PlayerCommand::Pause(paused) => {
+                        let (id, state) = session.request_pause(paused)?;
+                        send_payload(writer, FrameKind::SetPaused, FLAG_END, id, &state.encode())?;
+                    }
+                }
+            }
             poll_audio(
                 writer,
                 &mut session,
                 audio.as_deref(),
                 &mut next_clock,
                 &mut next_audio_diagnostics,
+                &mut fallback_video_clock,
+                &silent_clock,
             )?;
             poll_video(writer, &mut session, video_feedback)?;
             if Instant::now() >= next_link_diagnostics {
@@ -1261,7 +2022,9 @@ mod runtime {
             }
 
             let Some(mut input) = reader.receive()? else {
-                if !session.expects_peer_frames() {
+                if !session.expects_peer_frames()
+                    || output_is_paused(audio.as_deref(), &silent_clock)
+                {
                     last_peer_frame = Instant::now();
                 } else if last_peer_frame.elapsed() >= PEER_SILENCE_LIMIT {
                     send_error_frame(writer, 0, ErrorCode::Timeout, "peer silent")?;
@@ -1341,6 +2104,7 @@ mod runtime {
                                     &mut session,
                                     action,
                                     &mut audio,
+                                    &silent_clock,
                                     &scsi_jobs,
                                     video_commands,
                                     video_feedback,
@@ -1377,7 +2141,7 @@ mod runtime {
                                     writer,
                                     frame.header.id,
                                     code,
-                                    "invalid v2 session",
+                                    "invalid v3 session",
                                 )?;
                                 return Err(error.into());
                             }
@@ -1424,12 +2188,13 @@ mod runtime {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn handle_action(
         writer: &LinkWriter,
         session: &mut PlaybackSession,
         action: SessionAction<'_>,
         audio: &mut Option<Arc<CpalAudioSink>>,
+        silent_clock: &Arc<crate::presentation_clock::HostVideoClock>,
         scsi_jobs: &mpsc::SyncSender<ScsiJob>,
         video_commands: &mpsc::SyncSender<VideoCommand>,
         video_feedback: &mpsc::Receiver<VideoFeedback>,
@@ -1438,13 +2203,66 @@ mod runtime {
     ) -> Result<bool, PlaybackRunError> {
         match action {
             SessionAction::None => {}
-            SessionAction::Hello(_) => send_payload(
-                writer,
-                FrameKind::Capabilities,
-                FLAG_END,
-                0,
-                &session.host_capabilities().encode(),
-            )?,
+            SessionAction::Seek { id, position } => eprintln!(
+                "seek result id={id} epoch={} tick_720khz={}",
+                position.epoch, position.tick_720khz
+            ),
+            SessionAction::SubtitleSelection { id, result } => eprintln!(
+                "subtitle result id={id} applied={} epoch={} track={} available=0x{:08x}",
+                result.applied, result.epoch, result.track, result.available
+            ),
+            SessionAction::AudioSelection { id, result } => eprintln!(
+                "audio result id={id} applied={} epoch={} track={} available=0x{:02x}",
+                result.applied, result.epoch, result.track, result.available
+            ),
+            SessionAction::Overlay { id, state } => {
+                video_commands
+                    .send(VideoCommand::Captions(state.captions))
+                    .map_err(|_| PlaybackRunError::WorkerStopped)?;
+                video_commands
+                    .send(VideoCommand::Subtitles(state.subtitles))
+                    .map_err(|_| PlaybackRunError::WorkerStopped)?;
+                eprintln!(
+                    "overlay result id={id} epoch={} captions={} subtitles={}",
+                    state.epoch,
+                    state.captions.number(),
+                    state.subtitles
+                );
+            }
+            SessionAction::Pause { id, state } => {
+                silent_clock.set_paused(state.paused);
+                if let Some(sink) = audio.as_ref() {
+                    sink.set_paused(state.paused)?;
+                }
+                eprintln!(
+                    "pause result id={id} epoch={} paused={}",
+                    state.epoch, state.paused
+                );
+            }
+            SessionAction::Selection { id, result } => eprintln!(
+                "chapter result id={id} applied={} epoch={} title={} chapter={} chapters={}",
+                result.applied,
+                result.epoch,
+                result.selection.title,
+                result.selection.chapter,
+                result.chapters
+            ),
+            SessionAction::Hello(capabilities) => {
+                if session.host_capabilities().features
+                    & dvd_p4_companion_protocol::features::FIRST_PLAY
+                    != 0
+                    && capabilities.features & dvd_p4_companion_protocol::features::FIRST_PLAY == 0
+                {
+                    return Err(PlaybackProtocolError::UnsupportedCapabilities.into());
+                }
+                send_payload(
+                    writer,
+                    FrameKind::Capabilities,
+                    FLAG_END,
+                    0,
+                    &session.host_capabilities().encode(),
+                )?;
+            }
             SessionAction::MmcReady { id, request, data } => scsi_jobs
                 .send(ScsiJob {
                     id,
@@ -1452,13 +2270,23 @@ mod runtime {
                     data,
                 })
                 .map_err(|_| PlaybackRunError::WorkerStopped)?,
+            SessionAction::SilentConfig(epoch) => {
+                video_commands
+                    .send(VideoCommand::Flush(epoch))
+                    .map_err(|_| PlaybackRunError::WorkerStopped)?;
+                wait_video_flush(epoch, video_feedback)?;
+                if let Some(sink) = audio.take() {
+                    sink.reset();
+                }
+                fallback_video_clock.reset();
+            }
             SessionAction::AudioConfig(config) => {
                 fallback_video_clock.reset();
+                video_commands
+                    .send(VideoCommand::Flush(config.epoch))
+                    .map_err(|_| PlaybackRunError::WorkerStopped)?;
+                wait_video_flush(config.epoch, video_feedback)?;
                 if let Some(sink) = audio.as_ref() {
-                    video_commands
-                        .send(VideoCommand::Flush(config.epoch))
-                        .map_err(|_| PlaybackRunError::WorkerStopped)?;
-                    wait_video_flush(config.epoch, video_feedback)?;
                     sink.start_epoch(config)?;
                 } else {
                     let sink = Arc::new(CpalAudioSink::open_default(
@@ -1475,6 +2303,14 @@ mod runtime {
                             "audio configuration did not stick",
                         ))?;
                 send_credit(writer, credit)?;
+            }
+            SessionAction::AudioEnd => {
+                audio
+                    .as_ref()
+                    .ok_or(PlaybackProtocolError::InvalidState(
+                        "audio end without sink",
+                    ))?
+                    .play_pending()?;
             }
             SessionAction::AudioData(packet) => {
                 let sink = audio.as_ref().ok_or(PlaybackProtocolError::InvalidState(
@@ -1497,19 +2333,47 @@ mod runtime {
                         ))?;
                 send_credit(writer, credit)?;
             }
-            SessionAction::VideoReady { frame, pixels } => {
-                let sink = Arc::clone(audio.as_ref().ok_or(
-                    PlaybackProtocolError::InvalidState("video arrived before audio clock"),
-                )?);
-                let clock = sink.clock();
-                let observation = select_video_clock(
-                    fallback_video_clock,
-                    session.observe_audio_clock(clock),
-                    frame.epoch,
-                    frame.pts_90khz,
-                    clock.monotonic_ns,
+            SessionAction::VideoReady {
+                frame,
+                pixels,
+                captions,
+                overlay,
+            } => {
+                let (sink, observation) = if let Some(sink) = audio.as_ref() {
+                    let (clock, paused_ns) = sink.clock_with_pause();
+                    let observation = select_video_clock(
+                        fallback_video_clock,
+                        session.observe_presentation_clock(clock, paused_ns),
+                        frame.epoch,
+                        frame.pts_90khz,
+                        clock.monotonic_ns,
+                        paused_ns,
+                    )?;
+                    (
+                        Arc::clone(sink) as Arc<dyn dvd_p4_player_core::output::VideoTiming>,
+                        observation,
+                    )
+                } else {
+                    let (now, paused) = silent_clock.snapshot();
+                    let observation = fallback_video_clock
+                        .observe(frame.epoch, frame.pts_90khz, now, paused)
+                        .map_err(PlaybackProtocolError::Presentation)?;
+                    (
+                        Arc::clone(silent_clock)
+                            as Arc<dyn dvd_p4_player_core::output::VideoTiming>,
+                        observation,
+                    )
+                };
+                dispatch_video(
+                    video_commands,
+                    sink,
+                    frame,
+                    pixels,
+                    captions,
+                    overlay,
+                    observation,
+                    timing,
                 )?;
-                dispatch_video(video_commands, sink, frame, pixels, observation, timing)?;
             }
             SessionAction::End(_) => return Ok(true),
             SessionAction::PeerError { code, diagnostic } => {
@@ -1528,6 +2392,7 @@ mod runtime {
         frame_epoch: u32,
         frame_pts_90khz: u64,
         monotonic_ns: u64,
+        paused_ns: u64,
     ) -> Result<super::PresentationClock, PlaybackProtocolError> {
         match audio_observation {
             Ok(observation) => {
@@ -1535,17 +2400,22 @@ mod runtime {
                 Ok(observation)
             }
             Err(PlaybackProtocolError::Presentation(PresentationError::MissingAudioAnchor)) => {
-                Ok(fallback.observe(frame_epoch, frame_pts_90khz, monotonic_ns))
+                fallback
+                    .observe(frame_epoch, frame_pts_90khz, monotonic_ns, paused_ns)
+                    .map_err(PlaybackProtocolError::Presentation)
             }
             Err(error) => Err(error),
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn dispatch_video(
         video_commands: &mpsc::SyncSender<VideoCommand>,
-        audio: Arc<CpalAudioSink>,
+        clock: Arc<dyn dvd_p4_player_core::output::VideoTiming>,
         frame: dvd_p4_companion_protocol::VideoFrame,
         pixels: Vec<u8>,
+        captions: Option<dvd_p4_playback::captions::CaptionScreens>,
+        overlay: Vec<u8>,
         observation: dvd_p4_player_core::PresentationClock,
         timing: &mut StageTiming,
     ) -> Result<(), PlaybackRunError> {
@@ -1567,11 +2437,14 @@ mod runtime {
         };
         let started = Instant::now();
         let sent = video_commands.send(VideoCommand::Frame {
+            overlay,
+            captions,
             frame,
             pixels,
             deadline_ns,
             drop_after_ns,
-            audio,
+            pause_offset_ns: clock.pause_offset_ns(),
+            clock,
         });
         timing.video_send_max = timing.video_send_max.max(started.elapsed());
         sent.map_err(|_| PlaybackRunError::WorkerStopped)
@@ -1659,13 +2532,90 @@ mod runtime {
         }
     }
 
+    fn output_is_paused(
+        audio: Option<&CpalAudioSink>,
+        silent: &crate::presentation_clock::HostVideoClock,
+    ) -> bool {
+        use dvd_p4_player_core::output::VideoTiming;
+        audio.map_or_else(|| silent.is_paused(), CpalAudioSink::is_paused)
+    }
+
+    fn send_output_clock(
+        writer: &LinkWriter,
+        session: &mut PlaybackSession,
+        audio: Option<&CpalAudioSink>,
+        fallback: &mut VideoClockFallback,
+        silent: &crate::presentation_clock::HostVideoClock,
+    ) -> Result<(), PlaybackRunError> {
+        if let Some(audio) = audio {
+            return send_audio_clock(writer, session, audio, fallback);
+        }
+        let (now, paused) = silent.snapshot();
+        match fallback.position(now, paused) {
+            Ok(position) => send_payload(
+                writer,
+                FrameKind::VideoClock,
+                FLAG_END,
+                0,
+                &position.encode(),
+            )?,
+            Err(PresentationError::MissingVideoAnchor) => {}
+            Err(error) => return Err(PlaybackProtocolError::Presentation(error).into()),
+        }
+        Ok(())
+    }
+
+    fn send_audio_clock(
+        writer: &LinkWriter,
+        session: &mut PlaybackSession,
+        audio: &CpalAudioSink,
+        fallback: &mut VideoClockFallback,
+    ) -> Result<(), PlaybackRunError> {
+        let (clock, paused_ns) = audio.clock_with_pause();
+        match session.observe_presentation_clock(clock, paused_ns) {
+            Ok(position) => {
+                send_payload(writer, FrameKind::Clock, FLAG_END, 0, &clock.encode())?;
+                if session.audio_is_drained() {
+                    send_payload(
+                        writer,
+                        FrameKind::VideoClock,
+                        FLAG_END,
+                        0,
+                        &position.encode(),
+                    )?;
+                }
+            }
+            Err(PlaybackProtocolError::Presentation(PresentationError::MissingAudioAnchor)) => {
+                match fallback.position(clock.monotonic_ns, paused_ns) {
+                    Ok(position) => send_payload(
+                        writer,
+                        FrameKind::VideoClock,
+                        FLAG_END,
+                        0,
+                        &position.encode(),
+                    )?,
+                    Err(PresentationError::MissingVideoAnchor) => {}
+                    Err(error) => return Err(PlaybackProtocolError::Presentation(error).into()),
+                }
+            }
+            Err(error) => return Err(error.into()),
+        }
+        Ok(())
+    }
+
     fn poll_audio(
         writer: &LinkWriter,
         session: &mut PlaybackSession,
         audio: Option<&CpalAudioSink>,
         next_clock: &mut Instant,
         next_diagnostics: &mut Instant,
+        fallback: &mut VideoClockFallback,
+        silent: &crate::presentation_clock::HostVideoClock,
     ) -> Result<(), PlaybackRunError> {
+        if Instant::now() >= *next_clock {
+            send_output_clock(writer, session, audio, fallback, silent)?;
+            *next_clock = Instant::now() + CLOCK_INTERVAL;
+        }
         let Some(audio) = audio else {
             return Ok(());
         };
@@ -1673,22 +2623,14 @@ mod runtime {
         if released != 0 {
             send_credit(writer, session.release_audio(released)?)?;
         }
-        if audio
-            .stalled_for()
-            .is_some_and(|stalled| stalled >= AUDIO_STALL_LIMIT)
+        if !audio.is_paused()
+            && !session.audio_is_drained()
+            && audio
+                .stalled_for()
+                .is_some_and(|stalled| stalled >= AUDIO_STALL_LIMIT)
         {
             send_error_frame(writer, 0, ErrorCode::Timeout, "audio starved")?;
             return Err(PlaybackRunError::Timeout("audio media"));
-        }
-        if Instant::now() >= *next_clock {
-            let clock = audio.clock();
-            match session.observe_audio_clock(clock) {
-                Ok(_) => send_payload(writer, FrameKind::Clock, FLAG_END, 0, &clock.encode())?,
-                Err(PlaybackProtocolError::Presentation(PresentationError::MissingAudioAnchor)) => {
-                }
-                Err(error) => return Err(error.into()),
-            }
-            *next_clock = Instant::now() + CLOCK_INTERVAL;
         }
         if Instant::now() >= *next_diagnostics {
             let diagnostics = audio.diagnostics();
@@ -2026,6 +2968,138 @@ mod runtime {
     mod tests {
         use super::*;
 
+        #[test]
+        #[allow(clippy::too_many_lines)] // Exercise configuration, preferences, pause, frames, and drain in one session.
+        fn silent_runtime_schedules_pauses_and_reports_position_without_audio_device() {
+            use dvd_p4_player_core::output::VideoTiming;
+            use dvd_p4_player_core::presentation::{CaptionChannel, OverlayState};
+            let (frames, wire) = mpsc::channel();
+            let writer = LinkWriter {
+                frames: Some(frames),
+                failure: Arc::new(Mutex::new(None)),
+                worker: None,
+            };
+            let mut session = PlaybackSession::new();
+            let mut audio = None;
+            let silent = Arc::new(crate::presentation_clock::HostVideoClock::new());
+            let (jobs, _job_receiver) = mpsc::sync_channel(1);
+            let (commands, video) = mpsc::sync_channel(4);
+            let (feedback, events) = mpsc::sync_channel(4);
+            let mut fallback = VideoClockFallback::default();
+            let mut timing = StageTiming::default();
+            feedback.send(VideoFeedback::Flushed(7)).unwrap();
+            handle_action(
+                &writer,
+                &mut session,
+                SessionAction::SilentConfig(7),
+                &mut audio,
+                &silent,
+                &jobs,
+                &commands,
+                &events,
+                &mut fallback,
+                &mut timing,
+            )
+            .unwrap();
+            assert!(audio.is_none());
+            assert!(matches!(video.recv().unwrap(), VideoCommand::Flush(7)));
+            assert!(wire.try_recv().is_err()); // Silent setup grants no PCM credit.
+            handle_action(
+                &writer,
+                &mut session,
+                SessionAction::Overlay {
+                    id: 1,
+                    state: OverlayState {
+                        epoch: 7,
+                        captions: CaptionChannel::from_number(4).unwrap(),
+                        subtitles: false,
+                    },
+                },
+                &mut audio,
+                &silent,
+                &jobs,
+                &commands,
+                &events,
+                &mut fallback,
+                &mut timing,
+            )
+            .unwrap();
+            assert!(
+                matches!(video.recv().unwrap(), VideoCommand::Captions(channel) if channel.number() == 4)
+            );
+            assert!(matches!(
+                video.recv().unwrap(),
+                VideoCommand::Subtitles(false)
+            ));
+            handle_action(
+                &writer,
+                &mut session,
+                SessionAction::Pause {
+                    id: 1,
+                    state: dvd_p4_player_core::presentation::PauseState {
+                        epoch: 7,
+                        paused: true,
+                    },
+                },
+                &mut audio,
+                &silent,
+                &jobs,
+                &commands,
+                &events,
+                &mut fallback,
+                &mut timing,
+            )
+            .unwrap();
+            assert!(silent.is_paused());
+            assert!(output_is_paused(None, &silent));
+            let frame = dvd_p4_companion_protocol::VideoFrame {
+                epoch: 7,
+                pts_90khz: 90_000,
+                duration_90khz: 3_600,
+                data_len: 6,
+                picture_flags: 0,
+            };
+            handle_action(
+                &writer,
+                &mut session,
+                SessionAction::VideoReady {
+                    frame,
+                    pixels: vec![128; 6],
+                    captions: None,
+                    overlay: vec![],
+                },
+                &mut audio,
+                &silent,
+                &jobs,
+                &commands,
+                &events,
+                &mut fallback,
+                &mut timing,
+            )
+            .unwrap();
+            let VideoCommand::Frame { clock: timing, .. } = video.recv().unwrap() else {
+                panic!("missing video");
+            };
+            assert!(timing.is_paused());
+            for _ in 0..2 {
+                send_output_clock(&writer, &mut session, None, &mut fallback, &silent).unwrap();
+                let bytes = wire.recv().unwrap();
+                assert_eq!(bytes[4], 0x43);
+                let position =
+                    dvd_p4_companion_protocol::PresentationClock::decode(&bytes[16..]).unwrap();
+                assert_eq!((position.epoch, position.pts_90khz), (7, 90_000));
+            }
+            silent.set_paused(false);
+            assert!(!timing.is_paused());
+            assert!(!output_is_paused(None, &silent));
+            feedback.send(VideoFeedback::Drained).unwrap();
+            drain_session(&writer, &mut session, None, &commands, &events).unwrap();
+            assert!(matches!(
+                video.recv().unwrap(),
+                VideoCommand::End { drain: true }
+            ));
+        }
+
         fn missing_anchor() -> Result<super::super::PresentationClock, PlaybackProtocolError> {
             Err(PlaybackProtocolError::Presentation(
                 PresentationError::MissingAudioAnchor,
@@ -2035,7 +3109,7 @@ mod runtime {
         #[test]
         fn video_fallback_paces_from_first_frame_without_audio_anchor() {
             let mut fallback = VideoClockFallback::default();
-            let first = select_video_clock(&mut fallback, missing_anchor(), 7, 90_000, 1_000)
+            let first = select_video_clock(&mut fallback, missing_anchor(), 7, 90_000, 1_000, 0)
                 .expect("missing audio anchor should select video fallback");
             assert_eq!(
                 first,
@@ -2046,7 +3120,7 @@ mod runtime {
                 }
             );
 
-            let later = select_video_clock(&mut fallback, missing_anchor(), 7, 93_003, 4_000)
+            let later = select_video_clock(&mut fallback, missing_anchor(), 7, 93_003, 4_000, 0)
                 .expect("later video should retain the bounded fallback anchor");
             assert_eq!(later, first);
         }
@@ -2054,19 +3128,20 @@ mod runtime {
         #[test]
         fn audio_clock_handoff_releases_and_rebases_fallback() {
             let mut fallback = VideoClockFallback::default();
-            select_video_clock(&mut fallback, missing_anchor(), 7, 90_000, 1_000).unwrap();
+            select_video_clock(&mut fallback, missing_anchor(), 7, 90_000, 1_000, 0).unwrap();
             let audio = super::super::PresentationClock {
                 epoch: 7,
                 pts_90khz: 91_800,
                 monotonic_ns: 21_000_000,
             };
             assert_eq!(
-                select_video_clock(&mut fallback, Ok(audio), 7, 93_003, 22_000_000),
+                select_video_clock(&mut fallback, Ok(audio), 7, 93_003, 22_000_000, 0),
                 Ok(audio)
             );
 
-            let next = select_video_clock(&mut fallback, missing_anchor(), 8, 180_000, 30_000_000)
-                .expect("a later epoch should establish a fresh fallback");
+            let next =
+                select_video_clock(&mut fallback, missing_anchor(), 8, 180_000, 30_000_000, 0)
+                    .expect("a later epoch should establish a fresh fallback");
             assert_eq!(
                 next,
                 super::super::PresentationClock {
@@ -2074,6 +3149,40 @@ mod runtime {
                     pts_90khz: 180_000,
                     monotonic_ns: 30_000_000,
                 }
+            );
+        }
+
+        #[test]
+        fn silent_frames_queued_during_pause_keep_the_same_resume_deadline() {
+            let mut fallback = VideoClockFallback::default();
+            select_video_clock(&mut fallback, missing_anchor(), 4, 90_000, 1_000_000_000, 0)
+                .unwrap();
+            let mut deadlines = Vec::new();
+            for (now, paused) in [
+                (3_000_000_000, 1_000_000_000),
+                (5_000_000_000, 3_000_000_000),
+            ] {
+                let reference =
+                    select_video_clock(&mut fallback, missing_anchor(), 4, 270_000, now, paused)
+                        .unwrap();
+                let VideoDecision::WaitUntil { deadline_ns, .. } = PresentationPolicy::default()
+                    .decide(4, 270_000, reference)
+                    .unwrap()
+                else {
+                    panic!("expected a future video deadline");
+                };
+                // The presentation loop adds pause time since this frame was
+                // queued. Both enqueue times must lead to the same deadline.
+                deadlines.push(deadline_ns + (4_000_000_000 - paused));
+            }
+            // Default policy permits presentation one millisecond early.
+            assert_eq!(deadlines, [6_999_000_000, 6_999_000_000]);
+            assert_eq!(
+                fallback
+                    .position(6_000_000_000, 4_000_000_000)
+                    .unwrap()
+                    .pts_90khz,
+                180_000
             );
         }
     }
@@ -2113,6 +3222,806 @@ mod tests {
             Ok(SessionAction::Hello(Capabilities::M3))
         );
         session
+    }
+
+    fn chapter_session() -> PlaybackSession {
+        let mut session = configured_video_session(1);
+        session
+            .accept(frame(
+                FrameKind::AudioConfig,
+                FLAG_END,
+                0,
+                &audio_config().encode(),
+            ))
+            .unwrap();
+        let result = SelectionResult {
+            epoch: 1,
+            selection: ChapterSelection::BEGINNING,
+            chapters: 21,
+            applied: true,
+        };
+        session
+            .accept(frame(
+                FrameKind::SelectionResult,
+                FLAG_END,
+                0,
+                &result.encode(),
+            ))
+            .unwrap();
+        session
+    }
+
+    #[test]
+    fn seek_waits_for_matching_epoch_and_accepts_clamped_target() {
+        for paused in [false, true] {
+            let mut session = chapter_session();
+            let (pause_id, state) = session.request_pause(paused).unwrap();
+            assert_eq!(
+                session
+                    .accept(frame(
+                        FrameKind::PauseState,
+                        FLAG_END,
+                        pause_id,
+                        &state.encode()
+                    ))
+                    .unwrap(),
+                SessionAction::Pause {
+                    id: pause_id,
+                    state
+                }
+            );
+            let (id, request) = session.request_seek(720_001).unwrap();
+            assert_eq!(
+                request,
+                SeekPosition {
+                    epoch: 1,
+                    tick_720khz: 720_001
+                }
+            );
+            assert!(session.request_pause(true).is_err());
+            assert!(
+                session
+                    .request_chapter(ChapterSelection::BEGINNING)
+                    .is_err()
+            );
+            assert!(session.request_audio(AudioSelection { track: 1 }).is_err());
+            assert!(session.request_seek(0).is_err());
+            let result = SeekPosition {
+                epoch: 2,
+                tick_720khz: 720_000,
+            };
+            assert!(
+                session
+                    .accept(frame(FrameKind::SeekResult, FLAG_END, id, &result.encode()))
+                    .is_err()
+            );
+            let mut audio = audio_config();
+            audio.epoch = 2;
+            session
+                .accept(frame(FrameKind::AudioConfig, FLAG_END, 0, &audio.encode()))
+                .unwrap();
+            let video = video_config(2);
+            session
+                .accept(frame(FrameKind::VideoConfig, FLAG_END, 0, &video.encode()))
+                .unwrap();
+            let selected = SelectionResult {
+                epoch: 2,
+                selection: ChapterSelection::BEGINNING,
+                chapters: 21,
+                applied: true,
+            };
+            session
+                .accept(frame(
+                    FrameKind::SelectionResult,
+                    FLAG_END,
+                    0,
+                    &selected.encode(),
+                ))
+                .unwrap();
+            let state = PauseState { epoch: 2, paused };
+            assert_eq!(
+                session
+                    .accept(frame(FrameKind::PauseState, FLAG_END, 0, &state.encode()))
+                    .unwrap(),
+                SessionAction::Pause { id: 0, state }
+            );
+            assert!(
+                session
+                    .accept(frame(
+                        FrameKind::SeekResult,
+                        FLAG_END,
+                        id + 1,
+                        &result.encode()
+                    ))
+                    .is_err()
+            );
+            assert_eq!(
+                session
+                    .accept(frame(FrameKind::SeekResult, FLAG_END, id, &result.encode()))
+                    .unwrap(),
+                SessionAction::Seek {
+                    id,
+                    position: result
+                }
+            );
+            assert!(session.pending_seek.is_none());
+            assert!(
+                session
+                    .accept(frame(FrameKind::SeekResult, FLAG_END, id, &result.encode()))
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn silent_audio_status_and_rejected_selection_keep_the_video_epoch() {
+        let mut session = chapter_session();
+        let initial = AudioSelectionResult {
+            epoch: 1,
+            track: 0,
+            available: 0,
+            applied: true,
+        };
+        session
+            .accept(frame(
+                FrameKind::AudioSelectionResult,
+                FLAG_END,
+                0,
+                &initial.encode(),
+            ))
+            .unwrap();
+        let id = session.request_audio(AudioSelection { track: 1 }).unwrap();
+        let rejected = AudioSelectionResult {
+            applied: false,
+            ..initial
+        };
+        session
+            .accept(frame(
+                FrameKind::AudioSelectionResult,
+                FLAG_END,
+                id,
+                &rejected.encode(),
+            ))
+            .unwrap();
+        assert_eq!(session.selection.unwrap().epoch, 1);
+        assert_eq!(session.audio_selection, Some(rejected));
+        assert!(session.pending_audio.is_none());
+    }
+
+    #[test]
+    fn audio_selection_waits_for_configs_and_rejection_keeps_the_old_epoch() {
+        let mut session = chapter_session();
+        let initial = AudioSelectionResult {
+            epoch: 1,
+            track: 1,
+            available: 5,
+            applied: true,
+        };
+        session
+            .accept(frame(
+                FrameKind::AudioSelectionResult,
+                FLAG_END,
+                0,
+                &initial.encode(),
+            ))
+            .unwrap();
+        let id = session.request_audio(AudioSelection { track: 2 }).unwrap();
+        let rejected = AudioSelectionResult {
+            applied: false,
+            ..initial
+        };
+        session
+            .accept(frame(
+                FrameKind::AudioSelectionResult,
+                FLAG_END,
+                id,
+                &rejected.encode(),
+            ))
+            .unwrap();
+        assert_eq!(session.selection.unwrap().epoch, 1);
+        let id = session.request_audio(AudioSelection { track: 3 }).unwrap();
+        let applied = AudioSelectionResult {
+            epoch: 2,
+            track: 3,
+            ..initial
+        };
+        assert!(
+            session
+                .accept(frame(
+                    FrameKind::AudioSelectionResult,
+                    FLAG_END,
+                    id,
+                    &applied.encode()
+                ))
+                .is_err()
+        );
+        session
+            .accept(frame(
+                FrameKind::VideoConfig,
+                FLAG_END,
+                0,
+                &video_config(2).encode(),
+            ))
+            .unwrap();
+        session
+            .accept(frame(
+                FrameKind::AudioConfig,
+                FLAG_END,
+                0,
+                &AudioConfig {
+                    epoch: 2,
+                    ..audio_config()
+                }
+                .encode(),
+            ))
+            .unwrap();
+        let route = SelectionResult {
+            epoch: 2,
+            ..session.selection.unwrap()
+        };
+        session
+            .accept(frame(
+                FrameKind::SelectionResult,
+                FLAG_END,
+                0,
+                &route.encode(),
+            ))
+            .unwrap();
+        session
+            .accept(frame(
+                FrameKind::AudioSelectionResult,
+                FLAG_END,
+                id,
+                &applied.encode(),
+            ))
+            .unwrap();
+        assert_eq!(session.audio_selection, Some(applied));
+        assert!(session.pending_audio.is_none());
+    }
+
+    #[test]
+    fn subtitle_request_waits_for_pending_audio_result() {
+        let mut session = chapter_session();
+        session.subtitle_selection = Some(SubtitleSelectionResult {
+            epoch: 1,
+            track: 1,
+            available: 1,
+            applied: true,
+        });
+        let initial_audio = AudioSelectionResult {
+            epoch: 1,
+            track: 1,
+            available: 1,
+            applied: true,
+        };
+        session
+            .accept(frame(
+                FrameKind::AudioSelectionResult,
+                FLAG_END,
+                0,
+                &initial_audio.encode(),
+            ))
+            .unwrap();
+        let audio_id = session.request_audio(AudioSelection { track: 2 }).unwrap();
+        assert!(
+            session
+                .request_subtitle(SubtitleSelection { track: 1 })
+                .is_err()
+        );
+        session
+            .accept(frame(
+                FrameKind::AudioSelectionResult,
+                FLAG_END,
+                audio_id,
+                &AudioSelectionResult {
+                    applied: false,
+                    ..initial_audio
+                }
+                .encode(),
+            ))
+            .unwrap();
+        assert!(
+            session
+                .request_subtitle(SubtitleSelection { track: 1 })
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn subtitle_selection_waits_for_configs_and_rejection_keeps_the_old_epoch() {
+        let mut session = chapter_session();
+        let initial = SubtitleSelectionResult {
+            epoch: 1,
+            track: 1,
+            available: 5,
+            applied: true,
+        };
+        session
+            .accept(frame(
+                FrameKind::SubtitleSelectionResult,
+                FLAG_END,
+                0,
+                &initial.encode(),
+            ))
+            .unwrap();
+        let id = session
+            .request_subtitle(SubtitleSelection { track: 2 })
+            .unwrap();
+        let rejected = SubtitleSelectionResult {
+            applied: false,
+            ..initial
+        };
+        session
+            .accept(frame(
+                FrameKind::SubtitleSelectionResult,
+                FLAG_END,
+                id,
+                &rejected.encode(),
+            ))
+            .unwrap();
+        assert_eq!(session.selection.unwrap().epoch, 1);
+        let id = session
+            .request_subtitle(SubtitleSelection { track: 3 })
+            .unwrap();
+        let applied = SubtitleSelectionResult {
+            epoch: 2,
+            track: 3,
+            ..initial
+        };
+        assert!(
+            session
+                .accept(frame(
+                    FrameKind::SubtitleSelectionResult,
+                    FLAG_END,
+                    id,
+                    &applied.encode()
+                ))
+                .is_err()
+        );
+        session
+            .accept(frame(
+                FrameKind::VideoConfig,
+                FLAG_END,
+                0,
+                &video_config(2).encode(),
+            ))
+            .unwrap();
+        session
+            .accept(frame(
+                FrameKind::AudioConfig,
+                FLAG_END,
+                0,
+                &AudioConfig {
+                    epoch: 2,
+                    ..audio_config()
+                }
+                .encode(),
+            ))
+            .unwrap();
+        let route = SelectionResult {
+            epoch: 2,
+            ..session.selection.unwrap()
+        };
+        session
+            .accept(frame(
+                FrameKind::SelectionResult,
+                FLAG_END,
+                0,
+                &route.encode(),
+            ))
+            .unwrap();
+        session
+            .accept(frame(
+                FrameKind::SubtitleSelectionResult,
+                FLAG_END,
+                id,
+                &applied.encode(),
+            ))
+            .unwrap();
+        assert_eq!(session.subtitle_selection, Some(applied));
+        assert!(session.pending_subtitle.is_none());
+    }
+
+    #[test]
+    fn overlay_results_require_epoch_request_and_exact_preferences() {
+        let mut session = chapter_session();
+        assert!(session.request_overlay(None, Some(false)).is_err());
+        let initial = OverlayState {
+            epoch: 1,
+            captions: CaptionChannel::OFF,
+            subtitles: true,
+        };
+        session
+            .accept(frame(
+                FrameKind::OverlayState,
+                FLAG_END,
+                0,
+                &initial.encode(),
+            ))
+            .unwrap();
+        let (id, desired) = session
+            .request_overlay(Some(CaptionChannel::from_number(2).unwrap()), None)
+            .unwrap();
+        assert!(desired.subtitles);
+        assert_eq!(session.overlay_state, Some(initial));
+        assert!(session.request_pause(true).is_err());
+        assert!(session.request_overlay(None, Some(false)).is_err());
+        for (token, state) in [
+            (id + 1, desired),
+            (
+                id,
+                OverlayState {
+                    epoch: 2,
+                    ..desired
+                },
+            ),
+            (
+                id,
+                OverlayState {
+                    subtitles: false,
+                    ..desired
+                },
+            ),
+        ] {
+            assert!(
+                session
+                    .accept(frame(
+                        FrameKind::OverlayState,
+                        FLAG_END,
+                        token,
+                        &state.encode()
+                    ))
+                    .is_err()
+            );
+            assert_eq!(session.overlay_state, Some(initial));
+        }
+        assert!(matches!(
+            session
+                .accept(frame(
+                    FrameKind::OverlayState,
+                    FLAG_END,
+                    id,
+                    &desired.encode()
+                ))
+                .unwrap(),
+            SessionAction::Overlay { .. }
+        ));
+        let (next, hidden) = session.request_overlay(None, Some(false)).unwrap();
+        assert_eq!(hidden.captions, desired.captions);
+        assert!(!hidden.subtitles);
+        session
+            .accept(frame(
+                FrameKind::OverlayState,
+                FLAG_END,
+                next,
+                &hidden.encode(),
+            ))
+            .unwrap();
+        assert!(
+            session
+                .accept(frame(
+                    FrameKind::OverlayState,
+                    FLAG_END,
+                    next,
+                    &hidden.encode()
+                ))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn pause_results_match_requests_and_preserve_the_epoch() {
+        let mut session = chapter_session();
+        let previous = session.selection;
+        for paused in [true, false] {
+            let (id, state) = session.request_pause(paused).unwrap();
+            assert!(
+                session
+                    .request_chapter(ChapterSelection::BEGINNING)
+                    .is_err()
+            );
+            assert!(session.request_pause(!paused).is_err());
+            let bad = PauseState { epoch: 2, ..state };
+            assert!(
+                session
+                    .accept(frame(FrameKind::PauseState, FLAG_END, id, &bad.encode()))
+                    .is_err()
+            );
+            assert!(
+                session
+                    .accept(frame(
+                        FrameKind::PauseState,
+                        FLAG_END,
+                        id + 1,
+                        &state.encode()
+                    ))
+                    .is_err()
+            );
+            assert!(matches!(
+                session
+                    .accept(frame(FrameKind::PauseState, FLAG_END, id, &state.encode()))
+                    .unwrap(),
+                SessionAction::Pause { .. }
+            ));
+            assert_eq!(session.selection, previous);
+            assert!(session.pending_pause.is_none());
+        }
+    }
+
+    #[test]
+    fn chapter_ack_requires_a_matching_request_and_new_av_epoch() {
+        let mut session = chapter_session();
+        let selection = ChapterSelection {
+            title: 1,
+            chapter: 9,
+        };
+        let id = session.request_chapter(selection).unwrap();
+        assert!(session.request_chapter(selection).is_err());
+        let result = SelectionResult {
+            epoch: 1,
+            selection,
+            chapters: 21,
+            applied: true,
+        };
+        assert!(
+            session
+                .accept(frame(
+                    FrameKind::SelectionResult,
+                    FLAG_END,
+                    id,
+                    &result.encode()
+                ))
+                .is_err()
+        );
+        let result = SelectionResult { epoch: 2, ..result };
+        assert!(
+            session
+                .accept(frame(
+                    FrameKind::SelectionResult,
+                    FLAG_END,
+                    id,
+                    &result.encode()
+                ))
+                .is_err()
+        );
+        session
+            .accept(frame(
+                FrameKind::AudioConfig,
+                FLAG_END,
+                0,
+                &AudioConfig {
+                    epoch: 2,
+                    ..audio_config()
+                }
+                .encode(),
+            ))
+            .unwrap();
+        session
+            .accept(frame(
+                FrameKind::VideoConfig,
+                FLAG_END,
+                0,
+                &video_config(2).encode(),
+            ))
+            .unwrap();
+        assert!(
+            session
+                .accept(frame(
+                    FrameKind::SelectionResult,
+                    FLAG_END,
+                    id + 1,
+                    &result.encode()
+                ))
+                .is_err()
+        );
+        assert_eq!(
+            session.accept(frame(
+                FrameKind::SelectionResult,
+                FLAG_END,
+                id,
+                &result.encode()
+            )),
+            Ok(SessionAction::Selection { id, result })
+        );
+        assert!(
+            session
+                .accept(frame(
+                    FrameKind::AudioData,
+                    FLAG_END,
+                    1,
+                    &audio_packet(90_000, 0)
+                ))
+                .is_err()
+        );
+        assert!(
+            session
+                .accept(frame(
+                    FrameKind::SelectionResult,
+                    FLAG_END,
+                    id,
+                    &result.encode()
+                ))
+                .is_err()
+        );
+        assert_eq!(session.request_chapter(selection).unwrap(), id + 1);
+    }
+
+    #[test]
+    fn invalid_chapter_rejection_preserves_live_audio_and_video() {
+        let mut session = chapter_session();
+        let id = session
+            .request_chapter(ChapterSelection {
+                title: 1,
+                chapter: 99,
+            })
+            .unwrap();
+        let result = SelectionResult {
+            epoch: 1,
+            selection: ChapterSelection::BEGINNING,
+            chapters: 21,
+            applied: false,
+        };
+        session
+            .accept(frame(
+                FrameKind::SelectionResult,
+                FLAG_END,
+                id,
+                &result.encode(),
+            ))
+            .unwrap();
+        session
+            .accept(frame(
+                FrameKind::AudioData,
+                FLAG_END,
+                1,
+                &audio_packet(90_000, 0),
+            ))
+            .unwrap();
+        session
+            .accept(frame(
+                FrameKind::VideoFrame,
+                0,
+                1,
+                &video_meta(1, 90_000).encode(),
+            ))
+            .unwrap();
+        assert_eq!(session.selection, Some(result));
+        assert!(session.pending_selection.is_none());
+    }
+
+    #[test]
+    fn silent_configuration_removes_pcm_credit_and_keeps_epoch_ordering() {
+        use dvd_p4_companion_protocol::AudioSetup;
+        let mut session = active_session();
+        session
+            .accept(frame(
+                FrameKind::AudioConfig,
+                FLAG_END,
+                0,
+                &audio_config().encode(),
+            ))
+            .unwrap();
+        let silent = AudioSetup::Silent { epoch: 2 }.encode();
+        assert_eq!(
+            session.accept(frame(FrameKind::AudioConfig, FLAG_END, 0, &silent)),
+            Ok(SessionAction::SilentConfig(2))
+        );
+        assert!(session.initial_audio_credit().is_none());
+        assert!(
+            session
+                .accept(frame(
+                    FrameKind::AudioData,
+                    FLAG_END,
+                    1,
+                    &audio_packet(0, 0)
+                ))
+                .is_err()
+        );
+        assert!(
+            session
+                .accept(frame(FrameKind::AudioConfig, FLAG_END, 0, &silent))
+                .is_err()
+        );
+        let pcm = AudioConfig {
+            epoch: 3,
+            ..audio_config()
+        };
+        session
+            .accept(frame(FrameKind::AudioConfig, FLAG_END, 0, &pcm.encode()))
+            .unwrap();
+        assert_eq!(session.initial_audio_credit().unwrap().epoch, 3);
+    }
+
+    #[test]
+    fn audio_end_validates_final_sample_and_hands_clock_to_video_after_drain() {
+        use dvd_p4_companion_protocol::AudioEnd;
+        let mut session = active_session();
+        session
+            .accept(frame(
+                FrameKind::AudioConfig,
+                FLAG_END,
+                0,
+                &audio_config().encode(),
+            ))
+            .unwrap();
+        session
+            .accept(frame(
+                FrameKind::AudioData,
+                FLAG_END,
+                1,
+                &audio_packet(0, 0),
+            ))
+            .unwrap();
+        let bad_end = AudioEnd {
+            epoch: 1,
+            end_sample: 3,
+        };
+        assert!(
+            session
+                .accept(frame(FrameKind::AudioEnd, FLAG_END, 0, &bad_end.encode()))
+                .is_err()
+        );
+        let end = AudioEnd {
+            end_sample: 2,
+            ..bad_end
+        };
+        assert_eq!(
+            session.accept(frame(FrameKind::AudioEnd, FLAG_END, 0, &end.encode())),
+            Ok(SessionAction::AudioEnd)
+        );
+        let mut clock = Clock {
+            epoch: 1,
+            sample_rate: 48_000,
+            rendered_frames: 1,
+            monotonic_ns: 0,
+            queued_frames: 1,
+            underruns: 0,
+        };
+        assert_eq!(
+            session
+                .observe_presentation_clock(clock, 0)
+                .unwrap()
+                .pts_90khz,
+            1
+        );
+        assert!(!session.audio_is_drained());
+        clock.rendered_frames = 2;
+        clock.queued_frames = 0;
+        clock.monotonic_ns = 1_000_000_000;
+        assert_eq!(
+            session
+                .observe_presentation_clock(clock, 0)
+                .unwrap()
+                .pts_90khz,
+            3
+        );
+        assert!(session.audio_is_drained());
+        clock.monotonic_ns = 2_000_000_000;
+        assert_eq!(
+            session
+                .observe_presentation_clock(clock, 0)
+                .unwrap()
+                .pts_90khz,
+            90_003
+        );
+        clock.monotonic_ns = 3_000_000_000;
+        assert_eq!(
+            session
+                .observe_presentation_clock(clock, 1_000_000_000)
+                .unwrap()
+                .pts_90khz,
+            90_003
+        );
+        assert!(
+            session
+                .accept(frame(
+                    FrameKind::AudioData,
+                    FLAG_END,
+                    2,
+                    &audio_packet(3, 2)
+                ))
+                .is_err()
+        );
     }
 
     #[test]
@@ -2195,7 +4104,9 @@ mod tests {
             session.accept(frame(FrameKind::VideoData, FLAG_END, 1, &second)),
             Ok(SessionAction::VideoReady {
                 frame: metadata,
-                pixels: vec![1, 2, 3, 4, 5, 6]
+                pixels: vec![1, 2, 3, 4, 5, 6],
+                captions: None,
+                overlay: Vec::new(),
             })
         );
     }
@@ -2259,6 +4170,187 @@ mod tests {
             ))
             .unwrap();
         session
+    }
+
+    #[test]
+    fn caption_snapshot_is_bound_to_complete_picture_and_absence_clears_it() {
+        let mut session = configured_video_session(2);
+        let mut header = video_meta(2, 0).encode().to_vec();
+        header.resize(
+            VideoFrame::LEN + dvd_p4_companion_protocol::captions::SNAPSHOT_BYTES,
+            0,
+        );
+        header[VideoFrame::LEN..VideoFrame::LEN + 6].copy_from_slice(&[b'H', 0, 0, 0, 4, 5]);
+        session
+            .accept(frame(FrameKind::VideoFrame, 0, 1, &header))
+            .unwrap();
+        let data = [0, 0, 0, 0, 1, 2, 3, 4, 5, 6];
+        let SessionAction::VideoReady {
+            captions: Some(screens),
+            ..
+        } = session
+            .accept(frame(FrameKind::VideoData, FLAG_END, 1, &data))
+            .unwrap()
+        else {
+            panic!("missing caption snapshot");
+        };
+        assert_eq!(screens[0][0].glyph, 'H');
+        assert_eq!(screens[0][0].colour, 4);
+        assert!(screens[0][0].underline && screens[0][0].flash);
+        session
+            .accept(frame(
+                FrameKind::VideoFrame,
+                0,
+                2,
+                &video_meta(2, 3600).encode(),
+            ))
+            .unwrap();
+        assert!(matches!(
+            session
+                .accept(frame(FrameKind::VideoData, FLAG_END, 2, &data))
+                .unwrap(),
+            SessionAction::VideoReady { captions: None, .. }
+        ));
+        header.pop();
+        assert!(
+            session
+                .accept(frame(FrameKind::VideoFrame, 0, 3, &header))
+                .is_err()
+        );
+        // Invalid metadata has not consumed the identifier or frame credit.
+        assert!(
+            session
+                .accept(frame(
+                    FrameKind::VideoFrame,
+                    0,
+                    3,
+                    &video_meta(2, 7200).encode()
+                ))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn overlay_is_atomic_with_video_and_rejects_bad_chunk_boundaries() {
+        let mut session = configured_video_session(2);
+        let mut metadata = video_meta(2, 0);
+        metadata.picture_flags = VideoFrame::HAS_DVD_OVERLAY | VideoFrame::FORCED_DVD_OVERLAY;
+        let mut header = metadata.encode().to_vec();
+        header.extend_from_slice(&[0, 0, 0, 0, 2, 0, 2, 0]);
+        session
+            .accept(frame(FrameKind::VideoFrame, 0, 1, &header))
+            .unwrap();
+        let yuv = [0, 0, 0, 0, 1, 2, 3, 4, 5, 6];
+        assert!(
+            session
+                .accept(frame(FrameKind::OverlayData, FLAG_END, 1, &[0; 20]))
+                .is_err()
+        );
+        assert_eq!(
+            session.accept(frame(FrameKind::VideoData, FLAG_END, 1, &yuv)),
+            Ok(SessionAction::None)
+        );
+        assert!(
+            session
+                .accept(frame(FrameKind::OverlayData, FLAG_END, 1, &[0; 12]))
+                .is_err()
+        );
+        assert_eq!(
+            session.accept(frame(FrameKind::OverlayData, 0, 1, &[0; 12])),
+            Ok(SessionAction::None)
+        );
+        assert!(
+            session
+                .accept(frame(FrameKind::OverlayData, FLAG_END, 1, &[0; 12]))
+                .is_err()
+        );
+        let mut last = [255; 12];
+        last[..4].copy_from_slice(&[8, 0, 0, 0]);
+        let SessionAction::VideoReady {
+            frame: received,
+            pixels,
+            overlay,
+            ..
+        } = session
+            .accept(frame(FrameKind::OverlayData, FLAG_END, 1, &last))
+            .unwrap()
+        else {
+            panic!("incomplete overlay");
+        };
+        assert_eq!(received, metadata);
+        assert_eq!(pixels, [1, 2, 3, 4, 5, 6]);
+        assert_eq!(
+            overlay,
+            [
+                0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255
+            ]
+        );
+        assert!(
+            session
+                .accept(frame(FrameKind::OverlayData, FLAG_END, 1, &last))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn cropped_overlay_restores_position_and_clears_next_picture() {
+        let mut session = configured_video_session(2);
+        let mut metadata = video_meta(2, 0);
+        metadata.picture_flags = VideoFrame::HAS_DVD_OVERLAY;
+        let mut header = metadata.encode().to_vec();
+        header.extend_from_slice(&[1, 0, 0, 0, 2, 0, 2, 0]);
+        assert!(
+            session
+                .accept(frame(FrameKind::VideoFrame, 0, 1, &header))
+                .is_err()
+        );
+        header[28] = 1;
+        session
+            .accept(frame(FrameKind::VideoFrame, 0, 1, &header))
+            .unwrap();
+        session
+            .accept(frame(
+                FrameKind::VideoData,
+                FLAG_END,
+                1,
+                &[0, 0, 0, 0, 1, 2, 3, 4, 5, 6],
+            ))
+            .unwrap();
+        let SessionAction::VideoReady { overlay, .. } = session
+            .accept(frame(
+                FrameKind::OverlayData,
+                FLAG_END,
+                1,
+                &[0, 0, 0, 0, 11, 12, 13, 14, 21, 22, 23, 24],
+            ))
+            .unwrap()
+        else {
+            panic!("incomplete rectangle")
+        };
+        assert_eq!(
+            overlay,
+            [0, 0, 0, 0, 11, 12, 13, 14, 0, 0, 0, 0, 21, 22, 23, 24]
+        );
+        session
+            .accept(frame(
+                FrameKind::VideoFrame,
+                0,
+                2,
+                &video_meta(2, 3600).encode(),
+            ))
+            .unwrap();
+        let SessionAction::VideoReady { overlay, .. } = session
+            .accept(frame(
+                FrameKind::VideoData,
+                FLAG_END,
+                2,
+                &[0, 0, 0, 0, 1, 2, 3, 4, 5, 6],
+            ))
+            .unwrap()
+        else {
+            panic!("incomplete clear picture")
+        };
+        assert!(overlay.is_empty());
     }
 
     fn push_frame(buffer: &mut Vec<u8>, kind: FrameKind, flags: u16, id: u32, payload: &[u8]) {

@@ -1,12 +1,17 @@
 #![no_std]
 #![doc = "Portable audio-master presentation timing and bounded credit policy."]
 
+pub mod control;
 pub mod geometry;
+pub mod menu_timing;
+pub mod output;
+pub mod presentation;
+pub mod video_clock;
 
 #[cfg(test)]
 extern crate std;
 
-use dvd_p4_companion_protocol::{AudioConfig, AudioData, Clock};
+use presentation::{AudioConfig, AudioData, Clock};
 
 /// MPEG system-clock frequency used by companion timestamps.
 pub const PTS_HZ: u64 = 90_000;
@@ -31,6 +36,8 @@ pub enum PresentationError {
     ClockRegressed,
     /// Timing was requested before the first audio packet established an anchor.
     MissingAudioAnchor,
+    /// PCM arrived after the producer closed this epoch's audio stream.
+    AudioEnded,
     /// Video timing was requested before an explicit PTS established an anchor.
     MissingVideoAnchor,
     /// A raw PES timestamp exceeded its 33-bit field or regressed after
@@ -224,12 +231,12 @@ pub enum CreditError {
     OverReleased { released: u32, in_use: u32 },
 }
 
-/// Audio position paired with the host monotonic clock.
+/// Media position paired with the platform monotonic clock.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PresentationClock {
     /// Discontinuity generation.
     pub epoch: u32,
-    /// Audio playhead in the unwrapped 90 kHz timeline.
+    /// Media playhead or timing reference in the unwrapped 90 kHz timeline.
     pub pts_90khz: u64,
     /// Monotonic time at which the observation was made.
     pub monotonic_ns: u64,
@@ -242,6 +249,8 @@ pub struct AudioTimeline {
     anchor: Option<AudioAnchor>,
     next_sample: u64,
     last_clock: Option<Clock>,
+    audio_ended: bool,
+    tail_clock: Option<video_clock::SilentVideoClock>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -259,7 +268,90 @@ impl AudioTimeline {
             anchor: None,
             next_sample: 0,
             last_clock: None,
+            audio_ended: false,
+            tail_clock: None,
         }
+    }
+
+    /// Whether accepted audio has established a media-time anchor.
+    #[must_use]
+    pub const fn has_anchor(&self) -> bool {
+        self.anchor.is_some()
+    }
+
+    /// Declares that all PCM for this epoch has been accepted. Repeated calls
+    /// are harmless. An empty queue alone does not declare the end of audio.
+    pub fn finish_audio(&mut self) {
+        self.audio_ended = true;
+    }
+
+    /// Validates the producer's final sample index before closing audio.
+    /// # Errors
+    /// Rejects a different epoch or a final index that does not match accepted PCM.
+    pub fn finish_audio_at(
+        &mut self,
+        end: presentation::AudioEnd,
+    ) -> Result<(), PresentationError> {
+        self.check_epoch(end.epoch)?;
+        if end.end_sample != self.next_sample {
+            return Err(PresentationError::NonContiguousAudio {
+                expected: self.next_sample,
+                actual: end.end_sample,
+            });
+        }
+        self.finish_audio();
+        Ok(())
+    }
+
+    /// Whether declared audio completion has reached the output device.
+    #[must_use]
+    pub fn is_finished_and_drained(&self) -> bool {
+        self.audio_ended
+            && self.last_clock.is_some_and(|clock| {
+                clock.rendered_frames == self.next_sample && clock.queued_frames == 0
+            })
+    }
+
+    /// Correlates consumed PCM, then advances on monotonic time after the
+    /// declared final sample drains. User pause time does not advance the tail.
+    /// Platforms must sample monotonic time and cumulative pause time together.
+    /// # Errors
+    /// Rejects invalid audio clocks, regressing pause counters, and overflow.
+    pub fn observe_presentation_clock(
+        &mut self,
+        clock: Clock,
+        paused_ns: u64,
+    ) -> Result<PresentationClock, PresentationError> {
+        let mut next = *self;
+        let position = next.observe_clock(clock)?;
+        if next.tail_clock.is_some() && clock.queued_frames != 0 {
+            return Err(PresentationError::ClockRegressed);
+        }
+        if next.audio_ended && clock.rendered_frames > next.next_sample {
+            return Err(PresentationError::NonContiguousAudio {
+                expected: next.next_sample,
+                actual: clock.rendered_frames,
+            });
+        }
+        let position = if next.audio_ended
+            && clock.rendered_frames == next.next_sample
+            && clock.queued_frames == 0
+        {
+            let tail = next
+                .tail_clock
+                .get_or_insert_with(video_clock::SilentVideoClock::default);
+            tail.observe(
+                position.epoch,
+                position.pts_90khz,
+                clock.monotonic_ns,
+                paused_ns,
+            )?;
+            tail.position(clock.monotonic_ns, paused_ns)?
+        } else {
+            position
+        };
+        *self = next;
+        Ok(position)
     }
 
     /// Active discontinuity epoch.
@@ -286,6 +378,9 @@ impl AudioTimeline {
     /// inconsistent timestamp, or arithmetic overflow.
     pub fn accept_audio(&mut self, packet: &AudioData<'_>) -> Result<u64, PresentationError> {
         self.check_epoch(packet.epoch)?;
+        if self.audio_ended {
+            return Err(PresentationError::AudioEnded);
+        }
         let mut missing = 0;
         if let Some(anchor) = self.anchor {
             missing = packet.first_sample.checked_sub(self.next_sample).ok_or(
@@ -491,7 +586,7 @@ fn ticks_to_ns(ticks: u64) -> Result<u64, PresentationError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dvd_p4_companion_protocol::SampleFormat;
+    use crate::presentation::SampleFormat;
 
     const AUDIO: AudioConfig = AudioConfig {
         epoch: 7,
@@ -519,6 +614,169 @@ mod tests {
             queued_frames: 0,
             underruns: 0,
         }
+    }
+
+    #[test]
+    fn audio_tail_requires_explicit_end_and_drain_then_excludes_pause() {
+        let config = AudioConfig {
+            epoch: 1,
+            sample_rate: 48_000,
+            channels: 2,
+            format: presentation::SampleFormat::Signed16LittleEndian,
+        };
+        let mut timeline = AudioTimeline::new(config);
+        let packet = AudioData {
+            epoch: 1,
+            pts_90khz: 90_000,
+            first_sample: 0,
+            frames: 48_000,
+            samples_le: &[],
+        };
+        timeline.accept_audio(&packet).unwrap();
+        let mut clock = Clock {
+            epoch: 1,
+            sample_rate: 48_000,
+            rendered_frames: 48_000,
+            monotonic_ns: 1_000_000_000,
+            queued_frames: 0,
+            underruns: 1,
+        };
+        assert_eq!(
+            timeline
+                .observe_presentation_clock(clock, 0)
+                .unwrap()
+                .pts_90khz,
+            180_000
+        );
+        clock.monotonic_ns = 2_000_000_000;
+        assert_eq!(
+            timeline
+                .observe_presentation_clock(clock, 0)
+                .unwrap()
+                .pts_90khz,
+            180_000
+        );
+        timeline.finish_audio();
+        let saved = timeline;
+        timeline.finish_audio();
+        assert_eq!(timeline, saved);
+        assert_eq!(
+            timeline.accept_audio(&packet),
+            Err(PresentationError::AudioEnded)
+        );
+        assert_eq!(
+            timeline
+                .observe_presentation_clock(clock, 0)
+                .unwrap()
+                .pts_90khz,
+            180_000
+        );
+        for (seconds, paused_seconds, expected) in [
+            (3, 0, 270_000),
+            (5, 2, 270_000),
+            (6, 3, 270_000),
+            (7, 3, 360_000),
+        ] {
+            clock.monotonic_ns = seconds * 1_000_000_000;
+            assert_eq!(
+                timeline
+                    .observe_presentation_clock(clock, paused_seconds * 1_000_000_000)
+                    .unwrap()
+                    .pts_90khz,
+                expected
+            );
+        }
+        let saved = timeline;
+        for (invalid, pause) in [
+            (Clock { epoch: 2, ..clock }, 3_000_000_000),
+            (
+                Clock {
+                    rendered_frames: 48_001,
+                    ..clock
+                },
+                3_000_000_000,
+            ),
+            (
+                Clock {
+                    queued_frames: 1,
+                    ..clock
+                },
+                3_000_000_000,
+            ),
+            (clock, 2_000_000_000),
+        ] {
+            assert!(timeline.observe_presentation_clock(invalid, pause).is_err());
+            assert_eq!(timeline, saved);
+        }
+        timeline = AudioTimeline::new(config);
+        timeline.accept_audio(&packet).unwrap();
+        assert_eq!(
+            timeline
+                .observe_presentation_clock(clock, 0)
+                .unwrap()
+                .pts_90khz,
+            180_000
+        );
+    }
+
+    #[test]
+    fn declared_audio_end_waits_for_final_consumed_sample() {
+        let mut timeline = AudioTimeline::new(AudioConfig {
+            epoch: 1,
+            sample_rate: 48_000,
+            channels: 2,
+            format: presentation::SampleFormat::Signed16LittleEndian,
+        });
+        timeline
+            .accept_audio(&AudioData {
+                epoch: 1,
+                pts_90khz: 90_000,
+                first_sample: 0,
+                frames: 48_000,
+                samples_le: &[],
+            })
+            .unwrap();
+        timeline.finish_audio();
+        let mut clock = Clock {
+            epoch: 1,
+            sample_rate: 48_000,
+            rendered_frames: 24_000,
+            monotonic_ns: 1_000_000_000,
+            queued_frames: 24_000,
+            underruns: 0,
+        };
+        assert_eq!(
+            timeline
+                .observe_presentation_clock(clock, 0)
+                .unwrap()
+                .pts_90khz,
+            135_000
+        );
+        clock.monotonic_ns = 5_000_000_000;
+        assert_eq!(
+            timeline
+                .observe_presentation_clock(clock, 0)
+                .unwrap()
+                .pts_90khz,
+            135_000
+        );
+        clock.rendered_frames = 48_000;
+        clock.queued_frames = 0;
+        assert_eq!(
+            timeline
+                .observe_presentation_clock(clock, 0)
+                .unwrap()
+                .pts_90khz,
+            180_000
+        );
+        clock.monotonic_ns = 6_000_000_000;
+        assert_eq!(
+            timeline
+                .observe_presentation_clock(clock, 0)
+                .unwrap()
+                .pts_90khz,
+            270_000
+        );
     }
 
     #[test]

@@ -1,129 +1,15 @@
-//! DVD GOP user data associated with pictures before display-order delivery.
-use dvd_p4_cea608::Packet;
-use dvd_p4_mpeg2::{StartCodeUnit, StartCodeUnitAssembler};
-use std::{collections::VecDeque, io};
-pub(crate) struct Extractor {
-    units: StartCodeUnitAssembler,
-    groups: VecDeque<(u64, Option<Packet>)>,
-    before_picture: bool,
-    disabled: bool,
-}
-impl Default for Extractor {
-    fn default() -> Self {
-        Self {
-            units: StartCodeUnitAssembler::new(4 * 1024 * 1024),
-            groups: VecDeque::new(),
-            before_picture: false,
-            disabled: false,
-        }
-    }
-}
-impl Extractor {
-    pub fn push(&mut self, bytes: &[u8]) -> io::Result<()> {
-        if self.disabled {
-            return Ok(());
-        }
-        let mut result = Ok(());
-        let groups = &mut self.groups;
-        let before = &mut self.before_picture;
-        self.units
-            .push(bytes, |unit| {
-                if result.is_ok() {
-                    result = Self::unit(groups, before, unit);
-                }
-            })
-            .map_err(|e| io::Error::other(format!("CC elementary stream {e:?}")))?;
-        result
-    }
-    fn unit(
-        groups: &mut VecDeque<(u64, Option<Packet>)>,
-        before: &mut bool,
-        unit: StartCodeUnit<'_>,
-    ) -> io::Result<()> {
-        match unit.start_code.code {
-            0xb8 => {
-                if groups.len() >= 64 {
-                    return Err(io::Error::other("CC GOP queue exceeds 64"));
-                }
-                groups.push_back((unit.start_code.prefix_offset, None));
-                *before = true;
-            }
-            0x00 => *before = false,
-            0xb2 if *before => {
-                if let Some(packet) = Packet::parse(unit.payload)
-                    .map_err(|e| io::Error::other(format!("DVD CC packet {e:?}")))?
-                {
-                    let group = groups
-                        .back_mut()
-                        .ok_or_else(|| io::Error::other("CC without GOP"))?;
-                    if group.1.is_some() {
-                        return Err(io::Error::other("duplicate CC GOP packet"));
-                    }
-                    group.1 = Some(packet);
-                }
-            }
-            _ => {}
-        }
-        Ok(())
-    }
-    pub fn picture(
-        &mut self,
-        source: u64,
-        temporal: u16,
-        duration: u32,
-    ) -> io::Result<[Option<[u8; 2]>; 2]> {
-        while self.groups.len() > 1 && self.groups[1].0 < source {
-            self.groups.pop_front();
-        }
-        let Some((offset, Some(packet))) = self.groups.front() else {
-            return Ok([None; 2]);
-        };
-        if *offset >= source {
-            return Ok([None; 2]);
-        }
-        if duration != 3003 {
-            self.disabled = true;
-            self.groups.clear();
-            return Err(io::Error::other(
-                "DVD CC currently requires 29.97 fps without repeated fields",
-            ));
-        }
-        if temporal >= u16::from(packet.frames) {
-            return Ok([None; 2]);
-        }
-        Ok(packet.frame(temporal))
-    }
-}
+//! Shared DVD caption extraction.
+pub(crate) use dvd_p4_playback::captions::Extractor;
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::{
         dvd_decode::{self, Observer},
         dvd_navigation::Navigator,
     };
     use dvd_p4_host::HostDecodedFrame;
     use dvd_p4_player_core::VideoTimestamp;
-    #[test]
-    fn extraction_survives_every_split_and_selects_display_index() {
-        let bytes = [
-            0, 0, 1, 0xb8, 0, 8, 0, 0x40, 0, 0, 1, 0xb2, 0x43, 0x43, 1, 0xf8, 0x84, 0xff, 0x94,
-            0x20, 0xfe, 0x80, 0x80, 0xff, 0xc8, 0x49, 0xfe, 0x80, 0x80, 0, 0, 1, 0, 0, 0, 0, 0, 0,
-            0, 1, 1,
-        ];
-        for split in 0..=bytes.len() {
-            let mut e = Extractor::default();
-            e.push(&bytes[..split]).unwrap();
-            e.push(&bytes[split..]).unwrap();
-            assert_eq!(e.picture(34, 1, 3003).unwrap()[0], Some([0xc8, 0x49]));
-            assert_eq!(e.picture(34, 0, 3003).unwrap()[0], Some([0x94, 0x20]));
-            assert!(e.picture(34, 0, 4504).is_err());
-            // A later ordinary picture cannot restart a partially decoded service.
-            e.push(&bytes).unwrap();
-            assert_eq!(e.picture(34, 0, 3003).unwrap(), [None; 2]);
-            assert_eq!(e.picture(34, 0, 4505).unwrap(), [None; 2]);
-        }
-    }
+    use std::io;
     #[test]
     #[ignore = "requires generated caption disc: DVDP4_CC_ISO"]
     fn generated_caption_disc_reorders_and_reconstructs() {

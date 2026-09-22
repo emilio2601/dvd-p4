@@ -1,6 +1,9 @@
 //! Cross-platform Wayland/EGL-first YUV420 video presentation.
 
 pub use crate::caption_text::paint_captions;
+use dvd_p4_playback::captions::CaptionScreens;
+use dvd_p4_player_core::output::{VideoGate, VideoPermit};
+use dvd_p4_player_core::presentation::CaptionChannel;
 
 use std::{
     borrow::Cow,
@@ -11,8 +14,8 @@ use std::{
     time::Duration,
 };
 
-use dvd_p4_companion_protocol::{
-    Capabilities, ColourMatrix, PixelFormat, VideoConfig, VideoFrame, VideoRange,
+use dvd_p4_player_core::presentation::{
+    ColourMatrix, PixelFormat, VideoConfig, VideoFrame, VideoRange,
 };
 use glium::{
     Display, DrawParameters, Program, Surface, VertexBuffer, implement_vertex,
@@ -23,7 +26,7 @@ use glium::{
     uniforms::{MagnifySamplerFilter, MinifySamplerFilter, Sampler, SamplerWrapFunction},
 };
 
-use crate::audio::CpalAudioSink;
+use dvd_p4_player_core::output::VideoTiming;
 
 /// Video backend or frame validation failure.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -46,19 +49,7 @@ impl fmt::Display for VideoSinkError {
 
 impl Error for VideoSinkError {}
 
-/// Project-owned host video boundary used by the companion session.
-pub trait VideoSink {
-    /// Sink-specific failure.
-    type Error: Error + Send + Sync + 'static;
-
-    /// Uploads and presents one complete credited frame.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if metadata or pixels violate the active format, or if
-    /// the platform cannot present the frame.
-    fn present(&mut self, frame: VideoFrame, pixels: &[u8]) -> Result<(), Self::Error>;
-}
+pub use dvd_p4_player_core::output::VideoSink;
 
 #[derive(Clone, Copy)]
 struct Vertex {
@@ -190,6 +181,14 @@ impl GliumVideoSink {
 
 impl VideoSink for GliumVideoSink {
     type Error = VideoSinkError;
+
+    fn reconfigure(&mut self, config: VideoConfig) -> Result<(), Self::Error> {
+        Self::reconfigure(self, config)
+    }
+
+    fn set_dvd_overlay(&mut self, pixels: &[u8]) -> Result<(), Self::Error> {
+        Self::set_dvd_overlay(self, pixels)
+    }
 
     fn present(&mut self, frame: VideoFrame, pixels: &[u8]) -> Result<(), Self::Error> {
         if frame.epoch != self.config.epoch {
@@ -361,18 +360,25 @@ pub fn run_video_probe(duration: Duration) -> Result<(), VideoSinkError> {
 /// Bounded command sent from the link/session worker to the main-thread video
 /// event loop.
 pub enum VideoCommand {
+    /// Selects the displayed caption memory without changing playback state.
+    Captions(CaptionChannel),
+    /// Holds normal subtitles off or on; forced overlays remain visible.
+    Subtitles(bool),
     /// Create or replace the renderer for a discontinuity epoch.
     Configure(VideoConfig),
-    /// Discard queued frames before the audio clock enters `epoch`.
+    /// Discard queued frames before the presentation clock enters `epoch`.
     Flush(u32),
-    /// Present a complete credited frame at an optional audio-clock deadline,
+    /// Present a complete credited frame at an optional presentation-clock deadline,
     /// or release it unshown once `drop_after_ns` has passed.
     Frame {
         frame: VideoFrame,
         pixels: Vec<u8>,
+        captions: Option<CaptionScreens>,
+        overlay: Vec<u8>,
         deadline_ns: Option<u64>,
         drop_after_ns: u64,
-        audio: Arc<CpalAudioSink>,
+        pause_offset_ns: u64,
+        clock: Arc<dyn VideoTiming>,
     },
     /// End the event loop after draining, or immediately on a fatal session.
     End { drain: bool },
@@ -404,6 +410,7 @@ pub enum VideoFeedback {
 pub fn run_video_session(
     commands: mpsc::Receiver<VideoCommand>,
     feedback: mpsc::SyncSender<VideoFeedback>,
+    controls: mpsc::SyncSender<dvd_p4_player_core::presentation::PlayerCommand>,
 ) -> Result<(), VideoSinkError> {
     use glium::winit::{
         event::{Event, WindowEvent},
@@ -419,11 +426,18 @@ pub fn run_video_session(
         .build(&event_loop);
     let mut display = Some(display);
     let mut sink: Option<GliumVideoSink> = None;
-    let mut queued = VecDeque::with_capacity(usize::from(Capabilities::M3.video_credit_frames));
+    let mut queued = VecDeque::new();
     let mut ending = false;
     let mut presented_frames = 0_u64;
     let mut dropped_frames = 0_u64;
     let mut late_streak = false;
+    let mut caption_channel = CaptionChannel::OFF;
+    let mut last_captions = None;
+    let mut last_overlay = Vec::new();
+    let mut last_overlay_forced = false;
+    let mut subtitles_enabled = true;
+    let mut last_caption_pts = 0;
+    let mut presentation_gate = None;
 
     #[allow(deprecated)]
     event_loop
@@ -450,6 +464,34 @@ pub fn run_video_session(
                         renderer.resize((size.width, size.height));
                     }
                 }
+                Event::WindowEvent {
+                    event: WindowEvent::KeyboardInput { event, .. },
+                    ..
+                } if event.state == glium::winit::event::ElementState::Pressed
+                    && !event.repeat
+                    && matches!(
+                        event.physical_key,
+                        glium::winit::keyboard::PhysicalKey::Code(
+                            glium::winit::keyboard::KeyCode::KeyC
+                                | glium::winit::keyboard::KeyCode::KeyT
+                        )
+                    ) =>
+                {
+                    use dvd_p4_player_core::presentation::PlayerCommand;
+                    let command = if event.physical_key
+                        == glium::winit::keyboard::PhysicalKey::Code(
+                            glium::winit::keyboard::KeyCode::KeyT,
+                        ) {
+                        PlayerCommand::Subtitles(!subtitles_enabled)
+                    } else {
+                        PlayerCommand::Captions(caption_channel.next())
+                    };
+                    // The renderer changes only after the engine acknowledges
+                    // the request. Never block the event loop on the link.
+                    if controls.try_send(command).is_err() {
+                        eprintln!("proxy control busy: presentation request not queued");
+                    }
+                }
                 Event::AboutToWait => {
                     loop {
                         let command = match commands.try_recv() {
@@ -465,7 +507,56 @@ pub fn run_video_session(
                                 queued.clear();
                                 send_feedback(&feedback, VideoFeedback::Flushed(epoch));
                             }
+                            VideoCommand::Subtitles(enabled) => {
+                                subtitles_enabled = enabled;
+                                if let Some(renderer) = &mut sink
+                                    && let Err(error) = apply_proxy_captions(
+                                        renderer,
+                                        last_captions.as_ref(),
+                                        &last_overlay,
+                                        caption_channel,
+                                        last_caption_pts,
+                                        subtitles_enabled,
+                                        last_overlay_forced,
+                                    )
+                                    .and_then(|()| renderer.redraw())
+                                {
+                                    send_feedback(
+                                        &feedback,
+                                        VideoFeedback::Failed(error.to_string()),
+                                    );
+                                    target.exit();
+                                    return;
+                                }
+                            }
+                            VideoCommand::Captions(channel) => {
+                                caption_channel = channel;
+                                if let Some(renderer) = &mut sink
+                                    && let Err(error) = apply_proxy_captions(
+                                        renderer,
+                                        last_captions.as_ref(),
+                                        &last_overlay,
+                                        caption_channel,
+                                        last_caption_pts,
+                                        subtitles_enabled,
+                                        last_overlay_forced,
+                                    )
+                                    .and_then(|()| renderer.redraw())
+                                {
+                                    send_feedback(
+                                        &feedback,
+                                        VideoFeedback::Failed(error.to_string()),
+                                    );
+                                    target.exit();
+                                    return;
+                                }
+                            }
                             VideoCommand::Configure(config) => {
+                                presentation_gate = Some(VideoGate::new(config.epoch));
+                                last_captions = None;
+                                last_overlay.clear();
+                                last_overlay_forced = false;
+                                last_caption_pts = 0;
                                 queued.clear();
                                 let result = if let Some(renderer) = &mut sink {
                                     renderer.reconfigure(config)
@@ -492,17 +583,23 @@ pub fn run_video_session(
                                 }
                             }
                             VideoCommand::Frame {
+                                overlay,
+                                captions,
                                 frame,
                                 pixels,
                                 deadline_ns,
                                 drop_after_ns,
-                                audio,
+                                pause_offset_ns,
+                                clock,
                             } => queued.push_back(ScheduledFrame {
+                                overlay,
+                                captions,
                                 frame,
                                 pixels,
                                 deadline_ns,
                                 drop_after_ns,
-                                audio,
+                                pause_offset_ns,
+                                clock,
                             }),
                             VideoCommand::End { drain } => {
                                 if drain {
@@ -516,10 +613,38 @@ pub fn run_video_session(
                     }
 
                     while let Some(front) = queued.front() {
+                        let Some(gate) = presentation_gate.as_mut() else {
+                            send_feedback(
+                                &feedback,
+                                VideoFeedback::Failed("video before gate configuration".into()),
+                            );
+                            target.exit();
+                            return;
+                        };
+                        let permit = gate.permit(front.frame.epoch, front.clock.is_paused());
+                        let preview = match permit {
+                            Ok(VideoPermit::Hold) => break,
+                            Ok(VideoPermit::Preview) => true,
+                            Ok(VideoPermit::Timed) => false,
+                            Err(error) => {
+                                send_feedback(
+                                    &feedback,
+                                    VideoFeedback::Failed(format!("video gate: {error:?}")),
+                                );
+                                target.exit();
+                                return;
+                            }
+                        };
+                        let pause_shift = front
+                            .clock
+                            .pause_offset_ns()
+                            .saturating_sub(front.pause_offset_ns);
                         let remaining = front.deadline_ns.map_or(Duration::ZERO, |deadline| {
-                            front.audio.remaining_until(deadline)
+                            front
+                                .clock
+                                .remaining_until(deadline.saturating_add(pause_shift))
                         });
-                        if !remaining.is_zero() {
+                        if !preview && !remaining.is_zero() {
                             target.set_control_flow(ControlFlow::WaitUntil(
                                 std::time::Instant::now() + remaining,
                             ));
@@ -532,10 +657,13 @@ pub fn run_video_session(
                             epoch: scheduled.frame.epoch,
                             frames: 1,
                         };
-                        if scheduled
-                            .audio
-                            .remaining_until(scheduled.drop_after_ns)
-                            .is_zero()
+                        if !preview
+                            && scheduled
+                                .clock
+                                .remaining_until(
+                                    scheduled.drop_after_ns.saturating_add(pause_shift),
+                                )
+                                .is_zero()
                         {
                             dropped_frames = dropped_frames.saturating_add(1);
                             if !late_streak {
@@ -556,6 +684,29 @@ pub fn run_video_session(
                         });
                         let started = std::time::Instant::now();
                         let outcome = result.and_then(|renderer| {
+                            let forced =
+                                scheduled.frame.picture_flags & VideoFrame::FORCED_DVD_OVERLAY != 0;
+                            let changed = last_overlay_forced != forced
+                                || last_overlay != scheduled.overlay
+                                || (caption_channel != CaptionChannel::OFF
+                                    && (last_captions != scheduled.captions
+                                        || (last_caption_pts / 45_000)
+                                            != (scheduled.frame.pts_90khz / 45_000)));
+                            last_overlay_forced = forced;
+                            last_overlay = scheduled.overlay;
+                            last_captions = scheduled.captions;
+                            last_caption_pts = scheduled.frame.pts_90khz;
+                            if changed {
+                                apply_proxy_captions(
+                                    renderer,
+                                    last_captions.as_ref(),
+                                    &last_overlay,
+                                    caption_channel,
+                                    last_caption_pts,
+                                    subtitles_enabled,
+                                    last_overlay_forced,
+                                )?;
+                            }
                             renderer.present(scheduled.frame, &scheduled.pixels)
                         });
                         let took = started.elapsed();
@@ -570,6 +721,14 @@ pub fn run_video_session(
                                         "video late streak ends epoch={} pts_90khz={}",
                                         scheduled.frame.epoch, scheduled.frame.pts_90khz
                                     );
+                                }
+                                if let Err(error) = gate.presented(scheduled.frame.epoch) {
+                                    send_feedback(
+                                        &feedback,
+                                        VideoFeedback::Failed(format!("video gate: {error:?}")),
+                                    );
+                                    target.exit();
+                                    return;
                                 }
                                 presented_frames = presented_frames.saturating_add(1);
                                 log_video_outcomes(presented_frames, dropped_frames);
@@ -604,11 +763,14 @@ fn log_video_outcomes(presented_frames: u64, dropped_frames: u64) {
 }
 
 struct ScheduledFrame {
+    overlay: Vec<u8>,
+    captions: Option<CaptionScreens>,
     frame: VideoFrame,
     pixels: Vec<u8>,
     deadline_ns: Option<u64>,
     drop_after_ns: u64,
-    audio: Arc<CpalAudioSink>,
+    pause_offset_ns: u64,
+    clock: Arc<dyn VideoTiming>,
 }
 
 fn send_feedback(sender: &mpsc::SyncSender<VideoFeedback>, feedback: VideoFeedback) {
@@ -616,7 +778,7 @@ fn send_feedback(sender: &mpsc::SyncSender<VideoFeedback>, feedback: VideoFeedba
 }
 
 fn validate_config(config: VideoConfig) -> Result<(), VideoSinkError> {
-    if VideoConfig::decode(&config.encode()) == Ok(config)
+    if config.is_supported()
         && config.pixel_format == PixelFormat::Yuv420Planar
         && config.range == VideoRange::Limited
         && config.matrix == ColourMatrix::Bt601
@@ -860,9 +1022,70 @@ fn backend(error: impl fmt::Display) -> VideoSinkError {
     VideoSinkError::Backend(error.to_string())
 }
 
+fn apply_proxy_captions(
+    renderer: &mut GliumVideoSink,
+    captions: Option<&CaptionScreens>,
+    overlay: &[u8],
+    channel: CaptionChannel,
+    pts: u64,
+    subtitles_enabled: bool,
+    forced: bool,
+) -> Result<(), VideoSinkError> {
+    let size = (renderer.config.width, renderer.config.height);
+    let mut canvas = proxy_overlay_canvas(overlay, size, subtitles_enabled, forced)?;
+    if let Some(screen) = captions.and_then(|screens| {
+        channel
+            .screen_index()
+            .and_then(|channel| screens.get(channel))
+    }) {
+        paint_captions(&mut canvas, size, screen, (pts / 45_000).is_multiple_of(2))?;
+    }
+    renderer.set_dvd_overlay(&canvas)
+}
+
+fn proxy_overlay_canvas(
+    overlay: &[u8],
+    size: (u16, u16),
+    subtitles_enabled: bool,
+    forced: bool,
+) -> Result<Vec<u8>, VideoSinkError> {
+    let length = usize::from(size.0) * usize::from(size.1) * 4;
+    if !overlay.is_empty() && overlay.len() != length {
+        return Err(VideoSinkError::InvalidConfiguration);
+    }
+    let canvas = if overlay.is_empty() || (!subtitles_enabled && !forced) {
+        vec![0; length]
+    } else {
+        overlay.to_vec()
+    };
+    Ok(canvas)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normal_overlay_can_be_hidden_but_forced_overlay_remains() {
+        let pixels = [255, 0, 0, 255, 0, 255, 0, 128];
+        assert_eq!(
+            proxy_overlay_canvas(&pixels, (2, 1), true, false).unwrap(),
+            pixels
+        );
+        assert_eq!(
+            proxy_overlay_canvas(&pixels, (2, 1), false, false).unwrap(),
+            [0; 8]
+        );
+        assert_eq!(
+            proxy_overlay_canvas(&pixels, (2, 1), false, true).unwrap(),
+            pixels
+        );
+        assert_eq!(
+            proxy_overlay_canvas(&[], (2, 1), true, false).unwrap(),
+            [0; 8]
+        );
+        assert!(proxy_overlay_canvas(&pixels[..7], (2, 1), true, false).is_err());
+    }
 
     #[test]
     fn canonical_frame_splits_into_exact_visible_planes() {

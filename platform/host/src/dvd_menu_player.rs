@@ -3,6 +3,9 @@ use super::{
     Arc, AudioTimeline, Duration, Instant, Key, NamedKey, Overlays, Player, Request, Result, Route,
     audio_config,
 };
+use dvd_p4_playback::overlay::{
+    BUTTON_ACTION_DELAY_MS, MenuDirection, MenuInput, MenuInputContext,
+};
 impl Player {
     pub(super) fn transition(&mut self, route: Route) -> Result<()> {
         let epoch = self.buffers.epoch.checked_add(1).ok_or("epoch overflow")?;
@@ -25,9 +28,7 @@ impl Player {
         self.overlays = Overlays::default();
         *self.cc_screens = [[dvd_p4_cea608::Cell::EMPTY; 480]; 4];
         self.silent_start = None;
-        self.still_deadline = None;
-        self.completion_handled = false;
-        self.action_pending = None;
+        self.menu_timing.reset_route();
         self.position_tick = resume_tick;
         self.anchored = false;
         self.tail = None;
@@ -70,7 +71,7 @@ impl Player {
             pts,
             (config.width, config.height),
             &route.palette,
-            self.action_pending.is_some(),
+            self.menu_timing.action_pending(),
             route.subtitles_enabled,
         )? && let Some(renderer) = &mut self.renderer
         {
@@ -105,16 +106,17 @@ impl Player {
             .as_ref()
             .map_or(1, |n| (n.machine.system[8] >> 10) as u8);
         if let Some(command) = self.overlays.update(time, preferred) {
-            self.action_pending = Some((Instant::now(), command));
+            self.menu_timing
+                .queue_action(self.menu_time_origin.elapsed(), Duration::ZERO, command);
         }
         if let Some(nav) = &mut self.navigation {
             nav.machine.system[8] = u16::from(self.overlays.selected) << 10;
         }
         self.redraw_menu()?;
-        if let Some((deadline, command)) = self.action_pending
-            && Instant::now() >= deadline
+        if let Some(command) = self
+            .menu_timing
+            .take_action(self.menu_time_origin.elapsed())
         {
-            self.action_pending = None;
             let route = self
                 .navigation
                 .as_mut()
@@ -127,23 +129,20 @@ impl Player {
             }
             return Ok(());
         }
-        if self.finished && !self.completion_handled {
-            self.completion_handled = true;
+        if self.finished && !self.menu_timing.completion_started() {
             let route = self.route.as_ref().ok_or("route absent")?;
             let still = self
                 .navigation
                 .as_ref()
                 .ok_or("navigator absent")?
                 .still(route)?;
-            if still != 255 {
-                self.still_deadline = Some(Instant::now() + Duration::from_secs(u64::from(still)));
-            }
+            self.menu_timing
+                .finish_route(self.menu_time_origin.elapsed(), still);
         }
         if self
-            .still_deadline
-            .is_some_and(|deadline| Instant::now() >= deadline)
+            .menu_timing
+            .take_route_end(self.menu_time_origin.elapsed())
         {
-            self.still_deadline = None;
             let route = self
                 .navigation
                 .as_mut()
@@ -155,28 +154,25 @@ impl Player {
         }
         Ok(())
     }
-    fn select_button(&mut self, button: u8, activate: bool) -> Result<()> {
-        let pts = self.menu_pts();
-        let Some(h) = self.overlays.active(pts) else {
+    fn select_button(&mut self, input: MenuInput) -> Result<()> {
+        let context = MenuInputContext {
+            pts_90khz: self.menu_pts(),
+            pgc_prohibited: self.route.as_ref().map_or(0, |route| route.prohibited),
+            paused: self.paused_at.is_some(),
+            action_pending: self.menu_timing.action_pending(),
+        };
+        let Some(selection) = self.overlays.input(context, input) else {
             return Ok(());
         };
-        // Button selection and activation share UOP bit 17.
-        let prohibited = h.prohibited | self.route.as_ref().map_or(0, |r| r.prohibited);
-        if prohibited & (1 << 17) != 0 {
-            return Ok(());
+        if let Some(nav) = &mut self.navigation {
+            nav.machine.system[8] = u16::from(selection.button) << 10;
         }
-        let Some(b) = h.button(button) else {
-            return Ok(());
-        };
-        let changed = self.overlays.selected != button;
-        let command = b.command;
-        let auto = b.auto_action;
-        self.overlays.selected = button;
-        if let Some(n) = &mut self.navigation {
-            n.machine.system[8] = u16::from(button) << 10;
-        }
-        if activate || changed && auto {
-            self.action_pending = Some((Instant::now() + Duration::from_millis(120), command));
+        if let Some(command) = selection.action {
+            self.menu_timing.queue_action(
+                self.menu_time_origin.elapsed(),
+                Duration::from_millis(BUTTON_ACTION_DELAY_MS),
+                command,
+            );
         }
         self.redraw_menu()
     }
@@ -193,7 +189,7 @@ impl Player {
             self.overlays.invalidate();
             return self.redraw_menu();
         }
-        if self.action_pending.is_some() {
+        if self.menu_timing.action_pending() {
             return Ok(());
         }
         if let Key::Character(text) = key
@@ -246,23 +242,16 @@ impl Player {
             return Ok(());
         }
         let direction = match key {
-            Key::Named(NamedKey::ArrowUp) => Some(0),
-            Key::Named(NamedKey::ArrowDown) => Some(1),
-            Key::Named(NamedKey::ArrowLeft) => Some(2),
-            Key::Named(NamedKey::ArrowRight) => Some(3),
+            Key::Named(NamedKey::ArrowUp) => Some(MenuDirection::Up),
+            Key::Named(NamedKey::ArrowDown) => Some(MenuDirection::Down),
+            Key::Named(NamedKey::ArrowLeft) => Some(MenuDirection::Left),
+            Key::Named(NamedKey::ArrowRight) => Some(MenuDirection::Right),
             _ => None,
         };
         if let Some(direction) = direction {
-            let button = self
-                .overlays
-                .active(self.menu_pts())
-                .and_then(|h| h.button(self.overlays.selected))
-                .map(|b| b.neighbours[direction]);
-            if let Some(button) = button {
-                self.select_button(button, false)?;
-            }
+            self.select_button(MenuInput::Move(direction))?;
         } else if *key == Key::Named(NamedKey::Enter) {
-            self.select_button(self.overlays.selected, true)?;
+            self.select_button(MenuInput::Activate)?;
         }
         Ok(())
     }
@@ -270,7 +259,7 @@ impl Player {
         if self.paused_at.is_some() {
             return Ok(());
         }
-        if self.navigation.is_none() || self.action_pending.is_some() {
+        if self.navigation.is_none() || self.menu_timing.action_pending() {
             return Ok(());
         }
         let Some(config) = self.config else {
@@ -286,13 +275,7 @@ impl Player {
         let Some((x, y)) = viewport.source_point(self.cursor.0, self.cursor.1) else {
             return Ok(());
         };
-        let button = self
-            .overlays
-            .active(self.menu_pts())
-            .and_then(|h| h.hit(x, y));
-        if let Some(button) = button {
-            self.select_button(button, activate)?;
-        }
+        self.select_button(MenuInput::Point { x, y, activate })?;
         Ok(())
     }
 }

@@ -1,9 +1,7 @@
-//! Host-owned seek metadata. Sources and bounds: docs/SEEKING.md.
-use crate::{dvd_decode::Observer, dvd_overlay::Assembly, udf_probe::FileBlockDevice};
+//! Host I/O adapter for shared seek metadata. Sources and bounds: docs/SEEKING.md.
+use crate::{dvd_decode::Observer, udf_probe::FileBlockDevice};
 use dvd_p4_dvd_ifo::Cell;
-use dvd_p4_dvd_menu::nav::Nav;
-use dvd_p4_mpeg_ps::{Event, MAX_UNIT_BYTES, ProgramStreamParser, Status};
-use dvd_p4_mpeg2::{StartCodeUnitAssembler, parse_group_header};
+use dvd_p4_playback::seek::{self, Index};
 use dvd_p4_udf::{UdfFile, UdfReader};
 use std::io;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -14,45 +12,6 @@ fn invalid(e: impl std::fmt::Debug) -> io::Error {
 pub(crate) struct Cache {
     key: Vec<(u64, u64)>,
     index: Option<Index>,
-}
-struct Entry {
-    sector: u32,
-    start: u64,
-    end: u64,
-    es: u64,
-    sequence: bool,
-    safe: Option<bool>,
-    clean_spu: bool,
-}
-struct Subtitle {
-    sector: u32,
-    pts: u64,
-    stream: u8,
-    bytes: Vec<u8>,
-}
-struct Index {
-    entries: Vec<Entry>,
-    subtitles: Vec<Subtitle>,
-    fast: bool,
-}
-impl Index {
-    fn plan(&self, target: u64) -> Option<(u64, Option<&Entry>)> {
-        let first = self.entries.first()?;
-        let last = self.entries.last()?;
-        let tick = target.clamp(
-            first.start * 8,
-            last.end.saturating_sub(9_000).max(last.start) * 8,
-        );
-        let anchor =
-            self.fast
-                .then(|| {
-                    self.entries.iter().rev().find(|e| {
-                        e.safe == Some(true) && e.start <= (tick / 8).saturating_sub(90_000)
-                    })
-                })
-                .flatten();
-        Some((tick, anchor))
-    }
 }
 impl Cache {
     pub fn prepare(
@@ -75,14 +34,26 @@ impl Cache {
             )
             .collect();
         if self.key != key || self.index.is_none() {
-            let index = match build(udf, files, cells, observer) {
+            let index = match seek::build(
+                cells,
+                seek::Limits::default(),
+                |sector, dst| {
+                    let (file, offset, count) = crate::dvd_decode::locate(
+                        files,
+                        u64::from(sector),
+                        (dst.len() / 2048) as u64,
+                    )?;
+                    let bytes = count as usize * 2048;
+                    udf.read_file_blocks(files[file], offset, &mut dst[..bytes])
+                        .map_err(invalid)?;
+                    Ok(bytes)
+                },
+                || observer.poll(),
+            ) {
                 Ok(index) => index,
                 Err(error) => {
-                    if error
-                        .downcast_ref::<io::Error>()
-                        .is_some_and(|e| e.kind() == io::ErrorKind::Interrupted)
-                    {
-                        return Err(error);
+                    if error.kind() == io::ErrorKind::Interrupted {
+                        return Err(error.into());
                     }
                     eprintln!("local seek index unavailable; full pre-roll: {error}");
                     return Ok(None);
@@ -99,175 +70,33 @@ impl Cache {
         let Some(anchor) = anchor else {
             return Ok(None);
         };
-        for spu in &index.subtitles {
+        for (pts, stream, payload) in index.subtitles_before(anchor.sector) {
             observer.poll()?;
-            if spu.sector < anchor.sector {
-                let mut bytes = Vec::with_capacity(spu.bytes.len() + 1);
-                bytes.push(spu.stream);
-                bytes.extend_from_slice(&spu.bytes);
-                observer.subpicture(Some(spu.pts), &bytes)?;
-            }
+            let mut bytes = Vec::with_capacity(payload.len() + 1);
+            bytes.push(stream);
+            bytes.extend_from_slice(payload);
+            observer.subpicture(Some(pts), &bytes)?;
         }
         eprintln!(
             "local indexed seek tick={tick} sector={} preroll_pts={} entries={}",
             anchor.sector,
             anchor.start,
-            index.entries.len()
+            index.entry_count()
         );
         Ok(Some(anchor.sector))
     }
 }
-#[allow(clippy::too_many_lines)] // Keep sector, PS, and ES boundary state in one bounded scan.
-fn build(
-    udf: &mut UdfReader<FileBlockDevice>,
-    files: &[UdfFile],
-    cells: &[Cell],
-    observer: &mut dyn Observer,
-) -> Result<Index> {
-    let mut index = Index {
-        entries: Vec::new(),
-        subtitles: Vec::new(),
-        fast: true,
-    };
-    let mut storage = vec![0; MAX_UNIT_BYTES];
-    let mut parser = ProgramStreamParser::new(&mut storage);
-    let mut units = StartCodeUnitAssembler::new(4 * 1024 * 1024);
-    let mut assemblies: [Assembly; 32] = std::array::from_fn(|_| Assembly::default());
-    let mut saved_bytes = 0_usize;
-    let mut input = vec![0; 32 * 2048];
-    let mut video_offset = 0_u64;
-    for cell in cells {
-        let mut sector = u64::from(cell.first_sector.0);
-        while sector <= u64::from(cell.last_sector.0) {
-            observer.poll()?;
-            let (file, offset, count) = crate::dvd_decode::locate(
-                files,
-                sector,
-                (u64::from(cell.last_sector.0) + 1 - sector).min(32),
-            )?;
-            let bytes = count as usize * 2048;
-            udf.read_file_blocks(files[file], offset, &mut input[..bytes])
-                .map_err(invalid)?;
-            for (n, block) in input[..bytes].as_chunks::<2048>().0.iter().enumerate() {
-                let absolute = u32::try_from(sector + n as u64)?;
-                if let Some(nav) = Nav::sector(block).map_err(invalid)? {
-                    if nav.sector != absolute
-                        || nav.end_sector > cell.last_sector.0
-                        || nav.vob != cell.vob_id
-                        || nav.cell != cell.cell_id
-                    {
-                        return Err(invalid("NAV/IFO mismatch").into());
-                    }
-                    if nav.end <= nav.start
-                        || index
-                            .entries
-                            .last()
-                            .is_some_and(|e| e.start >= u64::from(nav.start))
-                    {
-                        return Err(invalid("non-monotonic NAV time").into());
-                    }
-                    if index.entries.len() >= 65_536 {
-                        return Err(invalid("entry limit").into());
-                    }
-                    index.entries.push(Entry {
-                        sector: absolute,
-                        start: u64::from(nav.start),
-                        end: u64::from(nav.end),
-                        es: video_offset,
-                        sequence: false,
-                        safe: None,
-                        clean_spu: assemblies.iter().all(|a| a.finish().is_ok()),
-                    });
-                }
-                let mut used = 0;
-                while used < block.len() {
-                    let progress = parser.push(&block[used..]);
-                    used += progress.consumed;
-                    match progress.status {
-                        Status::NeedInput => break,
-                        Status::Error(e) => return Err(invalid(e).into()),
-                        Status::Event(Event::Video { payload, .. }) => {
-                            units
-                                .push(payload, |unit| {
-                                    if unit.start_code.code == 0xb2
-                                        && unit.payload.starts_with(b"CC")
-                                    {
-                                        index.fast = false;
-                                    }
-                                    let at = index
-                                        .entries
-                                        .partition_point(|e| e.es <= unit.start_code.prefix_offset);
-                                    if let Some(entry) =
-                                        at.checked_sub(1).and_then(|i| index.entries.get_mut(i))
-                                    {
-                                        if unit.start_code.code == 0xb3 {
-                                            entry.sequence = true;
-                                        }
-                                        if unit.start_code.code == 0xb8 && entry.safe.is_none() {
-                                            entry.safe = Some(
-                                                entry.sequence
-                                                    && entry.clean_spu
-                                                    && parse_group_header(unit)
-                                                        .is_ok_and(|g| g.closed_gop),
-                                            );
-                                        }
-                                    }
-                                })
-                                .map_err(invalid)?;
-                            video_offset += payload.len() as u64;
-                        }
-                        Status::Event(Event::PrivateStream1 {
-                            pts_90khz, payload, ..
-                        }) => {
-                            if let Some(&id) =
-                                payload.first().filter(|&&id| (0x20..=0x3f).contains(&id))
-                            {
-                                assemblies[usize::from(id - 0x20)].push(
-                                    pts_90khz,
-                                    &payload[1..],
-                                    |pts, bytes| {
-                                        saved_bytes = saved_bytes.saturating_add(bytes.len());
-                                        if saved_bytes <= 16 * 1024 * 1024 {
-                                            index.subtitles.push(Subtitle {
-                                                sector: absolute,
-                                                pts,
-                                                stream: id,
-                                                bytes,
-                                            });
-                                        } else {
-                                            index.fast = false;
-                                            index.subtitles.clear();
-                                        }
-                                        Ok(())
-                                    },
-                                )?;
-                            }
-                        }
-                        Status::Event(_) => (),
-                    }
-                }
-            }
-            sector += u64::from(count);
-        }
-        parser.finish().map_err(invalid)?;
-    }
-    eprintln!(
-        "local seek index entries={} fast={} subtitle_bytes={saved_bytes}",
-        index.entries.len(),
-        index.fast
-    );
-    Ok(index)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dvd_overlay::Assembly;
     use crate::{
         dvd_audio::AudioOutput,
         dvd_decode,
         dvd_navigation::{Navigator, Route},
         dvd_overlay::Overlays,
     };
+    use dvd_p4_dvd_menu::nav::Nav;
     use dvd_p4_host::{HostDecodedFrame, write_visible_frame};
     use dvd_p4_player_core::VideoTimestamp;
     use sha2::{Digest, Sha256};
@@ -364,39 +193,6 @@ mod tests {
         }
     }
     #[test]
-    fn plan_clamps_and_uses_only_safe_earlier_entries() {
-        let mut index = Index {
-            entries: Vec::new(),
-            subtitles: Vec::new(),
-            fast: true,
-        };
-        assert!(index.plan(0).is_none());
-        for (n, safe) in [true, false, true, false, true].into_iter().enumerate() {
-            let start = 9_000 + n as u64 * 45_000;
-            index.entries.push(Entry {
-                sector: u32::try_from(n + 1).unwrap() * 10,
-                start,
-                end: start + 45_000,
-                es: n as u64 * 1000,
-                sequence: true,
-                safe: Some(safe),
-                clean_spu: true,
-            });
-        }
-        let (tick, anchor) = index.plan(0).unwrap();
-        assert_eq!(tick, 72_000);
-        assert!(anchor.is_none());
-        let (tick, anchor) = index.plan(u64::MAX).unwrap();
-        assert_eq!(tick, 225_000 * 8);
-        assert_eq!(anchor.unwrap().sector, 30);
-        assert_eq!(index.plan(170_000 * 8).unwrap().1.unwrap().sector, 10);
-        index.fast = false;
-        let (tick, anchor) = index.plan(u64::MAX).unwrap();
-        assert_eq!(tick, 225_000 * 8);
-        assert!(anchor.is_none());
-    }
-
-    #[test]
     #[ignore = "requires generated subtitle ISO: DVDP4_SEEK_ISO"]
     fn generated_time_seeks_match_linear_video_audio_and_subtitles() {
         let path = std::path::PathBuf::from(
@@ -444,7 +240,29 @@ mod tests {
             );
         }
         let index = cache.index.as_ref().unwrap();
-        assert!(index.fast);
-        assert!(index.entries.iter().skip(1).any(|e| e.safe == Some(true)));
+        assert!(index.fast_enabled());
+        assert!(index.has_fast_anchor());
+        let crate::dvd_navigation::Domain::Title(set) = route.position.domain else {
+            panic!("fixture must select a title route");
+        };
+        let mut udf = UdfReader::mount(FileBlockDevice::open(&path).unwrap()).unwrap();
+        let files = crate::dvd_probe::vob_files(&mut udf, set).unwrap();
+        let bounds = seek::scan_bounds(
+            &route.cells,
+            |sector, dst| {
+                let (file, offset, count) =
+                    dvd_decode::locate(&files, u64::from(sector), (dst.len() / 2048) as u64)?;
+                let bytes = count as usize * 2048;
+                udf.read_file_blocks(files[file], offset, &mut dst[..bytes])
+                    .map_err(invalid)?;
+                Ok(bytes)
+            },
+            || Ok(()),
+        )
+        .unwrap()
+        .unwrap();
+        for target in [origin + 3_000_007, origin + 720_007, 0, u64::MAX] {
+            assert_eq!(bounds.clamp(target), index.plan(target).unwrap().0);
+        }
     }
 }

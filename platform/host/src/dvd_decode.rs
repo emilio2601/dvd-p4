@@ -154,13 +154,17 @@ pub(crate) fn run(options: &Options) -> Result<()> {
 }
 
 fn audio_tracks<'a>(route: LinearTitle<'a>, set: TitleSet<'a>, selected: u16) -> Vec<AudioTrack> {
-    println!(
-        "audio_track={} codec={:?} substream=0x{:02x} source_channels={}",
-        selected,
-        route.audio().codec,
-        route.audio().substream_id(),
-        route.audio().channels
-    );
+    if let Some(audio) = route.audio() {
+        println!(
+            "audio_track={} codec={:?} substream=0x{:02x} source_channels={}",
+            selected,
+            audio.codec,
+            audio.substream_id(),
+            audio.channels
+        );
+    } else {
+        println!("audio_track=none");
+    }
 
     (1..=8)
         .filter_map(|number| {
@@ -335,18 +339,7 @@ pub(crate) fn decode_route_cached(
         }
     };
     let total: u64 = files.iter().map(|f| f.information_length / 2048).sum();
-    let mut streams = Streams::with_output(
-        route.audio.unwrap_or(AudioStream {
-            codec: dvd_p4_dvd_ifo::AudioCodec::Lpcm,
-            stream_number: 0,
-            channels: 2,
-        }),
-        true,
-        observer.output_channels(),
-    )?;
-    if route.audio.is_none() {
-        streams.audio = None;
-    }
+    let mut streams = Streams::with_output(route.audio, true, observer.output_channels())?;
     streams.output.hash = false;
     streams.output.chapter_boundary(0, route.position.chapter);
     let mut storage = vec![0; MAX_UNIT_BYTES];
@@ -391,24 +384,16 @@ pub(crate) fn decode_route_cached(
 /// Limits each read to one physical file, one selected cell, and the input buffer.
 pub(crate) fn locate(
     files: &[UdfFile],
-    mut sector: u64,
+    sector: u64,
     requested: u64,
 ) -> io::Result<(usize, u32, u32)> {
-    if requested == 0 {
-        return Err(invalid("empty read"));
-    }
-    for (index, file) in files.iter().enumerate() {
-        let blocks = file.information_length / 2048;
-        if sector < blocks {
-            return Ok((
-                index,
-                u32::try_from(sector).map_err(invalid)?,
-                u32::try_from(requested.min(blocks - sector)).map_err(invalid)?,
-            ));
-        }
-        sector -= blocks;
-    }
-    Err(invalid("sector outside VOB set"))
+    let read = dvd_p4_dvd_ifo::locate_vob(
+        files.iter().map(|file| file.information_length / 2048),
+        sector,
+        requested,
+    )
+    .ok_or_else(|| invalid("empty read or sector outside VOB set"))?;
+    Ok((read.file, read.block, read.blocks))
 }
 
 fn invalid(error: impl std::fmt::Debug) -> io::Error {
@@ -512,10 +497,10 @@ impl Streams {
     }
     #[cfg(test)]
     fn with_audio(selected: AudioStream, cut_selection: bool) -> Result<Self> {
-        Self::with_output(selected, cut_selection, 2)
+        Self::with_output(Some(selected), cut_selection, 2)
     }
     fn with_output(
-        selected: AudioStream,
+        selected: Option<AudioStream>,
         cut_selection: bool,
         output_channels: u8,
     ) -> Result<Self> {
@@ -525,7 +510,9 @@ impl Streams {
                 hash: true,
                 ..VideoOutput::default()
             },
-            audio: Some(Audio::with_channels(selected, output_channels)?),
+            audio: selected
+                .map(|stream| Audio::with_channels(stream, output_channels))
+                .transpose()?,
             cut_selection,
             discarded_audio_bytes: 0,
             audio_digest: Sha256::new(),

@@ -82,8 +82,13 @@ fn run() -> Result<(), Box<dyn Error>> {
         Some("probe-video") => no_more_arguments(&mut args).and_then(|()| probe_video()),
         Some("serve") => exactly_two_paths(&mut args)
             .and_then(|(link, drive)| serve(&LinkSpec::parse(&link)?, &DriveSpec::parse(&drive)?)),
-        Some("play") => play_arguments(&mut args).and_then(|(link, drive, start)| {
-            play(&LinkSpec::parse(&link)?, &DriveSpec::parse(&drive)?, start)
+        Some("play") => play_arguments(&mut args).and_then(|(link, drive, start, first_play)| {
+            play(
+                &LinkSpec::parse(&link)?,
+                &DriveSpec::parse(&drive)?,
+                start,
+                first_play,
+            )
         }),
         _ => {
             print_usage(Path::new(&program));
@@ -122,58 +127,68 @@ fn exactly_two_paths(
     Ok((first, second))
 }
 
-/// `LINK DRIVE [--start POSITION]`, where POSITION is a sector count into the
-/// first-title VOB set or a percentage of it such as `46.5%`.
+/// `LINK DRIVE [--first-play | --title N --chapter N --audio N]`.
 fn play_arguments(
     args: &mut impl Iterator<Item = std::ffi::OsString>,
 ) -> Result<
     (
         std::ffi::OsString,
         std::ffi::OsString,
-        dvd_p4_companion_protocol::StartPosition,
+        dvd_p4_player_core::presentation::PlaybackStart,
+        bool,
     ),
     Box<dyn Error>,
 > {
     let link = args.next().ok_or("missing link")?;
     let drive = args.next().ok_or("missing drive")?;
-    let mut start = dvd_p4_companion_protocol::StartPosition::BEGINNING;
-    match args.next() {
-        None => {}
-        Some(flag) if flag == "--start" => {
-            let value = args.next().ok_or("--start needs a position")?;
-            start = parse_start_position(value.to_str().ok_or("--start is not UTF-8")?)?;
+    let mut title = None;
+    let mut chapter = None;
+    let mut audio = None;
+    let mut first_play = false;
+    while let Some(flag) = args.next() {
+        if flag == "--first-play" {
+            if first_play {
+                return Err("duplicate first-play option".into());
+            }
+            first_play = true;
+            continue;
         }
-        Some(other) => {
-            return Err(format!("unexpected argument {}", other.to_string_lossy()).into());
+        let slot = match flag.to_str() {
+            Some("--title") => &mut title,
+            Some("--chapter") => &mut chapter,
+            Some("--audio") => &mut audio,
+            _ => return Err(format!("unexpected argument {}", flag.to_string_lossy()).into()),
+        };
+        if slot.is_some() {
+            return Err("duplicate selection option".into());
         }
-    }
-    if args.next().is_some() {
-        return Err("play accepts LINK DRIVE [--start POSITION]".into());
-    }
-    Ok((link, drive, start))
-}
-
-fn parse_start_position(
-    text: &str,
-) -> Result<dvd_p4_companion_protocol::StartPosition, Box<dyn Error>> {
-    use dvd_p4_companion_protocol::{StartPosition, StartUnit};
-
-    if let Some(percent) = text.strip_suffix('%') {
-        let percent: f64 = percent.parse()?;
-        if !(0.0..=100.0).contains(&percent) {
-            return Err("--start percentage must be within 0% to 100%".into());
+        let number = args.next().ok_or("selection needs a number")?;
+        let number: u16 = number.to_str().ok_or("selection is not UTF-8")?.parse()?;
+        if number == 0 {
+            return Err("title, chapter, and audio track start at 1".into());
         }
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let per_mille = (percent * 10.0).round() as u32;
-        return Ok(StartPosition {
-            position: per_mille,
-            unit: StartUnit::PerMille,
-        });
+        *slot = Some(number);
     }
-    Ok(StartPosition {
-        position: text.parse()?,
-        unit: StartUnit::Sectors,
-    })
+    if audio.is_some_and(|track| track > 8) {
+        return Err("audio track must be from 1 through 8".into());
+    }
+    if first_play && (title.is_some() || chapter.is_some() || audio.is_some()) {
+        return Err("first-play cannot select a title, chapter, or audio track".into());
+    }
+    Ok((
+        link,
+        drive,
+        dvd_p4_player_core::presentation::PlaybackStart {
+            selection: dvd_p4_player_core::presentation::ChapterSelection {
+                title: title.unwrap_or(1),
+                chapter: chapter.unwrap_or(1),
+            },
+            audio: dvd_p4_player_core::presentation::AudioSelection {
+                track: audio.unwrap_or(1),
+            },
+        },
+        first_play,
+    ))
 }
 
 fn benchmark_arguments(
@@ -196,7 +211,7 @@ fn benchmark_arguments(
 fn print_usage(program: &Path) {
     let program = program.file_name().unwrap_or_default().to_string_lossy();
     eprintln!(
-        "usage:\n  {program} inspect-m2v INPUT.m2v\n  {program} decode-m2v INPUT.m2v OUTPUT.yuv\n  {program} compare-m2v INPUT.m2v REFERENCE.yuv\n  {program} benchmark-m2v INPUT.m2v [ITERATIONS]\n  {program} inspect-ps INPUT.mpg\n  {program} play-disc IMAGE.iso\n  {program} play-dvd IMAGE.iso [--title N] [--chapter N] [--end-chapter N] [--audio N] [--stereo | --speaker-map FL,FR,FC,LFE,SL,SR]\n  {program} decode-dvd IMAGE.iso [--title N] [--chapter N] [--end-chapter N] [--audio N]\n  {program} inspect-dvd IMAGE.iso\n  {program} inspect-udf IMAGE.iso\n  {program} probe-audio\n  {program} probe-video\n  {program} probe-link LINK\n  {program} probe-drive DRIVE\n  {program} trace-drive DRIVE\n  {program} serve LINK DRIVE\n  {program} play LINK DRIVE [--start SECTORS|PERCENT%]\n\nLINK is a CDC ACM tty path, or usb[:VVVV:PPPP[:SERIAL]] for the raw USB CDC interface (default 303a:4001).\nDRIVE is a Linux SCSI node (/dev/bsg/*, /dev/sg*, /dev/sr*), or usb[:VVVV:PPPP[:SERIAL]] for USB Bulk-Only Transport."
+        "usage:\n  {program} inspect-m2v INPUT.m2v\n  {program} decode-m2v INPUT.m2v OUTPUT.yuv\n  {program} compare-m2v INPUT.m2v REFERENCE.yuv\n  {program} benchmark-m2v INPUT.m2v [ITERATIONS]\n  {program} inspect-ps INPUT.mpg\n  {program} play-disc IMAGE.iso\n  {program} play-dvd IMAGE.iso [--title N] [--chapter N] [--end-chapter N] [--audio N] [--stereo | --speaker-map FL,FR,FC,LFE,SL,SR]\n  {program} decode-dvd IMAGE.iso [--title N] [--chapter N] [--end-chapter N] [--audio N]\n  {program} inspect-dvd IMAGE.iso\n  {program} inspect-udf IMAGE.iso\n  {program} probe-audio\n  {program} probe-video\n  {program} probe-link LINK\n  {program} probe-drive DRIVE\n  {program} trace-drive DRIVE\n  {program} serve LINK DRIVE\n  {program} play LINK DRIVE [--title N] [--chapter N] [--audio N]\n\nLINK is a CDC ACM tty path, or usb[:VVVV:PPPP[:SERIAL]] for the raw USB CDC interface (default 303a:4001).\nDRIVE is iso:PATH for a read-only sector image, a Linux SCSI node (/dev/bsg/*, /dev/sg*, /dev/sr*), or usb[:VVVV:PPPP[:SERIAL]] for USB Bulk-Only Transport."
     );
 }
 
@@ -323,7 +338,8 @@ fn serve(link_spec: &LinkSpec, drive_spec: &DriveSpec) -> Result<(), Box<dyn Err
 fn play(
     link_spec: &LinkSpec,
     drive_spec: &DriveSpec,
-    start: dvd_p4_companion_protocol::StartPosition,
+    start: dvd_p4_player_core::presentation::PlaybackStart,
+    first_play: bool,
 ) -> Result<(), Box<dyn Error>> {
     use std::{sync::mpsc, thread};
 
@@ -335,16 +351,81 @@ fn play(
     let video_capacity = usize::from(Capabilities::M3.video_credit_frames);
     let (video_sender, video_receiver) = mpsc::sync_channel::<VideoCommand>(video_capacity);
     let (feedback_sender, feedback_receiver) = mpsc::sync_channel::<VideoFeedback>(video_capacity);
+    let (control_sender, control_receiver) = mpsc::sync_channel(1);
+    let keyboard_controls = control_sender.clone();
+    thread::spawn(move || {
+        use dvd_p4_player_core::presentation::{AudioSelection, ChapterSelection, PlayerCommand};
+        use std::io::BufRead;
+        for line in std::io::stdin().lock().lines() {
+            let Ok(line) = line else { break };
+            let words: Vec<_> = line.split_whitespace().collect();
+            let command = match words.as_slice() {
+                ["chapter", number] => {
+                    number
+                        .parse::<u16>()
+                        .ok()
+                        .filter(|&n| n != 0)
+                        .map(|chapter| {
+                            PlayerCommand::Chapter(ChapterSelection {
+                                title: start.selection.title,
+                                chapter,
+                            })
+                        })
+                }
+                ["seek", seconds] => seconds
+                    .parse::<u64>()
+                    .ok()
+                    .and_then(|seconds| seconds.checked_mul(720_000))
+                    .map(PlayerCommand::Seek),
+                ["audio", number] => number
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|&n| n != 0)
+                    .map(|track| PlayerCommand::Audio(AudioSelection { track })),
+                ["subtitle", number] => number
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|n| (1..=32).contains(n))
+                    .map(|track| {
+                        PlayerCommand::Subtitle(
+                            dvd_p4_player_core::presentation::SubtitleSelection { track },
+                        )
+                    }),
+                ["cc", number] => number
+                    .parse::<u8>()
+                    .ok()
+                    .and_then(dvd_p4_player_core::presentation::CaptionChannel::from_number)
+                    .map(PlayerCommand::Captions),
+                ["subtitles", "on"] => Some(PlayerCommand::Subtitles(true)),
+                ["subtitles", "off"] => Some(PlayerCommand::Subtitles(false)),
+                ["pause"] => Some(PlayerCommand::Pause(true)),
+                ["resume"] => Some(PlayerCommand::Pause(false)),
+                _ => None,
+            };
+            let Some(command) = command else {
+                eprintln!(
+                    "proxy control: expected chapter N, seek SECONDS, audio N, subtitle N, cc 0..4, subtitles on/off, pause, or resume"
+                );
+                continue;
+            };
+            if control_sender.send(command).is_err() {
+                break;
+            }
+        }
+    });
     let session = thread::spawn(move || {
         dvd_p4_host::playback::run_session(
             &link_spec,
             &drive_spec,
             start,
+            first_play,
+            &control_receiver,
             &video_sender,
             &feedback_receiver,
         )
     });
-    let video_result = dvd_p4_host::video::run_video_session(video_receiver, feedback_sender);
+    let video_result =
+        dvd_p4_host::video::run_video_session(video_receiver, feedback_sender, keyboard_controls);
     let session_result = session
         .join()
         .map_err(|_| "playback session worker panicked")?;
@@ -810,5 +891,28 @@ mod tests {
         let shared = store.freeze(frame);
         assert_eq!(shared.as_ref().as_ptr(), pixel_address);
         assert_eq!(shared.as_ref(), shared.clone().as_ref());
+    }
+    #[test]
+    fn proxy_start_parses_audio_and_rejects_invalid_tracks() {
+        let parse = |options: &[&str]| {
+            super::play_arguments(&mut options.iter().map(std::ffi::OsString::from))
+        };
+        let (_, _, start, first_play) =
+            parse(&["usb", "usb", "--audio", "3", "--chapter", "2"]).unwrap();
+        assert!(!first_play);
+        assert_eq!(start.audio.track, 3);
+        assert_eq!(start.selection.chapter, 2);
+        assert_eq!(parse(&["usb", "usb"]).unwrap().2.audio.track, 1);
+        assert!(parse(&["usb", "usb", "--first-play"]).unwrap().3);
+        for options in [
+            vec!["usb", "usb", "--audio", "0"],
+            vec!["usb", "usb", "--audio", "9"],
+            vec!["usb", "usb", "--audio"],
+            vec!["usb", "usb", "--audio", "2", "--audio", "3"],
+            vec!["usb", "usb", "--first-play", "--chapter", "2"],
+            vec!["usb", "usb", "--first-play", "--first-play"],
+        ] {
+            assert!(parse(&options).is_err());
+        }
     }
 }

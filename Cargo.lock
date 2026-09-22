@@ -462,7 +462,9 @@ version = "0.1.0"
 name = "dvd-p4-companion-protocol"
 version = "0.1.0"
 dependencies = [
+ "dvd-p4-cea608",
  "dvd-p4-mmc",
+ "dvd-p4-player-core",
 ]
 
 [[package]]
@@ -496,16 +498,19 @@ dependencies = [
  "dvd-p4-dvd-ifo",
  "dvd-p4-dvd-lpcm",
  "dvd-p4-dvd-menu",
+ "dvd-p4-frame-pool",
  "dvd-p4-linux-scsi",
  "dvd-p4-media-io",
  "dvd-p4-mmc",
  "dvd-p4-mp2",
  "dvd-p4-mpeg-ps",
  "dvd-p4-mpeg2",
+ "dvd-p4-playback",
  "dvd-p4-player-core",
  "dvd-p4-udf",
  "dvd-p4-usb-bot",
  "glium",
+ "log",
  "nusb",
  "serial2",
  "sha2",
@@ -546,11 +551,21 @@ dependencies = [
 ]
 
 [[package]]
-name = "dvd-p4-player-core"
+name = "dvd-p4-playback"
 version = "0.1.0"
 dependencies = [
- "dvd-p4-companion-protocol",
+ "dvd-p4-ac3",
+ "dvd-p4-cea608",
+ "dvd-p4-dvd-ifo",
+ "dvd-p4-dvd-lpcm",
+ "dvd-p4-dvd-menu",
+ "dvd-p4-mpeg-ps",
+ "dvd-p4-mpeg2",
 ]
+
+[[package]]
+name = "dvd-p4-player-core"
+version = "0.1.0"
 
 [[package]]
 name = "dvd-p4-udf"

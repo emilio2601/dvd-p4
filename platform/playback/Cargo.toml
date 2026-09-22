@@ -1,0 +1,19 @@
+[package]
+name = "dvd-p4-playback"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+dvd-p4-ac3 = { path = "../../crates/ac3" }
+dvd-p4-dvd-ifo = { path = "../../crates/dvd-ifo" }
+dvd-p4-dvd-lpcm = { path = "../../crates/dvd-lpcm" }
+dvd-p4-mpeg-ps = { path = "../../crates/mpeg-ps" }
+
+dvd-p4-cea608 = { path = "../../crates/cea608" }
+dvd-p4-dvd-menu = { path = "../../crates/dvd-menu" }
+dvd-p4-mpeg2 = { path = "../../crates/mpeg2" }
+
+[lints]
+workspace = true

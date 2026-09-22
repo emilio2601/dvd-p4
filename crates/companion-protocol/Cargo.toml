@@ -6,6 +6,8 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+dvd-p4-cea608 = { path = "../cea608" }
+dvd-p4-player-core = { path = "../player-core" }
 dvd-p4-mmc = { path = "../mmc" }
 
 [lints]

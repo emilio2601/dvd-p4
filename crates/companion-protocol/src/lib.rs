@@ -1,5 +1,5 @@
 #![no_std]
-#![doc = "Version-2 DVD-P4 host companion framing and A/V payload codecs."]
+#![doc = "DVD-P4 host companion framing and A/V payload codecs."]
 
 #[cfg(test)]
 extern crate std;
@@ -11,10 +11,29 @@ pub use dvd_p4_mmc::wire::{
     encode_completion as encode_mmc_completion, encode_data as encode_mmc_data, encode_error,
 };
 
+/// Fixed-size wire encoding for a player value. No transport is required by
+/// the player type itself.
+pub trait PayloadCodec: Sized {
+    type Encoded: AsRef<[u8]>;
+    const LEN: usize;
+    #[must_use]
+    fn encode(self) -> Self::Encoded;
+    /// # Errors
+    /// Rejects malformed or unsupported payloads.
+    fn decode(bytes: &[u8]) -> Result<Self, ProtocolError>;
+}
+
+pub mod overlay;
+
+pub use dvd_p4_player_core::PresentationClock;
+
+pub use dvd_p4_player_core::presentation::{
+    AudioConfig, AudioData, AudioEnd, AudioSetup, ChapterSelection, Clock, ColourMatrix, EndReason,
+    EndStream, PixelFormat, SampleFormat, SelectionResult, VideoConfig, VideoFrame, VideoRange,
+};
+
 /// Fixed frame-header size.
 pub const HEADER_LEN: usize = 16;
-/// Protocol version used by the unified playback session.
-pub const VERSION: u8 = 2;
 /// Marks the final chunk or complete fixed-size message.
 pub const FLAG_END: u16 = 1;
 
@@ -31,11 +50,13 @@ pub mod features {
     pub const VIDEO: u32 = 1 << 2;
     /// Rendered-sample presentation clock reports.
     pub const CLOCK: u32 = 1 << 3;
+    /// Start at authored first-play and follow DVD navigation routes.
+    pub const FIRST_PLAY: u32 = 1 << 4;
     /// Complete M3 feature set.
     pub const M3: u32 = MMC | AUDIO | VIDEO | CLOCK;
 }
 
-/// Version-2 message kind.
+/// message kind.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
 pub enum FrameKind {
@@ -46,12 +67,27 @@ pub enum FrameKind {
     MmcComplete = 0x12,
     AudioConfig = 0x20,
     AudioData = 0x21,
+    AudioEnd = 0x22,
     VideoConfig = 0x30,
     VideoFrame = 0x31,
     VideoData = 0x32,
+    OverlayData = 0x33,
     Credit = 0x40,
     Clock = 0x41,
     EndStream = 0x42,
+    VideoClock = 0x43,
+    SelectChapter = 0x50,
+    SelectionResult = 0x51,
+    SetPaused = 0x52,
+    PauseState = 0x53,
+    SelectAudio = 0x54,
+    AudioSelectionResult = 0x55,
+    Seek = 0x56,
+    SeekResult = 0x57,
+    SelectSubtitle = 0x58,
+    SubtitleSelectionResult = 0x59,
+    SetOverlayState = 0x5a,
+    OverlayState = 0x5b,
     Error = 0x7f,
 }
 
@@ -67,12 +103,27 @@ impl TryFrom<u8> for FrameKind {
             0x12 => Ok(Self::MmcComplete),
             0x20 => Ok(Self::AudioConfig),
             0x21 => Ok(Self::AudioData),
+            0x22 => Ok(Self::AudioEnd),
             0x30 => Ok(Self::VideoConfig),
             0x31 => Ok(Self::VideoFrame),
             0x32 => Ok(Self::VideoData),
+            0x33 => Ok(Self::OverlayData),
             0x40 => Ok(Self::Credit),
             0x41 => Ok(Self::Clock),
             0x42 => Ok(Self::EndStream),
+            0x43 => Ok(Self::VideoClock),
+            0x50 => Ok(Self::SelectChapter),
+            0x51 => Ok(Self::SelectionResult),
+            0x52 => Ok(Self::SetPaused),
+            0x53 => Ok(Self::PauseState),
+            0x54 => Ok(Self::SelectAudio),
+            0x55 => Ok(Self::AudioSelectionResult),
+            0x56 => Ok(Self::Seek),
+            0x57 => Ok(Self::SeekResult),
+            0x58 => Ok(Self::SelectSubtitle),
+            0x59 => Ok(Self::SubtitleSelectionResult),
+            0x5a => Ok(Self::SetOverlayState),
+            0x5b => Ok(Self::OverlayState),
             0x7f => Ok(Self::Error),
             value => Err(value),
         }
@@ -88,7 +139,7 @@ pub struct FrameHeader {
     pub payload_len: u32,
 }
 
-/// Fully assembled borrowed version-2 frame.
+/// Fully assembled borrowed frame.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Frame<'a> {
     /// Validated header.
@@ -236,15 +287,14 @@ impl FrameHeader {
     pub fn encode(self) -> [u8; HEADER_LEN] {
         let mut bytes = [0; HEADER_LEN];
         bytes[..4].copy_from_slice(&MAGIC);
-        bytes[4] = VERSION;
-        bytes[5] = self.kind as u8;
+        bytes[4] = self.kind as u8;
         bytes[6..8].copy_from_slice(&self.flags.to_le_bytes());
         bytes[8..12].copy_from_slice(&self.id.to_le_bytes());
         bytes[12..16].copy_from_slice(&self.payload_len.to_le_bytes());
         bytes
     }
 
-    /// Decodes and validates magic, version, kind, flags, identifier class,
+    /// Decodes and validates magic, padding, kind, flags, identifier class,
     /// and bounded payload length.
     ///
     /// # Errors
@@ -254,10 +304,10 @@ impl FrameHeader {
         if bytes[..4] != MAGIC {
             return Err(ProtocolError::BadMagic);
         }
-        if bytes[4] != VERSION {
-            return Err(ProtocolError::UnsupportedVersion(bytes[4]));
+        if bytes[5] != 0 {
+            return Err(ProtocolError::ReservedHeader);
         }
-        let kind = FrameKind::try_from(bytes[5]).map_err(ProtocolError::UnknownKind)?;
+        let kind = FrameKind::try_from(bytes[4]).map_err(ProtocolError::UnknownKind)?;
         let flags = u16::from_le_bytes([bytes[6], bytes[7]]);
         if flags & !FLAG_END != 0 {
             return Err(ProtocolError::ReservedFlags(flags));
@@ -271,8 +321,25 @@ impl FrameHeader {
                 | FrameKind::AudioData
                 | FrameKind::VideoFrame
                 | FrameKind::VideoData
+                | FrameKind::OverlayData
+                | FrameKind::SelectChapter
+                | FrameKind::SetPaused
+                | FrameKind::SelectAudio
+                | FrameKind::Seek
+                | FrameKind::SeekResult
+                | FrameKind::SelectSubtitle
+                | FrameKind::SetOverlayState
         );
-        let requires_zero = !requires_id && kind != FrameKind::Error;
+        let requires_zero = !requires_id
+            && !matches!(
+                kind,
+                FrameKind::Error
+                    | FrameKind::SelectionResult
+                    | FrameKind::PauseState
+                    | FrameKind::AudioSelectionResult
+                    | FrameKind::SubtitleSelectionResult
+                    | FrameKind::OverlayState
+            );
         if (requires_id && id == 0) || (requires_zero && id != 0) {
             return Err(ProtocolError::InvalidIdentifier { kind, id });
         }
@@ -293,7 +360,7 @@ impl FrameHeader {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ProtocolError {
     BadMagic,
-    UnsupportedVersion(u8),
+    ReservedHeader,
     UnknownKind(u8),
     ReservedFlags(u16),
     InvalidIdentifier { kind: FrameKind, id: u32 },
@@ -317,32 +384,67 @@ pub struct Capabilities {
     pub max_video_width: u16,
     pub max_video_height: u16,
     /// Where the P4 starts reading the title. Meaningful host to P4 only.
-    pub start: StartPosition,
+    pub selection: ChapterSelection,
+    /// Initial logical audio track, from 1 through 8.
+    pub audio_track: u16,
 }
 
-/// How a [`StartPosition`] is measured.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u8)]
-pub enum StartUnit {
-    /// 2048-byte sectors from the start of the first-title VOB set.
-    Sectors = 0,
-    /// Thousandths of the first-title VOB set.
-    PerMille = 1,
+impl PayloadCodec for ChapterSelection {
+    type Encoded = [u8; 4];
+    const LEN: usize = 4;
+    fn encode(self) -> [u8; Self::LEN] {
+        let mut bytes = [0; Self::LEN];
+        put_u16(&mut bytes, 0, self.title);
+        put_u16(&mut bytes, 2, self.chapter);
+        bytes
+    }
+    /// # Errors
+    /// Rejects zero title/chapter numbers or an incorrect payload length.
+    fn decode(bytes: &[u8]) -> Result<Self, ProtocolError> {
+        exact_len(bytes, Self::LEN)?;
+        let value = Self {
+            title: get_u16(bytes, 0),
+            chapter: get_u16(bytes, 2),
+        };
+        if value.title == 0 || value.chapter == 0 {
+            return Err(ProtocolError::InvalidValue("chapter selection"));
+        }
+        Ok(value)
+    }
 }
 
-/// Position in the first-title VOB set at which playback starts.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct StartPosition {
-    pub position: u32,
-    pub unit: StartUnit,
-}
-
-impl StartPosition {
-    /// The start of the title.
-    pub const BEGINNING: Self = Self {
-        position: 0,
-        unit: StartUnit::Sectors,
-    };
+impl PayloadCodec for SelectionResult {
+    type Encoded = [u8; 12];
+    const LEN: usize = 12;
+    fn encode(self) -> [u8; Self::LEN] {
+        let mut bytes = [0; Self::LEN];
+        put_u32(&mut bytes, 0, self.epoch);
+        bytes[4..8].copy_from_slice(&self.selection.encode());
+        put_u16(&mut bytes, 8, self.chapters);
+        bytes[10] = u8::from(self.applied);
+        bytes
+    }
+    /// # Errors
+    /// Rejects invalid selection, status, epoch, counts or reserved fields.
+    fn decode(bytes: &[u8]) -> Result<Self, ProtocolError> {
+        exact_len(bytes, Self::LEN)?;
+        let value = Self {
+            epoch: get_u32(bytes, 0),
+            selection: ChapterSelection::decode(&bytes[4..8])?,
+            chapters: get_u16(bytes, 8),
+            applied: bytes[10] == 1,
+        };
+        if bytes[11] != 0 {
+            return Err(ProtocolError::ReservedPayload);
+        }
+        if value.epoch == 0
+            || (value.chapters != 0 && value.chapters < value.selection.chapter)
+            || bytes[10] > 1
+        {
+            return Err(ProtocolError::InvalidValue("selection result"));
+        }
+        Ok(value)
+    }
 }
 
 impl Capabilities {
@@ -356,7 +458,8 @@ impl Capabilities {
         video_credit_frames: 35,
         max_video_width: 720,
         max_video_height: 576,
-        start: StartPosition::BEGINNING,
+        selection: ChapterSelection::BEGINNING,
+        audio_track: 1,
     };
 
     #[must_use]
@@ -369,8 +472,8 @@ impl Capabilities {
         put_u16(&mut bytes, 16, self.video_credit_frames);
         put_u16(&mut bytes, 18, self.max_video_width);
         put_u16(&mut bytes, 20, self.max_video_height);
-        put_u32(&mut bytes, 24, self.start.position);
-        bytes[28] = self.start.unit as u8;
+        put_u16(&mut bytes, 22, self.audio_track);
+        bytes[24..28].copy_from_slice(&self.selection.encode());
         bytes
     }
 
@@ -382,21 +485,10 @@ impl Capabilities {
     /// transport limits are invalid.
     pub fn decode(bytes: &[u8]) -> Result<Self, ProtocolError> {
         exact_len(bytes, Self::LEN)?;
-        if bytes[22..24] != [0, 0] || bytes[29..32] != [0, 0, 0] {
+        if bytes[28..32] != [0; 4] {
             return Err(ProtocolError::ReservedPayload);
         }
-        let unit = match bytes[28] {
-            0 => StartUnit::Sectors,
-            1 => StartUnit::PerMille,
-            _ => return Err(ProtocolError::InvalidValue("start unit")),
-        };
-        let start = StartPosition {
-            position: get_u32(bytes, 24),
-            unit,
-        };
-        if unit == StartUnit::PerMille && start.position > 1_000 {
-            return Err(ProtocolError::InvalidValue("start position"));
-        }
+        let selection = ChapterSelection::decode(&bytes[24..28])?;
         let result = Self {
             max_frame_payload: get_u32(bytes, 0),
             max_mmc_transfer: get_u32(bytes, 4),
@@ -405,8 +497,12 @@ impl Capabilities {
             video_credit_frames: get_u16(bytes, 16),
             max_video_width: get_u16(bytes, 18),
             max_video_height: get_u16(bytes, 20),
-            start,
+            selection,
+            audio_track: get_u16(bytes, 22),
         };
+        if !(1..=8).contains(&result.audio_track) {
+            return Err(ProtocolError::InvalidValue("initial audio track"));
+        }
         if result.max_frame_payload == 0
             || result.max_frame_payload > MAX_FRAME_PAYLOAD
             || result.max_mmc_transfer > MAX_MMC_TRANSFER
@@ -417,27 +513,54 @@ impl Capabilities {
     }
 }
 
-/// Canonical audio sample encoding.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u8)]
-pub enum SampleFormat {
-    Signed16LittleEndian = 1,
+impl PayloadCodec for AudioEnd {
+    type Encoded = [u8; 12];
+    const LEN: usize = 12;
+    fn encode(self) -> Self::Encoded {
+        let mut bytes = [0; 12];
+        put_u32(&mut bytes, 0, self.epoch);
+        put_u64(&mut bytes, 4, self.end_sample);
+        bytes
+    }
+    fn decode(bytes: &[u8]) -> Result<Self, ProtocolError> {
+        exact_len(bytes, Self::LEN)?;
+        Ok(Self {
+            epoch: get_u32(bytes, 0),
+            end_sample: get_u64(bytes, 4),
+        })
+    }
 }
 
-/// Audio stream configuration.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct AudioConfig {
-    pub epoch: u32,
-    pub sample_rate: u32,
-    pub channels: u8,
-    pub format: SampleFormat,
+impl PayloadCodec for AudioSetup {
+    type Encoded = [u8; 12];
+    const LEN: usize = 12;
+    fn encode(self) -> Self::Encoded {
+        match self {
+            Self::Pcm(config) => config.encode(),
+            Self::Silent { epoch } => {
+                let mut bytes = [0; 12];
+                put_u32(&mut bytes, 0, epoch);
+                bytes
+            }
+        }
+    }
+    fn decode(bytes: &[u8]) -> Result<Self, ProtocolError> {
+        exact_len(bytes, Self::LEN)?;
+        if bytes[4..] == [0; 8] {
+            Ok(Self::Silent {
+                epoch: get_u32(bytes, 0),
+            })
+        } else {
+            AudioConfig::decode(bytes).map(Self::Pcm)
+        }
+    }
 }
 
-impl AudioConfig {
-    pub const LEN: usize = 12;
+impl PayloadCodec for AudioConfig {
+    type Encoded = [u8; 12];
+    const LEN: usize = 12;
 
-    #[must_use]
-    pub fn encode(self) -> [u8; Self::LEN] {
+    fn encode(self) -> [u8; Self::LEN] {
         let mut bytes = [0; Self::LEN];
         put_u32(&mut bytes, 0, self.epoch);
         put_u32(&mut bytes, 4, self.sample_rate);
@@ -451,7 +574,7 @@ impl AudioConfig {
     /// # Errors
     ///
     /// Returns an error unless the payload describes 48 kHz stereo S16LE.
-    pub fn decode(bytes: &[u8]) -> Result<Self, ProtocolError> {
+    fn decode(bytes: &[u8]) -> Result<Self, ProtocolError> {
         exact_len(bytes, Self::LEN)?;
         if bytes[10..12] != [0, 0] {
             return Err(ProtocolError::ReservedPayload);
@@ -468,19 +591,8 @@ impl AudioConfig {
     }
 }
 
-/// Metadata and samples from one complete `AUDIO_DATA` payload.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct AudioData<'a> {
-    pub epoch: u32,
-    pub pts_90khz: u64,
-    pub first_sample: u64,
-    pub frames: u32,
-    pub samples_le: &'a [u8],
-}
-
-impl AudioData<'_> {
-    pub const PREFIX_LEN: usize = 24;
-}
+/// Wire prefix size for one PCM packet.
+pub const AUDIO_DATA_PREFIX_LEN: usize = 24;
 
 /// Encodes one canonical PCM packet.
 ///
@@ -503,7 +615,7 @@ pub fn encode_audio_data(
     if frames == 0 || sample_bytes != samples_le.len() {
         return Err(ProtocolError::InvalidValue("audio sample length"));
     }
-    let required = AudioData::PREFIX_LEN
+    let required = AUDIO_DATA_PREFIX_LEN
         .checked_add(sample_bytes)
         .ok_or(ProtocolError::LengthOverflow)?;
     if required > MAX_FRAME_PAYLOAD as usize || dst.len() < required {
@@ -526,9 +638,9 @@ pub fn encode_audio_data(
 ///
 /// Returns an error when the prefix or exact stereo sample payload is invalid.
 pub fn decode_audio_data(bytes: &[u8]) -> Result<AudioData<'_>, ProtocolError> {
-    if bytes.len() < AudioData::PREFIX_LEN {
+    if bytes.len() < AUDIO_DATA_PREFIX_LEN {
         return Err(ProtocolError::InvalidPayloadLength {
-            expected: AudioData::PREFIX_LEN,
+            expected: AUDIO_DATA_PREFIX_LEN,
             actual: bytes.len(),
         });
     }
@@ -537,7 +649,7 @@ pub fn decode_audio_data(bytes: &[u8]) -> Result<AudioData<'_>, ProtocolError> {
         .ok()
         .and_then(|value| value.checked_mul(4))
         .ok_or(ProtocolError::LengthOverflow)?;
-    let expected = AudioData::PREFIX_LEN
+    let expected = AUDIO_DATA_PREFIX_LEN
         .checked_add(sample_bytes)
         .ok_or(ProtocolError::LengthOverflow)?;
     if frames == 0 || bytes.len() != expected {
@@ -555,44 +667,11 @@ pub fn decode_audio_data(bytes: &[u8]) -> Result<AudioData<'_>, ProtocolError> {
     })
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u8)]
-pub enum PixelFormat {
-    Yuv420Planar = 1,
-}
+impl PayloadCodec for VideoConfig {
+    type Encoded = [u8; 24];
+    const LEN: usize = 24;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u8)]
-pub enum VideoRange {
-    Limited = 1,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u8)]
-pub enum ColourMatrix {
-    Bt601 = 1,
-}
-
-/// Video stream configuration.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct VideoConfig {
-    pub epoch: u32,
-    pub width: u16,
-    pub height: u16,
-    pub pixel_format: PixelFormat,
-    pub range: VideoRange,
-    pub matrix: ColourMatrix,
-    pub frame_rate_num: u32,
-    pub frame_rate_den: u32,
-    pub display_aspect_num: u16,
-    pub display_aspect_den: u16,
-}
-
-impl VideoConfig {
-    pub const LEN: usize = 24;
-
-    #[must_use]
-    pub fn encode(self) -> [u8; Self::LEN] {
+    fn encode(self) -> [u8; Self::LEN] {
         let mut bytes = [0; Self::LEN];
         put_u32(&mut bytes, 0, self.epoch);
         put_u16(&mut bytes, 4, self.width);
@@ -613,7 +692,7 @@ impl VideoConfig {
     ///
     /// Returns an error for an invalid layout, reserved byte, unsupported pixel
     /// encoding, dimensions, or frame rate.
-    pub fn decode(bytes: &[u8]) -> Result<Self, ProtocolError> {
+    fn decode(bytes: &[u8]) -> Result<Self, ProtocolError> {
         exact_len(bytes, Self::LEN)?;
         if bytes[11] != 0 {
             return Err(ProtocolError::ReservedPayload);
@@ -651,40 +730,13 @@ impl VideoConfig {
             display_aspect_den,
         })
     }
-
-    /// Packed visible Y, Cb, Cr byte count.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the configured dimensions overflow the byte count.
-    pub fn frame_bytes(self) -> Result<u32, ProtocolError> {
-        u32::from(self.width)
-            .checked_mul(u32::from(self.height))
-            .and_then(|luma| luma.checked_add(luma / 2))
-            .ok_or(ProtocolError::LengthOverflow)
-    }
 }
 
-/// Metadata beginning one credited video frame.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct VideoFrame {
-    pub epoch: u32,
-    pub pts_90khz: u64,
-    pub duration_90khz: u32,
-    pub data_len: u32,
-    pub picture_flags: u16,
-}
+impl PayloadCodec for VideoFrame {
+    type Encoded = [u8; 24];
+    const LEN: usize = 24;
 
-impl VideoFrame {
-    pub const LEN: usize = 24;
-    pub const TOP_FIELD_FIRST: u16 = 1 << 0;
-    pub const REPEAT_FIRST_FIELD: u16 = 1 << 1;
-    pub const PROGRESSIVE_FRAME: u16 = 1 << 2;
-    const ALL_FLAGS: u16 =
-        Self::TOP_FIELD_FIRST | Self::REPEAT_FIRST_FIELD | Self::PROGRESSIVE_FRAME;
-
-    #[must_use]
-    pub fn encode(self) -> [u8; Self::LEN] {
+    fn encode(self) -> [u8; Self::LEN] {
         let mut bytes = [0; Self::LEN];
         put_u32(&mut bytes, 0, self.epoch);
         put_u64(&mut bytes, 4, self.pts_90khz);
@@ -700,7 +752,7 @@ impl VideoFrame {
     ///
     /// Returns an error for an invalid layout, reserved field, empty frame, zero
     /// duration, or unknown picture flag.
-    pub fn decode(bytes: &[u8]) -> Result<Self, ProtocolError> {
+    fn decode(bytes: &[u8]) -> Result<Self, ProtocolError> {
         exact_len(bytes, Self::LEN)?;
         if bytes[22..24] != [0, 0] {
             return Err(ProtocolError::ReservedPayload);
@@ -715,6 +767,8 @@ impl VideoFrame {
         if result.duration_90khz == 0
             || result.data_len == 0
             || result.picture_flags & !Self::ALL_FLAGS != 0
+            || (result.picture_flags & Self::FORCED_DVD_OVERLAY != 0
+                && result.picture_flags & Self::HAS_DVD_OVERLAY == 0)
         {
             return Err(ProtocolError::InvalidValue("video frame"));
         }
@@ -778,22 +832,33 @@ impl Credit {
     }
 }
 
-/// Audio presentation-clock observation returned by the host.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Clock {
-    pub epoch: u32,
-    pub sample_rate: u32,
-    pub rendered_frames: u64,
-    pub monotonic_ns: u64,
-    pub queued_frames: u32,
-    pub underruns: u32,
+impl PayloadCodec for PresentationClock {
+    type Encoded = [u8; 20];
+    const LEN: usize = 20;
+
+    fn encode(self) -> Self::Encoded {
+        let mut bytes = [0; Self::LEN];
+        put_u32(&mut bytes, 0, self.epoch);
+        put_u64(&mut bytes, 4, self.pts_90khz);
+        put_u64(&mut bytes, 12, self.monotonic_ns);
+        bytes
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, ProtocolError> {
+        exact_len(bytes, Self::LEN)?;
+        Ok(Self {
+            epoch: get_u32(bytes, 0),
+            pts_90khz: get_u64(bytes, 4),
+            monotonic_ns: get_u64(bytes, 12),
+        })
+    }
 }
 
-impl Clock {
-    pub const LEN: usize = 32;
+impl PayloadCodec for Clock {
+    type Encoded = [u8; 32];
+    const LEN: usize = 32;
 
-    #[must_use]
-    pub fn encode(self) -> [u8; Self::LEN] {
+    fn encode(self) -> [u8; Self::LEN] {
         let mut bytes = [0; Self::LEN];
         put_u32(&mut bytes, 0, self.epoch);
         put_u32(&mut bytes, 4, self.sample_rate);
@@ -809,7 +874,7 @@ impl Clock {
     /// # Errors
     ///
     /// Returns an error for an invalid layout or zero sample rate.
-    pub fn decode(bytes: &[u8]) -> Result<Self, ProtocolError> {
+    fn decode(bytes: &[u8]) -> Result<Self, ProtocolError> {
         exact_len(bytes, Self::LEN)?;
         let sample_rate = get_u32(bytes, 4);
         if sample_rate == 0 {
@@ -826,27 +891,11 @@ impl Clock {
     }
 }
 
-/// End-of-stream reason.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u16)]
-pub enum EndReason {
-    Complete = 0,
-    MediaRemoved = 1,
-    DecodeFailed = 2,
-}
+impl PayloadCodec for EndStream {
+    type Encoded = [u8; 8];
+    const LEN: usize = 8;
 
-/// Stream termination payload.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct EndStream {
-    pub epoch: u32,
-    pub reason: EndReason,
-}
-
-impl EndStream {
-    pub const LEN: usize = 8;
-
-    #[must_use]
-    pub fn encode(self) -> [u8; Self::LEN] {
+    fn encode(self) -> [u8; Self::LEN] {
         let mut bytes = [0; Self::LEN];
         put_u32(&mut bytes, 0, self.epoch);
         put_u16(&mut bytes, 4, self.reason as u16);
@@ -858,7 +907,7 @@ impl EndStream {
     /// # Errors
     ///
     /// Returns an error for an invalid layout, reserved field, or reason.
-    pub fn decode(bytes: &[u8]) -> Result<Self, ProtocolError> {
+    fn decode(bytes: &[u8]) -> Result<Self, ProtocolError> {
         exact_len(bytes, Self::LEN)?;
         if bytes[6..8] != [0, 0] {
             return Err(ProtocolError::ReservedPayload);
@@ -925,14 +974,165 @@ fn put_u64(bytes: &mut [u8], offset: usize, value: u64) {
     bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
 }
 
+impl PayloadCodec for dvd_p4_player_core::presentation::PauseState {
+    type Encoded = [u8; 8];
+    const LEN: usize = 8;
+    fn encode(self) -> Self::Encoded {
+        let mut bytes = [0; 8];
+        put_u32(&mut bytes, 0, self.epoch);
+        bytes[4] = u8::from(self.paused);
+        bytes
+    }
+    fn decode(bytes: &[u8]) -> Result<Self, ProtocolError> {
+        exact_len(bytes, Self::LEN)?;
+        if get_u32(bytes, 0) == 0 || bytes[4] > 1 {
+            return Err(ProtocolError::InvalidValue("pause state"));
+        }
+        if bytes[5..] != [0; 3] {
+            return Err(ProtocolError::ReservedPayload);
+        }
+        Ok(Self {
+            epoch: get_u32(bytes, 0),
+            paused: bytes[4] == 1,
+        })
+    }
+}
+
+impl PayloadCodec for dvd_p4_player_core::presentation::AudioSelection {
+    type Encoded = [u8; 2];
+    const LEN: usize = 2;
+    fn encode(self) -> Self::Encoded {
+        self.track.to_le_bytes()
+    }
+    fn decode(bytes: &[u8]) -> Result<Self, ProtocolError> {
+        exact_len(bytes, 2)?;
+        let track = get_u16(bytes, 0);
+        if track == 0 {
+            return Err(ProtocolError::InvalidValue("audio track"));
+        }
+        Ok(Self { track })
+    }
+}
+impl PayloadCodec for dvd_p4_player_core::presentation::AudioSelectionResult {
+    type Encoded = [u8; 8];
+    const LEN: usize = 8;
+    fn encode(self) -> Self::Encoded {
+        let mut bytes = [0; 8];
+        put_u32(&mut bytes, 0, self.epoch);
+        put_u16(&mut bytes, 4, self.track);
+        bytes[6] = self.available;
+        bytes[7] = u8::from(self.applied);
+        bytes
+    }
+    fn decode(bytes: &[u8]) -> Result<Self, ProtocolError> {
+        exact_len(bytes, 8)?;
+        let value = Self {
+            epoch: get_u32(bytes, 0),
+            track: get_u16(bytes, 4),
+            available: bytes[6],
+            applied: bytes[7] == 1,
+        };
+        let valid_track = if value.available == 0 {
+            value.track == 0
+        } else {
+            (1..=8).contains(&value.track) && value.available & (1 << (value.track - 1)) != 0
+        };
+        if value.epoch == 0 || !valid_track || bytes[7] > 1 {
+            return Err(ProtocolError::InvalidValue("audio selection result"));
+        }
+        Ok(value)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn header_has_independent_version_two_layout() {
+    fn audio_end_uses_exact_epoch_and_exclusive_sample_layout() {
+        let bytes = [3, 0, 0, 0, 0x80, 0xbb, 0, 0, 0, 0, 0, 0];
+        let end = AudioEnd {
+            epoch: 3,
+            end_sample: 48_000,
+        };
+        assert_eq!(end.encode(), bytes);
+        assert_eq!(AudioEnd::decode(&bytes), Ok(end));
+        assert!(AudioEnd::decode(&bytes[..11]).is_err());
+        assert!(AudioEnd::decode(&[0; 13]).is_err());
+        let header = FrameHeader {
+            kind: FrameKind::AudioEnd,
+            flags: FLAG_END,
+            id: 0,
+            payload_len: 12,
+        };
+        assert_eq!(FrameHeader::decode(&header.encode()), Ok(header));
+        let mut invalid = header.encode();
+        invalid[8] = 1;
+        assert!(FrameHeader::decode(&invalid).is_err());
+    }
+
+    #[test]
+    fn silent_audio_setup_has_independent_wire_bytes_and_no_pcm_format() {
+        let bytes = [7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let silent = AudioSetup::Silent { epoch: 7 };
+        assert_eq!(silent.encode(), bytes);
+        assert_eq!(AudioSetup::decode(&bytes), Ok(silent));
+        assert!(AudioConfig::decode(&bytes).is_err());
+        for offset in 4..12 {
+            let mut invalid = bytes;
+            invalid[offset] = 1;
+            assert!(AudioSetup::decode(&invalid).is_err());
+        }
+        assert!(AudioSetup::decode(&bytes[..11]).is_err());
+    }
+
+    #[test]
+    fn no_audio_result_requires_both_zero_track_and_zero_map() {
+        use dvd_p4_player_core::presentation::AudioSelectionResult;
+        let bytes = [1, 0, 0, 0, 0, 0, 0, 1];
+        let result = AudioSelectionResult::decode(&bytes).unwrap();
+        assert_eq!((result.track, result.available), (0, 0));
+        assert_eq!(result.encode(), bytes);
+        for invalid in [[1, 0, 0, 0, 1, 0, 0, 1], [1, 0, 0, 0, 0, 0, 1, 1]] {
+            assert!(AudioSelectionResult::decode(&invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn pause_payload_and_header_are_independently_validated() {
+        use dvd_p4_player_core::presentation::PauseState;
+        let bytes = [7, 0, 0, 0, 1, 0, 0, 0];
+        let value = PauseState {
+            epoch: 7,
+            paused: true,
+        };
+        assert_eq!(value.encode(), bytes);
+        assert_eq!(PauseState::decode(&bytes), Ok(value));
+        for (index, byte) in [(0, 0), (4, 2), (5, 1)] {
+            let mut invalid = bytes;
+            invalid[index] = byte;
+            assert!(PauseState::decode(&invalid).is_err());
+        }
+        let mut header = [
+            b'D', b'4', b'A', b'V', 0x52, 0, 1, 0, 1, 0, 0, 0, 8, 0, 0, 0,
+        ];
+        assert_eq!(
+            FrameHeader::decode(&header).unwrap().kind,
+            FrameKind::SetPaused
+        );
+        header[8] = 0;
+        assert!(FrameHeader::decode(&header).is_err());
+        header[4] = 0x53;
+        assert_eq!(
+            FrameHeader::decode(&header).unwrap().kind,
+            FrameKind::PauseState
+        );
+    }
+
+    #[test]
+    fn header_has_independent_layout() {
         let literal = [
-            b'D', b'4', b'A', b'V', 2, 0x31, 1, 0, 0x78, 0x56, 0x34, 0x12, 24, 0, 0, 0,
+            b'D', b'4', b'A', b'V', 0x31, 0, 1, 0, 0x78, 0x56, 0x34, 0x12, 24, 0, 0, 0,
         ];
         let expected = FrameHeader {
             kind: FrameKind::VideoFrame,
@@ -942,6 +1142,33 @@ mod tests {
         };
         assert_eq!(FrameHeader::decode(&literal), Ok(expected));
         assert_eq!(expected.encode(), literal);
+    }
+
+    #[test]
+    fn chapter_headers_require_request_ids_and_zero_padding() {
+        let mut command = [
+            b'D', b'4', b'A', b'V', 0x50, 0, 1, 0, 5, 0, 0, 0, 4, 0, 0, 0,
+        ];
+        assert_eq!(FrameHeader::decode(&command).unwrap().id, 5);
+        command[8] = 0;
+        assert!(matches!(
+            FrameHeader::decode(&command),
+            Err(ProtocolError::InvalidIdentifier { .. })
+        ));
+        command[4] = 0x51;
+        command[12] = 12;
+        assert_eq!(FrameHeader::decode(&command).unwrap().id, 0);
+        command[5] = 2;
+        assert_eq!(
+            FrameHeader::decode(&command),
+            Err(ProtocolError::ReservedHeader)
+        );
+        let literal = [1, 0, 0, 0, 1, 0, 1, 0, 21, 0, 1, 0];
+        for (index, value) in [(0, 0), (6, 22), (10, 2), (11, 1)] {
+            let mut invalid = literal;
+            invalid[index] = value;
+            assert!(SelectionResult::decode(&invalid).is_err());
+        }
     }
 
     #[test]
@@ -1013,42 +1240,56 @@ mod tests {
     fn complete_m3_capabilities_have_stable_layout() {
         let literal = [
             0x00, 0x40, 0, 0, 0x00, 0x00, 0x02, 0, 0x0f, 0, 0, 0, 0x00, 0x77, 0x01, 0, 35, 0, 0xd0,
-            2, 0x40, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            2, 0x40, 2, 1, 0, 1, 0, 1, 0, 0, 0, 0, 0,
         ];
         assert_eq!(Capabilities::decode(&literal), Ok(Capabilities::M3));
         assert_eq!(Capabilities::M3.encode(), literal);
     }
 
     #[test]
-    fn start_position_round_trips_and_is_bounded() {
-        let halfway = Capabilities {
-            start: StartPosition {
-                position: 500,
-                unit: StartUnit::PerMille,
-            },
-            ..Capabilities::M3
-        };
-        let mut encoded = halfway.encode();
-        assert_eq!(&encoded[24..32], &[0xf4, 0x01, 0, 0, 1, 0, 0, 0]);
-        assert_eq!(Capabilities::decode(&encoded), Ok(halfway));
+    fn initial_audio_track_is_bounded_and_has_independent_wire_bytes() {
+        let mut bytes = Capabilities::M3.encode();
+        bytes[22..24].copy_from_slice(&[3, 0]);
+        assert_eq!(Capabilities::decode(&bytes).unwrap().audio_track, 3);
+        for track in [0_u16, 9, 256] {
+            bytes[22..24].copy_from_slice(&track.to_le_bytes());
+            assert_eq!(
+                Capabilities::decode(&bytes),
+                Err(ProtocolError::InvalidValue("initial audio track"))
+            );
+        }
+    }
 
-        encoded[24] = 0xe9;
-        encoded[25] = 0x03;
-        assert_eq!(
-            Capabilities::decode(&encoded),
-            Err(ProtocolError::InvalidValue("start position"))
-        );
-        encoded[28] = 2;
-        assert_eq!(
-            Capabilities::decode(&encoded),
-            Err(ProtocolError::InvalidValue("start unit"))
-        );
-        encoded[28] = 0;
-        encoded[30] = 1;
-        assert_eq!(
-            Capabilities::decode(&encoded),
-            Err(ProtocolError::ReservedPayload)
-        );
+    #[test]
+    fn chapter_selection_has_independent_wire_bytes() {
+        let selection = ChapterSelection {
+            title: 2,
+            chapter: 9,
+        };
+        assert_eq!(selection.encode(), [2, 0, 9, 0]);
+        assert_eq!(ChapterSelection::decode(&[2, 0, 9, 0]), Ok(selection));
+        assert!(ChapterSelection::decode(&[0, 0, 9, 0]).is_err());
+        assert!(ChapterSelection::decode(&[2, 0, 0, 0]).is_err());
+        for n in 0..4 {
+            assert!(ChapterSelection::decode(&[2, 0, 9, 0][..n]).is_err());
+        }
+        let literal = [7, 0, 0, 0, 2, 0, 9, 0, 21, 0, 1, 0];
+        let result = SelectionResult {
+            epoch: 7,
+            selection,
+            chapters: 21,
+            applied: true,
+        };
+        assert_eq!(SelectionResult::decode(&literal), Ok(result));
+        assert_eq!(result.encode(), literal);
+        let menu = SelectionResult {
+            chapters: 0,
+            ..result
+        };
+        assert_eq!(SelectionResult::decode(&menu.encode()), Ok(menu));
+        for n in 0..12 {
+            assert!(SelectionResult::decode(&literal[..n]).is_err());
+        }
     }
 
     #[test]
@@ -1107,6 +1348,28 @@ mod tests {
     }
 
     #[test]
+    fn overlay_flags_require_pixels_for_forced_display() {
+        let mut bytes = [0; 24];
+        bytes[0] = 1;
+        bytes[12] = 1;
+        bytes[16] = 6;
+        bytes[20] = 0x10;
+        assert!(VideoFrame::decode(&bytes).is_err());
+        bytes[20] = 0x18;
+        assert_eq!(
+            VideoFrame::decode(&bytes).unwrap().picture_flags,
+            VideoFrame::HAS_DVD_OVERLAY | VideoFrame::FORCED_DVD_OVERLAY
+        );
+        let header = [
+            b'D', b'4', b'A', b'V', 0x33, 0, 1, 0, 1, 0, 0, 0, 8, 0, 0, 0,
+        ];
+        assert_eq!(
+            FrameHeader::decode(&header).unwrap().kind,
+            FrameKind::OverlayData
+        );
+    }
+
+    #[test]
     fn credits_clock_and_end_round_trip_without_reserved_bits() {
         let credit = Credit {
             stream: CreditStream::Audio,
@@ -1114,6 +1377,14 @@ mod tests {
             units: 960,
         };
         assert_eq!(Credit::decode(&credit.encode()), Ok(credit));
+        let video = PresentationClock {
+            epoch: 3,
+            pts_90khz: 90000,
+            monotonic_ns: 123_456,
+        };
+        assert_eq!(PresentationClock::decode(&video.encode()), Ok(video));
+        assert!(PresentationClock::decode(&video.encode()[..19]).is_err());
+        assert!(PresentationClock::decode(&[0; 21]).is_err());
         let clock = Clock {
             epoch: 4,
             sample_rate: 48_000,
@@ -1128,5 +1399,206 @@ mod tests {
             reason: EndReason::Complete,
         };
         assert_eq!(EndStream::decode(&end.encode()), Ok(end));
+    }
+}
+
+pub mod captions;
+
+impl PayloadCodec for dvd_p4_player_core::presentation::SeekPosition {
+    type Encoded = [u8; 16];
+    const LEN: usize = 16;
+    fn encode(self) -> Self::Encoded {
+        let mut bytes = [0; 16];
+        put_u32(&mut bytes, 0, self.epoch);
+        put_u64(&mut bytes, 8, self.tick_720khz);
+        bytes
+    }
+    fn decode(bytes: &[u8]) -> Result<Self, ProtocolError> {
+        exact_len(bytes, Self::LEN)?;
+        if get_u32(bytes, 0) == 0 {
+            return Err(ProtocolError::InvalidValue("seek epoch"));
+        }
+        if bytes[4..8] != [0; 4] {
+            return Err(ProtocolError::ReservedPayload);
+        }
+        Ok(Self {
+            epoch: get_u32(bytes, 0),
+            tick_720khz: get_u64(bytes, 8),
+        })
+    }
+}
+
+#[cfg(test)]
+mod seek_wire_tests {
+    use super::*;
+    use dvd_p4_player_core::presentation::SeekPosition;
+    #[test]
+    fn literal_seek_payload_and_identifiers() {
+        let bytes = [2, 0, 0, 0, 0, 0, 0, 0, 0x81, 0xfc, 0x0a, 0, 0, 0, 0, 0];
+        let position = SeekPosition {
+            epoch: 2,
+            tick_720khz: 720_001,
+        };
+        assert_eq!(position.encode(), bytes);
+        assert_eq!(SeekPosition::decode(&bytes).unwrap(), position);
+        for at in [0, 4] {
+            let mut bad = bytes;
+            bad[at] = u8::from(at != 0);
+            assert!(SeekPosition::decode(&bad).is_err());
+        }
+        assert!(SeekPosition::decode(&bytes[..15]).is_err());
+        for kind in [0x56, 0x57] {
+            let mut header = [
+                b'D', b'4', b'A', b'V', kind, 0, 1, 0, 1, 0, 0, 0, 16, 0, 0, 0,
+            ];
+            assert!(FrameHeader::decode(&header).is_ok());
+            header[8] = 0;
+            assert!(FrameHeader::decode(&header).is_err());
+        }
+    }
+}
+
+impl PayloadCodec for dvd_p4_player_core::presentation::SubtitleSelection {
+    type Encoded = [u8; 2];
+    const LEN: usize = 2;
+    fn encode(self) -> Self::Encoded {
+        self.track.to_le_bytes()
+    }
+    fn decode(bytes: &[u8]) -> Result<Self, ProtocolError> {
+        exact_len(bytes, Self::LEN)?;
+        let track = get_u16(bytes, 0);
+        if !(1..=32).contains(&track) {
+            return Err(ProtocolError::InvalidValue("subtitle track"));
+        }
+        Ok(Self { track })
+    }
+}
+impl PayloadCodec for dvd_p4_player_core::presentation::SubtitleSelectionResult {
+    type Encoded = [u8; 16];
+    const LEN: usize = 16;
+    fn encode(self) -> Self::Encoded {
+        let mut bytes = [0; 16];
+        put_u32(&mut bytes, 0, self.epoch);
+        put_u16(&mut bytes, 4, self.track);
+        bytes[6] = u8::from(self.applied);
+        put_u32(&mut bytes, 8, self.available);
+        bytes
+    }
+    fn decode(bytes: &[u8]) -> Result<Self, ProtocolError> {
+        exact_len(bytes, Self::LEN)?;
+        let epoch = get_u32(bytes, 0);
+        let track = get_u16(bytes, 4);
+        let available = get_u32(bytes, 8);
+        if epoch == 0
+            || track > 32
+            || bytes[6] > 1
+            || (track == 0 && available != 0)
+            || (track != 0 && available & (1 << (track - 1)) == 0)
+        {
+            return Err(ProtocolError::InvalidValue("subtitle selection result"));
+        }
+        if bytes[7] != 0 || bytes[12..] != [0; 4] {
+            return Err(ProtocolError::ReservedPayload);
+        }
+        Ok(Self {
+            epoch,
+            track,
+            available,
+            applied: bytes[6] == 1,
+        })
+    }
+}
+
+#[cfg(test)]
+mod subtitle_selection_wire_tests {
+    use super::*;
+    use dvd_p4_player_core::presentation::{SubtitleSelection, SubtitleSelectionResult};
+    #[test]
+    fn literal_subtitle_track_and_mask_validation() {
+        assert_eq!(SubtitleSelection::decode(&[32, 0]).unwrap().track, 32);
+        for track in [0, 33, 255] {
+            assert!(SubtitleSelection::decode(&[track, 0]).is_err());
+        }
+        let bytes = [2, 0, 0, 0, 32, 0, 1, 0, 0, 0, 0, 128, 0, 0, 0, 0];
+        let state = SubtitleSelectionResult {
+            epoch: 2,
+            track: 32,
+            available: 0x8000_0000,
+            applied: true,
+        };
+        assert_eq!(state.encode(), bytes);
+        assert_eq!(SubtitleSelectionResult::decode(&bytes).unwrap(), state);
+        for offset in [7, 12] {
+            let mut malformed = bytes;
+            malformed[offset] = 1;
+            assert!(SubtitleSelectionResult::decode(&malformed).is_err());
+        }
+        let mut missing = bytes;
+        missing[11] = 0;
+        assert!(SubtitleSelectionResult::decode(&missing).is_err());
+        let empty = [1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert_eq!(SubtitleSelectionResult::decode(&empty).unwrap().track, 0);
+    }
+}
+
+impl PayloadCodec for dvd_p4_player_core::presentation::OverlayState {
+    type Encoded = [u8; 8];
+    const LEN: usize = 8;
+    fn encode(self) -> Self::Encoded {
+        let mut bytes = [0; 8];
+        put_u32(&mut bytes, 0, self.epoch);
+        bytes[4] = self.captions.number();
+        bytes[5] = u8::from(self.subtitles);
+        bytes
+    }
+    fn decode(bytes: &[u8]) -> Result<Self, ProtocolError> {
+        use dvd_p4_player_core::presentation::CaptionChannel;
+        exact_len(bytes, Self::LEN)?;
+        let captions = CaptionChannel::from_number(bytes[4])
+            .ok_or(ProtocolError::InvalidValue("caption channel"))?;
+        if get_u32(bytes, 0) == 0 || bytes[5] > 1 {
+            return Err(ProtocolError::InvalidValue("overlay state"));
+        }
+        if bytes[6..] != [0; 2] {
+            return Err(ProtocolError::ReservedPayload);
+        }
+        Ok(Self {
+            epoch: get_u32(bytes, 0),
+            captions,
+            subtitles: bytes[5] != 0,
+        })
+    }
+}
+
+#[cfg(test)]
+mod overlay_state_tests {
+    use super::*;
+    use dvd_p4_player_core::presentation::OverlayState;
+    #[test]
+    fn overlay_wire_values_and_request_identifiers() {
+        let bytes = [9, 0, 0, 0, 4, 1, 0, 0];
+        let state = OverlayState::decode(&bytes).unwrap();
+        assert_eq!(state.epoch, 9);
+        assert_eq!(state.captions.number(), 4);
+        assert!(state.subtitles);
+        assert_eq!(state.encode(), bytes);
+        for (index, value) in [(0, 0), (4, 5), (5, 2), (6, 1), (7, 1)] {
+            let mut bad = bytes;
+            bad[index] = value;
+            assert!(OverlayState::decode(&bad).is_err());
+        }
+        assert!(OverlayState::decode(&bytes[..7]).is_err());
+        let mut header = *b"D4AV\x5a\x00\x01\x00\x01\x00\x00\x00\x08\x00\x00\x00";
+        assert_eq!(
+            FrameHeader::decode(&header).unwrap().kind,
+            FrameKind::SetOverlayState
+        );
+        header[8] = 0;
+        assert!(FrameHeader::decode(&header).is_err());
+        header[4] = 0x5b;
+        assert_eq!(
+            FrameHeader::decode(&header).unwrap().kind,
+            FrameKind::OverlayState
+        );
     }
 }
