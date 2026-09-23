@@ -4,7 +4,6 @@
 Manual frame syntax: ISO/IEC 11172-3:1993, 2.4.1.6, Tables B.2 and B.4.
 This writer imports no production code or tables. It does not synthesize PCM.
 """
-import hashlib
 import json
 import math
 from pathlib import Path
@@ -14,10 +13,6 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT / "testdata/mp2"
-
-
-def digest(data):
-    return hashlib.sha256(data).hexdigest()
 
 
 def run(args):
@@ -126,7 +121,7 @@ def main():
                        "-ac", str(channels), "-i", str(source), "-c:a", "mp2", "-b:a",
                        f"{bitrate}k", "-f", "mp2", str(encoded)]
             record = {"name": name, "kind": "tool-generated", "sample_rate": rate,
-                      "channels": channels, "source_sha256": digest(pcm), "encode": run(command)}
+                      "channels": channels, "encode": run(command)}
             manifest["sources"].append(record)
         # Every quantizer class, all four scale-factor reuse patterns, CRC,
         # highest subbands, and joint-stereo boundaries use manual syntax.
@@ -162,10 +157,8 @@ def main():
             reference = OUT / f"{name}.f32"
             command = ["ffmpeg", "-y", "-v", "error", "-c:a", "mp2float", "-i", str(encoded),
                        "-f", "f32le", "-c:a", "pcm_f32le", str(reference)]
-            record.update({"input_sha256": digest(encoded.read_bytes()), "decode": run(command),
-                           "reference_sha256": digest(reference.read_bytes()),
+            record.update({"decode": run(command),
                            "reference_values": reference.stat().st_size // 4})
-    manifest["writer_sha256"] = digest(Path(__file__).read_bytes())
     (OUT / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
 
 

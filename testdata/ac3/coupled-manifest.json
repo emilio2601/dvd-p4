@@ -2,8 +2,6 @@
   "source": "manual synthetic bitstream",
   "generator": "tools/ac3/manual-fixture.py",
   "specification": "ETSI TS 102 366 V1.4.1 (2017-09), 4.3, 6.1, 6.2, 6.3, 6.9.4, 6.10.1",
-  "input_sha256": "33b7d424bbc7d11299197424543c3ab93983aef2057515ed86b743d1030633f4",
-  "reference_sha256": "85a7a83303e03f08a90d3bb2f2b519af08a70a476977e0d5bd022144773baa81",
   "oracle": "ffmpeg version 8.1.1 Copyright (c) 2000-2026 the FFmpeg developers",
   "command": [
     "ffmpeg",

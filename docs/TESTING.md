@@ -41,11 +41,11 @@ samples, maximum absolute error, MAE, RMSE, and PSNR by plane and overall.
 Do not assume a tolerance. Use a conformance vector's prescribed procedure.
 
 An automated oracle comparison records the binary name and version, command,
-input digest, output layout, and outcome. The oracle is a binary-only
+input identity, output layout, and outcome. The oracle is a binary-only
 behavioral reference. Do not commit restricted input or decoded derivatives.
-For board checks, record hardware, firmware and fixture identities, commands,
-and observed results in a `Test:` trailer. Do not keep standalone output hashes
-or comparison tables without an automated check that regenerates them.
+For board checks, record hardware, fixture, commands, and observed results in a
+`Test:` trailer. A hash is permitted only as a machine-checked test expectation.
+Do not keep standalone hashes or manual comparison tables.
 
 ## Host and fuzz commands
 
@@ -94,13 +94,13 @@ DVD-R or DVD+RW image with UDF 1.02, one title set and program, MP@ML video,
 CSS, region lock, subtitle, or angle. Keep the image and decoded output outside
 the repository. Acceptance requires complete title playback, bounded storage,
 PTS and rendered-audio scheduling, recovery from short transfer/disconnect/
-sense failures, repeatable sector/video/PCM digests, and measured A/V offset
-and drift. Compare local-drive and proxy playback with the same drive and
+sense failures, stable sector/video/PCM output, and measured A/V offset and
+drift. Compare local-drive and proxy playback with the same drive and
 authored disc. Record the results in a `Test:` trailer.
 
 `tools/ac3/`, `tools/mp2/`, and `tools/menus/` generate owned fixtures. Their
-manifests carry authoring commands and digests. To run the complete P4 engine
-on the host without a board, generate a linear fixture and set its path:
+manifests carry tool versions, commands, and outcomes. To run the complete P4
+engine on the host without a board, generate a linear fixture and set its path:
 
 ```sh
 python3 tools/menus/generate.py /private/tmp/dvd-p4-session-linear --linear

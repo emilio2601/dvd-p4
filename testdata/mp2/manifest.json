@@ -6,7 +6,6 @@
       "kind": "tool-generated",
       "sample_rate": 48000,
       "channels": 1,
-      "source_sha256": "47f4f13b26b50b87c68cc59d0673b4013bfd25dcd422a50b7bc6b397e7201105",
       "encode": {
         "command": [
           "ffmpeg",
@@ -32,7 +31,6 @@
         "exit_code": 0,
         "stderr": ""
       },
-      "input_sha256": "d2cd054bcc75888609a388f14430d494189acab13be383110eb824df27cad114",
       "decode": {
         "command": [
           "ffmpeg",
@@ -52,7 +50,6 @@
         "exit_code": 0,
         "stderr": ""
       },
-      "reference_sha256": "ac7592a1c696e4405e2039f1f7da436a269732c12c3c0f22c68097ca52eecddf",
       "reference_values": 5760
     },
     {
@@ -60,7 +57,6 @@
       "kind": "tool-generated",
       "sample_rate": 48000,
       "channels": 2,
-      "source_sha256": "75ff46b2ac096a01c1dd0f09a13f13b81406d7117d5986414dda597076e2397b",
       "encode": {
         "command": [
           "ffmpeg",
@@ -86,7 +82,6 @@
         "exit_code": 0,
         "stderr": ""
       },
-      "input_sha256": "bc9f20853697a23491994e11ce8489aedf2ad28bcaf79f690fd912dc5ced1806",
       "decode": {
         "command": [
           "ffmpeg",
@@ -106,7 +101,6 @@
         "exit_code": 0,
         "stderr": ""
       },
-      "reference_sha256": "92ce9f3f8e373355290a843e5b126f95c2d97fb055d7108a71ba30d4b2c3350d",
       "reference_values": 11520
     },
     {
@@ -114,7 +108,6 @@
       "kind": "tool-generated",
       "sample_rate": 44100,
       "channels": 2,
-      "source_sha256": "340169181a1dbdc566cb90c15f528d776a23c5cd4342e884316882a1beb119f5",
       "encode": {
         "command": [
           "ffmpeg",
@@ -140,7 +133,6 @@
         "exit_code": 0,
         "stderr": ""
       },
-      "input_sha256": "8c988016dbabddffe729ec239ae8f575415585d068f19b98954b24d2afba9df0",
       "decode": {
         "command": [
           "ffmpeg",
@@ -160,7 +152,6 @@
         "exit_code": 0,
         "stderr": ""
       },
-      "reference_sha256": "e535ef466f8d2d8ce3bfab4268a3413e98df2fb9561c4c7f4859f5f91f98fb03",
       "reference_values": 11520
     },
     {
@@ -168,7 +159,6 @@
       "kind": "tool-generated",
       "sample_rate": 32000,
       "channels": 1,
-      "source_sha256": "7cadb905b61dd311ccae4467263ce84e27ad70c9ba5dc50c75ed9ed23a65b48c",
       "encode": {
         "command": [
           "ffmpeg",
@@ -194,7 +184,6 @@
         "exit_code": 0,
         "stderr": ""
       },
-      "input_sha256": "2bab24fd38586328fde688b58a086b0d38f3d495d7cf6d94e0f6f5c035b96b8c",
       "decode": {
         "command": [
           "ffmpeg",
@@ -214,7 +203,6 @@
         "exit_code": 0,
         "stderr": ""
       },
-      "reference_sha256": "1f2b1733461b7a446e4d136bc88a3ef6e7d72d7c5ed042d240066dffef310b99",
       "reference_values": 5760
     },
     {
@@ -222,7 +210,6 @@
       "kind": "tool-generated",
       "sample_rate": 48000,
       "channels": 2,
-      "source_sha256": "75ff46b2ac096a01c1dd0f09a13f13b81406d7117d5986414dda597076e2397b",
       "encode": {
         "command": [
           "ffmpeg",
@@ -248,7 +235,6 @@
         "exit_code": 0,
         "stderr": ""
       },
-      "input_sha256": "1108c6f17c9657d42ab33276eae86792e820a80b9899b6660da82edb59d15e0f",
       "decode": {
         "command": [
           "ffmpeg",
@@ -268,7 +254,6 @@
         "exit_code": 0,
         "stderr": ""
       },
-      "reference_sha256": "a9b0466c020c896744b1dca9931a5f08098f08589cf796dd839cb152f5ccc060",
       "reference_values": 11520
     },
     {
@@ -276,7 +261,6 @@
       "kind": "tool-generated",
       "sample_rate": 44100,
       "channels": 2,
-      "source_sha256": "340169181a1dbdc566cb90c15f528d776a23c5cd4342e884316882a1beb119f5",
       "encode": {
         "command": [
           "ffmpeg",
@@ -302,7 +286,6 @@
         "exit_code": 0,
         "stderr": ""
       },
-      "input_sha256": "15817d9f2440d0d80a80e374a0ff135898a0900cac000e63f9e20f2406de068a",
       "decode": {
         "command": [
           "ffmpeg",
@@ -322,7 +305,6 @@
         "exit_code": 0,
         "stderr": ""
       },
-      "reference_sha256": "350be27d9af7ab7e5e6e55c8771727b0396a9f62a94bea97f116713dc56ff47f",
       "reference_values": 11520
     },
     {
@@ -330,7 +312,6 @@
       "kind": "tool-generated",
       "sample_rate": 48000,
       "channels": 2,
-      "source_sha256": "46e2096b907947368d310929303a04005b39c4a278e3a7de2225c355b4522694",
       "encode": {
         "command": [
           "ffmpeg",
@@ -356,7 +337,6 @@
         "exit_code": 0,
         "stderr": ""
       },
-      "input_sha256": "0f8f63d9d334018fd11127dfd5511cbb9dea4f92e97225a8b1205b2feadd8503",
       "decode": {
         "command": [
           "ffmpeg",
@@ -376,7 +356,6 @@
         "exit_code": 0,
         "stderr": ""
       },
-      "reference_sha256": "7e36bec0af80ff78cd2cba3643b862a6c0e3ec56e52acabe92b246dcd6ad4816",
       "reference_values": 11520
     },
     {
@@ -384,7 +363,6 @@
       "kind": "manual",
       "writer": "tools/mp2/generate-fixtures.py",
       "specification": "ISO/IEC 11172-3:1993, 2.4.1.6, 2.4.3.1, Tables B.2/B.4/B.5",
-      "input_sha256": "5753a88b0defd529fd11e164ed3afb71a7b8f8e79b1e348035dd4535192ebbe7",
       "decode": {
         "command": [
           "ffmpeg",
@@ -404,7 +382,6 @@
         "exit_code": 0,
         "stderr": ""
       },
-      "reference_sha256": "86921713195c1743b8acb4594945c856113eb5e5cc4b0948c1b77c62a6d74280",
       "reference_values": 20736
     },
     {
@@ -412,7 +389,6 @@
       "kind": "manual",
       "writer": "tools/mp2/generate-fixtures.py",
       "specification": "ISO/IEC 11172-3:1993, 2.4.1.6, 2.4.3.1, Tables B.2/B.4/B.5",
-      "input_sha256": "7070aa3fd9f6ae84c82c375bdd218b6942e7f36b3353fbdf3317ebbb1303b965",
       "decode": {
         "command": [
           "ffmpeg",
@@ -432,7 +408,6 @@
         "exit_code": 0,
         "stderr": ""
       },
-      "reference_sha256": "004e63d34234ca0c11779b95c88792b20f92e4bcf480674c457baabadb4ee5ed",
       "reference_values": 9216
     },
     {
@@ -440,7 +415,6 @@
       "kind": "manual",
       "writer": "tools/mp2/generate-fixtures.py",
       "specification": "ISO/IEC 11172-3:1993, 2.4.1.6, 2.4.3.1, Tables B.2/B.4/B.5",
-      "input_sha256": "dbc7277c04023bc07785259eb071a7a74fd0eed86d5804eff360c0673a1d8e42",
       "decode": {
         "command": [
           "ffmpeg",
@@ -460,7 +434,6 @@
         "exit_code": 0,
         "stderr": ""
       },
-      "reference_sha256": "92e110dbad2533558779bdaae3b7b16cdce46fe9ab656c910c025c0b91495f84",
       "reference_values": 9216
     },
     {
@@ -468,7 +441,6 @@
       "kind": "manual",
       "writer": "tools/mp2/generate-fixtures.py",
       "specification": "ISO/IEC 11172-3:1993, 2.4.1.6, 2.4.3.1, Tables B.2/B.4/B.5",
-      "input_sha256": "8d6edc0cde3b454c89e381716501804fa37f4fa2ffab8daaf2e8f7f322f2131a",
       "decode": {
         "command": [
           "ffmpeg",
@@ -488,7 +460,6 @@
         "exit_code": 0,
         "stderr": ""
       },
-      "reference_sha256": "c8dfd05c196d16e69b54f5cc53f9727ed0ae2cc2f0c428edffda76581af2f7d0",
       "reference_values": 9216
     }
   ],
@@ -670,6 +641,5 @@
       "allocation": 4,
       "levels": 9
     }
-  ],
-  "writer_sha256": "a9e428d726521758c64b6d6cffe594731c311ee7ed5626cbdfaa5ced3e0a70c5"
+  ]
 }

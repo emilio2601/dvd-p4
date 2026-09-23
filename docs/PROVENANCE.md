@@ -28,9 +28,10 @@ and observed behavior. No existing DVD, player, or codec source was inspected.
   `docs/DVD_NAVIGATION.md`, and `docs/COMPANION.md`.
 - Test manifests tag manual and tool-generated sources. Each kind needs only
   its applicable provenance fields.
-- Keep frame hashes, regression digests, parser traces, and typed errors as
-  distinct evidence facets. Retain oracle output records only when an
-  automated check can reproduce them.
+- Keep provenance records that identify implementation sources and reproducible
+  fixture generators. A generated fixture records its generator, required tool
+  versions, and command. Store a digest only when an automated check verifies
+  it. Do not store artifact hashes in prose or manual test records.
 - Do not commit restricted standards, commercial discs, or ISO inserts.
 - Do not copy substantial specification prose or tables. Record concise notes
   and clause links.
@@ -57,8 +58,9 @@ and observed behavior. No existing DVD, player, or codec source was inspected.
 - Prefer agreement between independent descriptions. Check surprising behavior
   with independently built streams or black-box oracles.
 - A missing Book clause number alone does not block provenance.
-- Self-authored discs need a fixture manifest: source asset digests, authoring
-  and image-builder versions, complete commands, image digest, observed result.
+- A self-authored disc must come from a checked-in generator or a documented
+  reproducible command. A manual hardware check records the fixture, hardware,
+  command, and outcome.
 - Authoring, burning, and playback executables are black boxes. A mountable
   filesystem or third-party playback is test evidence only.
 

@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Make a project-owned DVD fixture using authoring binaries as black boxes."""
-import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -15,8 +14,6 @@ def run(args):
     commands.append(dict(command=args, exit_code=result.returncode, stdout=result.stdout, stderr=result.stderr))
     if result.returncode: raise RuntimeError(result.stderr)
     return result
-
-def digest(path): return hashlib.sha256(path.read_bytes()).hexdigest()
 
 versions = {}
 for name, flag in [('ffmpeg','-version'),('dvdauthor','--version'),('mkisofs','--version')]:
@@ -41,6 +38,5 @@ xml.write_text(f'''<dvdauthor dest="{root/'dvd'}"><vmgm /><titleset><titles>
 run(['env','VIDEO_FORMAT=NTSC','dvdauthor','-x',str(xml)])
 image=root/'ac3.iso'
 run(['mkisofs','-dvd-video','-udf','-o',str(image),str(root/'dvd')])
-files={str(path.relative_to(root)):digest(path) for path in root.rglob('*') if path.is_file() and path.name!='manifest.json'}
-(root/'manifest.json').write_text(json.dumps(dict(source='project-owned lavfi synthetic video and tones; exact source filters are in commands',versions=versions,commands=commands,sha256=files),indent=2)+'\n')
+(root/'manifest.json').write_text(json.dumps(dict(source='project-owned lavfi synthetic video and tones; exact source filters are in commands',generator='tools/ac3/generate-dvd.py',versions=versions,commands=commands),indent=2)+'\n')
 print(image)

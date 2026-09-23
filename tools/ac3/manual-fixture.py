@@ -5,7 +5,6 @@ ETSI TS 102 366 V1.4.1, 4.3, 6.1, 6.2, 6.3 and 6.10.1.
 No production code or tables are used. Constant zero exponents, maximum SNR
 and fast gain, and minimum floor force all 73 mantissas to signed 16 bits.
 """
-import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -137,7 +136,6 @@ def main():
     assert not result.stderr, result.stderr
     manifest = dict(source='manual synthetic bitstream', generator='tools/ac3/manual-fixture.py',
         specification='ETSI TS 102 366 V1.4.1 (2017-09), 4.3, 6.1, 6.2, 6.3, 6.9.4, 6.10.1',
-        input_sha256=hashlib.sha256(stream).hexdigest(), reference_sha256=hashlib.sha256(ref.read_bytes()).hexdigest(),
         oracle=subprocess.check_output(['ffmpeg','-version']).decode().splitlines()[0],command=command,outcome='exit 0; no decoder diagnostics',
         samples_per_channel=3072,channels=1,sample_rate=48000)
     (output/'switching-manifest.json').write_text(json.dumps(manifest,indent=2)+'\n')
@@ -147,7 +145,7 @@ def main():
     command = ['ffmpeg','-nostdin','-y','-v','error','-drc_scale','0','-i',str(path),'-f','f32le','-c:a','pcm_f32le',str(ref)]
     result = subprocess.run(command,check=True,capture_output=True)
     assert not result.stderr, result.stderr
-    manifest.update(input_sha256=hashlib.sha256(stream).hexdigest(),reference_sha256=hashlib.sha256(ref.read_bytes()).hexdigest(),command=command,samples_per_channel=1536,channels=2)
+    manifest.update(command=command,samples_per_channel=1536,channels=2)
     (output/'coupled-manifest.json').write_text(json.dumps(manifest,indent=2)+'\n')
 
 if __name__=='__main__':main()

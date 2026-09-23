@@ -2,21 +2,16 @@
 """Generate project-owned AC-3 fixtures. FFmpeg is a binary-only oracle.
 
 No production parser, tables, or algorithms are imported. Sources are synthetic
-PCM. Commands, binary version, digests and outcomes go in the JSON manifest.
+PCM. Commands, binary version, and outcomes go in the JSON manifest.
 """
 import argparse
 import array
-import hashlib
 import json
 import math
 from pathlib import Path
 import struct
 import subprocess
 import tempfile
-
-
-def digest(data):
-    return hashlib.sha256(data).hexdigest()
 
 
 def run(command):
@@ -75,7 +70,7 @@ def main():
             (args.output/(name+'.ac3')).write_bytes(stream)
             (args.output/(name+'.f32')).write_bytes(reference)
             entries.append(dict(name=name, source='tool-generated from project synthetic PCM', sample_rate=rate,
-                channels=channels, source_pcm_sha256=digest(pcm), input_sha256=digest(stream), reference_sha256=digest(reference),
+                channels=channels,
                 encode_command=[x.replace(str(folder),'$TMP') for x in encode], decode_command=[x.replace(str(folder),'$TMP') for x in decode],
                 outcome='encoder and decoder exited 0', reference_order='native AC-3, LFE last'))
     (args.output/'manifest.json').write_text(json.dumps(dict(generator='tools/ac3/generate-fixtures.py', oracle=version, fixtures=entries),indent=2)+'\n')

@@ -91,7 +91,7 @@ stay within 1/131072 peak PCM error and 4e-6 overlap error against the direct
 deterministic, so it need not match another decoder. The generated `mono48`
 and `stereo44` frames have valid CRCs and oracle PCM even though blocks 0–1
 cross the clause 4.5 encoder 5/8 boundary; the decoder checks complete-frame
-bounds instead of rejecting them. Fixture identities, commands, and digests
+bounds instead of rejecting them. Fixture identities and commands
 are in `testdata/ac3/manifest.json` and the manual fixture manifests.
 
 DVD AC-3 substreams use the first four bytes of a `private_stream_1` payload.

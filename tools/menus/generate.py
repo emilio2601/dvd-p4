@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Author synthetic menu discs. External tools are black boxes; record all inputs."""
-import argparse, hashlib, json, math, os, shutil, subprocess
+"""Author synthetic menu discs. External tools are black boxes."""
+import argparse, json, math, os, shutil, subprocess
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
@@ -17,7 +17,6 @@ if not math.isfinite(args.audio_seconds) or not 0 < args.audio_seconds <= 6:pars
 if args.audio_seconds != 6 and (not args.linear or args.silent):parser.error('short audio requires --linear without --silent')
 root=args.output.resolve();root.mkdir(parents=True,exist_ok=False)
 records=[]
-def digest(p):return hashlib.sha256(p.read_bytes()).hexdigest()
 def run(cmd,stdin=None,stdout=None):
     record={'command':list(map(str,cmd)),'stdin':str(stdin) if stdin else None,'stdout_file':str(stdout) if stdout else None}
     with open(stdin,'rb') if stdin else open(os.devnull,'rb') as inp:
@@ -26,12 +25,12 @@ def run(cmd,stdin=None,stdout=None):
         else:r=subprocess.run(record['command'],stdin=inp,capture_output=True,env={**os.environ,'VIDEO_FORMAT':'NTSC'})
     record.update(exit_code=r.returncode,stderr=r.stderr.decode(errors='replace'));records.append(record)
     if r.returncode:
-        (root/'failed-manifest.json').write_text(json.dumps({'tools':versions,'commands':records,'sha256':{str(p.relative_to(root)):digest(p) for p in root.rglob('*') if p.is_file()}},indent=2)+'\n')
+        (root/'failed-manifest.json').write_text(json.dumps({'tools':versions,'commands':records},indent=2)+'\n')
         raise RuntimeError(record['stderr'])
 versions={}
 for name,flag in [('ffmpeg','-version'),('dvdauthor','--help'),('spumux','--help'),('mkisofs','--version')]:
     path=Path(shutil.which(name));r=subprocess.run([str(path),flag],capture_output=True)
-    versions[name]={'binary':str(path),'sha256':digest(path),'version':(r.stdout+r.stderr).decode(errors='replace').splitlines()[:4]}
+    versions[name]={'binary':str(path),'version':(r.stdout+r.stderr).decode(errors='replace').splitlines()[:4]}
 font=ImageFont.truetype('/System/Library/Fonts/Supplemental/Arial.ttf',26)
 rects=[(30,150,340,210),(380,150,690,210),(30,290,340,350),(380,290,690,350)]
 menus=[('root',['PLAY','CHAPTERS','AUDIO','RESUME']),('chapters',['CHAPTER 1','CHAPTER 2','BACK','BACK']),('audio',['ENGLISH','FRENCH','BACK','BACK'])]
@@ -150,5 +149,5 @@ if args.linear:
     for kind in ['pre','post']:title.remove(title.find(kind))
     tree.write(xml,encoding='unicode')
 run(['dvdauthor','-x',xml]);run(['mkisofs','-dvd-video','-udf','-o',root/'menus.iso',root/'dvd'])
-(root/'manifest.json').write_text(json.dumps({'source':'Project-owned generated grid, circle, labelled buttons, test pattern and sine tones','aspect':args.aspect,'captions':args.captions,'linear':args.linear,'silent':args.silent,'audio_seconds':args.audio_seconds,'generator_sha256':digest(Path(__file__)),'tools':versions,'commands':records,'sha256':{str(p.relative_to(root)):digest(p) for p in root.rglob('*') if p.is_file()}},indent=2)+'\n')
+(root/'manifest.json').write_text(json.dumps({'source':'Project-owned generated grid, circle, labelled buttons, test pattern and sine tones','aspect':args.aspect,'captions':args.captions,'linear':args.linear,'silent':args.silent,'audio_seconds':args.audio_seconds,'generator':'tools/menus/generate.py','tools':versions,'commands':records},indent=2)+'\n')
 print(root/'menus.iso')

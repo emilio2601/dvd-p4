@@ -3,7 +3,9 @@
 Read `docs/PROVENANCE.md` before media, codec, filesystem, or DVD work.
 
 - Do not inspect or copy DVD, player, or codec source.
-- Use binaries only as black-box oracles. Record version, command, input digest, outcome.
+- Use binaries only as black-box oracles. Commit an oracle result only when an
+  automated test or checked-in tool reproduces it. Store hashes only when
+  automated code verifies them.
 - Derive code and tables from permitted specs. Cite document, edition, clause.
 - Do not commit restricted standards, commercial media, or decoded derivatives.
 - Keep codec and media crates `no_std`. Platform crates own I/O, threads, clocks, logging, allocation.
