@@ -26,6 +26,8 @@ mod linear;
 pub use linear::{AudioCodec, AudioStream, LinearTitle, SelectionError, SubtitleStream};
 mod route;
 pub use route::{VobRead, locate_vob};
+mod time_map;
+pub use time_map::TimeMap;
 
 type Result<T> = core::result::Result<T, Error>;
 
@@ -283,6 +285,14 @@ impl<'a> TitleSet<'a> {
     #[must_use]
     pub const fn pgc_count(self) -> u16 {
         self.chains
+    }
+
+    /// Reports the two title-video line-21 caption flags in `VTS_V_ATR`.
+    /// A zero value permits a seek without prior caption memory only when the
+    /// authored IFO accurately describes its video stream.
+    #[must_use]
+    pub fn has_declared_captions(self) -> bool {
+        self.file.bytes[0x201] & 0xc0 != 0
     }
 
     fn chapter_list(self, title: u16) -> Result<View<'a>> {

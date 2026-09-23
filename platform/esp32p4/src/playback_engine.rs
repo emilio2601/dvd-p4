@@ -1547,124 +1547,165 @@ fn link_run<B: PlaybackBackend>(
     let drive = DvdMmcDevice::probe(&mut *transport)
         .map_err(|error| device_failure("drive probe", error))?;
     let mut udf = UdfReader::mount(drive).map_err(|error| udf_failure("UDF mount", error))?;
-    let (cells, vobs, selected_audio, subtitles) = if let Some(resolved) = resolved {
-        if udf.device_mut().transport_mut().media_generation() != resolved.generation {
-            return Err(SessionFailure::Selection(
-                "navigation route media generation changed".into(),
-            ));
-        }
-        let route = resolved.route;
-        let vobs = find_route_vobs(&mut udf, route.position.domain, &route.cells)?;
-        // File lookups can also receive unit attention after the initial probe.
-        if udf.device_mut().transport_mut().media_generation() != resolved.generation {
-            return Err(SessionFailure::Selection(
-                "navigation route media generation changed".into(),
-            ));
-        }
-        udf.device_mut()
-            .transport_mut()
-            .control_mut()
-            .install_navigation_route(route.audio.is_some())
-            .map_err(|_| {
-                SessionFailure::Selection("pending input during navigation setup".into())
-            })?;
-        (
-            route.cells,
-            vobs,
-            route.audio,
-            SubtitleRoute {
-                navigation: Some(NavigationOverlay {
-                    preferred_button: resolved.preferred_button,
-                    subtitles_enabled: route.subtitles_enabled,
-                }),
-                stream: route.subpicture,
-                palette: route.palette,
-            },
-        )
-    } else {
-        let manager_bytes = metadata.load(&mut udf, 0)?;
-        let title = VideoManager::parse(manager_bytes.as_ref())
-            .and_then(|manager| manager.title(selection.title))
-            .map_err(|e| SessionFailure::Selection(format!("VMG selection: {e:?}")))?;
-        drop(manager_bytes);
-        if title.chapters > 1024 {
-            return Err(SessionFailure::Selection(
-                "title exceeds 1024 chapters".into(),
-            ));
-        }
-        let set_bytes = metadata.load(&mut udf, title.title_set)?;
-        let set = TitleSet::parse(set_bytes.as_ref())
-            .map_err(|e| SessionFailure::Selection(format!("VTS: {e:?}")))?;
-        let route = LinearTitle::select_audio(title, set, selection.chapter, None, audio_number)
-            .map_err(|e| SessionFailure::Selection(format!("chapter route: {e:?}")))?;
-        let cells = (route.first_cell()..=route.last_cell())
-            .map(|n| route.cell(n).map_err(|e| format!("route cell: {e:?}")))
-            .collect::<Result<Vec<_>, _>>()?;
-        let vobs = find_route_vobs(&mut udf, Domain::Title(title.title_set), &cells)?;
-        let sectors: u64 = vobs
-            .iter()
-            .flatten()
-            .map(|v| v.information_length / 2048)
-            .sum();
-        let mut valid_chapters = Vec::with_capacity(usize::from(title.chapters));
-        for chapter in 1..=title.chapters {
-            let valid = LinearTitle::select_audio(title, set, chapter, None, audio_number)
-                .is_ok_and(|r| {
-                    r.audio() == route.audio()
-                        && (r.first_cell()..=r.last_cell()).all(|n| {
-                            r.cell(n)
-                                .is_ok_and(|c| u64::from(c.last_sector.0) < sectors)
-                        })
+    let (cells, vobs, selected_audio, subtitles, allow_local, map_hint, map_rate) =
+        if let Some(resolved) = resolved {
+            if udf.device_mut().transport_mut().media_generation() != resolved.generation {
+                return Err(SessionFailure::Selection(
+                    "navigation route media generation changed".into(),
+                ));
+            }
+            let route = resolved.route;
+            let vobs = find_route_vobs(&mut udf, route.position.domain, &route.cells)?;
+            // File lookups can also receive unit attention after the initial probe.
+            if udf.device_mut().transport_mut().media_generation() != resolved.generation {
+                return Err(SessionFailure::Selection(
+                    "navigation route media generation changed".into(),
+                ));
+            }
+            udf.device_mut()
+                .transport_mut()
+                .control_mut()
+                .install_navigation_route(route.audio.is_some())
+                .map_err(|_| {
+                    SessionFailure::Selection("pending input during navigation setup".into())
+                })?;
+            (
+                route.cells,
+                vobs,
+                route.audio,
+                SubtitleRoute {
+                    navigation: Some(NavigationOverlay {
+                        preferred_button: resolved.preferred_button,
+                        subtitles_enabled: route.subtitles_enabled,
+                    }),
+                    stream: route.subpicture,
+                    palette: route.palette,
+                },
+                false,
+                None,
+                None,
+            )
+        } else {
+            let manager_bytes = metadata.load(&mut udf, 0)?;
+            let title = VideoManager::parse(manager_bytes.as_ref())
+                .and_then(|manager| manager.title(selection.title))
+                .map_err(|e| SessionFailure::Selection(format!("VMG selection: {e:?}")))?;
+            drop(manager_bytes);
+            if title.chapters > 1024 {
+                return Err(SessionFailure::Selection(
+                    "title exceeds 1024 chapters".into(),
+                ));
+            }
+            let set_bytes = metadata.load(&mut udf, title.title_set)?;
+            let set = TitleSet::parse(set_bytes.as_ref())
+                .map_err(|e| SessionFailure::Selection(format!("VTS: {e:?}")))?;
+            let route =
+                LinearTitle::select_audio(title, set, selection.chapter, None, audio_number)
+                    .map_err(|e| SessionFailure::Selection(format!("chapter route: {e:?}")))?;
+            let cells = (route.first_cell()..=route.last_cell())
+                .map(|n| route.cell(n).map_err(|e| format!("route cell: {e:?}")))
+                .collect::<Result<Vec<_>, _>>()?;
+            let vobs = find_route_vobs(&mut udf, Domain::Title(title.title_set), &cells)?;
+            let sectors: u64 = vobs
+                .iter()
+                .flatten()
+                .map(|v| v.information_length / 2048)
+                .sum();
+            let mut valid_chapters = Vec::with_capacity(usize::from(title.chapters));
+            for chapter in 1..=title.chapters {
+                let valid = LinearTitle::select_audio(title, set, chapter, None, audio_number)
+                    .is_ok_and(|r| {
+                        r.audio() == route.audio()
+                            && (r.first_cell()..=r.last_cell()).all(|n| {
+                                r.cell(n)
+                                    .is_ok_and(|c| u64::from(c.last_sector.0) < sectors)
+                            })
+                    });
+                valid_chapters.push(valid);
+            }
+            let available_audio = (1..=8).fold(0_u8, |mask, track| {
+                if route.audio_track(set, track).is_ok() {
+                    mask | (1 << (track - 1))
+                } else {
+                    mask
+                }
+            });
+            let selected_audio = route.audio();
+            let subtitle_count = set
+                .subtitle_count()
+                .map_err(|e| format!("subtitle count: {e:?}"))?;
+            let available_subtitles =
+                (1..=u16::from(subtitle_count)).fold(0_u32, |mask, number| {
+                    if route.subtitle_track(set, number).is_ok() {
+                        mask | (1 << (number - 1))
+                    } else {
+                        mask
+                    }
                 });
-            valid_chapters.push(valid);
-        }
-        let available_audio = (1..=8).fold(0_u8, |mask, track| {
-            if route.audio_track(set, track).is_ok() {
-                mask | (1 << (track - 1))
+            let control = udf.device_mut().transport_mut().control_mut();
+            control.install_subtitles(available_subtitles);
+            let selected_subtitle = control.subtitle_track();
+            let allow_local = selected_subtitle == 0 && !set.has_declared_captions();
+            let (map_hint, map_rate) = if allow_local && route.first_cell() == 1 {
+                udf.device_mut()
+                    .transport_mut()
+                    .control()
+                    .resume_tick()
+                    .and_then(|tick| u32::try_from(tick / 8).ok())
+                    .and_then(|target| {
+                        let map = set.time_map(route.pgc_number()).ok().flatten()?;
+                        let rate = map.local_sectors_per_second(target);
+                        let early = target.saturating_sub(2 * 90_000);
+                        let hint = map.sector_before(early).and_then(|(sector, time)| {
+                            rate.filter(|&rate| {
+                                u64::from(target.saturating_sub(time)) * u64::from(rate)
+                                    <= u64::from(dvd_p4_playback::seek::FORWARD_COST_SECTORS)
+                                        * 90_000
+                            })
+                            .map(|_| sector.0)
+                        });
+                        Some((hint, rate))
+                    })
+                    .unwrap_or((None, None))
             } else {
-                mask
-            }
-        });
-        let selected_audio = route.audio();
-        let subtitle_count = set
-            .subtitle_count()
-            .map_err(|e| format!("subtitle count: {e:?}"))?;
-        let available_subtitles = (1..=u16::from(subtitle_count)).fold(0_u32, |mask, number| {
-            if route.subtitle_track(set, number).is_ok() {
-                mask | (1 << (number - 1))
-            } else {
-                mask
-            }
-        });
-        let control = udf.device_mut().transport_mut().control_mut();
-        control.install_subtitles(available_subtitles);
-        let selected_subtitle = control.subtitle_track();
-        let subtitles = SubtitleRoute {
-            navigation: None,
-            stream: if selected_subtitle == 0 {
-                None
-            } else {
-                Some(
-                    route
-                        .subtitle_track(set, selected_subtitle)
-                        .map_err(|e| SessionFailure::Selection(format!("subtitle route: {e:?}")))?
-                        .stream_number,
-                )
-            },
-            palette: route.subtitle_palette(),
+                (None, None)
+            };
+            let subtitles = SubtitleRoute {
+                navigation: None,
+                stream: if selected_subtitle == 0 {
+                    None
+                } else {
+                    Some(
+                        route
+                            .subtitle_track(set, selected_subtitle)
+                            .map_err(|e| {
+                                SessionFailure::Selection(format!("subtitle route: {e:?}"))
+                            })?
+                            .stream_number,
+                    )
+                },
+                palette: route.subtitle_palette(),
+            };
+            drop(set_bytes);
+            let transport = udf.device_mut().transport_mut();
+            transport
+                .control_mut()
+                .install_audio(available_audio)
+                .map_err(|_| SessionFailure::Selection("invalid audio map".into()))?;
+            transport
+                .control_mut()
+                .install_route(&valid_chapters)
+                .map_err(|_| SessionFailure::Selection("invalid chapter route map".into()))?;
+            (
+                cells,
+                vobs,
+                selected_audio,
+                subtitles,
+                allow_local,
+                map_hint,
+                map_rate,
+            )
         };
-        drop(set_bytes);
-        let transport = udf.device_mut().transport_mut();
-        transport
-            .control_mut()
-            .install_audio(available_audio)
-            .map_err(|_| SessionFailure::Selection("invalid audio map".into()))?;
-        transport
-            .control_mut()
-            .install_route(&valid_chapters)
-            .map_err(|_| SessionFailure::Selection("invalid chapter route map".into()))?;
-        (cells, vobs, selected_audio, subtitles)
-    };
     // A navigator route starts at its authored cell boundary. Only linear title
     // routes retain a user seek target in PlaybackControl.
     let requested_tick = udf.device_mut().transport_mut().control().resume_tick();
@@ -1674,6 +1715,11 @@ fn link_run<B: PlaybackBackend>(
         &cells,
         requested_tick,
         subtitles,
+        playback_seek::LocalOptions {
+            allow: allow_local,
+            map_hint,
+            map_rate,
+        },
         seek_cache,
     )?;
     if let Some(audio) = selected_audio {

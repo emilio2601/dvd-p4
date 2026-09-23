@@ -142,6 +142,383 @@ impl<S: Storage> Index<S> {
             .filter(move |spu| spu.sector < sector)
             .map(|spu| (spu.pts, spu.stream, spu.bytes.as_ref()))
     }
+
+    /// Finds a restart point without treating a local scan as route bounds.
+    #[must_use]
+    pub fn anchor_before(&self, target: u64) -> Option<&Entry> {
+        self.fast.then(|| {
+            self.storage
+                .entries()
+                .iter()
+                .rev()
+                .find(|e| e.safe == Some(true) && e.start <= (target / 8).saturating_sub(90_000))
+        })?
+    }
+}
+
+/// One NAV point in selected-cell order.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NavPoint {
+    pub sector: u32,
+    pub start: u32,
+    pub end: u32,
+    pub end_sector: u32,
+}
+
+/// First and final NAV points and the latest point at or before `target`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NavLookup {
+    pub first: NavPoint,
+    pub last: NavPoint,
+    pub before: NavPoint,
+}
+
+/// Measured P4 crossover for 16-sector drive reads on the test DVD. An
+/// estimate can choose a method; the forward reader still has a hard limit.
+pub const FORWARD_COST_SECTORS: u32 = 6_500;
+
+/// Chooses a sequential NAV search from a recent point when its estimated
+/// sector distance is within the measured forward-read budget.
+#[must_use]
+pub fn prefer_forward(start: NavPoint, target: u32, sectors_per_second: Option<u32>) -> bool {
+    let Some(rate) = sectors_per_second.filter(|&rate| rate > 0) else {
+        return false;
+    };
+    target >= start.start
+        && u64::from(target - start.start) * u64::from(rate)
+            <= u64::from(FORWARD_COST_SECTORS) * 90_000
+}
+
+/// Estimates the local sector rate between two NAV points.
+#[must_use]
+pub fn sectors_per_second(start: NavPoint, end: NavPoint) -> Option<u32> {
+    let sectors = end.sector.checked_sub(start.sector)?;
+    let ticks = end.start.checked_sub(start.start)?;
+    if sectors == 0 || ticks == 0 {
+        return None;
+    }
+    u32::try_from(u64::from(sectors) * 90_000 / u64::from(ticks)).ok()
+}
+
+fn route_len(cells: &[Cell]) -> io::Result<u64> {
+    cells.iter().try_fold(0_u64, |total, cell| {
+        if cell.first_sector.0 > cell.last_vobu_start.0
+            || cell.last_vobu_start.0 > cell.last_sector.0
+        {
+            return Err(invalid("reversed cell range"));
+        }
+        total
+            .checked_add(u64::from(cell.last_sector.0 - cell.first_sector.0) + 1)
+            .ok_or_else(|| invalid("route sector count"))
+    })
+}
+
+fn route_at(cells: &[Cell], mut rank: u64) -> Option<(&Cell, u32, u64)> {
+    for cell in cells {
+        let len = u64::from(cell.last_sector.0 - cell.first_sector.0) + 1;
+        if rank < len {
+            return Some((
+                cell,
+                cell.first_sector.0.checked_add(u32::try_from(rank).ok()?)?,
+                len - rank,
+            ));
+        }
+        rank -= len;
+    }
+    None
+}
+
+fn nav_at(cell: &Cell, sector: u32, block: &[u8; 2048]) -> io::Result<Option<NavPoint>> {
+    let Some(nav) = Nav::sector(block).map_err(invalid)? else {
+        return Ok(None);
+    };
+    if nav.sector != sector
+        || nav.end_sector > cell.last_sector.0
+        || nav.vob != cell.vob_id
+        || nav.cell != cell.cell_id
+        || nav.end <= nav.start
+    {
+        return Err(invalid("NAV/IFO mismatch"));
+    }
+    Ok(Some(NavPoint {
+        sector,
+        start: nav.start,
+        end: nav.end,
+        end_sector: nav.end_sector,
+    }))
+}
+
+/// Finds NAV timing with bounded forward probes around a sector binary search.
+/// A probe reads at most 512 sectors to find its next NAV. Returns an error if
+/// a probe cannot find a NAV, so the caller can use a complete route scan.
+/// `target` is in 90 kHz ticks. The result does not prove codec or overlay
+/// restart safety; callers must check those separately.
+/// # Errors
+/// Rejects malformed NAV data, short reads, route gaps longer than the probe
+/// bound, and absent first or final NAV points. Propagates I/O and cancellation.
+pub fn find_nav(
+    cells: &[Cell],
+    target: u32,
+    mut read: impl FnMut(u32, &mut [u8]) -> io::Result<usize>,
+    mut poll: impl FnMut() -> io::Result<()>,
+) -> io::Result<NavLookup> {
+    let total = route_len(cells)?;
+    if total == 0 {
+        return Err(invalid("empty route"));
+    }
+    let mut input = vec![0_u8; 16 * 2048];
+    let mut probe = |mut rank: u64, limit: u64| -> io::Result<(u64, NavPoint)> {
+        let stop = total.min(rank.saturating_add(limit));
+        while rank < stop {
+            poll()?;
+            let (cell, sector, remaining) =
+                route_at(cells, rank).ok_or_else(|| invalid("route rank"))?;
+            let count = (stop - rank).min(remaining).min(16) as usize;
+            let requested = count * 2048;
+            let bytes = read(sector, &mut input[..requested])?;
+            if bytes == 0 || bytes > requested || !bytes.is_multiple_of(2048) {
+                return Err(invalid("invalid sector read length"));
+            }
+            for (offset, block) in input[..bytes].as_chunks::<2048>().0.iter().enumerate() {
+                if let Some(point) = nav_at(
+                    cell,
+                    sector + u32::try_from(offset).map_err(invalid)?,
+                    block,
+                )? {
+                    return Ok((rank + offset as u64, point));
+                }
+            }
+            rank += (bytes / 2048) as u64;
+        }
+        Err(invalid("NAV probe limit"))
+    };
+    let first = probe(0, 1)?.1;
+    let final_cell = cells.last().ok_or_else(|| invalid("empty route"))?;
+    let final_rank = total - 1 - u64::from(final_cell.last_sector.0 - final_cell.last_vobu_start.0);
+    let last = probe(final_rank, 1)?.1;
+    if last.start < first.start || last.end <= first.start {
+        return Err(invalid("non-monotonic NAV time"));
+    }
+    let mut low = 0;
+    let mut high = final_rank + 1;
+    let mut before = first;
+    while low < high {
+        let middle = low + (high - low) / 2;
+        let (rank, point) = probe(middle, 512)?;
+        if point.start <= target {
+            if point.start >= before.start {
+                before = point;
+            }
+            low = rank + 1;
+        } else {
+            high = middle;
+        }
+    }
+    Ok(NavLookup {
+        first,
+        last,
+        before,
+    })
+}
+
+/// Uses an IFO time-map sector only after checking that it is a NAV point in
+/// the selected route and that its time precedes `target`. The caller uses
+/// binary search if this optional hint cannot be verified.
+/// # Errors
+/// Propagates drive and cancellation errors.
+pub fn find_nav_from_hint(
+    cells: &[Cell],
+    target: u32,
+    hint: u32,
+    mut read: impl FnMut(u32, &mut [u8]) -> io::Result<usize>,
+    mut poll: impl FnMut() -> io::Result<()>,
+) -> io::Result<Option<NavLookup>> {
+    let Some(hint_cell) = cells
+        .iter()
+        .find(|cell| (cell.first_sector.0..=cell.last_sector.0).contains(&hint))
+    else {
+        return Ok(None);
+    };
+    let Some(first_cell) = cells.first() else {
+        return Ok(None);
+    };
+    let Some(last_cell) = cells.last() else {
+        return Ok(None);
+    };
+    let mut block = [0_u8; 2048];
+    let (first, last, hinted) = {
+        let mut point = |cell: &Cell, sector: u32| -> io::Result<Option<NavPoint>> {
+            poll()?;
+            if read(sector, &mut block)? != 2048 {
+                return Err(invalid("invalid NAV hint read length"));
+            }
+            Ok(nav_at(cell, sector, &block).ok().flatten())
+        };
+        let Some(first) = point(first_cell, first_cell.first_sector.0)? else {
+            return Ok(None);
+        };
+        let Some(last) = point(last_cell, last_cell.last_vobu_start.0)? else {
+            return Ok(None);
+        };
+        let Some(hinted) = point(hint_cell, hint)? else {
+            return Ok(None);
+        };
+        (first, last, hinted)
+    };
+    if first.start > hinted.start || hinted.start > target || hinted.start > last.start {
+        return Ok(None);
+    }
+    let Some(before) =
+        find_nav_forward_bounded(cells, hinted, target, FORWARD_COST_SECTORS, read, poll)?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(NavLookup {
+        first,
+        last,
+        before,
+    }))
+}
+
+/// Reads forward from a known NAV point to the VOBU at or before `target`.
+/// The caller can use binary search when the 32,768-sector budget is spent.
+/// # Errors
+/// Rejects invalid reads or NAV/IFO mismatches and propagates I/O failures.
+pub fn find_nav_forward(
+    cells: &[Cell],
+    start: NavPoint,
+    target: u32,
+    read: impl FnMut(u32, &mut [u8]) -> io::Result<usize>,
+    poll: impl FnMut() -> io::Result<()>,
+) -> io::Result<Option<NavPoint>> {
+    find_nav_forward_bounded(cells, start, target, 32_768, read, poll)
+}
+
+/// Searches forward with a caller-selected sector budget.
+/// # Errors
+/// Rejects invalid reads or NAV/IFO mismatches and propagates I/O failures.
+pub fn find_nav_forward_bounded(
+    cells: &[Cell],
+    start: NavPoint,
+    target: u32,
+    max_sectors: u32,
+    read: impl FnMut(u32, &mut [u8]) -> io::Result<usize>,
+    poll: impl FnMut() -> io::Result<()>,
+) -> io::Result<Option<NavPoint>> {
+    Ok(
+        find_nav_forward_window(cells, start, target, start.start, max_sectors, read, poll)?
+            .map(|(before, _)| before),
+    )
+}
+
+/// Finds the target NAV and an earlier NAV in one bounded forward read.
+/// `early_target` must be at or before `target`.
+/// # Errors
+/// Rejects invalid reads and NAV/IFO mismatches; propagates I/O failures.
+pub fn find_nav_forward_window(
+    cells: &[Cell],
+    start: NavPoint,
+    target: u32,
+    early_target: u32,
+    max_sectors: u32,
+    mut read: impl FnMut(u32, &mut [u8]) -> io::Result<usize>,
+    mut poll: impl FnMut() -> io::Result<()>,
+) -> io::Result<Option<(NavPoint, NavPoint)>> {
+    if max_sectors == 0 || max_sectors > 32_768 {
+        return Err(invalid("invalid forward sector limit"));
+    }
+    if target < start.start || early_target > target {
+        return Ok(None);
+    }
+    let mut input = vec![0_u8; 16 * 2048];
+    let mut scanned = 0_u32;
+    let mut before = start;
+    let mut early = start;
+    let mut started = false;
+    for cell in cells {
+        if !started && !(cell.first_sector.0..=cell.last_sector.0).contains(&start.sector) {
+            continue;
+        }
+        let mut sector = if started {
+            cell.first_sector.0
+        } else {
+            start.sector
+        };
+        started = true;
+        while sector <= cell.last_sector.0 {
+            if scanned >= max_sectors {
+                return Ok(None);
+            }
+            poll()?;
+            let count = (cell.last_sector.0 - sector + 1)
+                .min(16)
+                .min(max_sectors - scanned) as usize;
+            let requested = count * 2048;
+            let bytes = read(sector, &mut input[..requested])?;
+            if bytes == 0 || bytes > requested || !bytes.is_multiple_of(2048) {
+                return Err(invalid("invalid sector read length"));
+            }
+            for (n, block) in input[..bytes].as_chunks::<2048>().0.iter().enumerate() {
+                if let Some(point) =
+                    nav_at(cell, sector + u32::try_from(n).map_err(invalid)?, block)?
+                {
+                    if point.start > target {
+                        return Ok(Some((before, early)));
+                    }
+                    if point.start < before.start {
+                        return Err(invalid("non-monotonic NAV time"));
+                    }
+                    before = point;
+                    if point.start <= early_target {
+                        early = point;
+                    }
+                }
+            }
+            let advance = u32::try_from(bytes / 2048).map_err(invalid)?;
+            scanned += advance;
+            if advance > cell.last_sector.0 - sector {
+                break;
+            }
+            sector += advance;
+        }
+    }
+    started
+        .then_some((before, early))
+        .map_or(Ok(None), |(last, early)| {
+            if last.end > target {
+                Ok(Some((last, early)))
+            } else {
+                Ok(None)
+            }
+        })
+}
+
+/// Selects the route sectors from one NAV start through another VOBU end.
+/// # Errors
+/// Rejects points outside the route or a reversed window.
+pub fn nav_window(cells: &[Cell], first: NavPoint, last: NavPoint) -> io::Result<Vec<Cell>> {
+    let mut result = Vec::new();
+    let mut started = false;
+    for cell in cells {
+        if !started && (first.sector < cell.first_sector.0 || first.sector > cell.last_sector.0) {
+            continue;
+        }
+        started = true;
+        let mut part = *cell;
+        if result.is_empty() {
+            part.first_sector.0 = first.sector;
+        }
+        if (cell.first_sector.0..=cell.last_sector.0).contains(&last.end_sector) {
+            if last.end_sector < part.first_sector.0 {
+                return Err(invalid("reversed NAV window"));
+            }
+            part.last_sector.0 = last.end_sector;
+            result.push(part);
+            return Ok(result);
+        }
+        result.push(part);
+    }
+    Err(invalid("NAV window outside route"))
 }
 
 /// Platform-selected scan bounds. Defaults match local host playback.
@@ -291,8 +668,7 @@ pub fn build_in<S: Storage>(
                                             entry.safe = Some(
                                                 entry.sequence
                                                     && entry.clean_spu
-                                                    && parse_group_header(unit)
-                                                        .is_ok_and(|g| g.closed_gop),
+                                                    && parse_group_header(unit).is_ok(),
                                             );
                                         }
                                     }
@@ -405,6 +781,99 @@ mod tests {
         bytes[0x41f..0x421].copy_from_slice(&1u16.to_be_bytes());
         bytes[0x422] = 1;
         bytes
+    }
+
+    #[test]
+    fn binary_nav_lookup_skips_most_of_a_long_route() {
+        use dvd_p4_dvd_ifo::VobSector;
+        let mut cell = cell();
+        cell.first_sector = VobSector(10);
+        cell.last_vobu_start = VobSector(99_910);
+        cell.last_sector = VobSector(100_009);
+        let mut sectors_read = 0;
+        let lookup = find_nav(
+            &[cell],
+            500 * 90_000,
+            |sector, dst| {
+                for (n, block) in dst.as_chunks_mut::<2048>().0.iter_mut().enumerate() {
+                    let at = sector + u32::try_from(n).unwrap();
+                    if (at - 10).is_multiple_of(100) {
+                        let second = (at - 10) / 100;
+                        *block = nav_sector(at, second * 90_000, (second + 1) * 90_000);
+                        block[0x40f..0x413].copy_from_slice(&99_u32.to_be_bytes());
+                    } else {
+                        block.fill(0);
+                    }
+                    sectors_read += 1;
+                }
+                Ok(dst.len())
+            },
+            || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(lookup.before.sector, 50_010);
+        assert_eq!(lookup.first.sector, 10);
+        assert_eq!(lookup.last.sector, 99_910);
+        assert!(sectors_read < 5_000, "read {sectors_read} sectors");
+    }
+
+    #[test]
+    fn sector_cost_selects_forward_by_distance() {
+        let start = NavPoint {
+            sector: 100,
+            start: 90_000,
+            end: 135_000,
+            end_sector: 130,
+        };
+        assert!(prefer_forward(start, start.start + 15 * 90_000, Some(400)));
+        assert!(!prefer_forward(start, start.start + 20 * 90_000, Some(400)));
+        assert!(!prefer_forward(start, start.start + 90_000, None));
+        assert_eq!(
+            sectors_per_second(
+                start,
+                NavPoint {
+                    sector: 500,
+                    start: 180_000,
+                    end: 225_000,
+                    end_sector: 530
+                }
+            ),
+            Some(400)
+        );
+    }
+
+    #[test]
+    fn validated_time_map_hint_finds_target_without_binary_probes() {
+        use dvd_p4_dvd_ifo::VobSector;
+        let mut cell = cell();
+        cell.first_sector = VobSector(10);
+        cell.last_vobu_start = VobSector(99_910);
+        cell.last_sector = VobSector(100_009);
+        let sectors_read = std::cell::Cell::new(0);
+        let mut read = |sector: u32, dst: &mut [u8]| {
+            for (n, block) in dst.as_chunks_mut::<2048>().0.iter_mut().enumerate() {
+                let at = sector + u32::try_from(n).unwrap();
+                if (at - 10).is_multiple_of(100) {
+                    let second = (at - 10) / 100;
+                    *block = nav_sector(at, second * 90_000, (second + 1) * 90_000);
+                    block[0x40f..0x413].copy_from_slice(&99_u32.to_be_bytes());
+                } else {
+                    block.fill(0);
+                }
+                sectors_read.set(sectors_read.get() + 1);
+            }
+            Ok(dst.len())
+        };
+        let lookup = find_nav_from_hint(&[cell], 500 * 90_000, 49_010, &mut read, || Ok(()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(lookup.before.sector, 50_010);
+        assert!(sectors_read.get() < 2_000);
+        assert!(
+            find_nav_from_hint(&[cell], 500 * 90_000, 49_011, &mut read, || Ok(()))
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

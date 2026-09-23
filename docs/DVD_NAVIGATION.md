@@ -197,7 +197,7 @@ for chapter/time search and pause are `0x20` and `0x80000`, from Microsoft
 closed-GOP semantics use H.262 (02/2000) 6.2.2.4 and 6.3.8.
 
 The shared seek scanner reads Program Stream and NAV records without decoding
-PCM or pixels. A fast restart needs a sequence header and a closed first GOP
+PCM or pixels. A fast restart needs a sequence header and a valid first GOP
 in its VOBU, at least one second before the target when available, and must
 not split a subtitle unit. Pre-roll restores subtitles and captions, drops
 pictures before the target, and trims PCM on a 48 kHz sample boundary. If
@@ -207,10 +207,29 @@ index or resource failure falls back to a bounded NAV-only scan. Valid targets
 are clamped to the route start and final 100 ms (or final VOBU start).
 A new epoch cancels old requests and drops old media.
 
+On the host and P4, a title route without a selected subtitle stream or
+declared line-21 captions first tries bounded NAV time search and a local GOP
+scan.
+The IFO caption flags are at VTS video-attribute byte `0x201`, bits 7 and 6
+(SourceForge IFO header, "Video Attributes"). The local search uses a
+validated IFO time-map hint when one is available. Otherwise it uses sector
+binary lookup for a NAV before the target by two seconds and reads at most
+512 sectors after each probe. It then reads forward through the target NAV.
+It tries four, eight, and sixteen-second starts if needed. The host retains
+read sectors between stages. An open GOP restart drops
+leading B pictures if the older reference is absent. This follows H.262
+(02/2000) clauses 6.2.2.4 and 6.3.8. A later seek reads forward from the
+retained NAV point when its estimated distance is at most 6,500 sectors.
+The forward read has the same hard limit. A zero VTS time-map pointer at
+`0xD4` selects binary lookup when forward reading costs more. An invalid
+probe or unsafe local GOP uses the complete index.
+See `docs/SEEKING.md` for its cost and state rules.
+
 Host index limits: 65,536 NAV entries, 16 MiB subtitle units, 4 MiB video unit,
 32 sectors per read. P4 limits: 65,536 NAV entries, 1 MiB selected-stream
 subtitle bytes, 4,096 subtitle records, 64 KiB video unit, 16 sectors per
-read. The P4 keeps one PSRAM index keyed by drive generation, VOB extents,
+read for NAV scanning. P4 VOB playback reads 32 sectors per request. For stateful
+routes, the P4 keeps one PSRAM index keyed by drive generation, VOB extents,
 selected cells, and physical subtitle stream. A failed MMC completion or
 transport error advances the generation; a pipeline failure clears the cache.
 An ordinary selection restart retains it. A zero, partial-sector, or excess

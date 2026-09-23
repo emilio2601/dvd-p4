@@ -271,7 +271,19 @@ pub(crate) fn decode_cached(
     let cells = (route.first_cell()..=route.last_cell())
         .map(|n| route.cell(n).map_err(invalid))
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    let anchor = cache.prepare(&mut udf, &files, &cells, observer)?;
+    // Linear playback does not select a subpicture stream. Caption history is
+    // the remaining state that can require a complete route scan.
+    let time_map = (route.first_cell() == 1)
+        .then(|| set.time_map(route.pgc_number()).ok().flatten())
+        .flatten();
+    let anchor = cache.prepare_with_map(
+        &mut udf,
+        &files,
+        &cells,
+        !set.has_declared_captions(),
+        time_map,
+        observer,
+    )?;
     let mut input = vec![0; 32 * 2048];
     let mut ps_digest = Sha256::new();
     let mut sectors = 0_u64;
@@ -386,7 +398,31 @@ pub(crate) fn decode_route_cached_source(
     streams.output.chapter_boundary(0, route.position.chapter);
     let mut storage = vec![0; MAX_UNIT_BYTES];
     let mut parser = ProgramStreamParser::new(&mut storage);
-    let anchor = cache.prepare(&mut udf, &files, &route.cells, observer)?;
+    let title_ifo = match route.position.domain {
+        Domain::Title(n) if route.subpicture.is_none() => {
+            Some(read_ifo(&mut udf, &format!("VTS_{n:02}_0.IFO"))?)
+        }
+        _ => None,
+    };
+    let title_set = title_ifo
+        .as_deref()
+        .map(TitleSet::parse)
+        .transpose()
+        .map_err(invalid)?;
+    let allow_local = title_set.is_some_and(|set| !set.has_declared_captions());
+    let time_map = title_set.and_then(|set| {
+        (route.position.first_cell == 1)
+            .then(|| set.time_map(route.position.pgc).ok().flatten())
+            .flatten()
+    });
+    let anchor = cache.prepare_with_map(
+        &mut udf,
+        &files,
+        &route.cells,
+        allow_local,
+        time_map,
+        observer,
+    )?;
     let mut input = vec![0; 32 * 2048];
     for cell in &route.cells {
         if anchor.is_some_and(|a| cell.last_sector.0 < a) {

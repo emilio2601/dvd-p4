@@ -71,6 +71,58 @@ fn title_set() -> Vec<u8> {
 }
 
 #[test]
+fn optional_time_maps_supply_bounded_sector_hints() {
+    let mut bytes = title_set();
+    let set = TitleSet::parse(&bytes).unwrap();
+    assert!(set.time_map(1).unwrap().is_none());
+    dword(&mut bytes, 0xd4, 3);
+    word(&mut bytes, 6144, 2);
+    dword(&mut bytes, 6148, 35);
+    dword(&mut bytes, 6152, 16);
+    dword(&mut bytes, 6156, 32);
+    bytes[6160] = 3;
+    word(&mut bytes, 6162, 3);
+    dword(&mut bytes, 6164, 12);
+    dword(&mut bytes, 6168, 24);
+    dword(&mut bytes, 6172, 0x8000_0023);
+    let set = TitleSet::parse(&bytes).unwrap();
+    let map = set.time_map(1).unwrap().unwrap();
+    assert_eq!(map.unit_seconds(), 3);
+    assert_eq!(map.entry_count(), 3);
+    assert_eq!(map.sector_before(5 * 90_000), None);
+    assert_eq!(
+        map.sector_before(6 * 90_000),
+        Some((VobSector(12), 3 * 90_000))
+    );
+    assert_eq!(
+        map.sector_before(9 * 90_000),
+        Some((VobSector(24), 6 * 90_000))
+    );
+    assert_eq!(map.local_sectors_per_second(4 * 90_000), Some(4));
+    assert_eq!(map.local_sectors_per_second(9 * 90_000), None);
+    assert!(set.time_map(2).unwrap().is_none());
+    dword(&mut bytes, 6168, 12);
+    assert_eq!(
+        TitleSet::parse(&bytes)
+            .unwrap()
+            .time_map(1)
+            .unwrap_err()
+            .kind,
+        ErrorKind::SectorRange
+    );
+}
+
+#[test]
+fn title_video_caption_flags_gate_local_seek() {
+    let mut vts = title_set();
+    assert!(!TitleSet::parse(&vts).unwrap().has_declared_captions());
+    for flag in [0x40, 0x80] {
+        vts[0x201] = flag;
+        assert!(TitleSet::parse(&vts).unwrap().has_declared_captions());
+    }
+}
+
+#[test]
 fn resolves_multiple_titles_pgcs_and_shared_programs() {
     let vmg = manager();
     let manager = VideoManager::parse(&vmg).unwrap();
