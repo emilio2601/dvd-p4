@@ -8,7 +8,7 @@ Espressif SDK. Run every Cargo command below from this directory. Decoder deriva
 ## Target configuration
 
 The local configuration pins Rust `nightly-2026-07-29`, `rust-src`,
-`build-std = ["std", "panic_abort"]`, ESP-IDF v5.5.3, `ldproxy`, and target
+`build-std = ["std", "panic_abort"]`, ESP-IDF v6.1, `ldproxy`, and target
 `riscv32imafc-esp-espidf`. `sdkconfig.defaults` is the source of truth for
 board settings. The rev-3.1 module has a 400 MHz CPU, 16 MiB flash, and
 32 MiB x16 Hex-PSRAM at 250 MHz. The main task stack is 64 KiB; the factory

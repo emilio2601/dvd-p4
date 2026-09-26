@@ -12,7 +12,7 @@ project_dir=$(dirname -- "$script_dir")
 profile_dir=$(dirname -- "$elf")
 bootloader=$profile_dir/bootloader.bin
 partition_table=$profile_dir/partition-table.bin
-python=${ESP_IDF_PYTHON:-$project_dir/.embuild/espressif/python_env/idf5.5_py3.13_env/bin/python3}
+python=${ESP_IDF_PYTHON:-$project_dir/.embuild/espressif/python_env/idf6.1_py3.13_env/bin/python3}
 port=${ESPFLASH_PORT:-${ESPPORT:-}}
 
 if [ -z "$port" ]; then

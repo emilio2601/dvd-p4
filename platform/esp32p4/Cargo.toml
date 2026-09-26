@@ -49,7 +49,7 @@ dvd-p4-mpeg-ps = { path = "../../crates/mpeg-ps" }
 dvd-p4-mpeg2 = { path = "../../crates/mpeg2", default-features = false }
 dvd-p4-player-core = { path = "../../crates/player-core" }
 dvd-p4-udf = { path = "../../crates/udf" }
-esp-idf-svc = "0.52.1"
+esp-idf-svc = "0.53.0"
 log = "0.4"
 
 [[package.metadata.esp-idf-sys.extra_components]]
