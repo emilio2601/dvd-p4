@@ -7,38 +7,44 @@ AC-3 or DTS Core. No DVD, player, or codec implementation source was used.
 
 ## DTS Core implementation status
 
-`dvd-p4-dts` reads normal 16-bit big-endian DTS Core frames. It reads the DVD
+`dvd-p4-dts` reads 16-bit big-endian DTS Core frames. It reads the DVD
 DTS packet header and joins frames across PES payloads. It keeps the PTS of
 each first frame start. IFO selection maps DTS coding mode 6 to substreams
 `0x88..=0x8f`. The scalar decoder unpacks direct, block, and Huffman sample
-indexes. It dequantizes linear scale factors and uses the 32-band synthesis
-filter. It interpolates LFE samples. The host path emits 48 kHz S16LE PCM for
-Core stereo arrangement 2 and 5.1 arrangement 9. It walks all normal
-subframes and checks their sample count. The P4 path still reports that the
-DTS PCM decoder is not available.
+indexes and scale factors. It reconstructs ADPCM prediction, high-frequency
+VQ, joint subbands, and sum/difference bands. It uses the 32-band synthesis
+filter and interpolates LFE samples. The host path emits 48 kHz S16LE PCM
+for Core arrangements 0 through 9 with a matching IFO channel count. It
+removes the deficit samples from a termination frame. It checks coded and
+valid sample counts. The P4 path reports that the DTS PCM decoder is not
+available.
 
-The decoder rejects other packing, termination frames, extensions, and other
-channel arrangements. It also rejects Huffman scale factors, joint subband
-coding, ADPCM prediction, high-frequency VQ, and sum/difference channels.
-These Core modes need code and tests before playback accepts them. Dynamic
+The host rejects 14-bit packing, extensions, and Core arrangements 10 through
+15. These arrangements need more than five primary channels or extension
+processing. A frame with another sample rate is also rejected. Dynamic
 range metadata is read but is not applied. The host uses the dialogue gain
 field. It applies a primary-channel output gain and clips to signed 16-bit
 PCM. The LFE scale to PCM units is an inference from the sample format. The
-checked-in oracle tool compares all three paths with executable output.
+checked-in oracle tool compares these paths with executable output.
 The two DTS VQ tables are staged in `crates/dts/src/vq_tables.rs` under
-the exception in `docs/PROVENANCE.md`. The decoder does not use them yet.
+the exception in `docs/PROVENANCE.md`. The decoder uses both tables.
 The frame length is at most 16,384 bytes. A normal frame has 256 to 4,096
-samples per channel. A complete frame can cross DVD PES packet boundaries.
+samples per channel. A termination frame can have fewer valid samples. A
+complete frame can cross DVD PES packet boundaries.
 
 The format source is [ETSI TS 102 114 V1.4.1 (2012-09)](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.04.01_60/ts_102114v010401p.pdf),
-5.2–5.5, Tables 5-1 through 5-7, 5-21, 5-26, 5-28, 5-29, and Annexes
-C.2.1–C.2.6, D.1, D.2, D.5, D.8, and D.10.1–D.10.2. Four codewords missing from Table D65 and
+5.2–5.5, Tables 5-1 through 5-7, 5-21, 5-24, 5-26, 5-28, 5-29, and Annexes
+C.2.1–C.2.6, D.1, D.2, D.3, D.5, D.8, and D.10.1–D.10.2. Four codewords missing from Table D65 and
 one repeated symbol in Table D129 are resolved with
 [ETSI TS 102 114 V1.2.1 (2002-12)](https://multimedia.cx/mirror/dts2.pdf),
 D.5.11–D.5.12. The test streams and VOB come from
-`tools/dts/generate-fixtures.sh`. Its tool version and command are in
-`testdata/dts/manifest.json`. Run `sh tools/dts/compare-pcm.sh` to reproduce
-stereo, center, and LFE waveform comparisons with the FFmpeg executable.
+`tools/dts/generate-fixtures.sh` and
+`tools/dts/generate-feature-frames.py`. Their tool versions and commands are
+in `testdata/dts/manifest.json` and `testdata/dts/feature-manifest.json`.
+Run `sh tools/dts/compare-pcm.sh` to reproduce stereo, center, LFE, ADPCM,
+VQ, Huffman scale, joint, and sum/difference waveform comparisons with the
+FFmpeg executable. The generated termination frames test the sample count.
+The FFmpeg executable does not decode a termination deficit.
 Run `python3 tools/dts/generate-dvd.py` to author a two-second local test ISO.
 The tool writes `work/dts-dvd/dts.iso` and a command manifest. Run
 `target/release/dvd-p4-host decode-dvd work/dts-dvd/dts.iso` to check the
