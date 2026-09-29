@@ -1,17 +1,22 @@
 //! Scalar 32-band QMF from ETSI TS 102 114 V1.4.1, C.2.5 and D.8.
 
-use crate::{
-    CodedSubframe, CoreHeader, MAX_PRIMARY_CHANNELS, cosine_tables::COSINE_MODULATION,
-    filter_tables, quant_tables,
-};
+#[cfg(not(feature = "f32-synthesis"))]
+use crate::cosine_tables::COSINE_MODULATION;
+#[cfg(feature = "f32-synthesis")]
+use crate::cosine_tables::COSINE_MODULATION_F32 as COSINE_MODULATION;
+#[cfg(not(feature = "f32-synthesis"))]
+use crate::filter_tables;
+#[cfg(feature = "f32-synthesis")]
+use crate::filter_tables_f32 as filter_tables;
+use crate::{CodedSubframe, CoreHeader, MAX_PRIMARY_CHANNELS, Sample, quant_tables};
 
 const SUBBANDS: usize = 32;
 const MAX_SUBFRAME_SAMPLES: usize = 32;
 
 #[derive(Clone, Copy)]
 struct ChannelState {
-    x: [f64; 512],
-    z: [f64; 64],
+    x: [Sample; 512],
+    z: [Sample; 64],
 }
 
 impl ChannelState {
@@ -20,7 +25,12 @@ impl ChannelState {
         z: [0.0; 64],
     };
 
-    fn push(&mut self, input: &[f64; SUBBANDS], filter: &[f64; 512], output: &mut [f64; 32]) {
+    fn push(
+        &mut self,
+        input: &[Sample; SUBBANDS],
+        filter: &[Sample; 512],
+        output: &mut [Sample; 32],
+    ) {
         let mut a = [0.0; 16];
         let mut b = [0.0; 16];
         for k in 0..16 {
@@ -58,7 +68,7 @@ pub enum SynthesisError {
 /// Scalar QMF state for up to five primary channels.
 pub struct Synthesis {
     channels: [ChannelState; MAX_PRIMARY_CHANNELS],
-    lfe_history: [f64; 8],
+    lfe_history: [Sample; 8],
 }
 
 impl Default for Synthesis {
@@ -78,23 +88,25 @@ impl Synthesis {
     }
 
     /// Clear overlap after a seek or stream change.
-    #[allow(clippy::large_stack_arrays)] // Fixed no_std workspace for five channels.
     pub fn reset(&mut self) {
-        self.channels = [ChannelState::EMPTY; MAX_PRIMARY_CHANNELS];
+        for channel in &mut self.channels {
+            channel.x.fill(0.0);
+            channel.z.fill(0.0);
+        }
         self.lfe_history.fill(0.0);
     }
 
     /// Interpolate one subframe of decimated LFE samples.
     ///
     /// # Errors
-    /// Rejects an absent LFE channel, invalid scale, or short output.
+    /// Checks LFE coding, scale, and output capacity.
     pub fn synthesize_lfe(
         &mut self,
         header: &CoreHeader,
         coded: &CodedSubframe,
-        output: &mut [f64],
+        output: &mut [Sample],
     ) -> Result<usize, SynthesisError> {
-        let (factor, filter): (usize, &[f64; 512]) = match header.lfe_interpolation {
+        let (factor, filter): (usize, &[Sample; 512]) = match header.lfe_interpolation {
             1 => (128, &filter_tables::LFE_128),
             2 => (64, &filter_tables::LFE_64),
             _ => return Err(SynthesisError::InvalidLfeScale),
@@ -108,11 +120,10 @@ impl Synthesis {
             .lfe_scale_index
             .ok_or(SynthesisError::InvalidLfeScale)?;
         let scale =
-            f64::from(quant_tables::scale(6, index).ok_or(SynthesisError::InvalidLfeScale)?)
-                * 0.035;
+            quant_tables::scale(6, index).ok_or(SynthesisError::InvalidLfeScale)? as Sample * 0.035;
         for (n, &sample) in coded.lfe_samples[..count].iter().enumerate() {
             self.lfe_history.copy_within(..7, 1);
-            self.lfe_history[0] = f64::from(sample) * scale;
+            self.lfe_history[0] = Sample::from(sample) * scale;
             for k in 0..factor {
                 let mut value = 0.0;
                 for j in 0..512 / factor {
@@ -131,13 +142,13 @@ impl Synthesis {
     /// specification's primary-channel units before playback gain and clipping.
     ///
     /// # Errors
-    /// Rejects an invalid channel count, subframe length, or short output.
+    /// Checks channel count, subframe length, and output capacity.
     pub fn synthesize(
         &mut self,
         header: &CoreHeader,
         subsubframes: u8,
-        subbands: &[[[f64; MAX_SUBFRAME_SAMPLES]; SUBBANDS]; MAX_PRIMARY_CHANNELS],
-        output: &mut [f64],
+        subbands: &[[[Sample; MAX_SUBFRAME_SAMPLES]; SUBBANDS]; MAX_PRIMARY_CHANNELS],
+        output: &mut [Sample],
     ) -> Result<usize, SynthesisError> {
         let count = usize::from(header.primary_channels);
         if count == 0 || count > MAX_PRIMARY_CHANNELS {

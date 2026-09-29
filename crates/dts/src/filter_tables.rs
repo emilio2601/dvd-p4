@@ -2062,3 +2062,12 @@ pub(crate) const LFE_128: [f64; 512] = [
     1.635869100000e-4,
     5.316857100000e-4,
 ];
+
+#[cfg(feature = "f32-synthesis")]
+pub(crate) const PERFECT_QMF_F32: [f32; 512] = crate::narrow(&PERFECT_QMF);
+#[cfg(feature = "f32-synthesis")]
+pub(crate) const NONPERFECT_QMF_F32: [f32; 512] = crate::narrow(&NONPERFECT_QMF);
+#[cfg(feature = "f32-synthesis")]
+pub(crate) const LFE_64_F32: [f32; 512] = crate::narrow(&LFE_64);
+#[cfg(feature = "f32-synthesis")]
+pub(crate) const LFE_128_F32: [f32; 512] = crate::narrow(&LFE_128);

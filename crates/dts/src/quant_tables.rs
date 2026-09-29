@@ -1,6 +1,8 @@
 //! Core scale and lossy step values from ETSI TS 102 114 V1.4.1, D.1–D.2.
 #![allow(clippy::unreadable_literal)] // Compact normative integer sequences.
 
+use crate::Sample;
+
 const SCALE_6: [u32; 64] = [
     1, 2, 2, 3, 3, 4, 6, 7, 10, 12, 16, 20, 26, 34, 44, 56, 72, 93, 120, 155, 200, 257, 331, 427,
     550, 708, 912, 1175, 1514, 1950, 2512, 3236, 4169, 5370, 6918, 8913, 11482, 14791, 19055,
@@ -45,8 +47,10 @@ const JOINT_SCALE: [f64; 129] = [
     39.8107,
 ];
 
-pub(crate) fn joint_scale(index: u8) -> Option<f64> {
-    JOINT_SCALE.get(usize::from(index)).copied()
+pub(crate) fn joint_scale(index: u8) -> Option<Sample> {
+    JOINT_SCALE
+        .get(usize::from(index))
+        .map(|&value| value as Sample)
 }
 
 pub(crate) fn scale(codebook: u8, index: u8) -> Option<u32> {
@@ -57,8 +61,8 @@ pub(crate) fn scale(codebook: u8, index: u8) -> Option<u32> {
     }
 }
 
-pub(crate) fn step(allocation: u8) -> Option<f64> {
+pub(crate) fn step(allocation: u8) -> Option<Sample> {
     LOSSY_STEP_Q22
         .get(usize::from(allocation))
-        .map(|&value| f64::from(value) / 4_194_304.0)
+        .map(|&value| value as Sample / 4_194_304.0)
 }

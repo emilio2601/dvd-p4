@@ -1,6 +1,6 @@
 //! Project-generated Core feature frames test syntax and reconstruction.
 
-use dvd_p4_dts::{CodedSubframe, CoreHeader, SubframeSideInfo};
+use dvd_p4_dts::{CodedSubframe, CoreHeader, Sample, SubframeSideInfo};
 
 #[test]
 #[allow(clippy::large_stack_arrays)] // Fixed Core workspace.
@@ -15,8 +15,8 @@ fn generated_vq_frame_recovers_scaled_high_frequency_vector() {
     assert_eq!(coded.vq_indices[0][1], Some(1));
     let mut bands = [[[0.0; 32]; 32]; dvd_p4_dts::MAX_PRIMARY_CHANNELS];
     coded.dequantize(&header, &side, &mut bands).unwrap();
-    assert!((bands[0][1][0] + 7905.75).abs() < f64::EPSILON);
-    assert!((bands[0][1][1] + 3952.875).abs() < f64::EPSILON);
+    assert!((bands[0][1][0] + 7905.75).abs() < Sample::EPSILON);
+    assert!((bands[0][1][1] + 3952.875).abs() < Sample::EPSILON);
 }
 
 #[test]
@@ -30,7 +30,7 @@ fn generated_huffman_scale_frame_recovers_vq_vector() {
     let coded = CodedSubframe::parse_first(frame, &header, &side).unwrap();
     let mut bands = [[[0.0; 32]; 32]; dvd_p4_dts::MAX_PRIMARY_CHANNELS];
     coded.dequantize(&header, &side, &mut bands).unwrap();
-    assert!((bands[0][1][0] + 7905.75).abs() < f64::EPSILON);
+    assert!((bands[0][1][0] + 7905.75).abs() < Sample::EPSILON);
 }
 
 #[test]
@@ -59,7 +59,7 @@ fn generated_sum_difference_frame_makes_right_channel_silent() {
     let coded = CodedSubframe::parse_first(frame, &header, &side).unwrap();
     let mut bands = [[[0.0; 32]; 32]; dvd_p4_dts::MAX_PRIMARY_CHANNELS];
     coded.dequantize(&header, &side, &mut bands).unwrap();
-    assert!((bands[0][1][0] + 15811.5).abs() < f64::EPSILON);
+    assert!((bands[0][1][0] + 15811.5).abs() < Sample::EPSILON);
     assert_eq!(bands[1][1][0], 0.0);
 }
 

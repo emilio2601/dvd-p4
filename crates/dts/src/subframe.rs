@@ -1,7 +1,7 @@
 //! Core coded sample arrays from ETSI TS 102 114 V1.4.1, 5.5, Table 5-29.
 
 use crate::{
-    CoreHeader, MAX_PRIMARY_CHANNELS, SubframeSideInfo, bits::Bits, quant_tables,
+    CoreHeader, MAX_PRIMARY_CHANNELS, Sample, SubframeSideInfo, bits::Bits, quant_tables,
     sample::SampleError, vq_tables,
 };
 
@@ -9,7 +9,7 @@ const MAX_SUBBANDS: usize = 32;
 const MAX_SUBFRAME_SAMPLES: usize = 32;
 const MAX_LFE_SAMPLES: usize = 16;
 
-fn sum_difference(left: &mut [[f64; 32]; 32], right: &mut [[f64; 32]; 32]) {
+fn sum_difference(left: &mut [[Sample; 32]; 32], right: &mut [[Sample; 32]; 32]) {
     for (left_band, right_band) in left.iter_mut().zip(right.iter_mut()) {
         for (sum, difference) in left_band.iter_mut().zip(right_band.iter_mut()) {
             let original_sum = *sum;
@@ -51,7 +51,7 @@ pub enum QuantError {
 }
 
 fn sum_difference_pair(
-    output: &mut [[[f64; 32]; 32]; MAX_PRIMARY_CHANNELS],
+    output: &mut [[[Sample; 32]; 32]; MAX_PRIMARY_CHANNELS],
     count: usize,
     left: usize,
     right: usize,
@@ -67,7 +67,7 @@ fn sum_difference_pair(
 /// Four reconstructed samples per channel and subband for Core ADPCM.
 /// ETSI TS 102 114 V1.4.1, 5.3.1 (HFLAG) and C.2.2.
 pub struct PredictionState {
-    history: [[[f64; 4]; MAX_SUBBANDS]; MAX_PRIMARY_CHANNELS],
+    history: [[[Sample; 4]; MAX_SUBBANDS]; MAX_PRIMARY_CHANNELS],
 }
 
 impl Default for PredictionState {
@@ -104,7 +104,7 @@ impl CodedSubframe {
         &self,
         header: &CoreHeader,
         side: &SubframeSideInfo,
-        output: &mut [[[f64; MAX_SUBFRAME_SAMPLES]; MAX_SUBBANDS]; MAX_PRIMARY_CHANNELS],
+        output: &mut [[[Sample; MAX_SUBFRAME_SAMPLES]; MAX_SUBBANDS]; MAX_PRIMARY_CHANNELS],
     ) -> Result<(), QuantError> {
         self.dequantize_with_history(header, side, output, &mut PredictionState::new())
     }
@@ -113,13 +113,13 @@ impl CodedSubframe {
     /// Call `PredictionState::start_frame` once before the first subframe.
     ///
     /// # Errors
-    /// Rejects absent or invalid reconstruction controls.
+    /// Checks reconstruction controls.
     #[allow(clippy::too_many_lines)] // The stages follow the Core reconstruction order.
     pub fn dequantize_with_history(
         &self,
         header: &CoreHeader,
         side: &SubframeSideInfo,
-        output: &mut [[[f64; MAX_SUBFRAME_SAMPLES]; MAX_SUBBANDS]; MAX_PRIMARY_CHANNELS],
+        output: &mut [[[Sample; MAX_SUBFRAME_SAMPLES]; MAX_SUBBANDS]; MAX_PRIMARY_CHANNELS],
         state: &mut PredictionState,
     ) -> Result<(), QuantError> {
         output.fill([[0.0; MAX_SUBFRAME_SAMPLES]; MAX_SUBBANDS]);
@@ -155,7 +155,7 @@ impl CodedSubframe {
                             .ok_or(QuantError::MissingScale)?;
                         let scale = quant_tables::scale(channel.scale_codebook, index)
                             .ok_or(QuantError::InvalidScale)?;
-                        step * f64::from(scale) * adjustment
+                        step * (scale as Sample) * adjustment
                     };
                     for (out, &index) in
                         values[subsubframe * 8..subsubframe * 8 + 8].iter_mut().zip(
@@ -163,7 +163,7 @@ impl CodedSubframe {
                                 .iter(),
                         )
                     {
-                        *out = f64::from(index) * factor;
+                        *out = (index as Sample) * factor;
                     }
                 }
                 let predictor = if side.predictor_modes[ch][band] {
@@ -180,7 +180,7 @@ impl CodedSubframe {
                     let history = &mut state.history[ch][band];
                     if let Some(coefficients) = predictor {
                         for (coefficient, previous) in coefficients.iter().zip(history.iter()) {
-                            *value += f64::from(*coefficient) * *previous / 8192.0;
+                            *value += Sample::from(*coefficient) * *previous / 8192.0;
                         }
                     }
                     history.copy_within(..3, 1);
@@ -197,15 +197,14 @@ impl CodedSubframe {
                     usize::from(self.vq_indices[ch][band].ok_or(QuantError::MissingVectorIndex)?);
                 let scale_index =
                     side.scale_indices[ch][band][0].ok_or(QuantError::MissingScale)?;
-                let scale = f64::from(
-                    quant_tables::scale(channel.scale_codebook, scale_index)
-                        .ok_or(QuantError::InvalidScale)?,
-                ) / 16.0;
+                let scale = quant_tables::scale(channel.scale_codebook, scale_index)
+                    .ok_or(QuantError::InvalidScale)? as Sample
+                    / 16.0;
                 for (out, &sample) in values[..usize::from(side.subsubframes) * 8]
                     .iter_mut()
                     .zip(vq_tables::HIGH_FREQUENCY_VQ_SAMPLES[index].iter())
                 {
-                    *out = f64::from(sample) * scale;
+                    *out = Sample::from(sample) * scale;
                 }
             }
         }
@@ -266,7 +265,7 @@ impl CodedSubframe {
     /// Unpack the first Core subframe's coded sample indexes and validate DSYNC.
     ///
     /// # Errors
-    /// Rejects a truncated or invalid coded sample array or sync word.
+    /// Checks coded sample bounds and the DSYNC word.
     #[allow(clippy::large_stack_arrays)] // no_std callers own fixed Core storage.
     pub fn parse_first(
         frame: &[u8],
