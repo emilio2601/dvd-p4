@@ -126,3 +126,48 @@ fn each_primary_channel_reaches_its_output_speakers() {
         }
     }
 }
+
+#[test]
+fn flagged_sum_difference_routes_restored_speakers() {
+    for (frame, channels, output_channels, expected_mask) in [
+        (
+            &include_bytes!("../../../testdata/dts/front-sumdiff-stereo.dts")[..],
+            2,
+            2,
+            1_u8,
+        ),
+        (
+            &include_bytes!("../../../testdata/dts/surround-sumdiff-quad.dts")[..],
+            4,
+            6,
+            1 | 2 | 16,
+        ),
+    ] {
+        let mut packet = Vec::with_capacity(4 + frame.len());
+        packet.extend_from_slice(&[0x88, 1, 0, 1]);
+        packet.extend_from_slice(frame);
+        let mut audio = Audio::with_channels(
+            AudioStream {
+                codec: AudioCodec::Dts,
+                stream_number: 0,
+                channels,
+            },
+            output_channels,
+        )
+        .unwrap();
+        let mut observed = 0_u8;
+        audio
+            .push(&packet, Some(90_000), |_, pcm| {
+                for sample_frame in pcm.chunks_exact(usize::from(output_channels) * 2) {
+                    for (speaker, sample) in sample_frame.chunks_exact(2).enumerate() {
+                        if i16::from_le_bytes([sample[0], sample[1]]) != 0 {
+                            observed |= 1 << speaker;
+                        }
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(observed, expected_mask);
+    }
+}
