@@ -15,23 +15,35 @@ pub enum SampleError {
 fn huffman(bits: &mut Bits<'_>, allocation: u8, selector: u8) -> Result<i32, SampleError> {
     let table =
         huffman_tables::codewords(allocation, selector).ok_or(SampleError::InvalidQuantizer)?;
-    let longest = table.iter().map(|word| word >> 16).max().unwrap_or(0);
-    let mut code = 0;
-    for width in 1..=longest {
-        code = (code << 1) | bits.read(1).map_err(|_| SampleError::Truncated)?;
-        for (index, word) in table.iter().enumerate() {
-            if word >> 16 == width && word & 0xffff == code {
-                let magnitude =
-                    i32::try_from(index.div_ceil(2)).map_err(|_| SampleError::InvalidCodeword)?;
-                return Ok(if index.is_multiple_of(2) {
-                    -magnitude
-                } else {
-                    magnitude
-                });
-            }
+    let longest = table.iter().map(|word| word >> 16).max().unwrap_or(0) as usize;
+    let start = bits.offset();
+    let peek_width = longest.min(bits.remaining());
+    let peek = bits.read(peek_width).map_err(|_| SampleError::Truncated)?;
+    let mut matched = None;
+    for (index, &word) in table.iter().enumerate() {
+        let width = (word >> 16) as usize;
+        if width <= peek_width
+            && peek >> (peek_width - width) == word & 0xffff
+            && matched.is_none_or(|(_, earlier_width)| width < earlier_width)
+        {
+            matched = Some((index, width));
         }
     }
-    Err(SampleError::InvalidCodeword)
+    if let Some((index, width)) = matched {
+        bits.set_offset(start + width)
+            .map_err(|_| SampleError::Truncated)?;
+        let magnitude =
+            i32::try_from(index.div_ceil(2)).map_err(|_| SampleError::InvalidCodeword)?;
+        Ok(if index.is_multiple_of(2) {
+            -magnitude
+        } else {
+            magnitude
+        })
+    } else if peek_width < longest {
+        Err(SampleError::Truncated)
+    } else {
+        Err(SampleError::InvalidCodeword)
+    }
 }
 
 /// Read one subband's eight quantized sample indexes in a subsubframe.
@@ -40,7 +52,7 @@ fn huffman(bits: &mut Bits<'_>, allocation: u8, selector: u8) -> Result<i32, Sam
 /// for that index. For ABITS 11–26, the selector is ignored.
 ///
 /// # Errors
-/// Rejects an invalid quantizer, truncated input, or an invalid codeword.
+/// Checks quantizer, input bounds, and codewords.
 pub fn read_sample_indices(
     frame: &[u8],
     bit_offset: &mut usize,
@@ -54,7 +66,7 @@ pub fn read_sample_indices(
 /// Unused entries in the returned array are zero.
 ///
 /// # Errors
-/// Rejects invalid counts, quantizers, and truncated or invalid codewords.
+/// Checks sample count, quantizer, input bounds, and codewords.
 pub(crate) fn read_sample_indices_count(
     frame: &[u8],
     bit_offset: &mut usize,
