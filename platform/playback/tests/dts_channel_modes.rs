@@ -71,7 +71,7 @@ fn every_core_arrangement_reaches_stereo_and_six_channel_pcm() {
 }
 
 #[test]
-fn each_primary_channel_reaches_its_six_channel_speakers() {
+fn each_primary_channel_reaches_its_output_speakers() {
     assert_eq!(
         IMPULSES.len(),
         PRIMARY_COUNTS
@@ -88,30 +88,41 @@ fn each_primary_channel_reaches_its_six_channel_speakers() {
             let mut packet = Vec::with_capacity(4 + frame.len());
             packet.extend_from_slice(&[0x88, 1, 0, 1]);
             packet.extend_from_slice(frame);
-            let mut audio = Audio::with_channels(
-                AudioStream {
-                    codec: AudioCodec::Dts,
-                    stream_number: 0,
-                    channels,
-                },
-                6,
-            )
-            .unwrap();
-            let mut observed = 0_u8;
-            audio
-                .push(&packet, Some(90_000), |info, pcm| {
-                    assert_eq!(info.sample_frames, 256);
-                    for sample_frame in pcm.chunks_exact(12) {
-                        for (speaker, sample) in sample_frame.chunks_exact(2).enumerate() {
-                            if i16::from_le_bytes([sample[0], sample[1]]) != 0 {
-                                observed |= 1 << speaker;
+            for output_channels in [2_u8, 6] {
+                let mut audio = Audio::with_channels(
+                    AudioStream {
+                        codec: AudioCodec::Dts,
+                        stream_number: 0,
+                        channels,
+                    },
+                    output_channels,
+                )
+                .unwrap();
+                let mut observed = 0_u8;
+                audio
+                    .push(&packet, Some(90_000), |info, pcm| {
+                        assert_eq!(info.sample_frames, 256);
+                        for sample_frame in pcm.chunks_exact(usize::from(output_channels) * 2) {
+                            for (speaker, sample) in sample_frame.chunks_exact(2).enumerate() {
+                                if i16::from_le_bytes([sample[0], sample[1]]) != 0 {
+                                    observed |= 1 << speaker;
+                                }
                             }
                         }
-                    }
-                    Ok(())
-                })
-                .unwrap_or_else(|error| panic!("mode {mode} source {source}: {error}"));
-            assert_eq!(observed, expected, "mode {mode} source {source}");
+                        Ok(())
+                    })
+                    .unwrap_or_else(|error| panic!("mode {mode} source {source}: {error}"));
+                let expected = if output_channels == 6 {
+                    expected
+                } else {
+                    u8::from(expected & (1 | 4 | 16) != 0)
+                        | (u8::from(expected & (2 | 4 | 32) != 0) << 1)
+                };
+                assert_eq!(
+                    observed, expected,
+                    "mode {mode} source {source} output {output_channels}"
+                );
+            }
         }
     }
 }
