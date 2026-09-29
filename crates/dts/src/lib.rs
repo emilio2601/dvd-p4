@@ -13,13 +13,14 @@ mod cosine_tables;
 mod filter_tables;
 mod huffman_tables;
 mod quant_tables;
+mod scale_codes;
 mod side;
 mod vq_tables;
 pub use side::{SideError, SubframeSideInfo};
 mod sample;
 pub use sample::{SampleError, read_sample_indices};
 mod subframe;
-pub use subframe::{CodedSubframe, QuantError, SubframeError};
+pub use subframe::{CodedSubframe, PredictionState, QuantError, SubframeError};
 mod synthesis;
 pub use synthesis::{Synthesis, SynthesisError};
 
@@ -27,14 +28,19 @@ pub use synthesis::{Synthesis, SynthesisError};
 pub const HEADER_LEN: usize = 10;
 /// Largest core frame size given by the 14-bit FSIZE field.
 pub const MAX_FRAME_LEN: usize = 16_384;
-/// Largest normal-frame output from the seven-bit NBLKS field.
+/// Largest Core frame output from the seven-bit NBLKS field.
 pub const MAX_SAMPLES_PER_FRAME: usize = 4_096;
 
 /// Core frame fields needed to find the next frame and size its PCM output.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FrameHeader {
     pub frame_len: usize,
+    /// Valid PCM samples per channel. A termination frame omits its deficit.
     pub samples_per_channel: usize,
+    /// Coded sample window before termination-frame padding is removed.
+    pub coded_samples_per_channel: usize,
+    /// Deficit samples in a termination frame, or zero in a normal frame.
+    pub termination_deficit: u8,
     pub sample_rate_hz: u32,
     pub target_bit_rate_bps: Option<u32>,
     pub channel_arrangement: u8,
@@ -64,7 +70,7 @@ fn field(bytes: &[u8; HEADER_LEN], offset: usize, width: usize) -> u32 {
 }
 
 impl FrameHeader {
-    /// Parse a normal, 16-bit big-endian DTS Core frame prefix.
+    /// Parse a 16-bit big-endian DTS Core frame prefix.
     ///
     /// This validates the frame boundary and basic format only. It does not
     /// validate the rest of the header, CRC, or coded audio.
@@ -89,12 +95,16 @@ impl FrameHeader {
             return Err(Error::InvalidSyncword);
         }
         // ETSI TS 102 114 V1.4.1 (2012-09), 5.3.1, Table 5-1.
-        // FTYPE=1 and SHORT=31 identify the usual normal frame.
-        if field(prefix, 32, 1) != 1 || field(prefix, 33, 5) != 31 {
-            return Err(Error::UnsupportedFrameType);
-        }
+        // FTYPE=0 permits a shortened final frame. ETSI 5.3.1, Tables 5-2–5-3.
+        let termination_deficit = match (field(prefix, 32, 1), field(prefix, 33, 5)) {
+            (1, 31) => 0,
+            (0, short @ 0..=30) => short as u8 + 1,
+            _ => return Err(Error::UnsupportedFrameType),
+        };
         let blocks = field(prefix, 39, 7) as usize + 1;
-        if !matches!(blocks, 8 | 16 | 32 | 64 | 128) {
+        if (termination_deficit == 0 && !matches!(blocks, 8 | 16 | 32 | 64 | 128))
+            || (termination_deficit != 0 && !(6..=128).contains(&blocks))
+        {
             return Err(Error::InvalidBlockCount);
         }
         let frame_len = field(prefix, 46, 14) as usize + 1;
@@ -149,7 +159,9 @@ impl FrameHeader {
         };
         Ok(Self {
             frame_len,
-            samples_per_channel: blocks * 32,
+            samples_per_channel: blocks * 32 - usize::from(termination_deficit),
+            coded_samples_per_channel: blocks * 32,
+            termination_deficit,
             sample_rate_hz,
             target_bit_rate_bps,
             channel_arrangement,
@@ -284,6 +296,12 @@ mod tests {
             FrameHeader::parse(&changed),
             Err(Error::UnsupportedFrameType)
         );
+        // FTYPE=0, SHORT=4: 512 coded samples and a five-sample deficit.
+        changed[4] = 0x10;
+        let termination = FrameHeader::parse(&changed).unwrap();
+        assert_eq!(termination.coded_samples_per_channel, 512);
+        assert_eq!(termination.samples_per_channel, 507);
+        assert_eq!(termination.termination_deficit, 5);
     }
 
     #[test]

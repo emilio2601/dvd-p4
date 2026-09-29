@@ -2,13 +2,14 @@
 
 use crate::{bits::Bits, huffman_tables};
 
-/// Failure to unpack eight quantized subband samples.
+/// Failure to unpack quantized subband samples.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SampleError {
     Truncated,
     InvalidQuantizer,
     InvalidBlockCode,
     InvalidCodeword,
+    InvalidSampleCount,
 }
 
 fn huffman(bits: &mut Bits<'_>, allocation: u8, selector: u8) -> Result<i32, SampleError> {
@@ -46,6 +47,24 @@ pub fn read_sample_indices(
     allocation: u8,
     selector: u8,
 ) -> Result<[i32; 8], SampleError> {
+    read_sample_indices_count(frame, bit_offset, allocation, selector, 8)
+}
+
+/// Read up to eight quantized indexes from a normal or partial subsubframe.
+/// Unused entries in the returned array are zero.
+///
+/// # Errors
+/// Rejects invalid counts, quantizers, and truncated or invalid codewords.
+pub(crate) fn read_sample_indices_count(
+    frame: &[u8],
+    bit_offset: &mut usize,
+    allocation: u8,
+    selector: u8,
+    count: usize,
+) -> Result<[i32; 8], SampleError> {
+    if count > 8 {
+        return Err(SampleError::InvalidSampleCount);
+    }
     let mut bits = Bits::new(frame);
     bits.set_offset(*bit_offset)
         .map_err(|_| SampleError::Truncated)?;
@@ -62,7 +81,7 @@ pub fn read_sample_indices(
             }
             if selector != terminal {
                 let mut samples = [0; 8];
-                for sample in &mut samples {
+                for sample in &mut samples[..count] {
                     *sample = huffman(&mut bits, allocation, selector)?;
                 }
                 *bit_offset = bits.offset();
@@ -78,7 +97,12 @@ pub fn read_sample_indices(
                 _ => (25, 19),
             };
             let mut samples = [0; 8];
-            for group in samples.as_chunks_mut::<4>().0 {
+            for group in samples
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .take(count.div_ceil(4))
+            {
                 let mut code = bits.read(width).map_err(|_| SampleError::Truncated)?;
                 for sample in group {
                     *sample = i32::try_from(code % levels)
@@ -99,7 +123,7 @@ pub fn read_sample_indices(
                     return Err(SampleError::InvalidQuantizer);
                 }
                 let mut samples = [0; 8];
-                for sample in &mut samples {
+                for sample in &mut samples[..count] {
                     *sample = huffman(&mut bits, allocation, selector)?;
                 }
                 *bit_offset = bits.offset();
@@ -107,7 +131,7 @@ pub fn read_sample_indices(
             }
             let width = usize::from(allocation - 3);
             let mut samples = [0; 8];
-            for sample in &mut samples {
+            for sample in &mut samples[..count] {
                 let code = bits.read(width).map_err(|_| SampleError::Truncated)?;
                 // Direct indexes are two's-complement values of this width.
                 let shift = 32 - width;
@@ -123,7 +147,7 @@ pub fn read_sample_indices(
 
 #[cfg(test)]
 mod tests {
-    use super::{SampleError, huffman, read_sample_indices};
+    use super::{SampleError, huffman, read_sample_indices, read_sample_indices_count};
     use crate::{bits::Bits, huffman_tables};
 
     #[test]
@@ -180,5 +204,21 @@ mod tests {
         let mut bit = 0;
         assert_eq!(read_sample_indices(&[], &mut bit, 0, 0).unwrap(), [0; 8]);
         assert_eq!(bit, 0);
+    }
+
+    #[test]
+    fn partial_subsubframe_reads_only_its_coded_samples() {
+        let mut bit = 0;
+        assert_eq!(
+            read_sample_indices_count(&[0xff; 4], &mut bit, 8, 7, 5).unwrap(),
+            [-1, -1, -1, -1, -1, 0, 0, 0]
+        );
+        assert_eq!(bit, 25);
+        let mut bit = 0;
+        assert_eq!(
+            read_sample_indices_count(&[0x01, 0x40], &mut bit, 1, 1, 5).unwrap()[..5],
+            [-1, -1, -1, -1, 1]
+        );
+        assert_eq!(bit, 14);
     }
 }

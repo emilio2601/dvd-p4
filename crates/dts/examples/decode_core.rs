@@ -1,7 +1,7 @@
 //! Decode a generated, single-subframe stereo or 5.1 Core stream to F64LE PCM.
 //! This tool supports black-box comparison during decoder development.
 
-use dvd_p4_dts::{CodedSubframe, CoreHeader, SubframeSideInfo, Synthesis};
+use dvd_p4_dts::{CodedSubframe, CoreHeader, PredictionState, SubframeSideInfo, Synthesis};
 use std::{
     env, fs,
     io::{self, Write},
@@ -13,6 +13,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let bytes = fs::read(path)?;
     let mut offset = 0;
     let mut synth = Synthesis::new();
+    let mut prediction = PredictionState::new();
     let mut stdout = io::stdout().lock();
     while offset < bytes.len() {
         let header = CoreHeader::parse(&bytes[offset..]).map_err(|e| format!("{e:?}"))?;
@@ -24,12 +25,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Err("tool accepts single-subframe stereo or 5.1 Core frames only".into());
         }
         let frame = &bytes[offset..offset + header.frame.frame_len];
+        prediction.start_frame(header.predictor_history);
         let side = SubframeSideInfo::parse_first(frame, &header).map_err(|e| format!("{e:?}"))?;
         let coded =
             CodedSubframe::parse_first(frame, &header, &side).map_err(|e| format!("{e:?}"))?;
         let mut subbands = [[[0.0; 32]; 32]; 5];
         coded
-            .dequantize(&header, &side, &mut subbands)
+            .dequantize_with_history(&header, &side, &mut subbands, &mut prediction)
             .map_err(|e| format!("{e:?}"))?;
         let mut pcm = [0.0; 512 * 5];
         let samples = synth
