@@ -27,8 +27,8 @@ those DTS arrangements in DVD-Video is not verified from the DVD-Video Book.
 Table 5-4 names the speakers. The host maps them to a six-channel output bus.
 Its output matrix splits a speaker between two bus positions at -3 dB per
 position. This output matrix is a project choice; Table 5-4 does not give
-downmix coefficients. Dynamic
-range metadata is read but is not applied. The host uses the dialogue gain
+downmix coefficients. Dynamic range metadata is read but is not applied.
+The host uses the dialogue gain
 field. It applies a primary-channel output gain and clips to signed 16-bit
 PCM. The LFE scale to PCM units is an inference from the sample format. The
 checked-in oracle tool compares these paths with executable output.
@@ -50,8 +50,8 @@ in `testdata/dts/manifest.json` and `testdata/dts/feature-manifest.json`.
 Run `sh tools/dts/compare-pcm.sh` to reproduce stereo, center, LFE, ADPCM,
 VQ, Huffman scale, joint, and sum/difference waveform comparisons with the
 FFmpeg executable. Generated channel frames test every Core arrangement and
-each primary-channel route to six-channel PCM. The generated termination
-frames test the sample count.
+each primary-channel route to stereo and six-channel PCM. The generated
+termination frames test sample count and output timing.
 The FFmpeg executable does not decode a termination deficit.
 Run `python3 tools/dts/generate-dvd.py` to author a two-second local test ISO.
 The tool writes `work/dts-dvd/dts.iso` and a command manifest. Run
