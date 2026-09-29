@@ -1,8 +1,8 @@
 //! DVD audio routing and PCM output. See `docs/DVD_FORMATS.md` and `docs/AC3.md`.
 use dvd_p4_ac3::{AudioFormat, Decoder, FrameHeader, MixMetadata, Workspace};
 use dvd_p4_dts::{
-    CodedSubframe, CoreHeader, DvdFrameAssembler, PacketError as DtsPacketError, SubframeSideInfo,
-    Synthesis,
+    CodedSubframe, CoreHeader, DvdFrameAssembler, PacketError as DtsPacketError, PredictionState,
+    SubframeSideInfo, Synthesis,
 };
 use dvd_p4_dvd_ifo::{AudioCodec, AudioStream};
 use dvd_p4_dvd_lpcm::Decoder as LpcmDecoder;
@@ -160,6 +160,7 @@ impl Audio {
 struct DtsPackets {
     assembler: Box<DvdFrameAssembler>,
     synth: Box<Synthesis>,
+    prediction: Box<PredictionState>,
     work: DtsWorkspace,
     pcm: Vec<u8>,
     source_channels: u8,
@@ -196,8 +197,8 @@ impl DtsWorkspace {
 
 impl DtsPackets {
     fn new(stream: u8, source_channels: u8, output_channels: u8) -> io::Result<Self> {
-        if !matches!(source_channels, 2 | 6) {
-            return Err(invalid("DTS Core needs stereo or 5.1 IFO channels"));
+        if !(1..=6).contains(&source_channels) {
+            return Err(invalid("DTS Core IFO channel count"));
         }
         let mut pcm = Vec::new();
         pcm.try_reserve_exact(4096 * usize::from(output_channels) * 2)
@@ -206,6 +207,7 @@ impl DtsPackets {
         Ok(Self {
             assembler: Box::new(DvdFrameAssembler::new(stream).map_err(invalid)?),
             synth: Box::new(Synthesis::new()),
+            prediction: Box::new(PredictionState::new()),
             work: DtsWorkspace::new()?,
             pcm,
             source_channels,
@@ -224,6 +226,7 @@ impl DtsPackets {
         let Self {
             assembler,
             synth,
+            prediction,
             work,
             pcm,
             source_channels,
@@ -237,6 +240,7 @@ impl DtsPackets {
                 let samples = decode_dts_frame(
                     frame.bytes,
                     synth,
+                    prediction,
                     work,
                     pcm,
                     *source_channels,
@@ -289,10 +293,95 @@ fn dts_timestamp(anchor: &mut Option<u64>, sample: u64, pts: Option<u64>) -> io:
     Ok(tick)
 }
 
+/// Core channel labels in ETSI TS 102 114 V1.4.1, Table 5-4.
+fn dts_primary_count(arrangement: u8) -> Option<usize> {
+    [1, 2, 2, 2, 2, 3, 3, 4, 4, 5]
+        .get(usize::from(arrangement))
+        .copied()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct DtsMix {
+    left: f64,
+    right: f64,
+    center: f64,
+    surround_left: f64,
+    surround_right: f64,
+    mono: bool,
+}
+
+fn dts_mix(arrangement: u8, primary: &[f64]) -> io::Result<DtsMix> {
+    let count = dts_primary_count(arrangement).ok_or_else(|| invalid("DTS Core arrangement"))?;
+    if primary.len() != count {
+        return Err(invalid("DTS Core primary channel count"));
+    }
+    let mix = match arrangement {
+        0 => DtsMix {
+            left: primary[0],
+            right: primary[0],
+            center: primary[0],
+            surround_left: 0.0,
+            surround_right: 0.0,
+            mono: true,
+        },
+        1..=4 => DtsMix {
+            left: primary[0],
+            right: primary[1],
+            center: 0.0,
+            surround_left: 0.0,
+            surround_right: 0.0,
+            mono: false,
+        },
+        5 => DtsMix {
+            left: primary[1],
+            right: primary[2],
+            center: primary[0],
+            surround_left: 0.0,
+            surround_right: 0.0,
+            mono: false,
+        },
+        6 => DtsMix {
+            left: primary[0],
+            right: primary[1],
+            center: 0.0,
+            surround_left: primary[2],
+            surround_right: primary[2],
+            mono: false,
+        },
+        7 => DtsMix {
+            left: primary[1],
+            right: primary[2],
+            center: primary[0],
+            surround_left: primary[3],
+            surround_right: primary[3],
+            mono: false,
+        },
+        8 => DtsMix {
+            left: primary[0],
+            right: primary[1],
+            center: 0.0,
+            surround_left: primary[2],
+            surround_right: primary[3],
+            mono: false,
+        },
+        9 => DtsMix {
+            left: primary[1],
+            right: primary[2],
+            center: primary[0],
+            surround_left: primary[3],
+            surround_right: primary[4],
+            mono: false,
+        },
+        _ => return Err(invalid("DTS Core arrangement")),
+    };
+    Ok(mix)
+}
+
 #[allow(clippy::too_many_lines)] // One frame has several subframes and one PCM output.
 fn decode_dts_frame(
     frame: &[u8],
     synth: &mut Synthesis,
+    prediction: &mut PredictionState,
     work: &mut DtsWorkspace,
     pcm: &mut [u8],
     source_channels: u8,
@@ -302,30 +391,29 @@ fn decode_dts_frame(
     if header.frame.sample_rate_hz != 48_000 || header.extension.is_some() {
         return Err(invalid("DTS Core rate or extension"));
     }
-    let stereo = header.frame.channel_arrangement == 2
-        && header.primary_channels == 2
-        && header.lfe_interpolation == 0
-        && source_channels == 2;
-    let surround = header.frame.channel_arrangement == 9
-        && header.primary_channels == 5
-        && header.lfe_interpolation != 0
-        && source_channels == 6;
-    if !stereo && !surround {
+    let arrangement = header.frame.channel_arrangement;
+    let expected = dts_primary_count(arrangement).ok_or_else(|| invalid("DTS Core arrangement"))?;
+    let has_lfe = header.lfe_interpolation != 0;
+    if usize::from(header.primary_channels) != expected
+        || usize::from(source_channels) != expected + usize::from(has_lfe)
+    {
         return Err(invalid("DTS Core channel arrangement differs from IFO"));
     }
-    if header.front_sum_difference || header.surround_sum_difference {
-        return Err(invalid("DTS sum/difference channels are unsupported"));
-    }
+    prediction.start_frame(header.predictor_history);
     let mut bit_offset = header.subframe_bit_offset;
     let mut written = 0;
-    for _ in 0..header.subframes {
+    let mut coded_written = 0;
+    for subframe in 0..header.subframes {
         let side = SubframeSideInfo::parse_at(frame, &header, bit_offset).map_err(invalid)?;
+        if side.partial_samples != 0 && subframe + 1 != header.subframes {
+            return Err(invalid("DTS partial subsubframe is not final"));
+        }
         let coded = CodedSubframe::parse(frame, &header, &side).map_err(invalid)?;
         bit_offset = coded.end_bit_offset;
         coded
-            .dequantize(&header, &side, &mut work.subbands)
+            .dequantize_with_history(&header, &side, &mut work.subbands, prediction)
             .map_err(invalid)?;
-        let count = synth
+        let padded_count = synth
             .synthesize(
                 &header,
                 side.subsubframes,
@@ -333,58 +421,76 @@ fn decode_dts_frame(
                 &mut work.primary[..],
             )
             .map_err(invalid)?;
-        if surround
+        if has_lfe
             && synth
                 .synthesize_lfe(&header, &coded, &mut work.lfe[..])
                 .map_err(invalid)?
-                != count
+                != padded_count
         {
             return Err(invalid("DTS LFE sample count"));
         }
-        if written + count > header.frame.samples_per_channel {
+        let coded_count = padded_count
+            - if side.partial_samples == 0 {
+                0
+            } else {
+                (8 - usize::from(side.partial_samples)) * 32
+            };
+        coded_written += coded_count;
+        if coded_written > header.frame.coded_samples_per_channel {
             return Err(invalid("DTS subframes exceed frame sample count"));
         }
+        let count = if subframe + 1 == header.subframes {
+            coded_count
+                .checked_sub(usize::from(header.frame.termination_deficit))
+                .ok_or_else(|| invalid("DTS termination deficit exceeds final subframe"))?
+        } else {
+            coded_count
+        };
         let dialogue_gain = 10_f64.powf(f64::from(header.dialogue_gain_db) / 20.0);
         for index in 0..count {
             let channels = usize::from(header.primary_channels);
             let primary = &work.primary[index * channels..(index + 1) * channels];
-            let (left, right, center, back_left, back_right) = if stereo {
-                (primary[0], primary[1], 0.0, 0.0, 0.0)
-            } else {
-                (primary[1], primary[2], primary[0], primary[3], primary[4])
-            };
+            let mix = dts_mix(arrangement, primary)?;
             let gain = dialogue_gain * core::f64::consts::FRAC_1_SQRT_2;
             let at = (written + index) * usize::from(output_channels) * 2;
             if output_channels == 2 {
-                let headroom = if surround {
-                    1.0 + core::f64::consts::FRAC_1_SQRT_2 * 2.0
-                } else {
-                    1.0
-                };
-                let left = (left
-                    + center * core::f64::consts::FRAC_1_SQRT_2
-                    + back_left * core::f64::consts::FRAC_1_SQRT_2)
+                let has_center = matches!(arrangement, 5 | 7 | 9);
+                let has_surround = matches!(arrangement, 6..=9);
+                let headroom = 1.0
+                    + f64::from(u8::from(has_center)) * core::f64::consts::FRAC_1_SQRT_2
+                    + f64::from(u8::from(has_surround)) * core::f64::consts::FRAC_1_SQRT_2;
+                let left = (mix.left
+                    + if mix.mono {
+                        0.0
+                    } else {
+                        mix.center * core::f64::consts::FRAC_1_SQRT_2
+                    }
+                    + mix.surround_left * core::f64::consts::FRAC_1_SQRT_2)
                     * gain
                     / headroom;
-                let right = (right
-                    + center * core::f64::consts::FRAC_1_SQRT_2
-                    + back_right * core::f64::consts::FRAC_1_SQRT_2)
+                let right = (mix.right
+                    + if mix.mono {
+                        0.0
+                    } else {
+                        mix.center * core::f64::consts::FRAC_1_SQRT_2
+                    }
+                    + mix.surround_right * core::f64::consts::FRAC_1_SQRT_2)
                     * gain
                     / headroom;
                 dts_pcm16(left, &mut pcm[at..at + 2]);
                 dts_pcm16(right, &mut pcm[at + 2..at + 4]);
             } else {
                 for (speaker, value) in [
-                    left * gain,
-                    right * gain,
-                    center * gain,
-                    if surround {
+                    if mix.mono { 0.0 } else { mix.left * gain },
+                    if mix.mono { 0.0 } else { mix.right * gain },
+                    mix.center * gain,
+                    if has_lfe {
                         work.lfe[index] * dialogue_gain
                     } else {
                         0.0
                     },
-                    back_left * gain,
-                    back_right * gain,
+                    mix.surround_left * gain,
+                    mix.surround_right * gain,
                 ]
                 .into_iter()
                 .enumerate()
@@ -395,7 +501,9 @@ fn decode_dts_frame(
         }
         written += count;
     }
-    if written != header.frame.samples_per_channel {
+    if coded_written != header.frame.coded_samples_per_channel
+        || written != header.frame.samples_per_channel
+    {
         return Err(invalid("DTS subframes do not fill frame"));
     }
     Ok(written)
