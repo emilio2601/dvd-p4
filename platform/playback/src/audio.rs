@@ -2,12 +2,13 @@
 use dvd_p4_ac3::{AudioFormat, Decoder, FrameHeader, MixMetadata, Workspace};
 use dvd_p4_dts::{
     CodedSubframe, CoreHeader, DvdFrameAssembler, MAX_PRIMARY_CHANNELS,
-    PacketError as DtsPacketError, PredictionState, SubframeSideInfo, Synthesis,
+    PacketError as DtsPacketError, PredictionState, Sample as DtsSample, SubframeSideInfo,
+    Synthesis,
 };
 use dvd_p4_dvd_ifo::{AudioCodec, AudioStream};
 use dvd_p4_dvd_lpcm::Decoder as LpcmDecoder;
 use dvd_p4_mpeg_ps::MAX_UNIT_BYTES;
-use std::io;
+use std::{io, time::Instant};
 
 /// Codec-independent metadata for 48 kHz S16LE samples.
 #[derive(Clone, Copy, Debug)]
@@ -175,9 +176,10 @@ struct DtsPackets {
 }
 
 struct DtsWorkspace {
-    subbands: Box<[[[f64; 32]; 32]; MAX_PRIMARY_CHANNELS]>,
-    primary: Box<[f64; 1024 * MAX_PRIMARY_CHANNELS]>,
-    lfe: Box<[f64; 1024]>,
+    coded: Box<CodedSubframe>,
+    subbands: Box<[[[DtsSample; 32]; 32]; MAX_PRIMARY_CHANNELS]>,
+    primary: Box<[DtsSample; 1024 * MAX_PRIMARY_CHANNELS]>,
+    lfe: Box<[DtsSample; 1024]>,
 }
 
 fn dts_array<T: Clone, const N: usize>(value: T) -> io::Result<Box<[T; N]>> {
@@ -193,6 +195,7 @@ fn dts_array<T: Clone, const N: usize>(value: T) -> io::Result<Box<[T; N]>> {
 impl DtsWorkspace {
     fn new() -> io::Result<Self> {
         Ok(Self {
+            coded: Box::new(CodedSubframe::empty()),
             subbands: dts_array([[0.0; 32]; 32])?,
             primary: dts_array(0.0)?,
             lfe: dts_array(0.0)?,
@@ -242,14 +245,22 @@ impl DtsPackets {
         assembler
             .push_packet(payload, pts, |frame, frame_pts| {
                 let tick = dts_timestamp(anchor, *sample, frame_pts)?;
+                let mut storage = DtsDecodeStorage {
+                    coded: &mut work.coded,
+                    subbands: &mut work.subbands,
+                    primary: &mut work.primary[..],
+                    lfe: &mut work.lfe[..],
+                };
+                let mut profile = DtsDecodeProfile::default();
                 let samples = decode_dts_frame(
                     frame.bytes,
                     synth,
                     prediction,
-                    work,
+                    &mut storage,
                     pcm,
                     *source_channels,
                     *output_channels,
+                    &mut profile,
                 )?;
                 emit(
                     AudioOutput {
@@ -271,7 +282,11 @@ impl DtsPackets {
     }
 }
 
-fn dts_timestamp(anchor: &mut Option<u64>, sample: u64, pts: Option<u64>) -> io::Result<u64> {
+/// Resolve the exact 720 kHz time for the next 48 kHz Core sample.
+///
+/// # Errors
+/// Validates the initial PTS, continuity, and 720 kHz time bounds.
+pub fn dts_timestamp(anchor: &mut Option<u64>, sample: u64, pts: Option<u64>) -> io::Result<u64> {
     const MODULUS: u64 = 1 << 33;
     if pts.is_some_and(|raw| raw >= MODULUS) {
         return Err(invalid("DTS PTS exceeds 33 bits"));
@@ -305,24 +320,28 @@ fn dts_primary_count(arrangement: u8) -> Option<usize> {
         .copied()
 }
 
+#[allow(clippy::cast_possible_truncation)]
+const DTS_SPLIT: DtsSample = core::f64::consts::FRAC_1_SQRT_2 as DtsSample;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct DtsMix {
-    left: f64,
-    right: f64,
-    center: f64,
-    surround_left: f64,
-    surround_right: f64,
+    left: DtsSample,
+    right: DtsSample,
+    center: DtsSample,
+    surround_left: DtsSample,
+    surround_right: DtsSample,
     mono: bool,
 }
 
-fn dts_mix(arrangement: u8, primary: &[f64]) -> io::Result<DtsMix> {
+#[allow(clippy::too_many_lines)] // The arrangement table maps every Core speaker position.
+fn dts_mix(arrangement: u8, primary: &[DtsSample]) -> io::Result<DtsMix> {
     let count = dts_primary_count(arrangement).ok_or_else(|| invalid("DTS Core arrangement"))?;
     if primary.len() != count {
         return Err(invalid("DTS Core primary channel count"));
     }
     // ETSI TS 102 114 V1.4.1, Table 5-4 names the Core speakers.
     // This output matrix splits intermediate speakers at -3 dB per bus.
-    let split = core::f64::consts::FRAC_1_SQRT_2;
+    let split = DTS_SPLIT;
     let mix = match arrangement {
         0 => DtsMix {
             left: primary[0],
@@ -433,16 +452,41 @@ fn dts_mix(arrangement: u8, primary: &[f64]) -> io::Result<DtsMix> {
     Ok(mix)
 }
 
+/// Caller-owned Core workspace. Storage must survive across adjacent frames.
+pub struct DtsDecodeStorage<'a> {
+    pub coded: &'a mut CodedSubframe,
+    pub subbands: &'a mut [[[DtsSample; 32]; 32]; MAX_PRIMARY_CHANNELS],
+    pub primary: &'a mut [DtsSample],
+    pub lfe: &'a mut [DtsSample],
+}
+
+/// Elapsed Core decode phases in microseconds for platform profiling.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DtsDecodeProfile {
+    pub header_us: u64,
+    pub parse_us: u64,
+    pub dequantize_us: u64,
+    pub reconstruction_us: u64,
+    pub synthesis_us: u64,
+    pub mix_us: u64,
+}
+
+/// Decode one 48 kHz DTS Core frame to interleaved S16LE PCM.
+///
+/// # Errors
+/// Validates Core syntax, IFO channel agreement, and output storage size.
 #[allow(clippy::too_many_lines)] // One frame has several subframes and one PCM output.
-fn decode_dts_frame(
+pub fn decode_dts_frame(
     frame: &[u8],
     synth: &mut Synthesis,
     prediction: &mut PredictionState,
-    work: &mut DtsWorkspace,
+    work: &mut DtsDecodeStorage<'_>,
     pcm: &mut [u8],
     source_channels: u8,
     output_channels: u8,
+    profile: &mut DtsDecodeProfile,
 ) -> io::Result<usize> {
+    let phase_started = Instant::now();
     let header = CoreHeader::parse(frame).map_err(invalid)?;
     if header.frame.sample_rate_hz != 48_000 || header.extension.is_some() {
         return Err(invalid("DTS Core rate or extension"));
@@ -455,36 +499,57 @@ fn decode_dts_frame(
     {
         return Err(invalid("DTS Core channel arrangement differs from IFO"));
     }
+    profile.header_us = profile
+        .header_us
+        .saturating_add(u64::try_from(phase_started.elapsed().as_micros()).unwrap_or(u64::MAX));
     prediction.start_frame(header.predictor_history);
     let mut bit_offset = header.subframe_bit_offset;
     let mut written = 0;
     let mut coded_written = 0;
     for subframe in 0..header.subframes {
+        let phase_started = Instant::now();
         let side = SubframeSideInfo::parse_at(frame, &header, bit_offset).map_err(invalid)?;
         if side.partial_samples != 0 && subframe + 1 != header.subframes {
             return Err(invalid("DTS partial subsubframe is not final"));
         }
-        let coded = CodedSubframe::parse(frame, &header, &side).map_err(invalid)?;
+        work.coded
+            .parse_into(frame, &header, &side)
+            .map_err(invalid)?;
+        profile.parse_us = profile
+            .parse_us
+            .saturating_add(u64::try_from(phase_started.elapsed().as_micros()).unwrap_or(u64::MAX));
+        let dequantize_started = Instant::now();
+        let coded = &*work.coded;
         bit_offset = coded.end_bit_offset;
         coded
-            .dequantize_with_history(&header, &side, &mut work.subbands, prediction)
+            .dequantize_with_history(&header, &side, work.subbands, prediction)
             .map_err(invalid)?;
+        profile.dequantize_us = profile.dequantize_us.saturating_add(
+            u64::try_from(dequantize_started.elapsed().as_micros()).unwrap_or(u64::MAX),
+        );
+        profile.reconstruction_us = profile
+            .reconstruction_us
+            .saturating_add(u64::try_from(phase_started.elapsed().as_micros()).unwrap_or(u64::MAX));
+        let phase_started = Instant::now();
         let padded_count = synth
             .synthesize(
                 &header,
                 side.subsubframes,
-                &work.subbands,
+                work.subbands,
                 &mut work.primary[..],
             )
             .map_err(invalid)?;
         if has_lfe
             && synth
-                .synthesize_lfe(&header, &coded, &mut work.lfe[..])
+                .synthesize_lfe(&header, coded, work.lfe)
                 .map_err(invalid)?
                 != padded_count
         {
             return Err(invalid("DTS LFE sample count"));
         }
+        profile.synthesis_us = profile
+            .synthesis_us
+            .saturating_add(u64::try_from(phase_started.elapsed().as_micros()).unwrap_or(u64::MAX));
         let coded_count = padded_count
             - if side.partial_samples == 0 {
                 0
@@ -502,12 +567,14 @@ fn decode_dts_frame(
         } else {
             coded_count
         };
-        let dialogue_gain = 10_f64.powf(f64::from(header.dialogue_gain_db) / 20.0);
+        let dialogue_gain =
+            (10.0 as DtsSample).powf(DtsSample::from(header.dialogue_gain_db) / 20.0);
+        let phase_started = Instant::now();
         for index in 0..count {
             let channels = usize::from(header.primary_channels);
             let primary = &work.primary[index * channels..(index + 1) * channels];
             let mix = dts_mix(arrangement, primary)?;
-            let gain = dialogue_gain * core::f64::consts::FRAC_1_SQRT_2;
+            let gain = dialogue_gain * DTS_SPLIT;
             let at = (written + index) * usize::from(output_channels) * 2;
             if output_channels == 2 {
                 let has_center = matches!(arrangement, 5 | 7 | 9..=15);
@@ -515,26 +582,26 @@ fn decode_dts_frame(
                 let extra_front = matches!(arrangement, 10 | 13..=15);
                 let extra_surround = matches!(arrangement, 12 | 14 | 15);
                 let headroom = 1.0
-                    + f64::from(u8::from(has_center)) * core::f64::consts::FRAC_1_SQRT_2
-                    + f64::from(u8::from(has_surround)) * core::f64::consts::FRAC_1_SQRT_2
-                    + f64::from(u8::from(extra_front)) * core::f64::consts::FRAC_1_SQRT_2
-                    + f64::from(u8::from(extra_surround)) * core::f64::consts::FRAC_1_SQRT_2;
+                    + DtsSample::from(u8::from(has_center)) * DTS_SPLIT
+                    + DtsSample::from(u8::from(has_surround)) * DTS_SPLIT
+                    + DtsSample::from(u8::from(extra_front)) * DTS_SPLIT
+                    + DtsSample::from(u8::from(extra_surround)) * DTS_SPLIT;
                 let left = (mix.left
                     + if mix.mono {
                         0.0
                     } else {
-                        mix.center * core::f64::consts::FRAC_1_SQRT_2
+                        mix.center * DTS_SPLIT
                     }
-                    + mix.surround_left * core::f64::consts::FRAC_1_SQRT_2)
+                    + mix.surround_left * DTS_SPLIT)
                     * gain
                     / headroom;
                 let right = (mix.right
                     + if mix.mono {
                         0.0
                     } else {
-                        mix.center * core::f64::consts::FRAC_1_SQRT_2
+                        mix.center * DTS_SPLIT
                     }
-                    + mix.surround_right * core::f64::consts::FRAC_1_SQRT_2)
+                    + mix.surround_right * DTS_SPLIT)
                     * gain
                     / headroom;
                 dts_pcm16(left, &mut pcm[at..at + 2]);
@@ -559,6 +626,9 @@ fn decode_dts_frame(
                 }
             }
         }
+        profile.mix_us = profile
+            .mix_us
+            .saturating_add(u64::try_from(phase_started.elapsed().as_micros()).unwrap_or(u64::MAX));
         written += count;
     }
     if coded_written != header.frame.coded_samples_per_channel
@@ -569,7 +639,7 @@ fn decode_dts_frame(
     Ok(written)
 }
 
-fn dts_pcm16(value: f64, output: &mut [u8]) {
+fn dts_pcm16(value: DtsSample, output: &mut [u8]) {
     #[allow(clippy::cast_possible_truncation)]
     let value = value.round().clamp(-32768.0, 32767.0) as i16;
     output.copy_from_slice(&value.to_le_bytes());
