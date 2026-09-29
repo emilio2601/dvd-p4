@@ -555,6 +555,17 @@ fn dts_audio_selection_maps_the_physical_substream() {
     assert_eq!(stream.channels, 6);
     assert_eq!(stream.substream_id(), 0x8d);
 
+    for (field, channels) in [(6, 7), (7, 8)] {
+        bytes[517] = field;
+        let set = TitleSet::parse(&bytes).unwrap();
+        let stream = LinearTitle::select(sequential_title(), set, 1, None)
+            .unwrap()
+            .audio()
+            .unwrap();
+        assert_eq!(stream.codec, AudioCodec::Dts);
+        assert_eq!(stream.channels, channels);
+    }
+
     bytes[516] = 0xe0; // Reserved coding mode.
     assert_eq!(
         LinearTitle::select(

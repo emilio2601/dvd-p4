@@ -1,8 +1,8 @@
 //! DVD audio routing and PCM output. See `docs/DVD_FORMATS.md` and `docs/AC3.md`.
 use dvd_p4_ac3::{AudioFormat, Decoder, FrameHeader, MixMetadata, Workspace};
 use dvd_p4_dts::{
-    CodedSubframe, CoreHeader, DvdFrameAssembler, PacketError as DtsPacketError, PredictionState,
-    SubframeSideInfo, Synthesis,
+    CodedSubframe, CoreHeader, DvdFrameAssembler, MAX_PRIMARY_CHANNELS,
+    PacketError as DtsPacketError, PredictionState, SubframeSideInfo, Synthesis,
 };
 use dvd_p4_dvd_ifo::{AudioCodec, AudioStream};
 use dvd_p4_dvd_lpcm::Decoder as LpcmDecoder;
@@ -44,7 +44,12 @@ impl Audio {
         if !matches!(output_channels, 2 | 6) {
             return Err(invalid("output channels"));
         }
-        if selected.stream_number > 7 || !(1..=6).contains(&selected.channels) {
+        let max_source_channels = if selected.codec == AudioCodec::Dts {
+            8
+        } else {
+            6
+        };
+        if selected.stream_number > 7 || !(1..=max_source_channels).contains(&selected.channels) {
             return Err(invalid("audio stream number"));
         }
         let codec = match selected.codec {
@@ -170,8 +175,8 @@ struct DtsPackets {
 }
 
 struct DtsWorkspace {
-    subbands: Box<[[[f64; 32]; 32]; 5]>,
-    primary: Box<[f64; 1024 * 5]>,
+    subbands: Box<[[[f64; 32]; 32]; MAX_PRIMARY_CHANNELS]>,
+    primary: Box<[f64; 1024 * MAX_PRIMARY_CHANNELS]>,
     lfe: Box<[f64; 1024]>,
 }
 
@@ -197,7 +202,7 @@ impl DtsWorkspace {
 
 impl DtsPackets {
     fn new(stream: u8, source_channels: u8, output_channels: u8) -> io::Result<Self> {
-        if !(1..=6).contains(&source_channels) {
+        if !(1..=8).contains(&source_channels) {
             return Err(invalid("DTS Core IFO channel count"));
         }
         let mut pcm = Vec::new();
@@ -295,7 +300,7 @@ fn dts_timestamp(anchor: &mut Option<u64>, sample: u64, pts: Option<u64>) -> io:
 
 /// Core channel labels in ETSI TS 102 114 V1.4.1, Table 5-4.
 fn dts_primary_count(arrangement: u8) -> Option<usize> {
-    [1, 2, 2, 2, 2, 3, 3, 4, 4, 5]
+    [1, 2, 2, 2, 2, 3, 3, 4, 4, 5, 6, 6, 6, 7, 8, 8]
         .get(usize::from(arrangement))
         .copied()
 }
@@ -315,6 +320,9 @@ fn dts_mix(arrangement: u8, primary: &[f64]) -> io::Result<DtsMix> {
     if primary.len() != count {
         return Err(invalid("DTS Core primary channel count"));
     }
+    // ETSI TS 102 114 V1.4.1, Table 5-4 names the Core speakers.
+    // This output matrix splits intermediate speakers at -3 dB per bus.
+    let split = core::f64::consts::FRAC_1_SQRT_2;
     let mix = match arrangement {
         0 => DtsMix {
             left: primary[0],
@@ -370,6 +378,54 @@ fn dts_mix(arrangement: u8, primary: &[f64]) -> io::Result<DtsMix> {
             center: primary[0],
             surround_left: primary[3],
             surround_right: primary[4],
+            mono: false,
+        },
+        10 => DtsMix {
+            left: primary[2] + primary[0] * split,
+            right: primary[3] + primary[1] * split,
+            center: (primary[0] + primary[1]) * split,
+            surround_left: primary[4],
+            surround_right: primary[5],
+            mono: false,
+        },
+        11 => DtsMix {
+            left: primary[1],
+            right: primary[2],
+            center: primary[0] + primary[5] * split,
+            surround_left: primary[3],
+            surround_right: primary[4],
+            mono: false,
+        },
+        12 => DtsMix {
+            left: primary[2],
+            right: primary[3],
+            center: primary[0],
+            surround_left: primary[4] + primary[1] * split,
+            surround_right: primary[5] + primary[1] * split,
+            mono: false,
+        },
+        13 => DtsMix {
+            left: primary[3] + primary[0] * split,
+            right: primary[4] + primary[2] * split,
+            center: primary[1] + (primary[0] + primary[2]) * split,
+            surround_left: primary[5],
+            surround_right: primary[6],
+            mono: false,
+        },
+        14 => DtsMix {
+            left: primary[2] + primary[0] * split,
+            right: primary[3] + primary[1] * split,
+            center: (primary[0] + primary[1]) * split,
+            surround_left: (primary[4] + primary[5]) * split,
+            surround_right: (primary[6] + primary[7]) * split,
+            mono: false,
+        },
+        15 => DtsMix {
+            left: primary[3] + primary[0] * split,
+            right: primary[4] + primary[2] * split,
+            center: primary[1] + (primary[0] + primary[2]) * split,
+            surround_left: primary[5] + primary[6] * split,
+            surround_right: primary[7] + primary[6] * split,
             mono: false,
         },
         _ => return Err(invalid("DTS Core arrangement")),
@@ -454,11 +510,15 @@ fn decode_dts_frame(
             let gain = dialogue_gain * core::f64::consts::FRAC_1_SQRT_2;
             let at = (written + index) * usize::from(output_channels) * 2;
             if output_channels == 2 {
-                let has_center = matches!(arrangement, 5 | 7 | 9);
-                let has_surround = matches!(arrangement, 6..=9);
+                let has_center = matches!(arrangement, 5 | 7 | 9..=15);
+                let has_surround = matches!(arrangement, 6..=15);
+                let extra_front = matches!(arrangement, 10 | 13..=15);
+                let extra_surround = matches!(arrangement, 12 | 14 | 15);
                 let headroom = 1.0
                     + f64::from(u8::from(has_center)) * core::f64::consts::FRAC_1_SQRT_2
-                    + f64::from(u8::from(has_surround)) * core::f64::consts::FRAC_1_SQRT_2;
+                    + f64::from(u8::from(has_surround)) * core::f64::consts::FRAC_1_SQRT_2
+                    + f64::from(u8::from(extra_front)) * core::f64::consts::FRAC_1_SQRT_2
+                    + f64::from(u8::from(extra_surround)) * core::f64::consts::FRAC_1_SQRT_2;
                 let left = (mix.left
                     + if mix.mono {
                         0.0

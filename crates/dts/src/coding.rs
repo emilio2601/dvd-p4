@@ -1,7 +1,8 @@
 //! Core frame coding header from ETSI TS 102 114 V1.4.1, 5.3.1–5.3.2.
 use crate::{FrameHeader, bits::Bits};
 
-pub const MAX_PRIMARY_CHANNELS: usize = 5;
+/// The three-bit PCHS field carries one through eight primary channels.
+pub const MAX_PRIMARY_CHANNELS: usize = 8;
 
 /// One primary channel's coding-header controls.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -72,8 +73,7 @@ impl CoreHeader {
     /// Parse all frame and primary coding-header fields before the first subframe.
     ///
     /// # Errors
-    /// Rejects truncated frames, reserved fields, and arrangements that cannot
-    /// be represented by the fixed five-primary-channel Core workspace.
+    /// Rejects truncated frames and reserved fields.
     #[allow(clippy::cast_possible_truncation)] // Every converted field is at most five bits.
     #[allow(clippy::too_many_lines)] // Parsing follows the transmitted field groups.
     pub fn parse(bytes: &[u8]) -> Result<Self, HeaderError> {

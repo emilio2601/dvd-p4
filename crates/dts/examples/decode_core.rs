@@ -29,7 +29,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let side = SubframeSideInfo::parse_first(frame, &header).map_err(|e| format!("{e:?}"))?;
         let coded =
             CodedSubframe::parse_first(frame, &header, &side).map_err(|e| format!("{e:?}"))?;
-        let mut subbands = [[[0.0; 32]; 32]; 5];
+        let mut subbands = [[[0.0; 32]; 32]; dvd_p4_dts::MAX_PRIMARY_CHANNELS];
         coded
             .dequantize_with_history(&header, &side, &mut subbands, &mut prediction)
             .map_err(|e| format!("{e:?}"))?;

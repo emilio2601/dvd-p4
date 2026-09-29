@@ -20,7 +20,7 @@ fn generated_stereo_and_surround_frames_reach_subframe_sync() {
             let frame = &bytes[offset..offset + header.frame.frame_len];
             let side = SubframeSideInfo::parse_first(frame, &header).unwrap();
             let coded = CodedSubframe::parse_first(frame, &header, &side).unwrap();
-            let mut subbands = [[[0.0; 32]; 32]; 5];
+            let mut subbands = [[[0.0; 32]; 32]; dvd_p4_dts::MAX_PRIMARY_CHANNELS];
             coded.dequantize(&header, &side, &mut subbands).unwrap();
             assert!(
                 subbands

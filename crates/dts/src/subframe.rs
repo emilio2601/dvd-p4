@@ -50,6 +50,20 @@ pub enum QuantError {
     InvalidSumDifferenceChannels,
 }
 
+fn sum_difference_pair(
+    output: &mut [[[f64; 32]; 32]; MAX_PRIMARY_CHANNELS],
+    count: usize,
+    left: usize,
+    right: usize,
+) -> Result<(), QuantError> {
+    if left >= right || right >= count {
+        return Err(QuantError::InvalidSumDifferenceChannels);
+    }
+    let (earlier, later) = output.split_at_mut(right);
+    sum_difference(&mut earlier[left], &mut later[0]);
+    Ok(())
+}
+
 /// Four reconstructed samples per channel and subband for Core ADPCM.
 /// ETSI TS 102 114 V1.4.1, 5.3.1 (HFLAG) and C.2.2.
 pub struct PredictionState {
@@ -222,24 +236,29 @@ impl CodedSubframe {
         }
         let arrangement = header.frame.channel_arrangement;
         if header.front_sum_difference || arrangement == 3 {
-            let left = usize::from(matches!(arrangement, 5 | 7 | 9));
-            if left + 1 >= count {
-                return Err(QuantError::InvalidSumDifferenceChannels);
-            }
-            let (front, back) = output.split_at_mut(left + 1);
-            sum_difference(&mut front[left], &mut back[0]);
-        }
-        if header.surround_sum_difference {
             let left = match arrangement {
-                8 => 2,
-                9 => 3,
+                1..=4 | 6 | 8 => 0,
+                5 | 7 | 9 | 11 => 1,
+                10 | 12 | 14 => 2,
+                13 | 15 => 3,
                 _ => return Err(QuantError::InvalidSumDifferenceChannels),
             };
-            if left + 1 >= count {
-                return Err(QuantError::InvalidSumDifferenceChannels);
-            }
-            let (front, back) = output.split_at_mut(left + 1);
-            sum_difference(&mut front[left], &mut back[0]);
+            sum_difference_pair(output, count, left, left + 1)?;
+        }
+        if header.surround_sum_difference {
+            let (left, right) = match arrangement {
+                8 => (2, 3),
+                9 | 11 => (3, 4),
+                10 | 12 => (4, 5),
+                13 => (5, 6),
+                14 => {
+                    sum_difference_pair(output, count, 4, 6)?;
+                    (5, 7)
+                }
+                15 => (5, 7),
+                _ => return Err(QuantError::InvalidSumDifferenceChannels),
+            };
+            sum_difference_pair(output, count, left, right)?;
         }
         Ok(())
     }
@@ -371,7 +390,7 @@ impl CodedSubframe {
 #[cfg(test)]
 #[allow(clippy::float_cmp)] // Tests use exactly representable values and exact copying.
 mod reconstruction_tests {
-    use super::{CodedSubframe, PredictionState, sum_difference};
+    use super::{CodedSubframe, PredictionState, sum_difference, sum_difference_pair};
     use crate::{CoreHeader, SubframeSideInfo};
 
     #[test]
@@ -388,7 +407,7 @@ mod reconstruction_tests {
         side.predictor_indices[0][0] = Some(0);
         coded.sample_indices[0][0].fill(0);
         coded.sample_indices[0][0][0] = 1;
-        let mut output = [[[0.0; 32]; 32]; 5];
+        let mut output = [[[0.0; 32]; 32]; crate::MAX_PRIMARY_CHANNELS];
         let mut history = PredictionState::new();
         coded
             .dequantize_with_history(&header, &side, &mut output, &mut history)
@@ -422,7 +441,7 @@ mod reconstruction_tests {
         header.channels[0].scale_codebook = 6;
         side.scale_indices[0][band][0] = Some(40);
         coded.vq_indices[0][band] = Some(1);
-        let mut output = [[[0.0; 32]; 32]; 5];
+        let mut output = [[[0.0; 32]; 32]; crate::MAX_PRIMARY_CHANNELS];
         coded.dequantize(&header, &side, &mut output).unwrap();
         assert_eq!(output[0][band][0], -50.0);
         assert_eq!(output[0][band][1], -25.0);
@@ -440,6 +459,18 @@ mod reconstruction_tests {
     }
 
     #[test]
+    #[allow(clippy::large_stack_arrays)] // Fixed no_std Core workspace.
+    fn surround_sum_difference_uses_nonadjacent_channels() {
+        let mut output = [[[0.0; 32]; 32]; crate::MAX_PRIMARY_CHANNELS];
+        output[4][0][0] = 7.0;
+        output[6][0][0] = 3.0;
+        sum_difference_pair(&mut output, 8, 4, 6).unwrap();
+        assert_eq!(output[4][0][0], 10.0);
+        assert_eq!(output[6][0][0], 4.0);
+        assert_eq!(output[5][0][0], 0.0);
+    }
+
+    #[test]
     #[allow(clippy::large_stack_arrays)] // Fixed no_std Core workspaces.
     fn joint_band_copies_source_after_dequantization() {
         let frame = include_bytes!("../../../testdata/dts/stereo48.dts");
@@ -451,7 +482,7 @@ mod reconstruction_tests {
         header.channels[1].high_frequency_vq_start = u8::try_from(band).unwrap();
         header.channels[1].joint_source = Some(0);
         side.joint_scale_indices[1][band] = Some(64);
-        let mut output = [[[0.0; 32]; 32]; 5];
+        let mut output = [[[0.0; 32]; 32]; crate::MAX_PRIMARY_CHANNELS];
         coded.dequantize(&header, &side, &mut output).unwrap();
         assert_eq!(output[1][band], output[0][band]);
     }

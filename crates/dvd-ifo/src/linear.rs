@@ -294,7 +294,7 @@ fn validate_streams(
     let codec = match attribute >> 5 {
         0 if channels <= 6 => AudioCodec::Ac3,
         4 if channels == 2 && format & 0xc0 == 0 => AudioCodec::Lpcm,
-        6 if channels <= 6 => AudioCodec::Dts,
+        6 => AudioCodec::Dts,
         _ => return Err(SelectionError::StreamAttributes),
     };
     Ok(AudioStream {

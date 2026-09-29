@@ -13,7 +13,7 @@ fn generated_vq_frame_recovers_scaled_high_frequency_vector() {
     assert_eq!(side.scale_indices[0][1][0], Some(40));
     let coded = CodedSubframe::parse_first(frame, &header, &side).unwrap();
     assert_eq!(coded.vq_indices[0][1], Some(1));
-    let mut bands = [[[0.0; 32]; 32]; 5];
+    let mut bands = [[[0.0; 32]; 32]; dvd_p4_dts::MAX_PRIMARY_CHANNELS];
     coded.dequantize(&header, &side, &mut bands).unwrap();
     assert!((bands[0][1][0] + 7905.75).abs() < f64::EPSILON);
     assert!((bands[0][1][1] + 3952.875).abs() < f64::EPSILON);
@@ -28,7 +28,7 @@ fn generated_huffman_scale_frame_recovers_vq_vector() {
     let side = SubframeSideInfo::parse_first(frame, &header).unwrap();
     assert_eq!(side.scale_indices[0][1][0], Some(40));
     let coded = CodedSubframe::parse_first(frame, &header, &side).unwrap();
-    let mut bands = [[[0.0; 32]; 32]; 5];
+    let mut bands = [[[0.0; 32]; 32]; dvd_p4_dts::MAX_PRIMARY_CHANNELS];
     coded.dequantize(&header, &side, &mut bands).unwrap();
     assert!((bands[0][1][0] + 7905.75).abs() < f64::EPSILON);
 }
@@ -42,7 +42,7 @@ fn generated_joint_frame_copies_scaled_source_band() {
     let side = SubframeSideInfo::parse_first(frame, &header).unwrap();
     assert_eq!(side.joint_scale_indices[1][2], Some(69));
     let coded = CodedSubframe::parse_first(frame, &header, &side).unwrap();
-    let mut bands = [[[0.0; 32]; 32]; 5];
+    let mut bands = [[[0.0; 32]; 32]; dvd_p4_dts::MAX_PRIMARY_CHANNELS];
     coded.dequantize(&header, &side, &mut bands).unwrap();
     assert!(bands[0][2][0].abs() > 1.0);
     assert!((bands[1][2][0] / bands[0][2][0] - 1.3335).abs() < 0.002);
@@ -50,13 +50,14 @@ fn generated_joint_frame_copies_scaled_source_band() {
 
 #[test]
 #[allow(clippy::large_stack_arrays)] // Fixed Core workspace.
+#[allow(clippy::float_cmp)] // Equal coded vectors cancel exactly.
 fn generated_sum_difference_frame_makes_right_channel_silent() {
     let frame = include_bytes!("../../../testdata/dts/sumdiff-stereo.dts");
     let header = CoreHeader::parse(frame).unwrap();
     assert_eq!(header.frame.channel_arrangement, 3);
     let side = SubframeSideInfo::parse_first(frame, &header).unwrap();
     let coded = CodedSubframe::parse_first(frame, &header, &side).unwrap();
-    let mut bands = [[[0.0; 32]; 32]; 5];
+    let mut bands = [[[0.0; 32]; 32]; dvd_p4_dts::MAX_PRIMARY_CHANNELS];
     coded.dequantize(&header, &side, &mut bands).unwrap();
     assert!((bands[0][1][0] + 15811.5).abs() < f64::EPSILON);
     assert_eq!(bands[1][1][0], 0.0);
