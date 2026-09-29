@@ -1,0 +1,16 @@
+{
+  "source": "tool-generated",
+  "generator": "tools/dts/generate-feature-frames.py",
+  "required_tool_versions": {
+    "python": "3.13.2"
+  },
+  "command": "python3 tools/dts/generate-feature-frames.py",
+  "outputs": [
+    "testdata/dts/vq-stereo.dts",
+    "testdata/dts/vq-huffman-stereo.dts",
+    "testdata/dts/joint-stereo.dts",
+    "testdata/dts/sumdiff-stereo.dts",
+    "testdata/dts/termination-mono.dts"
+  ],
+  "description": "Project-generated Core syntax frames for VQ, Huffman scales, joint bands, sum/difference bands, and partial termination decoding."
+}

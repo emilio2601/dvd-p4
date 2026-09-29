@@ -1,0 +1,63 @@
+//! Project-generated Core feature frames test syntax and reconstruction.
+
+use dvd_p4_dts::{CodedSubframe, CoreHeader, SubframeSideInfo};
+
+#[test]
+#[allow(clippy::large_stack_arrays)] // Fixed Core workspace.
+fn generated_vq_frame_recovers_scaled_high_frequency_vector() {
+    let frame = include_bytes!("../../../testdata/dts/vq-stereo.dts");
+    let header = CoreHeader::parse(frame).unwrap();
+    assert_eq!(header.frame.channel_arrangement, 2);
+    assert_eq!(header.channels[0].high_frequency_vq_start, 1);
+    let side = SubframeSideInfo::parse_first(frame, &header).unwrap();
+    assert_eq!(side.scale_indices[0][1][0], Some(40));
+    let coded = CodedSubframe::parse_first(frame, &header, &side).unwrap();
+    assert_eq!(coded.vq_indices[0][1], Some(1));
+    let mut bands = [[[0.0; 32]; 32]; 5];
+    coded.dequantize(&header, &side, &mut bands).unwrap();
+    assert!((bands[0][1][0] + 7905.75).abs() < f64::EPSILON);
+    assert!((bands[0][1][1] + 3952.875).abs() < f64::EPSILON);
+}
+
+#[test]
+#[allow(clippy::large_stack_arrays)] // Fixed Core workspace.
+fn generated_huffman_scale_frame_recovers_vq_vector() {
+    let frame = include_bytes!("../../../testdata/dts/vq-huffman-stereo.dts");
+    let header = CoreHeader::parse(frame).unwrap();
+    assert_eq!(header.channels[0].scale_codebook, 0);
+    let side = SubframeSideInfo::parse_first(frame, &header).unwrap();
+    assert_eq!(side.scale_indices[0][1][0], Some(40));
+    let coded = CodedSubframe::parse_first(frame, &header, &side).unwrap();
+    let mut bands = [[[0.0; 32]; 32]; 5];
+    coded.dequantize(&header, &side, &mut bands).unwrap();
+    assert!((bands[0][1][0] + 7905.75).abs() < f64::EPSILON);
+}
+
+#[test]
+#[allow(clippy::large_stack_arrays)] // Fixed Core workspace.
+fn generated_joint_frame_copies_scaled_source_band() {
+    let frame = include_bytes!("../../../testdata/dts/joint-stereo.dts");
+    let header = CoreHeader::parse(frame).unwrap();
+    assert_eq!(header.channels[1].joint_source, Some(0));
+    let side = SubframeSideInfo::parse_first(frame, &header).unwrap();
+    assert_eq!(side.joint_scale_indices[1][2], Some(69));
+    let coded = CodedSubframe::parse_first(frame, &header, &side).unwrap();
+    let mut bands = [[[0.0; 32]; 32]; 5];
+    coded.dequantize(&header, &side, &mut bands).unwrap();
+    assert!(bands[0][2][0].abs() > 1.0);
+    assert!((bands[1][2][0] / bands[0][2][0] - 1.3335).abs() < 0.002);
+}
+
+#[test]
+#[allow(clippy::large_stack_arrays)] // Fixed Core workspace.
+fn generated_sum_difference_frame_makes_right_channel_silent() {
+    let frame = include_bytes!("../../../testdata/dts/sumdiff-stereo.dts");
+    let header = CoreHeader::parse(frame).unwrap();
+    assert_eq!(header.frame.channel_arrangement, 3);
+    let side = SubframeSideInfo::parse_first(frame, &header).unwrap();
+    let coded = CodedSubframe::parse_first(frame, &header, &side).unwrap();
+    let mut bands = [[[0.0; 32]; 32]; 5];
+    coded.dequantize(&header, &side, &mut bands).unwrap();
+    assert!((bands[0][1][0] + 15811.5).abs() < f64::EPSILON);
+    assert_eq!(bands[1][1][0], 0.0);
+}

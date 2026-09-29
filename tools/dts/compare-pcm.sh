@@ -10,6 +10,10 @@ ffmpeg -hide_banner -loglevel error \
     -f lavfi -i 'sine=frequency=60:duration=0.25:sample_rate=48000' \
     -af 'pan=5.1|FL=0*c0|FR=0*c0|FC=0*c0|LFE=c0|BL=0*c0|BR=0*c0' \
     -c:a dca -strict experimental -b:a 1536k -f dts -y "$scratch/lfe.dts"
+ffmpeg -hide_banner -loglevel error \
+    -f lavfi -i 'sine=frequency=440:duration=0.25:sample_rate=48000' \
+    -ac 2 -c:a dca -strict experimental -dca_adpcm true -b:a 768k \
+    -f dts -y "$scratch/adpcm.dts"
 
 compare() {
     label=$1
@@ -19,7 +23,7 @@ compare() {
     expected_gain=$5
     cargo run --quiet --release --locked -p dvd-p4-dts --example decode_core -- "$input" \
         > "$scratch/ours.f64le"
-    ffmpeg -hide_banner -loglevel error -i "$input" -ac "$channels" \
+    ffmpeg -hide_banner -loglevel error -f dts -i "$input" -ac "$channels" \
         -c:a pcm_f64le -f f64le -y "$scratch/oracle.f64le"
     python3 - "$label" "$scratch/ours.f64le" "$scratch/oracle.f64le" \
         "$channels" "$active_channel" "$expected_gain" <<'PY'
@@ -55,3 +59,8 @@ PY
 compare stereo testdata/dts/stereo48.dts 2 0 0.7071067811865476
 compare surround testdata/dts/surround51.dts 6 2 0.7071067811865476
 compare lfe "$scratch/lfe.dts" 6 3 1.0
+compare adpcm "$scratch/adpcm.dts" 2 0 0.7071067811865476
+compare vq testdata/dts/vq-stereo.dts 2 0 0.7071067811865476
+compare huffman-scale testdata/dts/vq-huffman-stereo.dts 2 0 0.7071067811865476
+compare joint testdata/dts/joint-stereo.dts 2 1 0.7071067811865476
+compare sum-difference testdata/dts/sumdiff-stereo.dts 2 0 0.7071067811865476
