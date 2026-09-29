@@ -62,3 +62,33 @@ fn generated_sum_difference_frame_makes_right_channel_silent() {
     assert!((bands[0][1][0] + 15811.5).abs() < f64::EPSILON);
     assert_eq!(bands[1][1][0], 0.0);
 }
+
+#[test]
+#[allow(clippy::large_stack_arrays)] // Fixed Core workspace.
+#[allow(clippy::float_cmp)] // Equal coded vectors cancel exactly.
+fn flagged_sum_difference_frames_reverse_front_and_surround_pairs() {
+    for (path, surround, left, right) in [
+        (
+            &include_bytes!("../../../testdata/dts/front-sumdiff-stereo.dts")[..],
+            false,
+            0,
+            1,
+        ),
+        (
+            &include_bytes!("../../../testdata/dts/surround-sumdiff-quad.dts")[..],
+            true,
+            2,
+            3,
+        ),
+    ] {
+        let header = CoreHeader::parse(path).unwrap();
+        assert_eq!(header.front_sum_difference, !surround);
+        assert_eq!(header.surround_sum_difference, surround);
+        let side = SubframeSideInfo::parse_first(path, &header).unwrap();
+        let coded = CodedSubframe::parse_first(path, &header, &side).unwrap();
+        let mut bands = [[[0.0; 32]; 32]; dvd_p4_dts::MAX_PRIMARY_CHANNELS];
+        coded.dequantize(&header, &side, &mut bands).unwrap();
+        assert_eq!(bands[left][1][0], -15811.5);
+        assert_eq!(bands[right][1][0], 0.0);
+    }
+}

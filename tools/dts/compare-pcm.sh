@@ -64,3 +64,5 @@ compare vq testdata/dts/vq-stereo.dts 2 0 0.7071067811865476
 compare huffman-scale testdata/dts/vq-huffman-stereo.dts 2 0 0.7071067811865476
 compare joint testdata/dts/joint-stereo.dts 2 1 0.7071067811865476
 compare sum-difference testdata/dts/sumdiff-stereo.dts 2 0 0.7071067811865476
+compare front-sum-difference testdata/dts/front-sumdiff-stereo.dts 2 0 0.7071067811865476
+compare surround-sum-difference testdata/dts/surround-sumdiff-quad.dts 4 2 0.7071067811865476

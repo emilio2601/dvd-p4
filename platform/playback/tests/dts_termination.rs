@@ -62,3 +62,42 @@ fn partial_subsubframe_emits_six_blocks_less_deficit() {
         .unwrap();
     assert!(emitted);
 }
+
+#[test]
+fn termination_frame_follows_normal_frame_without_clock_gap() {
+    let source = include_bytes!("../../../testdata/dts/stereo48.dts");
+    let mut normal = Vec::with_capacity(1028);
+    normal.extend_from_slice(&[0x88, 1, 0, 1]);
+    normal.extend_from_slice(&source[..1024]);
+    let mut termination = normal.clone();
+    termination[8] = 0x10; // FTYPE=0, SHORT=4: five fewer valid samples.
+    let mut audio = Audio::with_channels(
+        AudioStream {
+            codec: AudioCodec::Dts,
+            stream_number: 0,
+            channels: 2,
+        },
+        2,
+    )
+    .unwrap();
+    let mut outputs = Vec::new();
+    audio
+        .push(&normal, Some(90_000), |info, _| {
+            outputs.push(info);
+            Ok(())
+        })
+        .unwrap();
+    audio
+        .push(&termination, None, |info, _| {
+            outputs.push(info);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(outputs.len(), 2);
+    assert_eq!(outputs[0].first_sample, 0);
+    assert_eq!(outputs[0].sample_frames, 512);
+    assert_eq!(outputs[0].first_tick_720khz, 720_000);
+    assert_eq!(outputs[1].first_sample, 512);
+    assert_eq!(outputs[1].sample_frames, 507);
+    assert_eq!(outputs[1].first_tick_720khz, 720_000 + 512 * 15);
+}

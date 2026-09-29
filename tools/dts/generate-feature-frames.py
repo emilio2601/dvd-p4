@@ -21,7 +21,7 @@ PRIMARY_COUNTS = (1, 2, 2, 2, 2, 3, 3, 4, 4, 5, 6, 6, 6, 7, 8, 8)
 
 def frame(kind: str, arrangement: int | None = None, impulse: int | None = None) -> bytes:
     bits = Bits()
-    vq = kind in ("vq", "huffman", "joint", "sumdiff", "impulse")
+    vq = kind in ("vq", "huffman", "joint", "sumdiff", "impulse", "front-sumdiff", "surround-sumdiff")
     joint = kind == "joint"
     huffman = kind == "huffman"
     channels = PRIMARY_COUNTS[arrangement] if arrangement is not None else (2 if vq else 1)
@@ -55,8 +55,8 @@ def frame(kind: str, arrangement: int | None = None, impulse: int | None = None)
         (7, 4),
         (0, 2),
         (0, 3),
-        (0, 1),
-        (0, 1),
+        (1 if kind == "front-sumdiff" else 0, 1),
+        (1 if kind == "surround-sumdiff" else 0, 1),
         (0, 4),
     ]:
         bits.write(value, width)
@@ -118,9 +118,11 @@ def main() -> None:
         ("huffman", "vq-huffman-stereo.dts"),
         ("joint", "joint-stereo.dts"),
         ("sumdiff", "sumdiff-stereo.dts"),
+        ("front-sumdiff", "front-sumdiff-stereo.dts"),
+        ("surround-sumdiff", "surround-sumdiff-quad.dts"),
         ("termination", "termination-mono.dts"),
     ]:
-        (output / name).write_bytes(frame(kind))
+        (output / name).write_bytes(frame(kind, 8 if kind == "surround-sumdiff" else None))
     (output / "channel-modes.dts").write_bytes(
         b"".join(frame("mode", arrangement) for arrangement in range(16))
     )

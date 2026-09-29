@@ -10,9 +10,11 @@
     "testdata/dts/vq-huffman-stereo.dts",
     "testdata/dts/joint-stereo.dts",
     "testdata/dts/sumdiff-stereo.dts",
+    "testdata/dts/front-sumdiff-stereo.dts",
+    "testdata/dts/surround-sumdiff-quad.dts",
     "testdata/dts/termination-mono.dts",
     "testdata/dts/channel-modes.dts",
     "testdata/dts/channel-impulses.dts"
   ],
-  "description": "Project-generated Core syntax frames for VQ, Huffman scales, joint bands, sum/difference bands, all 16 channel arrangements and their primary-channel routing, and partial termination decoding."
+  "description": "Project-generated Core syntax frames for VQ, Huffman scales, joint bands, implicit and flagged sum/difference bands, all 16 channel arrangements and their primary-channel routing, and partial termination decoding."
 }
