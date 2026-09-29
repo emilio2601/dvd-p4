@@ -16,23 +16,29 @@ class Bits:
             self.offset += 1
 
 
-def frame(kind: str) -> bytes:
+PRIMARY_COUNTS = (1, 2, 2, 2, 2, 3, 3, 4, 4, 5, 6, 6, 6, 7, 8, 8)
+
+
+def frame(kind: str, arrangement: int | None = None, impulse: int | None = None) -> bytes:
     bits = Bits()
-    vq = kind != "termination"
+    vq = kind in ("vq", "huffman", "joint", "sumdiff", "impulse")
     joint = kind == "joint"
     huffman = kind == "huffman"
-    channels = 2 if vq else 1
+    channels = PRIMARY_COUNTS[arrangement] if arrangement is not None else (2 if vq else 1)
     active = [3, 2] if joint else [2] * channels
-    vq_start = [2, 2] if joint else ([1] * channels if vq else [2])
+    if impulse is not None:
+        vq_start = [1 if channel == impulse else 2 for channel in range(channels)]
+    else:
+        vq_start = [2, 2] if joint else ([1] * channels if vq else [2] * channels)
     # ETSI V1.4.1, 5.3.1, Table 5-1. FSIZE is one less than byte length.
     for value, width in [
         (0x7FFE8001, 32),
-        (1 if vq else 0, 1),
-        (31 if vq else 4, 5),
+        (0 if kind == "termination" else 1, 1),
+        (4 if kind == "termination" else 31, 5),
         (0, 1),
-        (7 if vq else 5, 7),
+        (5 if kind == "termination" else 7, 7),
         (95, 14),
-        (3 if kind == "sumdiff" else (2 if vq else 0), 6),
+        (arrangement if arrangement is not None else (3 if kind == "sumdiff" else (2 if vq else 0)), 6),
         (13, 4),
         (0, 5),
         (0, 1),
@@ -77,7 +83,7 @@ def frame(kind: str) -> bytes:
 
     # ETSI V1.4.1, 5.4.1, Table 5-28.
     bits.write(0, 2)  # One subsubframe.
-    bits.write(0 if vq else 6, 3)  # Six samples in the partial subsubframe.
+    bits.write(6 if kind == "termination" else 0, 3)  # Partial final group.
     for _ in range(sum(active)):
         bits.write(0, 1)  # Prediction mode.
     for count in vq_start:
@@ -115,6 +121,16 @@ def main() -> None:
         ("termination", "termination-mono.dts"),
     ]:
         (output / name).write_bytes(frame(kind))
+    (output / "channel-modes.dts").write_bytes(
+        b"".join(frame("mode", arrangement) for arrangement in range(16))
+    )
+    (output / "channel-impulses.dts").write_bytes(
+        b"".join(
+            frame("impulse", arrangement, channel)
+            for arrangement, count in enumerate(PRIMARY_COUNTS)
+            for channel in range(count)
+        )
+    )
 
 
 if __name__ == "__main__":

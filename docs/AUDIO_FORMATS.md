@@ -14,14 +14,20 @@ each first frame start. IFO selection maps DTS coding mode 6 to substreams
 indexes and scale factors. It reconstructs ADPCM prediction, high-frequency
 VQ, joint subbands, and sum/difference bands. It uses the 32-band synthesis
 filter and interpolates LFE samples. The host path emits 48 kHz S16LE PCM
-for Core arrangements 0 through 9 with a matching IFO channel count. It
+for Core arrangements 0 through 15 with a matching IFO channel count. It
 removes the deficit samples from a termination frame. It checks coded and
 valid sample counts. The P4 path reports that the DTS PCM decoder is not
 available.
 
-The host rejects 14-bit packing, extensions, and Core arrangements 10 through
-15. These arrangements need more than five primary channels or extension
-processing. A frame with another sample rate is also rejected. Dynamic
+The host rejects 14-bit packing and extensions. A frame with another sample
+rate is also rejected. The IFO channel count has a limit of eight. Thus a
+Core mode with eight primary channels and LFE cannot match an IFO count.
+The three-bit IFO field can carry a count of seven or eight. Permission for
+those DTS arrangements in DVD-Video is not verified from the DVD-Video Book.
+Table 5-4 names the speakers. The host maps them to a six-channel output bus.
+Its output matrix splits a speaker between two bus positions at -3 dB per
+position. This output matrix is a project choice; Table 5-4 does not give
+downmix coefficients. Dynamic
 range metadata is read but is not applied. The host uses the dialogue gain
 field. It applies a primary-channel output gain and clips to signed 16-bit
 PCM. The LFE scale to PCM units is an inference from the sample format. The
@@ -43,7 +49,9 @@ D.5.11–D.5.12. The test streams and VOB come from
 in `testdata/dts/manifest.json` and `testdata/dts/feature-manifest.json`.
 Run `sh tools/dts/compare-pcm.sh` to reproduce stereo, center, LFE, ADPCM,
 VQ, Huffman scale, joint, and sum/difference waveform comparisons with the
-FFmpeg executable. The generated termination frames test the sample count.
+FFmpeg executable. Generated channel frames test every Core arrangement and
+each primary-channel route to six-channel PCM. The generated termination
+frames test the sample count.
 The FFmpeg executable does not decode a termination deficit.
 Run `python3 tools/dts/generate-dvd.py` to author a two-second local test ISO.
 The tool writes `work/dts-dvd/dts.iso` and a command manifest. Run
