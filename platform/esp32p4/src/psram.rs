@@ -42,7 +42,10 @@ unsafe impl Sync for PsramBuffer {}
 
 impl PsramBuffer {
     #[cfg(feature = "playback-proxy")]
-    fn try_allocate_aligned(len: usize, alignment: usize) -> Result<Self, PsramAllocationError> {
+    pub(crate) fn try_allocate_aligned(
+        len: usize,
+        alignment: usize,
+    ) -> Result<Self, PsramAllocationError> {
         // SAFETY: callers supply a Rust type alignment (a power of two).
         // ESP-IDF v5.5.3 heap_caps_aligned_calloc returns zeroed storage with
         // that alignment. heap_caps_free accepts this allocation.
@@ -87,6 +90,37 @@ impl Drop for PsramBuffer {
         // SAFETY: the pointer came from `heap_caps_calloc`, has not been freed,
         // and ownership reaches this destructor exactly once.
         unsafe { heap_caps_free(self.pointer.as_ptr().cast::<c_void>()) }
+    }
+}
+
+/// Zeroed AC-3 floating-point samples held in PSRAM.
+#[cfg(feature = "playback-proxy")]
+pub struct PsramF32Buffer(PsramBuffer);
+
+#[cfg(feature = "playback-proxy")]
+impl PsramF32Buffer {
+    pub fn try_allocate(samples: usize) -> Result<Self, PsramAllocationError> {
+        let bytes =
+            samples
+                .checked_mul(std::mem::size_of::<f32>())
+                .ok_or(PsramAllocationError {
+                    requested: usize::MAX,
+                })?;
+        PsramBuffer::try_allocate_aligned(bytes, std::mem::align_of::<f32>()).map(Self)
+    }
+}
+
+#[cfg(feature = "playback-proxy")]
+impl AsMut<[f32]> for PsramF32Buffer {
+    fn as_mut(&mut self) -> &mut [f32] {
+        // SAFETY: the owned allocation is aligned for f32, has a multiple of
+        // four initialized zero bytes, and is mutably borrowed here.
+        unsafe {
+            slice::from_raw_parts_mut(
+                self.0.as_mut().as_mut_ptr().cast::<f32>(),
+                self.0.len / std::mem::size_of::<f32>(),
+            )
+        }
     }
 }
 
@@ -286,6 +320,88 @@ impl<T> AsMut<[T]> for PsramArray<T> {
 impl<T> Drop for PsramArray<T> {
     fn drop(&mut self) {
         self.clear();
+    }
+}
+
+/// Reusable DTS coded indexes initialized directly in PSRAM.
+#[cfg(feature = "playback-proxy")]
+pub struct PsramDtsCoded(PsramBuffer);
+
+#[cfg(feature = "playback-proxy")]
+impl PsramDtsCoded {
+    pub fn try_allocate() -> Result<Self, PsramAllocationError> {
+        use dvd_p4_dts::CodedSubframe;
+        use std::mem::{align_of, size_of};
+
+        let buffer = PsramBuffer::try_allocate_aligned(
+            size_of::<CodedSubframe>(),
+            align_of::<CodedSubframe>(),
+        )?;
+        let pointer = buffer.pointer.as_ptr().cast::<CodedSubframe>();
+        // calloc sets the integer arrays and scalar fields to zero. Typed
+        // writes initialize the Option fields to None before the first borrow.
+        // Every field then matches CodedSubframe::empty().
+        unsafe {
+            std::ptr::addr_of_mut!((*pointer).vq_indices).write([[None; 32]; 8]);
+            std::ptr::addr_of_mut!((*pointer).lfe_scale_index).write(None);
+        }
+        Ok(Self(buffer))
+    }
+}
+
+#[cfg(feature = "playback-proxy")]
+impl std::ops::Deref for PsramDtsCoded {
+    type Target = dvd_p4_dts::CodedSubframe;
+
+    fn deref(&self) -> &Self::Target {
+        // SAFETY: construction initialized every field in aligned owned storage.
+        unsafe { &*self.0.pointer.as_ptr().cast::<Self::Target>() }
+    }
+}
+
+#[cfg(feature = "playback-proxy")]
+impl std::ops::DerefMut for PsramDtsCoded {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        // SAFETY: the unique borrow excludes all other access to this storage.
+        unsafe { &mut *self.0.pointer.as_ptr().cast::<Self::Target>() }
+    }
+}
+
+/// All-zero DTS synthesis history in PSRAM.
+#[cfg(feature = "playback-proxy")]
+pub struct PsramDtsSynthesis(PsramBuffer);
+
+#[cfg(feature = "playback-proxy")]
+impl PsramDtsSynthesis {
+    pub fn try_allocate() -> Result<Self, PsramAllocationError> {
+        use dvd_p4_dts::{MAX_PRIMARY_CHANNELS, Sample, Synthesis};
+        use std::mem::{align_of, size_of};
+
+        // Synthesis::new() consists of zeroed sample arrays. The size check
+        // verifies that this allocation matches those arrays.
+        const EXPECTED: usize = (MAX_PRIMARY_CHANNELS * (512 + 64) + 8) * size_of::<Sample>();
+        const _: () = assert!(size_of::<Synthesis>() == EXPECTED);
+        let buffer =
+            PsramBuffer::try_allocate_aligned(size_of::<Synthesis>(), align_of::<Synthesis>())?;
+        Ok(Self(buffer))
+    }
+}
+
+#[cfg(feature = "playback-proxy")]
+impl std::ops::Deref for PsramDtsSynthesis {
+    type Target = dvd_p4_dts::Synthesis;
+
+    fn deref(&self) -> &Self::Target {
+        // SAFETY: the checked layout contains zeroed floating-point arrays.
+        unsafe { &*self.0.pointer.as_ptr().cast::<Self::Target>() }
+    }
+}
+
+#[cfg(feature = "playback-proxy")]
+impl std::ops::DerefMut for PsramDtsSynthesis {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        // SAFETY: this unique mutable borrow covers aligned owned storage.
+        unsafe { &mut *self.0.pointer.as_ptr().cast::<Self::Target>() }
     }
 }
 

@@ -1,4 +1,8 @@
 //! P4 playback pipeline. Drive and presentation backends own device access.
+#[path = "playback_dts.rs"]
+mod playback_dts;
+use playback_dts::LinkDtsState;
+
 use crate::{
     idct_pie::PieQ15InverseDct,
     motion_pie::PieMotionCompensation,
@@ -114,7 +118,7 @@ const COMMAND_CHANNEL_DEPTH: usize = 16;
 // scratch) and the transmit path, so it needs the same headroom as the main
 // decode task.
 #[cfg(target_os = "espidf")]
-const LINK_THREAD_STACK: usize = 32 * 1024;
+const LINK_THREAD_STACK: usize = 48 * 1024;
 // Host debug builds retain large parser temporaries on the stack. Use the
 // normal host thread budget; this does not validate the ESP stack budget.
 #[cfg(not(target_os = "espidf"))]
@@ -657,6 +661,11 @@ enum LinkCommand {
     NewFormat(VideoFormat),
     /// Transmit decoded LPCM under receiver credit, then recycle its buffer.
     Audio(AudioToSend),
+    DtsPacket {
+        payload: Vec<u8>,
+        pts_90khz: Option<u64>,
+    },
+    DtsReset,
     /// All selected PCM has been produced for the current epoch.
     AudioEnd,
     /// Transmit a decoded frame under receiver credit.
@@ -861,6 +870,14 @@ struct LinkReport {
     frames: u64,
     dropped_frames: u64,
     audio_frames: u64,
+    dts_core_frames: u64,
+    dts_decode_us: u64,
+    dts_header_us: u64,
+    dts_parse_us: u64,
+    dts_dequantize_us: u64,
+    dts_reconstruction_us: u64,
+    dts_synthesis_us: u64,
+    dts_mix_us: u64,
     video_credit_wait_ms: u64,
 }
 
@@ -875,10 +892,11 @@ struct DecodeReport {
 }
 
 /// Current A/V epoch kept on the link task.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Default)]
 struct AvState {
     epoch: u32,
     end_sample: u64,
+    dts: Option<LinkDtsState>,
 }
 
 /// Bounded owner/recycler for LPCM packet output storage on the decode task.
@@ -1000,6 +1018,23 @@ impl<'a> LpcmDecodeState<'a> {
         };
         if selected.codec == AudioCodec::Ac3 {
             return self.push_ac3(payload, pts_90khz, video_configured, command_tx);
+        }
+        if selected.codec == AudioCodec::Dts {
+            if payload.first().copied() != Some(0x88 + selected.stream_number) {
+                return Ok(());
+            }
+            let mut encoded = Vec::new();
+            encoded.try_reserve_exact(payload.len()).map_err(|error| {
+                SessionFailure::Media(format!("DTS handoff allocation: {error}"))
+            })?;
+            encoded.extend_from_slice(payload);
+            return send_command(
+                command_tx,
+                LinkCommand::DtsPacket {
+                    payload: encoded,
+                    pts_90khz,
+                },
+            );
         }
         let substream_id = *payload
             .first()
@@ -1225,6 +1260,10 @@ impl<'a> LpcmDecodeState<'a> {
             if decoder.pending_bytes() != 0 {
                 return Err(SessionFailure::Media("incomplete final AC-3 frame".into()));
             }
+            return Ok(());
+        }
+
+        if selected.codec == AudioCodec::Dts {
             return Ok(());
         }
 
@@ -1723,11 +1762,6 @@ fn link_run<B: PlaybackBackend>(
         seek_cache,
     )?;
     if let Some(audio) = selected_audio {
-        if audio.codec == AudioCodec::Dts {
-            return Err(SessionFailure::Selection(
-                "DTS PCM decoder is not available".into(),
-            ));
-        }
         start.audio_end = Some(locate_audio_end(&mut udf, &vobs, &cells, audio)?);
     }
     let resume_tick = start.tick;
@@ -1759,6 +1793,13 @@ fn link_run<B: PlaybackBackend>(
         reader.start_at(sector)?;
     }
     let mut av = AvState::default();
+    if let Some(audio) = selected_audio.filter(|audio| audio.codec == AudioCodec::Dts) {
+        av.dts = Some(LinkDtsState::new(
+            audio.stream_number,
+            audio.channels,
+            resume_tick,
+        ));
+    }
     let mut sector_tx = Some(sector_tx);
     let mut pending: Option<SectorBatch> = None;
     let mut pending_command: Option<LinkCommand> = None;
@@ -1847,11 +1888,15 @@ fn send_frame_without_starving_audio<B: PlaybackBackend>(
             .iter()
             .position(|command| matches!(command, LinkCommand::NewFormat(_)))
             .unwrap_or(deferred.len());
-        if let Some(index) = deferred
-            .iter()
-            .take(barrier)
-            .position(|command| matches!(command, LinkCommand::Audio(_) | LinkCommand::AudioEnd))
-        {
+        if let Some(index) = deferred.iter().take(barrier).position(|command| {
+            matches!(
+                command,
+                LinkCommand::Audio(_)
+                    | LinkCommand::AudioEnd
+                    | LinkCommand::DtsPacket { .. }
+                    | LinkCommand::DtsReset
+            )
+        }) {
             let audio = deferred
                 .remove(index)
                 .expect("selected deferred audio exists");
@@ -1909,7 +1954,15 @@ fn next_link_command(
         deferred
             .iter()
             .take(barrier)
-            .position(|command| matches!(command, LinkCommand::Audio(_) | LinkCommand::AudioEnd))
+            .position(|command| {
+                matches!(
+                    command,
+                    LinkCommand::Audio(_)
+                        | LinkCommand::AudioEnd
+                        | LinkCommand::DtsPacket { .. }
+                        | LinkCommand::DtsReset
+                )
+            })
             .unwrap_or(0)
     };
     deferred.remove(selected)
@@ -2114,11 +2167,33 @@ fn read_batch<B: PlaybackBackend>(
 
 fn command_can_run_without_input<B: PlaybackBackend>(transport: &B, command: &LinkCommand) -> bool {
     match command {
-        LinkCommand::NewFormat(_) | LinkCommand::InputConsumed | LinkCommand::AudioEnd => true,
+        LinkCommand::NewFormat(_)
+        | LinkCommand::InputConsumed
+        | LinkCommand::AudioEnd
+        | LinkCommand::DtsPacket { .. }
+        | LinkCommand::DtsReset => true,
         LinkCommand::Audio(audio) => u32::try_from(audio.len / BYTES_PER_SAMPLE_FRAME)
             .is_ok_and(|frames| transport.audio_capacity() >= frames),
         LinkCommand::Frame(_) => transport.video_capacity() != 0,
     }
+}
+
+fn finish_link_audio<B: PlaybackBackend>(
+    transport: &mut B,
+    av: &mut AvState,
+) -> Result<(), SessionFailure> {
+    if transport.control().has_audio() {
+        let end = AudioEnd {
+            epoch: av.epoch,
+            end_sample: av.end_sample,
+        };
+        transport.finish_audio(end)?;
+        transport
+            .control_mut()
+            .finish_output_audio(end)
+            .map_err(|_| BackendError::InvalidState("invalid final audio sample"))?;
+    }
+    Ok(())
 }
 
 fn handle_command<B: PlaybackBackend>(
@@ -2131,16 +2206,15 @@ fn handle_command<B: PlaybackBackend>(
     match command {
         LinkCommand::InputConsumed => {}
         LinkCommand::AudioEnd => {
-            if transport.control().has_audio() {
-                let end = AudioEnd {
-                    epoch: av.epoch,
-                    end_sample: av.end_sample,
-                };
-                transport.finish_audio(end)?;
-                transport
-                    .control_mut()
-                    .finish_output_audio(end)
-                    .map_err(|_| BackendError::InvalidState("invalid final audio sample"))?;
+            if let Some(dts) = av.dts.as_mut() {
+                dts.finish()?;
+                if av.epoch == 0 {
+                    return Ok(());
+                }
+            }
+            finish_link_audio(transport, av)?;
+            if let Some(dts) = av.dts.as_mut() {
+                dts.clear_end();
             }
         }
         LinkCommand::NewFormat(format) => {
@@ -2167,6 +2241,11 @@ fn handle_command<B: PlaybackBackend>(
                 .map_err(|_| BackendError::InvalidState("invalid playback epoch"))?;
             let token = transport.control_mut().take_acknowledgement();
             transport.report_selection(token, true)?;
+            if let Some(mut dts) = av.dts.take() {
+                let result = dts.flush_pending(transport, av, report);
+                av.dts = Some(dts);
+                result?;
+            }
             log::info!(
                 "playback_proxy video_config epoch={epoch} width={} height={} fps={}/{} audio={}",
                 format.layout.visible_width,
@@ -2179,6 +2258,20 @@ fn handle_command<B: PlaybackBackend>(
                     "none"
                 }
             );
+        }
+        LinkCommand::DtsPacket { payload, pts_90khz } => {
+            let mut dts = av
+                .dts
+                .take()
+                .ok_or_else(|| SessionFailure::Media("DTS packet without DTS route".into()))?;
+            let result = dts.push(transport, &payload, pts_90khz, av, report);
+            av.dts = Some(dts);
+            result?;
+        }
+        LinkCommand::DtsReset => {
+            if let Some(dts) = av.dts.as_mut() {
+                dts.reset();
+            }
         }
         LinkCommand::Audio(audio) => {
             #[cfg(feature = "playback-profile")]
@@ -2219,11 +2312,13 @@ fn handle_command<B: PlaybackBackend>(
             let processed_frames = report.frames.saturating_add(report.dropped_frames);
             if processed_frames.is_multiple_of(300) {
                 log::info!(
-                    "playback_proxy progress frames={} dropped_frames={} audio_frames={} \
+                    "playback_proxy progress frames={} dropped_frames={} audio_frames={} dts_frames={} dts_decode_us={} \
                      credit_wait_ms={} usb_stall_ms={}",
                     report.frames,
                     report.dropped_frames,
                     report.audio_frames,
+                    report.dts_core_frames,
+                    report.dts_decode_us,
                     report.video_credit_wait_ms,
                     transport.stall_millis()
                 );
@@ -2250,6 +2345,7 @@ fn resync_pipeline<Store, Profiler, Idct, Quantizer, Motion>(
     current_format: &mut Option<VideoFormat>,
     selected_video_stream: &mut Option<u8>,
     lpcm: &mut LpcmDecodeState<'_>,
+    command_tx: &SyncSender<LinkCommand>,
 ) -> Result<(), SessionFailure>
 where
     Store: FrameStore,
@@ -2282,6 +2378,7 @@ where
     *current_format = None;
     *selected_video_stream = None;
     lpcm.discard();
+    send_command(command_tx, LinkCommand::DtsReset)?;
     Ok(())
 }
 
@@ -2510,6 +2607,7 @@ fn decode_run(
                     &mut current_format,
                     &mut selected_video_stream,
                     &mut lpcm,
+                    command_tx,
                 )?;
                 captions =
                     CaptionPipeline::with_decoder(crate::psram::PsramCaptionDecoder::try_allocate);
@@ -2686,9 +2784,12 @@ fn send_command(
 ) -> Result<(), SessionFailure> {
     #[cfg(feature = "playback-profile")]
     let wait_counter = match &command {
-        LinkCommand::Audio(_) => Some(&AUDIO_COMMAND_WAIT_MICROS),
+        LinkCommand::Audio(_) | LinkCommand::DtsPacket { .. } => Some(&AUDIO_COMMAND_WAIT_MICROS),
         LinkCommand::Frame(_) => Some(&VIDEO_COMMAND_WAIT_MICROS),
-        LinkCommand::NewFormat(_) | LinkCommand::InputConsumed | LinkCommand::AudioEnd => None,
+        LinkCommand::NewFormat(_)
+        | LinkCommand::InputConsumed
+        | LinkCommand::AudioEnd
+        | LinkCommand::DtsReset => None,
     };
     #[cfg(feature = "playback-profile")]
     let started = std::time::Instant::now();

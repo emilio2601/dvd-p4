@@ -971,12 +971,45 @@ fn downmix(format: AudioFormat, mix: MixMetadata, native: &[f32], output: &mut [
 
 #[cfg(test)]
 mod tests {
-    use super::{Audio, AudioOutput, downmix, surround};
+    use super::{Audio, AudioOutput, downmix, dts_mix, dts_primary_count, surround};
     use dvd_p4_ac3::{AudioFormat, MixMetadata};
     use dvd_p4_dvd_ifo::{AudioCodec, AudioStream};
     use dvd_p4_mpeg_ps::{Event, MAX_UNIT_BYTES, ProgramStreamParser, Status};
 
     const MONO: &[u8] = include_bytes!("../../../testdata/ac3/mono48.ac3");
+
+    #[test]
+    fn dts_core_arrangements_map_primary_speakers() {
+        let channels = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+        for mode in 0..=15 {
+            let count = dts_primary_count(mode).unwrap();
+            assert!(dts_mix(mode, &channels[..count]).is_ok());
+            for source in 0..count {
+                let mut impulse = [0.0; 8];
+                impulse[source] = 1.0;
+                let mix = dts_mix(mode, &impulse[..count]).unwrap();
+                let routed = mix.left.abs()
+                    + mix.right.abs()
+                    + mix.center.abs()
+                    + mix.surround_left.abs()
+                    + mix.surround_right.abs();
+                assert!(routed > 0.0, "mode {mode} source {source}");
+            }
+        }
+        assert_eq!(dts_mix(0, &channels[..1]).unwrap().center, 1.0);
+        assert_eq!(dts_mix(5, &channels[..3]).unwrap().left, 2.0);
+        assert_eq!(dts_mix(6, &channels[..3]).unwrap().surround_right, 3.0);
+        assert_eq!(dts_mix(9, &channels[..5]).unwrap().surround_left, 4.0);
+        assert_eq!(dts_mix(9, &channels[..5]).unwrap().surround_right, 5.0);
+        assert_eq!(dts_mix(10, &channels[..6]).unwrap().surround_left, 5.0);
+        assert_eq!(dts_mix(11, &channels[..6]).unwrap().surround_right, 5.0);
+        assert_eq!(dts_mix(12, &channels[..6]).unwrap().left, 3.0);
+        assert_eq!(dts_mix(13, &channels[..7]).unwrap().surround_right, 7.0);
+        assert!(dts_mix(14, &channels).unwrap().surround_left > 6.0);
+        assert!(dts_mix(15, &channels).unwrap().center > 2.0);
+        assert!(dts_mix(9, &channels[..4]).is_err());
+        assert_eq!(dts_primary_count(16), None);
+    }
 
     #[test]
     fn generated_dts_vob_produces_clocked_stereo_pcm() {
