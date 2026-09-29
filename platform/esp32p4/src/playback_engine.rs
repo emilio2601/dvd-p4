@@ -1723,6 +1723,11 @@ fn link_run<B: PlaybackBackend>(
         seek_cache,
     )?;
     if let Some(audio) = selected_audio {
+        if audio.codec == AudioCodec::Dts {
+            return Err(SessionFailure::Selection(
+                "DTS PCM decoder is not available".into(),
+            ));
+        }
         start.audio_end = Some(locate_audio_end(&mut udf, &vobs, &cells, audio)?);
     }
     let resume_tick = start.tick;

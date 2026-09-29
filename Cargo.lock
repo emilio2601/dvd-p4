@@ -468,6 +468,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "dvd-p4-dts"
+version = "0.1.0"
+dependencies = [
+ "dvd-p4-mpeg-ps",
+]
+
+[[package]]
 name = "dvd-p4-dvd-ifo"
 version = "0.1.0"
 
@@ -556,6 +563,7 @@ version = "0.1.0"
 dependencies = [
  "dvd-p4-ac3",
  "dvd-p4-cea608",
+ "dvd-p4-dts",
  "dvd-p4-dvd-ifo",
  "dvd-p4-dvd-lpcm",
  "dvd-p4-dvd-menu",

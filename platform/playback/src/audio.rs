@@ -1,5 +1,9 @@
 //! DVD audio routing and PCM output. See `docs/DVD_FORMATS.md` and `docs/AC3.md`.
 use dvd_p4_ac3::{AudioFormat, Decoder, FrameHeader, MixMetadata, Workspace};
+use dvd_p4_dts::{
+    CodedSubframe, CoreHeader, DvdFrameAssembler, PacketError as DtsPacketError, SubframeSideInfo,
+    Synthesis,
+};
 use dvd_p4_dvd_ifo::{AudioCodec, AudioStream};
 use dvd_p4_dvd_lpcm::Decoder as LpcmDecoder;
 use dvd_p4_mpeg_ps::MAX_UNIT_BYTES;
@@ -19,6 +23,7 @@ fn invalid(message: impl std::fmt::Debug) -> io::Error {
 enum Codec {
     Lpcm(LpcmDecoder, Vec<u8>),
     Ac3(Box<Ac3Packets>),
+    Dts(Box<DtsPackets>),
 }
 pub struct Audio {
     selected: AudioStream,
@@ -48,6 +53,11 @@ impl Audio {
                 vec![0; MAX_UNIT_BYTES + 4],
             ),
             AudioCodec::Ac3 => Codec::Ac3(Box::new(Ac3Packets::new(
+                selected.channels,
+                output_channels,
+            )?)),
+            AudioCodec::Dts => Codec::Dts(Box::new(DtsPackets::new(
+                selected.stream_number,
                 selected.channels,
                 output_channels,
             )?)),
@@ -117,6 +127,10 @@ impl Audio {
                 decoder.push(payload, pts, &mut emit)?;
                 Ok(0)
             }
+            Codec::Dts(decoder) => {
+                decoder.push(payload, pts, &mut emit)?;
+                Ok(0)
+            }
         }
     }
     /// A selected chapter range can end within a coded frame. Discard only that
@@ -133,8 +147,264 @@ impl Audio {
                 Err(invalid("incomplete final AC-3 frame"))
             }
             Codec::Ac3(decoder) => Ok(decoder.filled),
+            Codec::Dts(decoder) if cut_selection => Ok(decoder.assembler.pending_bytes()),
+            Codec::Dts(decoder) => {
+                decoder.assembler.finish().map_err(invalid)?;
+                Ok(0)
+            }
         }
     }
+}
+
+/// DVD DTS Core packet assembly and scalar PCM conversion.
+struct DtsPackets {
+    assembler: Box<DvdFrameAssembler>,
+    synth: Box<Synthesis>,
+    work: DtsWorkspace,
+    pcm: Vec<u8>,
+    source_channels: u8,
+    output_channels: u8,
+    anchor: Option<u64>,
+    sample: u64,
+}
+
+struct DtsWorkspace {
+    subbands: Box<[[[f64; 32]; 32]; 5]>,
+    primary: Box<[f64; 1024 * 5]>,
+    lfe: Box<[f64; 1024]>,
+}
+
+fn dts_array<T: Clone, const N: usize>(value: T) -> io::Result<Box<[T; N]>> {
+    let mut values = Vec::new();
+    values.try_reserve_exact(N).map_err(io::Error::other)?;
+    values.resize(N, value);
+    values
+        .into_boxed_slice()
+        .try_into()
+        .map_err(|_| invalid("DTS workspace length"))
+}
+
+impl DtsWorkspace {
+    fn new() -> io::Result<Self> {
+        Ok(Self {
+            subbands: dts_array([[0.0; 32]; 32])?,
+            primary: dts_array(0.0)?,
+            lfe: dts_array(0.0)?,
+        })
+    }
+}
+
+impl DtsPackets {
+    fn new(stream: u8, source_channels: u8, output_channels: u8) -> io::Result<Self> {
+        if !matches!(source_channels, 2 | 6) {
+            return Err(invalid("DTS Core needs stereo or 5.1 IFO channels"));
+        }
+        let mut pcm = Vec::new();
+        pcm.try_reserve_exact(4096 * usize::from(output_channels) * 2)
+            .map_err(io::Error::other)?;
+        pcm.resize(4096 * usize::from(output_channels) * 2, 0);
+        Ok(Self {
+            assembler: Box::new(DvdFrameAssembler::new(stream).map_err(invalid)?),
+            synth: Box::new(Synthesis::new()),
+            work: DtsWorkspace::new()?,
+            pcm,
+            source_channels,
+            output_channels,
+            anchor: None,
+            sample: 0,
+        })
+    }
+
+    fn push(
+        &mut self,
+        payload: &[u8],
+        pts: Option<u64>,
+        emit: &mut impl FnMut(AudioOutput, &[u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let Self {
+            assembler,
+            synth,
+            work,
+            pcm,
+            source_channels,
+            output_channels,
+            anchor,
+            sample,
+        } = self;
+        assembler
+            .push_packet(payload, pts, |frame, frame_pts| {
+                let tick = dts_timestamp(anchor, *sample, frame_pts)?;
+                let samples = decode_dts_frame(
+                    frame.bytes,
+                    synth,
+                    work,
+                    pcm,
+                    *source_channels,
+                    *output_channels,
+                )?;
+                emit(
+                    AudioOutput {
+                        first_sample: *sample,
+                        sample_frames: samples,
+                        first_tick_720khz: tick,
+                    },
+                    &pcm[..samples * usize::from(*output_channels) * 2],
+                )?;
+                *sample = sample
+                    .checked_add(u64::try_from(samples).map_err(invalid)?)
+                    .ok_or_else(|| invalid("DTS audio sample overflow"))?;
+                Ok(())
+            })
+            .map_err(|error| match error {
+                DtsPacketError::Sink(error) => error,
+                other => invalid(other),
+            })
+    }
+}
+
+fn dts_timestamp(anchor: &mut Option<u64>, sample: u64, pts: Option<u64>) -> io::Result<u64> {
+    const MODULUS: u64 = 1 << 33;
+    if pts.is_some_and(|raw| raw >= MODULUS) {
+        return Err(invalid("DTS PTS exceeds 33 bits"));
+    }
+    let elapsed = sample
+        .checked_mul(15)
+        .ok_or_else(|| invalid("DTS audio time overflow"))?;
+    let base = if let Some(base) = *anchor {
+        base
+    } else {
+        let base = pts.ok_or_else(|| invalid("DTS has no initial PTS"))? * 8;
+        *anchor = Some(base);
+        base
+    };
+    let tick = base
+        .checked_add(elapsed)
+        .ok_or_else(|| invalid("DTS audio time overflow"))?;
+    if let Some(raw) = pts {
+        let delta = raw.wrapping_sub((tick / 8) % MODULUS) & (MODULUS - 1);
+        if delta > 1 && delta < MODULUS - 1 {
+            return Err(invalid("DTS timestamp discontinuity"));
+        }
+    }
+    Ok(tick)
+}
+
+#[allow(clippy::too_many_lines)] // One frame has several subframes and one PCM output.
+fn decode_dts_frame(
+    frame: &[u8],
+    synth: &mut Synthesis,
+    work: &mut DtsWorkspace,
+    pcm: &mut [u8],
+    source_channels: u8,
+    output_channels: u8,
+) -> io::Result<usize> {
+    let header = CoreHeader::parse(frame).map_err(invalid)?;
+    if header.frame.sample_rate_hz != 48_000 || header.extension.is_some() {
+        return Err(invalid("DTS Core rate or extension"));
+    }
+    let stereo = header.frame.channel_arrangement == 2
+        && header.primary_channels == 2
+        && header.lfe_interpolation == 0
+        && source_channels == 2;
+    let surround = header.frame.channel_arrangement == 9
+        && header.primary_channels == 5
+        && header.lfe_interpolation != 0
+        && source_channels == 6;
+    if !stereo && !surround {
+        return Err(invalid("DTS Core channel arrangement differs from IFO"));
+    }
+    if header.front_sum_difference || header.surround_sum_difference {
+        return Err(invalid("DTS sum/difference channels are unsupported"));
+    }
+    let mut bit_offset = header.subframe_bit_offset;
+    let mut written = 0;
+    for _ in 0..header.subframes {
+        let side = SubframeSideInfo::parse_at(frame, &header, bit_offset).map_err(invalid)?;
+        let coded = CodedSubframe::parse(frame, &header, &side).map_err(invalid)?;
+        bit_offset = coded.end_bit_offset;
+        coded
+            .dequantize(&header, &side, &mut work.subbands)
+            .map_err(invalid)?;
+        let count = synth
+            .synthesize(
+                &header,
+                side.subsubframes,
+                &work.subbands,
+                &mut work.primary[..],
+            )
+            .map_err(invalid)?;
+        if surround
+            && synth
+                .synthesize_lfe(&header, &coded, &mut work.lfe[..])
+                .map_err(invalid)?
+                != count
+        {
+            return Err(invalid("DTS LFE sample count"));
+        }
+        if written + count > header.frame.samples_per_channel {
+            return Err(invalid("DTS subframes exceed frame sample count"));
+        }
+        let dialogue_gain = 10_f64.powf(f64::from(header.dialogue_gain_db) / 20.0);
+        for index in 0..count {
+            let channels = usize::from(header.primary_channels);
+            let primary = &work.primary[index * channels..(index + 1) * channels];
+            let (left, right, center, back_left, back_right) = if stereo {
+                (primary[0], primary[1], 0.0, 0.0, 0.0)
+            } else {
+                (primary[1], primary[2], primary[0], primary[3], primary[4])
+            };
+            let gain = dialogue_gain * core::f64::consts::FRAC_1_SQRT_2;
+            let at = (written + index) * usize::from(output_channels) * 2;
+            if output_channels == 2 {
+                let headroom = if surround {
+                    1.0 + core::f64::consts::FRAC_1_SQRT_2 * 2.0
+                } else {
+                    1.0
+                };
+                let left = (left
+                    + center * core::f64::consts::FRAC_1_SQRT_2
+                    + back_left * core::f64::consts::FRAC_1_SQRT_2)
+                    * gain
+                    / headroom;
+                let right = (right
+                    + center * core::f64::consts::FRAC_1_SQRT_2
+                    + back_right * core::f64::consts::FRAC_1_SQRT_2)
+                    * gain
+                    / headroom;
+                dts_pcm16(left, &mut pcm[at..at + 2]);
+                dts_pcm16(right, &mut pcm[at + 2..at + 4]);
+            } else {
+                for (speaker, value) in [
+                    left * gain,
+                    right * gain,
+                    center * gain,
+                    if surround {
+                        work.lfe[index] * dialogue_gain
+                    } else {
+                        0.0
+                    },
+                    back_left * gain,
+                    back_right * gain,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    dts_pcm16(value, &mut pcm[at + speaker * 2..at + speaker * 2 + 2]);
+                }
+            }
+        }
+        written += count;
+    }
+    if written != header.frame.samples_per_channel {
+        return Err(invalid("DTS subframes do not fill frame"));
+    }
+    Ok(written)
+}
+
+fn dts_pcm16(value: f64, output: &mut [u8]) {
+    #[allow(clippy::cast_possible_truncation)]
+    let value = value.round().clamp(-32768.0, 32767.0) as i16;
+    output.copy_from_slice(&value.to_le_bytes());
 }
 
 /// Bounded DVD AC-3 packet assembly and PCM conversion.
@@ -466,8 +736,104 @@ mod tests {
     use super::{Audio, AudioOutput, downmix, surround};
     use dvd_p4_ac3::{AudioFormat, MixMetadata};
     use dvd_p4_dvd_ifo::{AudioCodec, AudioStream};
+    use dvd_p4_mpeg_ps::{Event, MAX_UNIT_BYTES, ProgramStreamParser, Status};
 
     const MONO: &[u8] = include_bytes!("../../../testdata/ac3/mono48.ac3");
+
+    #[test]
+    fn generated_dts_vob_produces_clocked_stereo_pcm() {
+        let bytes = include_bytes!("../../../testdata/dts/stereo48.vob");
+        let mut scratch = vec![0; MAX_UNIT_BYTES];
+        let mut parser = ProgramStreamParser::new(&mut scratch);
+        let mut audio = Audio::with_channels(
+            AudioStream {
+                codec: AudioCodec::Dts,
+                stream_number: 0,
+                channels: 2,
+            },
+            2,
+        )
+        .unwrap();
+        let mut offset = 0;
+        let mut frames = 0;
+        let mut first_tick = None;
+        let mut peak = 0_i16;
+        while offset < bytes.len() {
+            let progress = parser.push(&bytes[offset..]);
+            assert!(progress.consumed > 0);
+            offset += progress.consumed;
+            match progress.status {
+                Status::NeedInput
+                | Status::Event(
+                    Event::Pack { .. } | Event::Skipped { .. } | Event::Video { .. } | Event::End,
+                ) => {}
+                Status::Event(Event::PrivateStream1 {
+                    payload, pts_90khz, ..
+                }) => {
+                    audio
+                        .push(payload, pts_90khz, |info, pcm| {
+                            assert_eq!(info.first_sample, frames);
+                            assert_eq!(info.sample_frames, 512);
+                            assert_eq!(pcm.len(), 512 * 4);
+                            first_tick.get_or_insert(info.first_tick_720khz);
+                            assert_eq!(info.first_tick_720khz, first_tick.unwrap() + frames * 15);
+                            for bytes in pcm.as_chunks::<2>().0 {
+                                peak = peak.max(i16::from_le_bytes([bytes[0], bytes[1]]).abs());
+                            }
+                            frames += 512;
+                            Ok(())
+                        })
+                        .unwrap();
+                }
+                Status::Error(error) => panic!("VOB parse at {offset}: {error:?}"),
+            }
+        }
+        parser.finish().unwrap();
+        assert_eq!(audio.finish(false).unwrap(), 0);
+        assert_eq!(frames, 24 * 512);
+        assert!(peak > 1000);
+    }
+
+    #[test]
+    fn generated_dts_surround_routes_center_and_lfe_clock() {
+        let stream = include_bytes!("../../../testdata/dts/surround51.dts");
+        let mut audio = Audio::with_channels(
+            AudioStream {
+                codec: AudioCodec::Dts,
+                stream_number: 0,
+                channels: 6,
+            },
+            6,
+        )
+        .unwrap();
+        let mut offset = 0;
+        let mut samples = 0;
+        let mut center_peak = 0_i16;
+        while offset < stream.len() {
+            let frame = &stream[offset..offset + 2048];
+            let mut packet = Vec::with_capacity(4 + frame.len());
+            packet.extend_from_slice(&[0x88, 1, 0, 1]);
+            packet.extend_from_slice(frame);
+            let pts = 90_000 + (samples / 512) * 960;
+            audio
+                .push(&packet, Some(pts), |info, pcm| {
+                    assert_eq!(info.first_sample, samples);
+                    assert_eq!(info.sample_frames, 512);
+                    assert_eq!(pcm.len(), 512 * 12);
+                    for frame in pcm.as_chunks::<12>().0 {
+                        center_peak =
+                            center_peak.max(i16::from_le_bytes([frame[4], frame[5]]).abs());
+                    }
+                    samples += 512;
+                    Ok(())
+                })
+                .unwrap();
+            offset += 2048;
+        }
+        assert_eq!(audio.finish(false).unwrap(), 0);
+        assert_eq!(samples, 24 * 512);
+        assert!(center_peak > 1000);
+    }
     fn audio() -> Audio {
         Audio::new(AudioStream {
             codec: AudioCodec::Ac3,

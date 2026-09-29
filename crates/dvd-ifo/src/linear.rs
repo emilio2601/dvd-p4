@@ -32,6 +32,7 @@ impl From<Error> for SelectionError {
 pub enum AudioCodec {
     Lpcm,
     Ac3,
+    Dts,
 }
 
 /// IFO-selected physical audio stream.
@@ -47,6 +48,7 @@ impl AudioStream {
         match self.codec {
             AudioCodec::Lpcm => 0xa0 | self.stream_number,
             AudioCodec::Ac3 => 0x80 | self.stream_number,
+            AudioCodec::Dts => 0x88 | self.stream_number,
         }
     }
 }
@@ -292,6 +294,7 @@ fn validate_streams(
     let codec = match attribute >> 5 {
         0 if channels <= 6 => AudioCodec::Ac3,
         4 if channels == 2 && format & 0xc0 == 0 => AudioCodec::Lpcm,
+        6 if channels <= 6 => AudioCodec::Dts,
         _ => return Err(SelectionError::StreamAttributes),
     };
     Ok(AudioStream {

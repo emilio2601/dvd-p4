@@ -1,0 +1,14 @@
+{
+  "source": "tool-generated",
+  "generator": "tools/dts/generate-fixtures.sh",
+  "required_tool_versions": {
+    "ffmpeg": "8.1.1"
+  },
+  "command": "sh tools/dts/generate-fixtures.sh",
+  "outputs": [
+    "testdata/dts/stereo48.dts",
+    "testdata/dts/surround51.dts",
+    "testdata/dts/stereo48.vob"
+  ],
+  "description": "Project-generated 48 kHz stereo and 5.1 DTS Core sine streams and a DVD-style VOB for frame and packet parsing."
+}

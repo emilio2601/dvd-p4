@@ -7,6 +7,7 @@ publish.workspace = true
 
 [dependencies]
 dvd-p4-ac3 = { path = "../../crates/ac3" }
+dvd-p4-dts = { path = "../../crates/dts" }
 dvd-p4-dvd-ifo = { path = "../../crates/dvd-ifo" }
 dvd-p4-dvd-lpcm = { path = "../../crates/dvd-lpcm" }
 dvd-p4-mpeg-ps = { path = "../../crates/mpeg-ps" }

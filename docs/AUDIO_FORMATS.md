@@ -1,9 +1,64 @@
 # Audio formats
 
-The portable `dvd-lpcm`, `ac3`, and `mp2` crates compile without `std`.
-Platforms own I/O, allocation, clocks, and playback gain. The companion output
-is 48 kHz stereo S16LE; local playback can also use mapped six-channel AC-3.
-No DVD, player, or codec implementation source was used.
+The portable `dvd-lpcm`, `ac3`, `mp2`, and `dts` crates compile without
+`std`. Platforms own I/O, allocation, clocks, and playback gain. The companion
+output is 48 kHz stereo S16LE. Local playback can also use mapped six-channel
+AC-3 or DTS Core. No DVD, player, or codec implementation source was used.
+
+## DTS Core implementation status
+
+`dvd-p4-dts` reads normal 16-bit big-endian DTS Core frames. It reads the DVD
+DTS packet header and joins frames across PES payloads. It keeps the PTS of
+each first frame start. IFO selection maps DTS coding mode 6 to substreams
+`0x88..=0x8f`. The scalar decoder unpacks direct, block, and Huffman sample
+indexes. It dequantizes linear scale factors and uses the 32-band synthesis
+filter. It interpolates LFE samples. The host path emits 48 kHz S16LE PCM for
+Core stereo arrangement 2 and 5.1 arrangement 9. It walks all normal
+subframes and checks their sample count. The P4 path still reports that the
+DTS PCM decoder is not available.
+
+The decoder rejects other packing, termination frames, extensions, and other
+channel arrangements. It also rejects Huffman scale factors, joint subband
+coding, ADPCM prediction, high-frequency VQ, and sum/difference channels.
+These Core modes need code and tests before playback accepts them. Dynamic
+range metadata is read but is not applied. The host uses the dialogue gain
+field. It applies a primary-channel output gain and clips to signed 16-bit
+PCM. The LFE scale to PCM units is an inference from the sample format. The
+checked-in oracle tool compares all three paths with executable output.
+The frame length is at most 16,384 bytes. A normal frame has 256 to 4,096
+samples per channel. A complete frame can cross DVD PES packet boundaries.
+
+The format source is [ETSI TS 102 114 V1.4.1 (2012-09)](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.04.01_60/ts_102114v010401p.pdf),
+5.2–5.5, Tables 5-1 through 5-7, 5-21, 5-26, 5-28, 5-29, and Annexes
+C.2.1–C.2.6, D.1, D.2, D.5, D.8, and D.10.1–D.10.2. Four codewords missing from Table D65 and
+one repeated symbol in Table D129 are resolved with
+[ETSI TS 102 114 V1.2.1 (2002-12)](https://multimedia.cx/mirror/dts2.pdf),
+D.5.11–D.5.12. The test streams and VOB come from
+`tools/dts/generate-fixtures.sh`. Its tool version and command are in
+`testdata/dts/manifest.json`. Run `sh tools/dts/compare-pcm.sh` to reproduce
+stereo, center, and LFE waveform comparisons with the FFmpeg executable.
+Run `python3 tools/dts/generate-dvd.py` to author a two-second local test ISO.
+The tool writes `work/dts-dvd/dts.iso` and a command manifest. Run
+`target/release/dvd-p4-host decode-dvd work/dts-dvd/dts.iso` to check the
+complete host decode path. Local playback uses
+`target/release/dvd-p4-host play iso:work/dts-dvd/dts.iso`.
+
+DVD Specifications for Read-Only Disc, Part 3: Video Specifications, Version
+1.14 is unavailable. Public substitute syntax sources are Courtier-Dutton,
+[IFO file, Audio Attributes](https://dvd.sourceforge.net/dvdinfo/ifo.html)
+(accessed 2026-09-29); [US 6,278,838 B1](https://patents.google.com/patent/US6278838B1/en),
+Figure 2 and its private-stream ID table (accessed 2026-09-29); and
+[EP 1 278 195 A2](https://patents.google.com/patent/EP1278195A2/en),
+Table 21 and Notes 1–3 (accessed 2026-09-29). They identify DTS substreams
+`0x88..=0x8f`; the EP patent gives the DTS frame count and pointer fields.
+The IFO coding mode comes from Courtier-Dutton, “Audio Attributes,” and
+[EP 1 280 157 A2](https://patents.google.com/patent/EP1280157A2/en),
+Table 1 and Figure 8A (accessed 2026-09-29).
+The generated VOB confirms that a nonzero pointer gives a frame start at
+payload offset `3 + pointer`. A packet with no frame start can point to the
+end of its payload. The zero-pointer form is also accepted. Other pointer
+forms are rejected. The generated VOB is a host playback test fixture. It
+does not establish support for all DVD DTS streams.
 
 ## DVD LPCM
 
