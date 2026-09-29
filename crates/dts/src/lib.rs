@@ -14,6 +14,7 @@ mod filter_tables;
 mod huffman_tables;
 mod quant_tables;
 mod side;
+mod vq_tables;
 pub use side::{SideError, SubframeSideInfo};
 mod sample;
 pub use sample::{SampleError, read_sample_indices};

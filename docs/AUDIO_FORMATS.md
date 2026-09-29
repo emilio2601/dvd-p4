@@ -25,6 +25,8 @@ range metadata is read but is not applied. The host uses the dialogue gain
 field. It applies a primary-channel output gain and clips to signed 16-bit
 PCM. The LFE scale to PCM units is an inference from the sample format. The
 checked-in oracle tool compares all three paths with executable output.
+The two DTS VQ tables are staged in `crates/dts/src/vq_tables.rs` under
+the exception in `docs/PROVENANCE.md`. The decoder does not use them yet.
 The frame length is at most 16,384 bytes. A normal frame has 256 to 4,096
 samples per channel. A complete frame can cross DVD PES packet boundaries.
 

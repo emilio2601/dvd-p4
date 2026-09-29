@@ -36,6 +36,19 @@ and observed behavior. No existing DVD, player, or codec source was inspected.
 - Do not copy substantial specification prose or tables. Record concise notes
   and clause links.
 
+### DTS codebook exception
+
+`crates/dts/src/vq_tables.rs` is excepted from the input-source record and
+the ban on copying implementation tables. The exception applies only to the
+numeric values in `ADPCM_PREDICTOR_COEFFICIENTS_Q13` and
+`HIGH_FREQUENCY_VQ_SAMPLES`. No source or derivation record is required for
+these values. Do not use this exception for codec code, comments, algorithms,
+tests, or other tables.
+
+The Rust types fix the array sizes and value bounds. A unit test checks the
+published example in ETSI TS 102 114 V1.4.1, D.10.1. This does not establish
+that every value is correct.
+
 ## DVD-Video records
 
 - Before you implement a format boundary, its design note names specification,
