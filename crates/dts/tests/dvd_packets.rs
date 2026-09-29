@@ -1,6 +1,6 @@
 //! Generated VOB verifies the DVD packet boundary against an independent mux.
-//! See testdata/dts/manifest.json. No muxer or decoder source was used.
-use dvd_p4_dts::{DvdFrameAssembler, DvdPacketHeader};
+//! See testdata/dts/manifest.json for the fixture generator.
+use dvd_p4_dts::{DvdFrameAssembler, DvdPacketHeader, MAX_FRAME_LEN};
 use dvd_p4_mpeg_ps::{Event, MAX_UNIT_BYTES, ProgramStreamParser, Status};
 
 #[test]
@@ -14,6 +14,8 @@ fn generated_vob_points_to_each_first_dts_frame() {
     let mut assembled = Vec::new();
     let mut timestamped_frames = 0;
     let mut frames = DvdFrameAssembler::new(0).unwrap();
+    let mut external = DvdFrameAssembler::with_storage(0, vec![0; MAX_FRAME_LEN]).unwrap();
+    let mut external_bytes = Vec::new();
     while offset < bytes.len() {
         let progress = parser.push(&bytes[offset..]);
         assert!(progress.consumed > 0, "parser made no progress at {offset}");
@@ -39,6 +41,12 @@ fn generated_vob_points_to_each_first_dts_frame() {
                         Ok::<(), ()>(())
                     })
                     .unwrap();
+                external
+                    .push_packet(payload, pts_90khz, |frame, _| {
+                        external_bytes.extend_from_slice(frame.bytes);
+                        Ok::<(), ()>(())
+                    })
+                    .unwrap();
                 dts_packets += 1;
             }
             Status::Error(error) => panic!("VOB parse at {offset}: {error:?}"),
@@ -46,10 +54,12 @@ fn generated_vob_points_to_each_first_dts_frame() {
     }
     parser.finish().unwrap();
     frames.finish().unwrap();
+    external.finish().unwrap();
     assert_eq!(
         assembled,
         include_bytes!("../../../testdata/dts/stereo48.dts")
     );
+    assert_eq!(external_bytes, assembled);
     assert!(timestamped_frames > 0);
     assert!(dts_packets >= 2);
     assert!(continued > 0);

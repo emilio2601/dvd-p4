@@ -30,7 +30,7 @@ pub struct CodedSubframe {
     pub end_bit_offset: usize,
 }
 
-/// Invalid coded sample arrays or unsupported subframe shape.
+/// Coded sample array or subframe-shape parse error.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SubframeError {
     Truncated,
@@ -39,7 +39,7 @@ pub enum SubframeError {
     InvalidSubbandCount,
 }
 
-/// Unsupported or invalid sample reconstruction controls.
+/// Sample reconstruction control error.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum QuantError {
     MissingScale,
@@ -84,7 +84,7 @@ impl PredictionState {
         }
     }
 
-    /// Clear the preceding frame when HFLAG does not permit its history.
+    /// Clear the preceding frame when HFLAG is zero.
     pub fn start_frame(&mut self, carry_history: bool) {
         if !carry_history {
             self.history = [[[0.0; 4]; MAX_SUBBANDS]; MAX_PRIMARY_CHANNELS];
@@ -93,13 +93,27 @@ impl PredictionState {
 }
 
 impl CodedSubframe {
+    /// Empty reusable coded subframe storage.
+    #[must_use]
+    #[allow(clippy::large_stack_arrays)] // Caller can place this value in external storage.
+    pub const fn empty() -> Self {
+        Self {
+            sample_indices: [[[0; MAX_SUBFRAME_SAMPLES]; MAX_SUBBANDS]; MAX_PRIMARY_CHANNELS],
+            vq_indices: [[None; MAX_SUBBANDS]; MAX_PRIMARY_CHANNELS],
+            lfe_samples: [0; MAX_LFE_SAMPLES],
+            lfe_sample_count: 0,
+            lfe_scale_index: None,
+            end_bit_offset: 0,
+        }
+    }
+
     /// Convert the coded indexes to scalar subband samples.
     ///
     /// The caller owns the workspace. This convenience entry point begins with
     /// zero predictor history. Use `dequantize_with_history` for later subframes.
     ///
     /// # Errors
-    /// Rejects a missing or invalid scale or an unsupported coded subband.
+    /// Checks scales and coded subband controls.
     pub fn dequantize(
         &self,
         header: &CoreHeader,
@@ -278,13 +292,31 @@ impl CodedSubframe {
     /// Unpack one Core subframe's coded sample indexes and validate DSYNC.
     ///
     /// # Errors
-    /// Rejects a truncated or invalid coded sample array or sync word.
+    /// Checks coded sample bounds and the DSYNC word.
     #[allow(clippy::large_stack_arrays)] // no_std callers own fixed Core storage.
     pub fn parse(
         frame: &[u8],
         header: &CoreHeader,
         side: &SubframeSideInfo,
     ) -> Result<Self, SubframeError> {
+        let mut coded = Self::empty();
+        coded.parse_into(frame, header, side)?;
+        Ok(coded)
+    }
+
+    /// Unpack into reusable caller-owned storage. The active channel, band,
+    /// and subsubframe ranges receive current samples. Other ranges retain
+    /// their earlier values. Consumers use the active ranges in the header
+    /// and side information.
+    ///
+    /// # Errors
+    /// Checks coded sample bounds and the DSYNC word.
+    pub fn parse_into(
+        &mut self,
+        frame: &[u8],
+        header: &CoreHeader,
+        side: &SubframeSideInfo,
+    ) -> Result<(), SubframeError> {
         if frame.len() < header.frame.frame_len {
             return Err(SubframeError::Truncated);
         }
@@ -292,8 +324,8 @@ impl CodedSubframe {
         let mut bits = Bits::new(frame);
         bits.set_offset(side.audio_bit_offset)
             .map_err(|_| SubframeError::Truncated)?;
-        let mut vq_indices = [[None; MAX_SUBBANDS]; MAX_PRIMARY_CHANNELS];
-        for (ch, indices) in vq_indices[..usize::from(header.primary_channels)]
+        self.vq_indices.fill([None; MAX_SUBBANDS]);
+        for (ch, indices) in self.vq_indices[..usize::from(header.primary_channels)]
             .iter_mut()
             .enumerate()
         {
@@ -310,13 +342,13 @@ impl CodedSubframe {
                 );
             }
         }
-        let mut lfe_samples = [0; MAX_LFE_SAMPLES];
+        self.lfe_samples.fill(0);
         let lfe_sample_count =
             usize::from(header.lfe_interpolation) * 2 * usize::from(side.subsubframes);
         if lfe_sample_count > MAX_LFE_SAMPLES {
             return Err(SubframeError::Truncated);
         }
-        for sample in &mut lfe_samples[..lfe_sample_count] {
+        for sample in &mut self.lfe_samples[..lfe_sample_count] {
             *sample = u8::try_from(bits.read(8).map_err(|_| SubframeError::Truncated)?)
                 .map_err(|_| SubframeError::Truncated)?
                 .cast_signed();
@@ -329,7 +361,6 @@ impl CodedSubframe {
         } else {
             None
         };
-        let mut sample_indices = [[[0; MAX_SUBFRAME_SAMPLES]; MAX_SUBBANDS]; MAX_PRIMARY_CHANNELS];
         let mut offset = bits.offset();
         for subsubframe in 0..usize::from(side.subsubframes) {
             let sample_count =
@@ -338,7 +369,7 @@ impl CodedSubframe {
                 } else {
                     8
                 };
-            for (ch, bands) in sample_indices[..usize::from(header.primary_channels)]
+            for (ch, bands) in self.sample_indices[..usize::from(header.primary_channels)]
                 .iter_mut()
                 .enumerate()
             {
@@ -363,6 +394,9 @@ impl CodedSubframe {
                     .map_err(SubframeError::Sample)?;
                     samples[subsubframe * 8..subsubframe * 8 + sample_count]
                         .copy_from_slice(&indices[..sample_count]);
+                    if sample_count != 8 {
+                        samples[subsubframe * 8 + sample_count..subsubframe * 8 + 8].fill(0);
+                    }
                 }
             }
             if header.per_subsubframe_sync || subsubframe + 1 == usize::from(side.subsubframes) {
@@ -374,15 +408,11 @@ impl CodedSubframe {
                 offset = bits.offset();
             }
         }
-        Ok(Self {
-            sample_indices,
-            vq_indices,
-            lfe_samples,
-            lfe_sample_count: u8::try_from(lfe_sample_count)
-                .map_err(|_| SubframeError::Truncated)?,
-            lfe_scale_index,
-            end_bit_offset: offset,
-        })
+        self.lfe_sample_count =
+            u8::try_from(lfe_sample_count).map_err(|_| SubframeError::Truncated)?;
+        self.lfe_scale_index = lfe_scale_index;
+        self.end_bit_offset = offset;
+        Ok(())
     }
 }
 

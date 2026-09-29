@@ -61,3 +61,36 @@ fn generated_stereo_and_surround_frames_reach_subframe_sync() {
         assert!(peak > 1000.0);
     }
 }
+
+#[test]
+fn reused_coded_storage_matches_fresh_active_samples() {
+    let stereo = &include_bytes!("../../../testdata/dts/stereo48.dts")[..];
+    let surround = &include_bytes!("../../../testdata/dts/surround51.dts")[..];
+    let mut reused = CodedSubframe::empty();
+    for bytes in [surround, stereo, surround] {
+        let header = CoreHeader::parse(bytes).unwrap();
+        let frame = &bytes[..header.frame.frame_len];
+        let side = SubframeSideInfo::parse_first(frame, &header).unwrap();
+        let fresh = CodedSubframe::parse_first(frame, &header, &side).unwrap();
+        reused.parse_into(frame, &header, &side).unwrap();
+        assert_eq!(reused.end_bit_offset, fresh.end_bit_offset);
+        assert_eq!(reused.lfe_samples, fresh.lfe_samples);
+        assert_eq!(reused.lfe_sample_count, fresh.lfe_sample_count);
+        assert_eq!(reused.lfe_scale_index, fresh.lfe_scale_index);
+        for ch in 0..usize::from(header.primary_channels) {
+            let channel = &header.channels[ch];
+            for band in 0..usize::from(channel.high_frequency_vq_start) {
+                let end = usize::from(side.subsubframes) * 8;
+                assert_eq!(
+                    reused.sample_indices[ch][band][..end],
+                    fresh.sample_indices[ch][band][..end]
+                );
+            }
+            for band in
+                usize::from(channel.high_frequency_vq_start)..usize::from(channel.active_subbands)
+            {
+                assert_eq!(reused.vq_indices[ch][band], fresh.vq_indices[ch][band]);
+            }
+        }
+    }
+}

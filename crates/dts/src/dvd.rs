@@ -1,4 +1,4 @@
-//! DVD DTS packet reassembly. The crate owns fixed-size coded-frame storage.
+//! DVD DTS packet reassembly with bounded caller-owned coded-frame storage.
 use crate::{
     DvdPacketError, DvdPacketHeader, Error, Frame, FrameHeader, HEADER_LEN, MAX_FRAME_LEN,
 };
@@ -9,16 +9,17 @@ pub enum PacketError<E> {
     Header(DvdPacketError),
     Core(Error),
     InvalidStreamNumber,
+    StorageTooShort { actual: usize },
     PointerDisagreement,
     FrameCountDisagreement { declared: u8, observed: u8 },
     IncompleteFinalFrame { bytes: usize },
     Sink(E),
 }
 
-/// Join DTS Core frames across DVD PES payloads without allocation.
-pub struct DvdFrameAssembler {
+/// Join DTS Core frames across DVD PES payloads in caller-owned storage.
+pub struct DvdFrameAssembler<B = [u8; MAX_FRAME_LEN]> {
     selected_stream: u8,
-    encoded: [u8; MAX_FRAME_LEN],
+    encoded: B,
     filled: usize,
     required: usize,
     current_header: Option<FrameHeader>,
@@ -26,11 +27,11 @@ pub struct DvdFrameAssembler {
     synced: bool,
 }
 
-impl DvdFrameAssembler {
+impl DvdFrameAssembler<[u8; MAX_FRAME_LEN]> {
     /// Select physical DVD DTS stream number `0..=7`.
     ///
     /// # Errors
-    /// Rejects stream numbers outside the DVD allocation.
+    /// Validates the DVD stream number in `0..=7`.
     pub const fn new(stream_number: u8) -> Result<Self, PacketError<()>> {
         if stream_number > 7 {
             return Err(PacketError::InvalidStreamNumber);
@@ -38,6 +39,32 @@ impl DvdFrameAssembler {
         Ok(Self {
             selected_stream: stream_number,
             encoded: [0; MAX_FRAME_LEN],
+            filled: 0,
+            required: HEADER_LEN,
+            current_header: None,
+            current_pts_90khz: None,
+            synced: false,
+        })
+    }
+}
+
+impl<B: AsRef<[u8]> + AsMut<[u8]>> DvdFrameAssembler<B> {
+    /// Use platform-owned frame storage, at least 16,384 bytes long.
+    ///
+    /// # Errors
+    /// Validates the DVD stream number and the 16,384-byte storage size.
+    pub fn with_storage(stream_number: u8, encoded: B) -> Result<Self, PacketError<()>> {
+        if stream_number > 7 {
+            return Err(PacketError::InvalidStreamNumber);
+        }
+        if encoded.as_ref().len() < MAX_FRAME_LEN {
+            return Err(PacketError::StorageTooShort {
+                actual: encoded.as_ref().len(),
+            });
+        }
+        Ok(Self {
+            selected_stream: stream_number,
+            encoded,
             filled: 0,
             required: HEADER_LEN,
             current_header: None,
@@ -70,8 +97,8 @@ impl DvdFrameAssembler {
     /// leaves the selection unusable until `reset`.
     ///
     /// # Errors
-    /// Rejects malformed packet fields, Core headers, disagreement between the
-    /// DVD frame pointer and coded frame boundaries, or callback failure.
+    /// Checks packet fields, Core headers, and DVD frame pointer agreement.
+    /// Reports callback errors through `PacketError::Sink`.
     pub fn push_packet<E>(
         &mut self,
         payload: &[u8],
@@ -110,7 +137,7 @@ impl DvdFrameAssembler {
                 };
             }
             let copy = (self.required - self.filled).min(payload.len() - cursor);
-            self.encoded[self.filled..self.filled + copy]
+            self.encoded.as_mut()[self.filled..self.filled + copy]
                 .copy_from_slice(&payload[cursor..cursor + copy]);
             self.filled += copy;
             cursor += copy;
@@ -118,20 +145,20 @@ impl DvdFrameAssembler {
                 break;
             }
             if self.current_header.is_none() {
-                let header =
-                    FrameHeader::parse(&self.encoded[..HEADER_LEN]).map_err(PacketError::Core)?;
+                let header = FrameHeader::parse(&self.encoded.as_ref()[..HEADER_LEN])
+                    .map_err(PacketError::Core)?;
                 self.required = header.frame_len;
                 self.current_header = Some(header);
                 if self.filled < self.required {
                     continue;
                 }
             }
-            let header =
-                FrameHeader::parse(&self.encoded[..HEADER_LEN]).map_err(PacketError::Core)?;
+            let header = FrameHeader::parse(&self.encoded.as_ref()[..HEADER_LEN])
+                .map_err(PacketError::Core)?;
             emit(
                 Frame {
                     header,
-                    bytes: &self.encoded[..self.required],
+                    bytes: &self.encoded.as_ref()[..self.required],
                 },
                 self.current_pts_90khz,
             )
