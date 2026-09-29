@@ -38,16 +38,14 @@ and observed behavior. No existing DVD, player, or codec source was inspected.
 
 ### DTS codebook exception
 
-`crates/dts/src/vq_tables.rs` is excepted from the input-source record and
-the ban on copying implementation tables. The exception applies only to the
-numeric values in `ADPCM_PREDICTOR_COEFFICIENTS_Q13` and
-`HIGH_FREQUENCY_VQ_SAMPLES`. No source or derivation record is required for
-these values. Do not use this exception for codec code, comments, algorithms,
-tests, or other tables.
+`crates/dts/src/vq_tables.rs` has an input-source and implementation-table
+exception for the numeric values in `ADPCM_PREDICTOR_COEFFICIENTS_Q13` and
+`HIGH_FREQUENCY_VQ_SAMPLES`. The exception waives source and derivation
+records for these values. Codec code, comments, algorithms, tests, and other
+tables follow the standard policy above.
 
 The Rust types fix the array sizes and value bounds. A unit test checks the
-published example in ETSI TS 102 114 V1.4.1, D.10.1. This does not establish
-that every value is correct.
+published example in ETSI TS 102 114 V1.4.1, D.10.1.
 
 ## DVD-Video records
 

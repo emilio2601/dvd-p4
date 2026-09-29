@@ -57,7 +57,7 @@ pub struct CoreHeader {
     pub subframe_bit_offset: usize,
 }
 
-/// The frame prefix or coding header is invalid for the Core decoder.
+/// Core frame prefix or coding-header parse error.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HeaderError {
     Frame(crate::Error),
@@ -73,7 +73,7 @@ impl CoreHeader {
     /// Parse all frame and primary coding-header fields before the first subframe.
     ///
     /// # Errors
-    /// Rejects truncated frames and reserved fields.
+    /// Checks frame length and reserved fields.
     #[allow(clippy::cast_possible_truncation)] // Every converted field is at most five bits.
     #[allow(clippy::too_many_lines)] // Parsing follows the transmitted field groups.
     pub fn parse(bytes: &[u8]) -> Result<Self, HeaderError> {
@@ -124,8 +124,7 @@ impl CoreHeader {
             7 => -dialogue_code,
             _ => 0,
         };
-        // ETSI 5.3.2, Table 5-21. Fields are transmitted by field across all
-        // primary channels, not as consecutive per-channel records.
+        // ETSI 5.3.2, Table 5-21. Each field group spans the primary channels.
         let subframes = bits.read(4).map_err(|_| HeaderError::Truncated)? as u8 + 1;
         let primary_channels = bits.read(3).map_err(|_| HeaderError::Truncated)? as u8 + 1;
         if usize::from(primary_channels) > MAX_PRIMARY_CHANNELS {

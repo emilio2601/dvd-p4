@@ -1,7 +1,7 @@
 //! Packed Huffman codewords derived from ETSI TS 102 114 V1.4.1, D.5.1–D.5.12.
 //! Each entry is `(bit_length << 16) | codeword`; index 0 is zero, then +n/-n.
-//! The four missing D65 entries and D129's repeated +37 are resolved from
-//! ETSI TS 102 114 V1.2.1, D.5.11–D.5.12.
+//! Four D65 entries and the D129 +37 symbol use ETSI TS 102 114 V1.2.1,
+//! D.5.11–D.5.12.
 
 const A3: [u32; 3] = [0x0001_0000, 0x0002_0002, 0x0002_0003];
 

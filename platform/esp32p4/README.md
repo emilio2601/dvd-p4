@@ -101,7 +101,7 @@ sudo /tmp/dvd-p4-host serve \
 ## Playback proxy
 
 `playback-proxy` mounts UDF and uses the shared `LinearTitle` IFO validator
-and VOB address mapping. It supports LPCM or AC-3, chapter and time search,
+and VOB address mapping. It supports LPCM, AC-3, or DTS Core, chapter and time search,
 pause, audio and subtitle selection, captions, and frame-associated overlays.
 The selected route stops at cell and VOB file boundaries. IFO files are
 limited to 2 MiB and titles to 1,024 chapters. Video uses packed visible

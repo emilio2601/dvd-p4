@@ -73,7 +73,7 @@ pub struct FrameHeader {
     pub has_header_crc: bool,
 }
 
-/// A malformed or unsupported core frame prefix.
+/// Core frame prefix parse error.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
     Truncated { required: usize, actual: usize },
@@ -98,12 +98,11 @@ fn field(bytes: &[u8; HEADER_LEN], offset: usize, width: usize) -> u32 {
 impl FrameHeader {
     /// Parse a 16-bit big-endian DTS Core frame prefix.
     ///
-    /// This validates the frame boundary and basic format only. It does not
-    /// validate the rest of the header, CRC, or coded audio.
+    /// This checks the frame boundary and basic format. `CoreHeader` checks
+    /// coding metadata; subframe parsing checks coded audio.
     ///
     /// # Errors
-    /// Returns an error for a short prefix, unsupported packing or frame type,
-    /// or a reserved field value.
+    /// Checks prefix length, packing, frame type, and reserved fields.
     #[allow(clippy::cast_possible_truncation)] // All extracted fields fit in six bits.
     pub fn parse(input: &[u8]) -> Result<Self, Error> {
         let prefix: &[u8; HEADER_LEN] = input
@@ -153,7 +152,8 @@ impl FrameHeader {
             13 => 48_000,
             _ => return Err(Error::ReservedSampleRate),
         };
-        // ETSI Table 5-7 gives nominal target rates. Open rate has no target.
+        // ETSI Table 5-7 gives nominal target rates. Open rate denotes an
+        // unspecified target.
         let target_bit_rate_bps = match field(prefix, 70, 5) {
             0 => Some(32_000),
             1 => Some(56_000),
@@ -201,7 +201,7 @@ impl FrameHeader {
 pub struct DvdPacketHeader {
     pub stream_number: u8,
     pub frame_starts: u8,
-    /// Payload offset of the first frame start. `None` means no frame starts.
+    /// Payload offset of the first frame start. `None` marks a continuation packet.
     pub first_frame_offset: Option<usize>,
 }
 
@@ -217,8 +217,7 @@ impl DvdPacketHeader {
     /// Parse the four-byte DVD DTS header in one complete PES payload.
     ///
     /// # Errors
-    /// Rejects a short payload, a non-DTS substream, or a pointer that does not
-    /// identify a frame start or the end of a continuation-only payload.
+    /// Checks payload length, DTS substream ID, and frame pointer position.
     pub fn parse(payload: &[u8]) -> Result<Self, DvdPacketError> {
         let header = payload.get(..4).ok_or(DvdPacketError::Truncated {
             actual: payload.len(),
@@ -252,7 +251,7 @@ impl DvdPacketHeader {
     }
 }
 
-/// A complete borrowed DTS Core frame. Coded audio is not yet validated.
+/// A complete borrowed DTS Core frame with a checked prefix.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Frame<'a> {
     pub header: FrameHeader,
@@ -394,7 +393,7 @@ mod tests {
     #[test]
     fn parses_generated_mux_dts_packet_headers() {
         // Observed from the generated VOB. Reproduce with the fixture command
-        // in testdata/dts/manifest.json. No muxer implementation was read.
+        // in testdata/dts/manifest.json.
         let first = DvdPacketHeader::parse(&[0x88, 2, 0, 1, 0x7f]).unwrap();
         assert_eq!(first.stream_number, 0);
         assert_eq!(first.frame_starts, 2);

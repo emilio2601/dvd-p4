@@ -191,7 +191,7 @@ pub struct SubframeSideInfo {
     pub audio_bit_offset: usize,
 }
 
-/// Invalid or unsupported subframe syntax.
+/// Subframe side-information parse error.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SideError {
     Truncated,
@@ -207,7 +207,7 @@ impl SubframeSideInfo {
     /// Parse the first subframe's side information from a complete Core frame.
     ///
     /// # Errors
-    /// Rejects truncated, reserved, or unsupported side information.
+    /// Checks side-information bounds, reserved fields, and codebooks.
     #[allow(clippy::too_many_lines)] // Syntax follows the transmitted field groups.
     #[allow(clippy::cast_possible_truncation)] // Every cast follows a bounded bit read.
     pub fn parse_first(bytes: &[u8], header: &CoreHeader) -> Result<Self, SideError> {
@@ -217,7 +217,7 @@ impl SubframeSideInfo {
     /// Parse one subframe at its bit offset in a complete Core frame.
     ///
     /// # Errors
-    /// Rejects truncated, reserved, or unsupported side information.
+    /// Checks side-information bounds, reserved fields, and codebooks.
     #[allow(clippy::too_many_lines)] // Syntax follows the transmitted field groups.
     #[allow(clippy::cast_possible_truncation)] // Every cast follows a bounded bit read.
     pub fn parse_at(bytes: &[u8], header: &CoreHeader, offset: usize) -> Result<Self, SideError> {

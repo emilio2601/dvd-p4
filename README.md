@@ -122,7 +122,7 @@ espflash --version; clang --version; cmake --version; python3 --version
 
 - `docs/ARCHITECTURE.md`: crate and memory boundaries, MPEG-2 subset
 - `docs/MPEG2.md`: video decoder equations and clause map
-- `docs/AUDIO_FORMATS.md`: LPCM, AC-3, MP2 contracts and sources
+- `docs/AUDIO_FORMATS.md`: LPCM, AC-3, MP2, DTS contracts and sources
 - `docs/DVD_NAVIGATION.md`: UDF, Program Stream, IFO, menus, seeking, subtitles, captions
 - `docs/COMPANION.md`: proxy wire format and runtime rules
 - `docs/TESTING.md`: fixtures, commands, and evidence rules
