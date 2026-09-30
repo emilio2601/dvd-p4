@@ -143,6 +143,15 @@ impl<S: Storage> Index<S> {
             .map(|spu| (spu.pts, spu.stream, spu.bytes.as_ref()))
     }
 
+    /// Reports whether all selected subpicture units ended before this NAV.
+    #[must_use]
+    pub fn clean_at(&self, sector: u32) -> bool {
+        self.storage
+            .entries()
+            .iter()
+            .any(|entry| entry.sector == sector && entry.clean_spu)
+    }
+
     /// Finds a restart point without treating a local scan as route bounds.
     #[must_use]
     pub fn anchor_before(&self, target: u64) -> Option<&Entry> {
@@ -153,6 +162,17 @@ impl<S: Storage> Index<S> {
                 .rev()
                 .find(|e| e.safe == Some(true) && e.start <= (target / 8).saturating_sub(90_000))
         })?
+    }
+}
+
+impl Index {
+    /// Makes an empty subtitle history for a route with no selected stream.
+    #[must_use]
+    pub fn empty() -> Self {
+        Self {
+            storage: HeapStorage::default(),
+            fast: true,
+        }
     }
 }
 
@@ -259,14 +279,30 @@ fn nav_at(cell: &Cell, sector: u32, block: &[u8; 2048]) -> io::Result<Option<Nav
 pub fn find_nav(
     cells: &[Cell],
     target: u32,
+    read: impl FnMut(u32, &mut [u8]) -> io::Result<usize>,
+    poll: impl FnMut() -> io::Result<()>,
+) -> io::Result<NavLookup> {
+    let mut input = vec![0_u8; 16 * 2048];
+    find_nav_with_input(cells, target, &mut input, read, poll)
+}
+
+/// Finds NAV timing with caller-owned 16-sector read storage.
+/// # Errors
+/// Rejects short storage and the same invalid data as [`find_nav`].
+pub fn find_nav_with_input(
+    cells: &[Cell],
+    target: u32,
+    input: &mut [u8],
     mut read: impl FnMut(u32, &mut [u8]) -> io::Result<usize>,
     mut poll: impl FnMut() -> io::Result<()>,
 ) -> io::Result<NavLookup> {
+    if input.len() < 16 * 2048 {
+        return Err(invalid("NAV input storage"));
+    }
     let total = route_len(cells)?;
     if total == 0 {
         return Err(invalid("empty route"));
     }
-    let mut input = vec![0_u8; 16 * 2048];
     let mut probe = |mut rank: u64, limit: u64| -> io::Result<(u64, NavPoint)> {
         let stop = total.min(rank.saturating_add(limit));
         while rank < stop {
@@ -330,9 +366,27 @@ pub fn find_nav_from_hint(
     cells: &[Cell],
     target: u32,
     hint: u32,
+    read: impl FnMut(u32, &mut [u8]) -> io::Result<usize>,
+    poll: impl FnMut() -> io::Result<()>,
+) -> io::Result<Option<NavLookup>> {
+    let mut input = vec![0_u8; 16 * 2048];
+    find_nav_from_hint_with_input(cells, target, hint, &mut input, read, poll)
+}
+
+/// Uses a NAV hint with caller-owned 16-sector read storage.
+/// # Errors
+/// Rejects short storage and the same invalid data as [`find_nav_from_hint`].
+pub fn find_nav_from_hint_with_input(
+    cells: &[Cell],
+    target: u32,
+    hint: u32,
+    input: &mut [u8],
     mut read: impl FnMut(u32, &mut [u8]) -> io::Result<usize>,
     mut poll: impl FnMut() -> io::Result<()>,
 ) -> io::Result<Option<NavLookup>> {
+    if input.len() < 16 * 2048 {
+        return Err(invalid("NAV input storage"));
+    }
     let Some(hint_cell) = cells
         .iter()
         .find(|cell| (cell.first_sector.0..=cell.last_sector.0).contains(&hint))
@@ -368,8 +422,15 @@ pub fn find_nav_from_hint(
     if first.start > hinted.start || hinted.start > target || hinted.start > last.start {
         return Ok(None);
     }
-    let Some(before) =
-        find_nav_forward_bounded(cells, hinted, target, FORWARD_COST_SECTORS, read, poll)?
+    let Some(before) = find_nav_forward_bounded_with_input(
+        cells,
+        hinted,
+        target,
+        FORWARD_COST_SECTORS,
+        input,
+        read,
+        poll,
+    )?
     else {
         return Ok(None);
     };
@@ -394,6 +455,20 @@ pub fn find_nav_forward(
     find_nav_forward_bounded(cells, start, target, 32_768, read, poll)
 }
 
+/// Reads forward with caller-owned 16-sector read storage.
+/// # Errors
+/// Rejects short storage and the same invalid data as [`find_nav_forward`].
+pub fn find_nav_forward_with_input(
+    cells: &[Cell],
+    start: NavPoint,
+    target: u32,
+    input: &mut [u8],
+    read: impl FnMut(u32, &mut [u8]) -> io::Result<usize>,
+    poll: impl FnMut() -> io::Result<()>,
+) -> io::Result<Option<NavPoint>> {
+    find_nav_forward_bounded_with_input(cells, start, target, 32_768, input, read, poll)
+}
+
 /// Searches forward with a caller-selected sector budget.
 /// # Errors
 /// Rejects invalid reads or NAV/IFO mismatches and propagates I/O failures.
@@ -405,10 +480,33 @@ pub fn find_nav_forward_bounded(
     read: impl FnMut(u32, &mut [u8]) -> io::Result<usize>,
     poll: impl FnMut() -> io::Result<()>,
 ) -> io::Result<Option<NavPoint>> {
-    Ok(
-        find_nav_forward_window(cells, start, target, start.start, max_sectors, read, poll)?
-            .map(|(before, _)| before),
-    )
+    let mut input = vec![0_u8; 16 * 2048];
+    find_nav_forward_bounded_with_input(cells, start, target, max_sectors, &mut input, read, poll)
+}
+
+/// Searches forward with caller-owned 16-sector read storage.
+/// # Errors
+/// Rejects short storage and the same invalid data as [`find_nav_forward_bounded`].
+pub fn find_nav_forward_bounded_with_input(
+    cells: &[Cell],
+    start: NavPoint,
+    target: u32,
+    max_sectors: u32,
+    input: &mut [u8],
+    read: impl FnMut(u32, &mut [u8]) -> io::Result<usize>,
+    poll: impl FnMut() -> io::Result<()>,
+) -> io::Result<Option<NavPoint>> {
+    Ok(find_nav_forward_window_with_input(
+        cells,
+        start,
+        target,
+        start.start,
+        max_sectors,
+        input,
+        read,
+        poll,
+    )?
+    .map(|(before, _)| before))
 }
 
 /// Finds the target NAV and an earlier NAV in one bounded forward read.
@@ -421,6 +519,32 @@ pub fn find_nav_forward_window(
     target: u32,
     early_target: u32,
     max_sectors: u32,
+    read: impl FnMut(u32, &mut [u8]) -> io::Result<usize>,
+    poll: impl FnMut() -> io::Result<()>,
+) -> io::Result<Option<(NavPoint, NavPoint)>> {
+    let mut input = vec![0_u8; 16 * 2048];
+    find_nav_forward_window_with_input(
+        cells,
+        start,
+        target,
+        early_target,
+        max_sectors,
+        &mut input,
+        read,
+        poll,
+    )
+}
+
+/// Finds the target and earlier NAV with caller-owned 16-sector read storage.
+/// # Errors
+/// Rejects short storage and the same invalid data as [`find_nav_forward_window`].
+pub fn find_nav_forward_window_with_input(
+    cells: &[Cell],
+    start: NavPoint,
+    target: u32,
+    early_target: u32,
+    max_sectors: u32,
+    input: &mut [u8],
     mut read: impl FnMut(u32, &mut [u8]) -> io::Result<usize>,
     mut poll: impl FnMut() -> io::Result<()>,
 ) -> io::Result<Option<(NavPoint, NavPoint)>> {
@@ -430,7 +554,9 @@ pub fn find_nav_forward_window(
     if target < start.start || early_target > target {
         return Ok(None);
     }
-    let mut input = vec![0_u8; 16 * 2048];
+    if input.len() < 16 * 2048 {
+        return Err(invalid("NAV input storage"));
+    }
     let mut scanned = 0_u32;
     let mut before = start;
     let mut early = start;
@@ -521,6 +647,218 @@ pub fn nav_window(cells: &[Cell], first: NavPoint, last: NavPoint) -> io::Result
     Err(invalid("NAV window outside route"))
 }
 
+/// Restart state for a time search. Live playback decodes ten seconds of
+/// video before the requested time to collect new captions and subpictures.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum RestartPolicy {
+    #[default]
+    Exact,
+    Live,
+}
+
+impl RestartPolicy {
+    const LIVE_PREROLL_TICKS: u64 = 10 * 720_000;
+
+    #[must_use]
+    pub const fn search_tick(self, requested: u64) -> u64 {
+        match self {
+            Self::Exact => requested,
+            Self::Live => requested.saturating_sub(Self::LIVE_PREROLL_TICKS),
+        }
+    }
+
+    #[must_use]
+    pub const fn allow_caption_restart(self) -> bool {
+        matches!(self, Self::Live)
+    }
+
+    #[must_use]
+    pub fn resume_tick(self, requested: u64, lookup: NavLookup) -> u64 {
+        requested.clamp(
+            u64::from(lookup.first.start) * 8,
+            u64::from(lookup.last.end.saturating_sub(9_000).max(lookup.last.start)) * 8,
+        )
+    }
+}
+
+/// How a local seek found its NAV position.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LocalMode {
+    Forward,
+    TimeMap,
+    Binary,
+}
+
+impl LocalMode {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Forward => "forward",
+            Self::TimeMap => "time-map",
+            Self::Binary => "binary",
+        }
+    }
+}
+
+/// A safe local restart found by [`search_local`].
+pub struct LocalStart {
+    pub tick: u64,
+    pub sector: u32,
+    pub entries: usize,
+    pub lookup: NavLookup,
+    pub rate: Option<u32>,
+    pub mode: LocalMode,
+}
+
+/// Platform reads and storage for one local seek. Each method must validate
+/// NAV records with the shared search functions before returning a point.
+pub trait LocalSearchOps {
+    /// # Errors
+    /// Returns a sector-read, NAV, cancellation, or resource error.
+    fn forward(
+        &mut self,
+        cells: &[Cell],
+        from: NavPoint,
+        target: u32,
+        early: u32,
+    ) -> io::Result<Option<(NavPoint, NavPoint)>>;
+
+    /// # Errors
+    /// Returns a sector-read, NAV, cancellation, or resource error.
+    fn find_hint(&mut self, cells: &[Cell], early: u32, hint: u32)
+    -> io::Result<Option<NavLookup>>;
+
+    /// # Errors
+    /// Returns a sector-read, NAV, cancellation, or resource error.
+    fn binary(&mut self, cells: &[Cell], early: u32) -> io::Result<NavLookup>;
+
+    /// # Errors
+    /// Returns a sector-read, NAV, cancellation, or resource error.
+    fn advance(
+        &mut self,
+        cells: &[Cell],
+        from: NavPoint,
+        target: u32,
+    ) -> io::Result<Option<NavPoint>>;
+
+    /// # Errors
+    /// Returns a sector-read, scan, cancellation, or resource error.
+    fn anchor(
+        &mut self,
+        window: &[Cell],
+        target: u64,
+        mode: LocalMode,
+    ) -> io::Result<Option<(u32, usize)>>;
+}
+
+/// Chooses recent, time-map, then binary NAV search. It retries the GOP scan
+/// from two, four, eight, and sixteen seconds before the search target.
+/// `hint` may return no sector when a time map is unavailable or too costly.
+/// # Errors
+/// Returns read, NAV, cancellation, scan, and storage errors from `ops`.
+pub fn search_local(
+    cells: &[Cell],
+    target: u64,
+    recent: Option<(NavLookup, Option<u32>)>,
+    map_rate: Option<u32>,
+    mut hint: impl FnMut(u32, u32) -> Option<u32>,
+    ops: &mut impl LocalSearchOps,
+) -> io::Result<Option<LocalStart>> {
+    let target_90 = u32::try_from(target / 8).unwrap_or(u32::MAX);
+    let forward = if let Some((previous, recent_rate)) = recent {
+        let estimated = match (recent_rate, map_rate) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        if prefer_forward(previous.before, target_90, estimated) {
+            let clamped = RestartPolicy::Live.resume_tick(target, previous);
+            ops.forward(
+                cells,
+                previous.before,
+                u32::try_from(clamped / 8).map_err(invalid)?,
+                u32::try_from(clamped / 8)
+                    .map_err(invalid)?
+                    .saturating_sub(2 * 90_000),
+            )?
+            .map(|(before, early)| (NavLookup { before, ..previous }, early))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    for seconds in [2_u32, 4, 8, 16] {
+        let (lookup, early, mode) = if seconds == 2 {
+            if let Some((lookup, early)) = forward {
+                (lookup, early, LocalMode::Forward)
+            } else {
+                let early_time = target_90.saturating_sub(seconds * 90_000);
+                let mapped = hint(early_time, seconds)
+                    .map(|sector| ops.find_hint(cells, early_time, sector))
+                    .transpose()?
+                    .flatten();
+                let (lookup, mode) = if let Some(lookup) = mapped {
+                    (lookup, LocalMode::TimeMap)
+                } else {
+                    (ops.binary(cells, early_time)?, LocalMode::Binary)
+                };
+                (lookup, lookup.before, mode)
+            }
+        } else {
+            let early_time = target_90.saturating_sub(seconds * 90_000);
+            let mapped = hint(early_time, seconds)
+                .map(|sector| ops.find_hint(cells, early_time, sector))
+                .transpose()?
+                .flatten();
+            let (lookup, mode) = if let Some(lookup) = mapped {
+                (lookup, LocalMode::TimeMap)
+            } else {
+                (ops.binary(cells, early_time)?, LocalMode::Binary)
+            };
+            (lookup, lookup.before, mode)
+        };
+        let tick = RestartPolicy::Live.resume_tick(target, lookup);
+        if tick / 8 < u64::from(lookup.first.start) + 90_000 {
+            return Ok(Some(LocalStart {
+                tick,
+                sector: lookup.first.sector,
+                entries: 0,
+                lookup,
+                rate: map_rate,
+                mode,
+            }));
+        }
+        let before = if mode == LocalMode::Forward {
+            lookup.before
+        } else {
+            let Some(before) = ops.advance(
+                cells,
+                lookup.before,
+                u32::try_from(tick / 8).map_err(invalid)?,
+            )?
+            else {
+                return Ok(None);
+            };
+            before
+        };
+        let window = nav_window(cells, early, before)?;
+        if let Some((sector, entries)) = ops.anchor(&window, tick, mode)? {
+            return Ok(Some(LocalStart {
+                tick,
+                sector,
+                entries,
+                lookup: NavLookup { before, ..lookup },
+                rate: sectors_per_second(early, before).or(map_rate),
+                mode,
+            }));
+        }
+        if early.sector == lookup.first.sector {
+            break;
+        }
+    }
+    Ok(None)
+}
+
 /// Platform-selected scan bounds. Defaults match local host playback.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
@@ -530,6 +868,8 @@ pub struct Limits {
     pub read_sectors: usize,
     /// Bit mask of physical SPU streams retained for restart.
     pub subtitle_streams: u32,
+    /// Permit a video restart with empty line-21 caption memories.
+    pub allow_caption_restart: bool,
 }
 impl Default for Limits {
     fn default() -> Self {
@@ -539,6 +879,7 @@ impl Default for Limits {
             video_unit_bytes: 4 * 1024 * 1024,
             read_sectors: 32,
             subtitle_streams: u32::MAX,
+            allow_caption_restart: false,
         }
     }
 }
@@ -565,6 +906,35 @@ pub fn build_in<S: Storage>(
     cells: &[Cell],
     limits: Limits,
     storage: S,
+    read: impl FnMut(u32, &mut [u8]) -> io::Result<usize>,
+    poll: impl FnMut() -> io::Result<()>,
+) -> io::Result<Index<S>> {
+    if !(1..=32).contains(&limits.read_sectors) {
+        return Err(invalid("invalid scan limits"));
+    }
+    let mut parser_storage = vec![0; MAX_UNIT_BYTES];
+    let mut input = vec![0; limits.read_sectors * 2048];
+    build_in_with_scratch(
+        cells,
+        limits,
+        storage,
+        &mut parser_storage,
+        &mut input,
+        read,
+        poll,
+    )
+}
+
+/// Scans with caller-owned parser and sector read storage.
+/// # Errors
+/// Rejects short storage and the same invalid data as [`build_in`].
+#[allow(clippy::too_many_lines)]
+pub fn build_in_with_scratch<S: Storage>(
+    cells: &[Cell],
+    limits: Limits,
+    storage: S,
+    parser_storage: &mut [u8],
+    input: &mut [u8],
     mut read: impl FnMut(u32, &mut [u8]) -> io::Result<usize>,
     mut poll: impl FnMut() -> io::Result<()>,
 ) -> io::Result<Index<S>> {
@@ -579,16 +949,17 @@ pub fn build_in<S: Storage>(
     {
         return Err(invalid("invalid scan limits"));
     }
+    if parser_storage.len() < MAX_UNIT_BYTES || input.len() < limits.read_sectors * 2048 {
+        return Err(invalid("scan scratch storage"));
+    }
     let mut index = Index {
         storage,
         fast: true,
     };
-    let mut storage = vec![0; MAX_UNIT_BYTES];
-    let mut parser = ProgramStreamParser::new(&mut storage);
+    let mut parser = ProgramStreamParser::new(parser_storage);
     let mut units = StartCodeUnitAssembler::new(limits.video_unit_bytes);
     let mut assemblies: [Assembly; 32] = std::array::from_fn(|_| Assembly::default());
     let mut saved_bytes = 0_usize;
-    let mut input = vec![0; limits.read_sectors * 2048];
     let mut video_offset = 0_u64;
     for cell in cells {
         let mut sector = u64::from(cell.first_sector.0);
@@ -648,7 +1019,8 @@ pub fn build_in<S: Storage>(
                         Status::Event(Event::Video { payload, .. }) => {
                             units
                                 .push(payload, |unit| {
-                                    if unit.start_code.code == 0xb2
+                                    if !limits.allow_caption_restart
+                                        && unit.start_code.code == 0xb2
                                         && unit.payload.starts_with(b"CC")
                                     {
                                         index.fast = false;
@@ -784,6 +1156,148 @@ mod tests {
     }
 
     #[test]
+    fn live_caption_restart_keeps_local_video_search_available() {
+        let scan = |allow_caption_restart| {
+            build(
+                &[cell()],
+                Limits {
+                    subtitle_streams: 0,
+                    allow_caption_restart,
+                    ..Limits::default()
+                },
+                |sector, dst| {
+                    let mut block = [0; 2048];
+                    if sector == 11 {
+                        let video = [0, 0, 1, 0xb2, b'C', b'C', 1, 0xf8, 0, 0, 1, 0, 0, 0];
+                        let length = u16::try_from(3 + 5 + video.len()).unwrap();
+                        let mut packet = vec![0, 0, 1, 0xe0];
+                        packet.extend_from_slice(&length.to_be_bytes());
+                        packet.extend_from_slice(&[0x80, 0x80, 5, 0x21, 0, 5, 0xbf, 0x21]);
+                        packet.extend_from_slice(&video);
+                        let padding = u16::try_from(2048 - packet.len() - 6).unwrap();
+                        packet.extend([0, 0, 1, 0xbe]);
+                        packet.extend(padding.to_be_bytes());
+                        packet.resize(2048, 0xff);
+                        block.copy_from_slice(&packet);
+                    } else {
+                        block[..6].copy_from_slice(&[0, 0, 1, 0xbe, 7, 0xfa]);
+                        block[6..].fill(0xff);
+                    }
+                    dst[..2048].copy_from_slice(&block);
+                    Ok(2048)
+                },
+                || Ok(()),
+            )
+            .unwrap()
+        };
+        assert!(!scan(false).fast_enabled());
+        assert!(scan(true).fast_enabled());
+    }
+
+    #[test]
+    fn live_restart_searches_ten_seconds_early() {
+        let requested = 60 * 60 * 720_000;
+        assert_eq!(
+            RestartPolicy::Live.search_tick(requested),
+            requested - 10 * 720_000
+        );
+        assert_eq!(RestartPolicy::Live.search_tick(5 * 720_000), 0);
+        assert_eq!(RestartPolicy::Exact.search_tick(requested), requested);
+        assert!(RestartPolicy::Live.allow_caption_restart());
+        assert!(!RestartPolicy::Exact.allow_caption_restart());
+    }
+
+    #[test]
+    fn local_planner_retries_an_earlier_window_after_an_unsafe_anchor() {
+        struct Mock {
+            probes: Vec<u32>,
+            scans: usize,
+        }
+        impl LocalSearchOps for Mock {
+            fn forward(
+                &mut self,
+                _: &[Cell],
+                _: NavPoint,
+                _: u32,
+                _: u32,
+            ) -> io::Result<Option<(NavPoint, NavPoint)>> {
+                panic!("no recent NAV point")
+            }
+            fn find_hint(&mut self, _: &[Cell], _: u32, _: u32) -> io::Result<Option<NavLookup>> {
+                panic!("no time-map hint")
+            }
+            fn binary(&mut self, _: &[Cell], early: u32) -> io::Result<NavLookup> {
+                self.probes.push(early);
+                let before = NavPoint {
+                    sector: 20 + early / 90_000,
+                    start: early,
+                    end: early + 90_000,
+                    end_sector: 20 + early / 90_000,
+                };
+                Ok(NavLookup {
+                    first: NavPoint {
+                        sector: 10,
+                        start: 0,
+                        end: 90_000,
+                        end_sector: 10,
+                    },
+                    last: NavPoint {
+                        sector: 100,
+                        start: 30 * 90_000,
+                        end: 31 * 90_000,
+                        end_sector: 100,
+                    },
+                    before,
+                })
+            }
+            fn advance(
+                &mut self,
+                _: &[Cell],
+                _: NavPoint,
+                target: u32,
+            ) -> io::Result<Option<NavPoint>> {
+                Ok(Some(NavPoint {
+                    sector: 20 + target / 90_000,
+                    start: target,
+                    end: target + 90_000,
+                    end_sector: 20 + target / 90_000,
+                }))
+            }
+            fn anchor(
+                &mut self,
+                window: &[Cell],
+                _: u64,
+                _: LocalMode,
+            ) -> io::Result<Option<(u32, usize)>> {
+                self.scans += 1;
+                Ok((self.scans == 2).then_some((window[0].first_sector.0, 3)))
+            }
+        }
+        let mut route = cell();
+        route.last_sector.0 = 100;
+        route.last_vobu_start.0 = 100;
+        let mut mock = Mock {
+            probes: Vec::new(),
+            scans: 0,
+        };
+        let start = search_local(
+            &[route],
+            20 * 90_000 * 8,
+            None,
+            None,
+            |_, _| None,
+            &mut mock,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(mock.probes, [18 * 90_000, 16 * 90_000]);
+        assert_eq!(mock.scans, 2);
+        assert_eq!(start.mode, LocalMode::Binary);
+        assert_eq!(start.sector, 36);
+        assert_eq!(start.tick, 20 * 90_000 * 8);
+    }
+
+    #[test]
     fn binary_nav_lookup_skips_most_of_a_long_route() {
         use dvd_p4_dvd_ifo::VobSector;
         let mut cell = cell();
@@ -791,9 +1305,11 @@ mod tests {
         cell.last_vobu_start = VobSector(99_910);
         cell.last_sector = VobSector(100_009);
         let mut sectors_read = 0;
-        let lookup = find_nav(
+        let mut input = vec![0; 16 * 2048];
+        let lookup = find_nav_with_input(
             &[cell],
             500 * 90_000,
+            &mut input,
             |sector, dst| {
                 for (n, block) in dst.as_chunks_mut::<2048>().0.iter_mut().enumerate() {
                     let at = sector + u32::try_from(n).unwrap();
@@ -879,8 +1395,10 @@ mod tests {
     #[test]
     fn nav_only_bounds_clamp_without_codec_or_subtitle_storage() {
         let mut polls = 0;
-        let bounds = scan_bounds(
+        let mut input = vec![0; 16 * 2048];
+        let bounds = scan_bounds_with_input(
             &[cell()],
+            &mut input,
             |sector, dst| {
                 let start = 90_000 + (sector - 10) * 45_000;
                 dst[..2048].copy_from_slice(&nav_sector(sector, start, start + 45_000));
@@ -946,9 +1464,15 @@ mod tests {
     fn partial_sector_reads_advance_without_skipping_input() {
         let mut reads = Vec::new();
         let mut polls = 0;
-        let index = build(
+        let limits = Limits::default();
+        let mut parser_storage = vec![0; MAX_UNIT_BYTES];
+        let mut input = vec![0; limits.read_sectors * 2048];
+        let index = build_in_with_scratch(
             &[cell()],
-            Limits::default(),
+            limits,
+            HeapStorage::default(),
+            &mut parser_storage,
+            &mut input,
             |sector, dst| {
                 reads.push((sector, dst.len()));
                 // Independent PS padding packet fills exactly one DVD sector.
@@ -1055,10 +1579,25 @@ impl RouteBounds {
 /// Propagates cancellation and I/O errors. An empty NAV route returns `None`.
 pub fn scan_bounds(
     cells: &[Cell],
+    read: impl FnMut(u32, &mut [u8]) -> io::Result<usize>,
+    poll: impl FnMut() -> io::Result<()>,
+) -> io::Result<Option<RouteBounds>> {
+    let mut input = vec![0; 16 * 2048];
+    scan_bounds_with_input(cells, &mut input, read, poll)
+}
+
+/// Scans route NAV timing with caller-owned 16-sector read storage.
+/// # Errors
+/// Rejects short storage and the same invalid data as [`scan_bounds`].
+pub fn scan_bounds_with_input(
+    cells: &[Cell],
+    input: &mut [u8],
     mut read: impl FnMut(u32, &mut [u8]) -> io::Result<usize>,
     mut poll: impl FnMut() -> io::Result<()>,
 ) -> io::Result<Option<RouteBounds>> {
-    let mut input = vec![0; 16 * 2048];
+    if input.len() < 16 * 2048 {
+        return Err(invalid("NAV input storage"));
+    }
     let mut first = None;
     let mut previous = None;
     let mut last = 0;

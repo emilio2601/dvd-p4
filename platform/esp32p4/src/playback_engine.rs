@@ -1476,7 +1476,7 @@ fn resolve_resume_target<B: PlaybackBackend>(
         return Ok(None);
     };
     let mut read_error = None;
-    let bounds = dvd_p4_playback::seek::scan_bounds(
+    let bounds = dvd_p4_playback::seek::scan_bounds_with_input(
         cells,
         |sector, dst| {
             let read = locate_vob(
@@ -1586,7 +1586,7 @@ fn link_run<B: PlaybackBackend>(
     let drive = DvdMmcDevice::probe(&mut *transport)
         .map_err(|error| device_failure("drive probe", error))?;
     let mut udf = UdfReader::mount(drive).map_err(|error| udf_failure("UDF mount", error))?;
-    let (cells, vobs, selected_audio, subtitles, allow_local, map_hint, map_rate) =
+    let (cells, vobs, selected_audio, subtitles, allow_local, map_hints, map_rate) =
         if let Some(resolved) = resolved {
             if udf.device_mut().transport_mut().media_generation() != resolved.generation {
                 return Err(SessionFailure::Selection(
@@ -1622,7 +1622,7 @@ fn link_run<B: PlaybackBackend>(
                 },
                 false,
                 None,
-                None,
+                [None; 4],
             )
         } else {
             let manager_bytes = metadata.load(&mut udf, 0)?;
@@ -1684,30 +1684,39 @@ fn link_run<B: PlaybackBackend>(
             let control = udf.device_mut().transport_mut().control_mut();
             control.install_subtitles(available_subtitles);
             let selected_subtitle = control.subtitle_track();
-            let allow_local = selected_subtitle == 0 && !set.has_declared_captions();
-            let (map_hint, map_rate) = if allow_local && route.first_cell() == 1 {
+            let allow_local = true;
+            let (map_hints, map_rate) = if allow_local && route.first_cell() == 1 {
                 udf.device_mut()
                     .transport_mut()
                     .control()
                     .resume_tick()
-                    .and_then(|tick| u32::try_from(tick / 8).ok())
+                    .and_then(|tick| {
+                        u32::try_from(
+                            dvd_p4_playback::seek::RestartPolicy::Live.search_tick(tick) / 8,
+                        )
+                        .ok()
+                    })
                     .and_then(|target| {
                         let map = set.time_map(route.pgc_number()).ok().flatten()?;
                         let rate = map.local_sectors_per_second(target);
-                        let early = target.saturating_sub(2 * 90_000);
-                        let hint = map.sector_before(early).and_then(|(sector, time)| {
-                            rate.filter(|&rate| {
-                                u64::from(target.saturating_sub(time)) * u64::from(rate)
-                                    <= u64::from(dvd_p4_playback::seek::FORWARD_COST_SECTORS)
-                                        * 90_000
+                        let hints = [2_u32, 4, 8, 16].map(|seconds| {
+                            let early = target.saturating_sub(seconds * 90_000);
+                            map.sector_before(early).and_then(|(sector, time)| {
+                                map.local_sectors_per_second(early)
+                                    .filter(|&rate| {
+                                        u64::from(target.saturating_sub(time)) * u64::from(rate)
+                                            <= u64::from(
+                                                dvd_p4_playback::seek::FORWARD_COST_SECTORS,
+                                            ) * 90_000
+                                    })
+                                    .map(|_| sector.0)
                             })
-                            .map(|_| sector.0)
                         });
-                        Some((hint, rate))
+                        Some((hints, rate))
                     })
-                    .unwrap_or((None, None))
+                    .unwrap_or(([None; 4], None))
             } else {
-                (None, None)
+                ([None; 4], None)
             };
             let subtitles = SubtitleRoute {
                 navigation: None,
@@ -1741,7 +1750,7 @@ fn link_run<B: PlaybackBackend>(
                 selected_audio,
                 subtitles,
                 allow_local,
-                map_hint,
+                map_hints,
                 map_rate,
             )
         };
@@ -1756,7 +1765,7 @@ fn link_run<B: PlaybackBackend>(
         subtitles,
         playback_seek::LocalOptions {
             allow: allow_local,
-            map_hint,
+            map_hints,
             map_rate,
         },
         seek_cache,
@@ -1859,6 +1868,7 @@ fn link_run<B: PlaybackBackend>(
             }
             None => break,
         }
+    sector_input: &mut [u8],
     }
     Ok(report)
 }
@@ -1866,6 +1876,7 @@ fn link_run<B: PlaybackBackend>(
 /// Waits for a video presentation credit without trapping later audio behind
 /// the pending frame. Host clock/credit telemetry wakes the loop at least once
 /// per clock interval, at which point newly decoded audio is drained first.
+        sector_input,
 #[allow(clippy::too_many_arguments)]
 fn send_frame_without_starving_audio<B: PlaybackBackend>(
     transport: &mut B,
@@ -2150,6 +2161,7 @@ fn read_batch<B: PlaybackBackend>(
             gap: true,
         });
     }
+        free[0].as_mut(),
     let file_offset = u64::from(block) * 2_048;
     let len = usize::try_from(vob.information_length.saturating_sub(file_offset))
         .unwrap_or(usize::MAX)

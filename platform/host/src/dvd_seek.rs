@@ -3,7 +3,7 @@ use crate::{dvd_decode::Observer, dvd_source::DvdBlockDevice};
 use dvd_p4_dvd_ifo::{Cell, TimeMap};
 #[cfg(test)]
 use dvd_p4_host::drive::DriveSpec;
-use dvd_p4_playback::seek::{self, Index};
+use dvd_p4_playback::seek::{self, Index, RestartPolicy};
 use dvd_p4_udf::{UdfFile, UdfReader};
 use std::io;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -15,6 +15,7 @@ pub(crate) struct Cache {
     key: Vec<(u64, u64)>,
     index: Option<Index>,
     recent: Option<Recent>,
+    restart: RestartPolicy,
     #[cfg(test)]
     last_local_sectors: Option<u64>,
 }
@@ -22,14 +23,6 @@ struct Recent {
     key: Vec<(u64, u64)>,
     lookup: seek::NavLookup,
     rate: Option<u32>,
-}
-struct LocalStart {
-    tick: u64,
-    sector: u32,
-    entries: usize,
-    lookup: seek::NavLookup,
-    mode: &'static str,
-    sectors_per_second: Option<u32>,
 }
 struct BufferedRead {
     sector: u32,
@@ -88,7 +81,254 @@ fn read_cached(
     );
     Ok(bytes)
 }
+
+fn local_read(
+    udf: &mut UdfReader<DvdBlockDevice>,
+    files: &[UdfFile],
+    sectors_read: &std::cell::Cell<u64>,
+    read_failed: &std::cell::Cell<bool>,
+    sector: u32,
+    dst: &mut [u8],
+) -> io::Result<usize> {
+    let (file, offset, count) =
+        crate::dvd_decode::locate(files, u64::from(sector), (dst.len() / 2048) as u64)?;
+    let bytes = count as usize * 2048;
+    udf.read_file_blocks(files[file], offset, &mut dst[..bytes])
+        .map_err(|error| {
+            read_failed.set(true);
+            invalid(error)
+        })?;
+    sectors_read.set(sectors_read.get() + u64::from(count));
+    Ok(bytes)
+}
+
+struct HostLocalIo<'a> {
+    udf: &'a mut UdfReader<DvdBlockDevice>,
+    files: &'a [UdfFile],
+    observer: &'a mut dyn Observer,
+    sectors_read: &'a std::cell::Cell<u64>,
+    read_failed: &'a std::cell::Cell<bool>,
+    buffered: Vec<BufferedRead>,
+    allow_caption_restart: bool,
+}
+
+impl seek::LocalSearchOps for HostLocalIo<'_> {
+    fn forward(
+        &mut self,
+        cells: &[Cell],
+        from: seek::NavPoint,
+        target: u32,
+        early: u32,
+    ) -> io::Result<Option<(seek::NavPoint, seek::NavPoint)>> {
+        self.buffered.clear();
+        let Self {
+            udf,
+            files,
+            observer,
+            sectors_read,
+            read_failed,
+            buffered,
+            ..
+        } = self;
+        seek::find_nav_forward_window(
+            cells,
+            from,
+            target,
+            early,
+            seek::FORWARD_COST_SECTORS,
+            |sector, dst| {
+                let bytes = local_read(udf, files, sectors_read, read_failed, sector, dst)?;
+                let mut copy = Vec::new();
+                copy.try_reserve_exact(bytes).map_err(io::Error::other)?;
+                copy.extend_from_slice(&dst[..bytes]);
+                buffered.try_reserve(1).map_err(io::Error::other)?;
+                buffered.push(BufferedRead {
+                    sector,
+                    bytes: copy,
+                });
+                Ok(bytes)
+            },
+            || observer.poll(),
+        )
+    }
+
+    fn find_hint(
+        &mut self,
+        cells: &[Cell],
+        early: u32,
+        hint: u32,
+    ) -> io::Result<Option<seek::NavLookup>> {
+        self.buffered.clear();
+        let Self {
+            udf,
+            files,
+            observer,
+            sectors_read,
+            read_failed,
+            ..
+        } = self;
+        seek::find_nav_from_hint(
+            cells,
+            early,
+            hint,
+            |sector, dst| local_read(udf, files, sectors_read, read_failed, sector, dst),
+            || observer.poll(),
+        )
+    }
+
+    fn binary(&mut self, cells: &[Cell], early: u32) -> io::Result<seek::NavLookup> {
+        self.buffered.clear();
+        let Self {
+            udf,
+            files,
+            observer,
+            sectors_read,
+            read_failed,
+            ..
+        } = self;
+        seek::find_nav(
+            cells,
+            early,
+            |sector, dst| local_read(udf, files, sectors_read, read_failed, sector, dst),
+            || observer.poll(),
+        )
+    }
+
+    fn advance(
+        &mut self,
+        cells: &[Cell],
+        from: seek::NavPoint,
+        target: u32,
+    ) -> io::Result<Option<seek::NavPoint>> {
+        let Self {
+            udf,
+            files,
+            observer,
+            sectors_read,
+            read_failed,
+            buffered,
+            ..
+        } = self;
+        seek::find_nav_forward(
+            cells,
+            from,
+            target,
+            |sector, dst| {
+                read_cached(buffered, sector, dst, |sector, dst| {
+                    local_read(udf, files, sectors_read, read_failed, sector, dst)
+                })
+            },
+            || observer.poll(),
+        )
+    }
+
+    fn anchor(
+        &mut self,
+        window: &[Cell],
+        target: u64,
+        mode: seek::LocalMode,
+    ) -> io::Result<Option<(u32, usize)>> {
+        let Self {
+            udf,
+            files,
+            observer,
+            sectors_read,
+            read_failed,
+            buffered,
+            allow_caption_restart,
+        } = self;
+        let index = seek::build(
+            window,
+            seek::Limits {
+                subtitle_streams: 0,
+                allow_caption_restart: *allow_caption_restart,
+                ..seek::Limits::default()
+            },
+            |sector, dst| {
+                if mode == seek::LocalMode::Forward {
+                    read_buffered(buffered, sector, dst)
+                } else {
+                    read_cached(buffered, sector, dst, |sector, dst| {
+                        local_read(udf, files, sectors_read, read_failed, sector, dst)
+                    })
+                }
+            },
+            || observer.poll(),
+        )?;
+        Ok(index
+            .anchor_before(target)
+            .map(|anchor| (anchor.sector, index.entry_count())))
+    }
+}
+
+fn subtitle_history(
+    udf: &mut UdfReader<DvdBlockDevice>,
+    files: &[UdfFile],
+    cells: &[Cell],
+    anchor: u32,
+    stream: u8,
+    observer: &mut dyn Observer,
+) -> io::Result<(Index, u64)> {
+    if stream > 31 {
+        return Err(invalid("subpicture stream"));
+    }
+    let mut block = [0_u8; 2048];
+    let (file, offset, _) = crate::dvd_decode::locate(files, u64::from(anchor), 1)?;
+    udf.read_file_blocks(files[file], offset, &mut block)
+        .map_err(invalid)?;
+    let nav = dvd_p4_dvd_menu::nav::Nav::sector(&block)
+        .map_err(invalid)?
+        .ok_or_else(|| invalid("seek anchor has no NAV sector"))?;
+    if nav.sector != anchor {
+        return Err(invalid("seek anchor NAV address mismatch"));
+    }
+    let mut prefix = Vec::new();
+    for cell in cells {
+        if cell.first_sector.0 > nav.end_sector {
+            break;
+        }
+        let mut cell = *cell;
+        cell.last_sector.0 = cell.last_sector.0.min(nav.end_sector);
+        prefix.push(cell);
+        if cell.last_sector.0 == nav.end_sector {
+            break;
+        }
+    }
+    let mut sectors_read = 1_u64;
+    let index = seek::build(
+        &prefix,
+        seek::Limits {
+            subtitle_streams: 1_u32 << stream,
+            ..seek::Limits::default()
+        },
+        |sector, dst| {
+            let (file, offset, count) =
+                crate::dvd_decode::locate(files, u64::from(sector), (dst.len() / 2048) as u64)?;
+            let bytes = count as usize * 2048;
+            udf.read_file_blocks(files[file], offset, &mut dst[..bytes])
+                .map_err(invalid)?;
+            sectors_read += u64::from(count);
+            Ok(bytes)
+        },
+        || observer.poll(),
+    )?;
+    if !index.fast_enabled() || !index.clean_at(anchor) {
+        return Err(invalid("subtitle history has no clean restart"));
+    }
+    Ok((index, sectors_read))
+}
 impl Cache {
+    pub fn for_live_playback() -> Self {
+        Self {
+            restart: RestartPolicy::Live,
+            ..Self::default()
+        }
+    }
+
+    pub const fn allows_caption_restart(&self) -> bool {
+        self.restart.allow_caption_restart()
+    }
+
     #[cfg(test)]
     pub fn prepare(
         &mut self,
@@ -98,7 +338,7 @@ impl Cache {
         allow_local: bool,
         observer: &mut dyn Observer,
     ) -> Result<Option<u32>> {
-        self.prepare_with_map(udf, files, cells, allow_local, None, observer)
+        self.prepare_with_map(udf, files, cells, allow_local, None, None, observer)
     }
 
     #[allow(clippy::too_many_lines)] // Keep the two seek costs and their common fallback together.
@@ -109,11 +349,13 @@ impl Cache {
         cells: &[Cell],
         allow_local: bool,
         time_map: Option<TimeMap<'_>>,
+        subpicture: Option<u8>,
         observer: &mut dyn Observer,
     ) -> Result<Option<u32>> {
         let Some(target) = observer.seek_target() else {
             return Ok(None);
         };
+        let started = std::time::Instant::now();
         let key: Vec<_> = files
             .iter()
             .map(|f| (u64::from(f.first_lba.0), f.information_length))
@@ -123,203 +365,104 @@ impl Cache {
                     .map(|c| (u64::from(c.first_sector.0), u64::from(c.last_sector.0))),
             )
             .collect();
-        if allow_local && (self.index.is_none() || self.key != key) {
+        if allow_local && (self.allows_caption_restart() || self.index.is_none() || self.key != key)
+        {
             let sectors_read = std::cell::Cell::new(0_u64);
             let read_failed = std::cell::Cell::new(false);
-            let mut read = |sector: u32, dst: &mut [u8]| {
-                let (file, offset, count) =
-                    crate::dvd_decode::locate(files, u64::from(sector), (dst.len() / 2048) as u64)?;
-                let bytes = count as usize * 2048;
-                udf.read_file_blocks(files[file], offset, &mut dst[..bytes])
-                    .map_err(|error| {
-                        read_failed.set(true);
-                        invalid(error)
-                    })?;
-                sectors_read.set(sectors_read.get() + u64::from(count));
-                Ok(bytes)
-            };
-            let local = (|| -> io::Result<Option<LocalStart>> {
-                let target_90 =
-                    u32::try_from((target / 8).min(u64::from(u32::MAX))).map_err(invalid)?;
-                let recent = self.recent.as_ref().and_then(|saved| {
-                    let map_rate = time_map.and_then(|map| map.local_sectors_per_second(target_90));
-                    let estimated = match (saved.rate, map_rate) {
-                        (Some(a), Some(b)) => Some(a.max(b)),
-                        (a, b) => a.or(b),
-                    };
-                    (saved.key == key
-                        && seek::prefer_forward(saved.lookup.before, target_90, estimated))
-                    .then_some(saved.lookup)
-                });
-                let mut buffered = Vec::new();
-                let forward = if let Some(previous) = recent {
-                    seek::find_nav_forward_bounded(
-                        cells,
-                        previous.before,
-                        target_90,
-                        seek::FORWARD_COST_SECTORS,
-                        |sector, dst| {
-                            let bytes = read(sector, dst)?;
-                            let mut copy = Vec::new();
-                            copy.try_reserve_exact(bytes).map_err(io::Error::other)?;
-                            copy.extend_from_slice(&dst[..bytes]);
-                            buffered.try_reserve(1).map_err(io::Error::other)?;
-                            buffered.push(BufferedRead {
-                                sector,
-                                bytes: copy,
-                            });
-                            Ok(bytes)
-                        },
-                        || observer.poll(),
-                    )?
-                    .map(|before| seek::NavLookup { before, ..previous })
-                } else {
-                    None
+            let search_target = self.restart.search_tick(target);
+            let target_90 = u32::try_from(search_target / 8).unwrap_or(u32::MAX);
+            let map_rate = time_map.and_then(|map| map.local_sectors_per_second(target_90));
+            let recent = self
+                .recent
+                .as_ref()
+                .filter(|saved| saved.key == key)
+                .map(|saved| (saved.lookup, saved.rate));
+            let local = {
+                let mut io = HostLocalIo {
+                    udf,
+                    files,
+                    observer,
+                    sectors_read: &sectors_read,
+                    read_failed: &read_failed,
+                    buffered: Vec::new(),
+                    allow_caption_restart: self.allows_caption_restart(),
                 };
-                if forward.is_none() {
-                    buffered = Vec::new();
-                }
-                if let Some(at) = forward {
-                    let first = u64::from(at.first.start) * 8;
-                    let last = u64::from(at.last.end.saturating_sub(9_000).max(at.last.start)) * 8;
-                    let tick = target.clamp(first, last);
-                    if tick / 8 < u64::from(at.first.start) + 90_000 {
-                        return Ok(Some(LocalStart {
-                            tick,
-                            sector: at.first.sector,
-                            entries: 0,
-                            lookup: at,
-                            mode: "forward",
-                            sectors_per_second: None,
-                        }));
-                    }
-                    let earlier = recent.expect("forward lookup has a prior point").before;
-                    let window = seek::nav_window(cells, earlier, at.before)?;
-                    let index = seek::build(
-                        &window,
-                        seek::Limits {
-                            subtitle_streams: 0,
-                            ..seek::Limits::default()
-                        },
-                        |sector, dst| read_buffered(&buffered, sector, dst),
-                        || observer.poll(),
-                    )?;
-                    return Ok(index.anchor_before(tick).map(|anchor| LocalStart {
-                        tick,
-                        sector: anchor.sector,
-                        entries: index.entry_count(),
-                        lookup: at,
-                        mode: "forward",
-                        sectors_per_second: seek::sectors_per_second(earlier, at.before),
-                    }));
-                }
-                for seconds in [2_u64, 4, 8, 16] {
-                    let early =
-                        target_90.saturating_sub(u32::try_from(seconds * 90_000).map_err(invalid)?);
-                    let hint = time_map.and_then(|map| {
+                seek::search_local(
+                    cells,
+                    search_target,
+                    recent,
+                    map_rate,
+                    |early, _seconds| {
+                        let map = time_map?;
                         let (sector, time) = map.sector_before(early)?;
                         let rate = map.local_sectors_per_second(early)?;
                         (u64::from(target_90.saturating_sub(time)) * u64::from(rate)
                             <= u64::from(seek::FORWARD_COST_SECTORS) * 90_000)
                             .then_some(sector.0)
-                    });
-                    let mapped = if let Some(sector) = hint {
-                        seek::find_nav_from_hint(cells, early, sector, &mut read, || {
-                            observer.poll()
-                        })?
-                    } else {
-                        None
-                    };
-                    let (lookup, mode) = if let Some(lookup) = mapped {
-                        (lookup, "time-map")
-                    } else {
-                        (
-                            seek::find_nav(cells, early, &mut read, || observer.poll())?,
-                            "binary",
-                        )
-                    };
-                    let first = u64::from(lookup.first.start) * 8;
-                    let last =
-                        u64::from(lookup.last.end.saturating_sub(9_000).max(lookup.last.start)) * 8;
-                    let tick = target.clamp(first, last);
-                    if tick / 8 < u64::from(lookup.first.start) + 90_000 {
-                        return Ok(Some(LocalStart {
-                            tick,
-                            sector: lookup.first.sector,
-                            entries: 0,
-                            lookup,
-                            mode,
-                            sectors_per_second: None,
-                        }));
-                    }
-                    let Some(before) = seek::find_nav_forward(
-                        cells,
-                        lookup.before,
-                        u32::try_from(tick / 8).map_err(invalid)?,
-                        |sector, dst| read_cached(&mut buffered, sector, dst, &mut read),
-                        || observer.poll(),
-                    )?
-                    else {
-                        return Ok(None);
-                    };
-                    let at = seek::NavLookup { before, ..lookup };
-                    let window = seek::nav_window(cells, lookup.before, at.before)?;
-                    let index = seek::build(
-                        &window,
-                        seek::Limits {
-                            subtitle_streams: 0,
-                            ..seek::Limits::default()
-                        },
-                        |sector, dst| read_cached(&mut buffered, sector, dst, &mut read),
-                        || observer.poll(),
-                    )?;
-                    if let Some(anchor) = index.anchor_before(tick) {
-                        return Ok(Some(LocalStart {
-                            tick,
-                            sector: anchor.sector,
-                            entries: index.entry_count(),
-                            lookup: at,
-                            mode,
-                            sectors_per_second: seek::sectors_per_second(lookup.before, at.before),
-                        }));
-                    }
-                    if lookup.before.sector == at.first.sector {
-                        break;
-                    }
-                }
-                Ok(None)
-            })();
+                    },
+                    &mut io,
+                )
+            };
             match local {
                 Ok(Some(start)) => {
-                    observer.seek_ready(start.tick)?;
-                    self.recent = Some(Recent {
-                        key: key.clone(),
-                        lookup: start.lookup,
-                        rate: start.sectors_per_second,
-                    });
-                    #[cfg(test)]
-                    {
-                        self.last_local_sectors = Some(sectors_read.get());
+                    let (subtitle_history, subtitle_sectors) = if self.allows_caption_restart() {
+                        (Some(Index::empty()), 0)
+                    } else if let Some(stream) = subpicture.filter(|_| start.entries != 0) {
+                        match subtitle_history(udf, files, cells, start.sector, stream, observer) {
+                            Ok((index, sectors)) => (Some(index), sectors),
+                            Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                                return Err(error.into());
+                            }
+                            Err(error) => {
+                                eprintln!("local subtitle history unavailable: {error}");
+                                (None, 0)
+                            }
+                        }
+                    } else {
+                        (Some(Index::empty()), 0)
+                    };
+                    if let Some(history) = subtitle_history {
+                        let resume_tick = self.restart.resume_tick(target, start.lookup);
+                        observer.seek_ready(resume_tick)?;
+                        for (pts, stream, payload) in history.subtitles_before(start.sector) {
+                            observer.poll()?;
+                            let mut bytes = Vec::with_capacity(payload.len() + 1);
+                            bytes.push(stream);
+                            bytes.extend_from_slice(payload);
+                            observer.subpicture(Some(pts), &bytes)?;
+                        }
+                        self.recent = Some(Recent {
+                            key: key.clone(),
+                            lookup: start.lookup,
+                            rate: start.rate,
+                        });
+                        #[cfg(test)]
+                        {
+                            self.last_local_sectors = Some(sectors_read.get());
+                        }
+                        if start.entries == 0 {
+                            return Ok(None);
+                        }
+                        eprintln!(
+                            "local seek mode={} tick={} restart_tick={} sector={} window_entries={} sectors_read={} subtitle_sectors={} elapsed_ms={}",
+                            start.mode.label(),
+                            resume_tick,
+                            start.tick,
+                            start.sector,
+                            start.entries,
+                            sectors_read.get(),
+                            subtitle_sectors,
+                            started.elapsed().as_millis(),
+                        );
+                        return Ok(Some(start.sector));
                     }
-                    if start.entries == 0 {
-                        return Ok(None);
-                    }
-                    eprintln!(
-                        "local bounded seek mode={} tick={} sector={} window_entries={} sectors_read={}",
-                        start.mode,
-                        start.tick,
-                        start.sector,
-                        start.entries,
-                        sectors_read.get(),
-                    );
-                    return Ok(Some(start.sector));
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {
                     return Err(error.into());
                 }
                 Err(error) if read_failed.get() => return Err(error.into()),
-                Err(error) => eprintln!("local bounded seek unavailable: {error}"),
-                Ok(None) => eprintln!("local bounded seek has no safe anchor"),
+                Err(error) => eprintln!("local seek unavailable: {error}"),
+                Ok(None) => eprintln!("local seek has no safe anchor"),
             }
         }
         if self.key != key || self.index.is_none() {
@@ -463,7 +606,7 @@ mod tests {
         assert_eq!(observer.1, Some(target + 10 * 720_000));
         assert!(cache.last_local_sectors.unwrap() < 7_000);
 
-        // The `play <ISO>` path must use the same bounded seek. Stop before
+        // The `play <ISO>` path must use the same local seek. Stop before
         // decoding the rest of the long title once the restart is planned.
         let options = dvd_decode::Options {
             source: DriveSpec::Image(path),
@@ -532,6 +675,218 @@ mod tests {
         assert_eq!(next.ready, Some(target + 10 * 720_000));
         assert!(cache.index.is_none());
         assert!(cache.last_local_sectors.unwrap() < 15_000);
+    }
+    #[test]
+    #[ignore = "requires a local DVD image: DVDP4_LOCAL_SEEK_ISO"]
+    fn menu_image_seek_uses_bounded_path() {
+        let path = std::path::PathBuf::from(
+            std::env::var_os("DVDP4_LOCAL_SEEK_ISO").expect("set DVDP4_LOCAL_SEEK_ISO"),
+        );
+        let mut nav = Navigator::open(&path).unwrap();
+        nav.start().unwrap();
+        let route = nav.activate([0x30, 2, 0, 0, 0, 1, 0, 0]).unwrap().unwrap();
+        let mut udf =
+            UdfReader::mount(DvdBlockDevice::open(&DriveSpec::Image(path)).unwrap()).unwrap();
+        let crate::dvd_navigation::Domain::Title(set) = route.position.domain else {
+            panic!("fixture must select a title route");
+        };
+        let ifo = crate::dvd_probe::read_ifo(&mut udf, &format!("VTS_{set:02}_0.IFO")).unwrap();
+        let title_set = dvd_p4_dvd_ifo::TitleSet::parse(&ifo).unwrap();
+        let files = crate::dvd_probe::vob_files(&mut udf, set).unwrap();
+        let target = std::env::var("DVDP4_SEEK_TARGET").unwrap().parse().unwrap();
+        let mut observer = Target(target, None);
+        let mut cache = Cache::default();
+        let start = std::time::Instant::now();
+        let anchor = cache.prepare_with_map(
+            &mut udf,
+            &files,
+            &route.cells,
+            !title_set.has_declared_captions(),
+            title_set.time_map(route.position.pgc).unwrap(),
+            route.subpicture,
+            &mut observer,
+        );
+        eprintln!(
+            "seek elapsed={:?} result={anchor:?} local={:?}",
+            start.elapsed(),
+            cache.last_local_sectors
+        );
+        assert!(anchor.unwrap().is_some());
+        assert!(cache.index.is_none());
+    }
+    #[test]
+    #[ignore = "requires the authored subtitle ISO: DVDP4_LOCAL_SEEK_ISO"]
+    fn local_seek_restores_subtitle_started_before_anchor() {
+        struct SubtitleTarget {
+            tick: u64,
+            restored: Vec<(u64, u8, usize)>,
+        }
+        impl Observer for SubtitleTarget {
+            fn seek_target(&self) -> Option<u64> {
+                Some(self.tick)
+            }
+            fn subpicture(&mut self, pts: Option<u64>, payload: &[u8]) -> io::Result<()> {
+                self.restored.push((
+                    pts.ok_or_else(|| invalid("restored subtitle has no PTS"))?,
+                    *payload.first().ok_or_else(|| invalid("empty subtitle"))?,
+                    payload.len(),
+                ));
+                Ok(())
+            }
+        }
+        let path = std::path::PathBuf::from(
+            std::env::var_os("DVDP4_LOCAL_SEEK_ISO").expect("set DVDP4_LOCAL_SEEK_ISO"),
+        );
+        let mut nav = Navigator::open(&path).unwrap();
+        nav.start().unwrap();
+        let route = nav.activate([0x30, 2, 0, 0, 0, 1, 0, 0]).unwrap().unwrap();
+        assert_eq!(route.subpicture, Some(0));
+        let mut udf =
+            UdfReader::mount(DvdBlockDevice::open(&DriveSpec::Image(path)).unwrap()).unwrap();
+        let crate::dvd_navigation::Domain::Title(set) = route.position.domain else {
+            panic!("fixture must select a title route");
+        };
+        let ifo = crate::dvd_probe::read_ifo(&mut udf, &format!("VTS_{set:02}_0.IFO")).unwrap();
+        let title_set = dvd_p4_dvd_ifo::TitleSet::parse(&ifo).unwrap();
+        let files = crate::dvd_probe::vob_files(&mut udf, set).unwrap();
+        let mut observer = SubtitleTarget {
+            tick: 19 * 720_000,
+            restored: Vec::new(),
+        };
+        let mut cache = Cache::default();
+        assert!(
+            cache
+                .prepare_with_map(
+                    &mut udf,
+                    &files,
+                    &route.cells,
+                    true,
+                    title_set.time_map(route.position.pgc).unwrap(),
+                    route.subpicture,
+                    &mut observer,
+                )
+                .unwrap()
+                .is_some()
+        );
+        assert!(cache.index.is_none());
+        assert!(observer.restored.iter().any(|&(pts, stream, len)| {
+            (16 * 90_000..18 * 90_000).contains(&pts) && stream == 0x20 && len > 1
+        }));
+    }
+    #[test]
+    #[ignore = "requires the authored subtitle ISO: DVDP4_LOCAL_SEEK_ISO"]
+    fn live_seek_one_hour_reads_only_near_the_target() {
+        let path = std::path::PathBuf::from(
+            std::env::var_os("DVDP4_LOCAL_SEEK_ISO").expect("set DVDP4_LOCAL_SEEK_ISO"),
+        );
+        let mut nav = Navigator::open(&path).unwrap();
+        nav.start().unwrap();
+        let route = nav.activate([0x30, 2, 0, 0, 0, 1, 0, 0]).unwrap().unwrap();
+        assert_eq!(route.subpicture, Some(0));
+        let mut udf =
+            UdfReader::mount(DvdBlockDevice::open(&DriveSpec::Image(path)).unwrap()).unwrap();
+        let crate::dvd_navigation::Domain::Title(set) = route.position.domain else {
+            panic!("fixture must select a title route");
+        };
+        let ifo = crate::dvd_probe::read_ifo(&mut udf, &format!("VTS_{set:02}_0.IFO")).unwrap();
+        let title_set = dvd_p4_dvd_ifo::TitleSet::parse(&ifo).unwrap();
+        let files = crate::dvd_probe::vob_files(&mut udf, set).unwrap();
+        let target = 60 * 60 * 720_000;
+        let mut observer = Target(target, None);
+        let mut cache = Cache::for_live_playback();
+        let anchor = cache
+            .prepare_with_map(
+                &mut udf,
+                &files,
+                &route.cells,
+                true,
+                title_set.time_map(route.position.pgc).unwrap(),
+                route.subpicture,
+                &mut observer,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(anchor > route.cells[0].first_sector.0 + 100_000);
+        assert_eq!(observer.1, Some(target));
+        assert!(cache.index.is_none());
+        let first_reads = cache.last_local_sectors.unwrap();
+        assert!(first_reads < 15_000);
+        observer.0 = target + 10 * 720_000;
+        observer.1 = None;
+        let next = cache
+            .prepare_with_map(
+                &mut udf,
+                &files,
+                &route.cells,
+                true,
+                title_set.time_map(route.position.pgc).unwrap(),
+                route.subpicture,
+                &mut observer,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(next > anchor);
+        assert_eq!(observer.1, Some(target + 10 * 720_000));
+        assert!(cache.last_local_sectors.unwrap() < 15_000);
+    }
+    #[test]
+    #[ignore = "requires the authored subtitle ISO: DVDP4_LOCAL_SEEK_ISO"]
+    fn live_seek_decodes_only_short_preroll() {
+        struct Probe {
+            target: u64,
+            ready: Option<u64>,
+            frames: usize,
+            reached: Option<u64>,
+        }
+        impl Observer for Probe {
+            fn seek_target(&self) -> Option<u64> {
+                Some(self.target)
+            }
+            fn seek_ready(&mut self, tick: u64) -> io::Result<()> {
+                self.ready = Some(tick);
+                Ok(())
+            }
+            fn video(
+                &mut self,
+                _: HostDecodedFrame,
+                pts: VideoTimestamp,
+                _: u16,
+            ) -> io::Result<()> {
+                self.frames += 1;
+                if pts.pts_90khz * 8 >= self.target {
+                    self.reached = Some(pts.pts_90khz * 8);
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                Ok(())
+            }
+        }
+        let path = std::path::PathBuf::from(
+            std::env::var_os("DVDP4_LOCAL_SEEK_ISO").expect("set DVDP4_LOCAL_SEEK_ISO"),
+        );
+        let mut nav = Navigator::open(&path).unwrap();
+        nav.start().unwrap();
+        let route = nav.activate([0x30, 2, 0, 0, 0, 1, 0, 0]).unwrap().unwrap();
+        let target = 60 * 60 * 720_000;
+        let mut observer = Probe {
+            target,
+            ready: None,
+            frames: 0,
+            reached: None,
+        };
+        let mut cache = Cache::for_live_playback();
+        let error =
+            dvd_decode::decode_route_cached(&path, &route, &mut observer, &mut cache).unwrap_err();
+        assert!(
+            error.to_string().contains("operation interrupted"),
+            "{error}"
+        );
+        assert_eq!(observer.ready, Some(target));
+        assert!(observer.reached.is_some());
+        assert!(
+            observer.frames < 400,
+            "decoded {} preroll frames",
+            observer.frames
+        );
     }
     struct Capture<'a> {
         route: &'a Route,
