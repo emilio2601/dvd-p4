@@ -222,6 +222,21 @@ impl<B: AsRef<[u8]>> Navigator<B> {
         };
         Ok(())
     }
+    /// Returns the chapter count for the current title.
+    /// # Errors
+    /// Rejects a position outside a title or invalid title metadata.
+    pub fn chapter_count(&self) -> Result<u16> {
+        let Domain::Title(set) = self.position.domain else {
+            return Err("current position is not a title".into());
+        };
+        let title = self
+            .manager()?
+            .title(self.position.title)
+            .map_err(invalid)?;
+        self.set(set)?
+            .chapter_count(u16::from(title.title_in_set))
+            .map_err(|e| invalid(e).into())
+    }
     #[allow(clippy::too_many_lines)]
     /// Resolves VM actions and optional pre-commands to a playable route.
     /// # Errors

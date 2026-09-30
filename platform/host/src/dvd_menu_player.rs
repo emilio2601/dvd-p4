@@ -10,6 +10,17 @@ impl Player {
     pub(super) fn transition(&mut self, route: Route) -> Result<()> {
         let epoch = self.buffers.epoch.checked_add(1).ok_or("epoch overflow")?;
         let resume_tick = self.navigation.as_mut().and_then(|n| n.resume_tick.take());
+        let chapters = if matches!(
+            route.position.domain,
+            crate::dvd_navigation::Domain::Title(_)
+        ) {
+            self.navigation
+                .as_ref()
+                .ok_or("navigator absent")?
+                .chapter_count()?
+        } else {
+            0
+        };
         let route = Arc::new(route);
         self.control.seek(Request {
             epoch,
@@ -24,6 +35,8 @@ impl Player {
         self.audio.set_paused(self.paused_at.is_some())?;
         self.timeline = AudioTimeline::new(audio_config(epoch, self.audio.channels()));
         self.title = route.position.title;
+        self.chapter = route.position.chapter;
+        self.chapters = chapters;
         self.route = Some(route);
         self.overlays = Overlays::default();
         *self.cc_screens = [[dvd_p4_cea608::Cell::EMPTY; 480]; 4];
@@ -39,12 +52,31 @@ impl Player {
         self.last_rendered = 0;
         self.presented = 0;
         self.dropped = 0;
-        if resume_tick.is_none()
-            && let Some(renderer) = &self.renderer
-        {
-            renderer.clear()?;
-        }
         Ok(())
+    }
+    fn skip_chapter(&mut self, next: bool) -> Result<()> {
+        let Some(route) = &self.route else {
+            return Ok(());
+        };
+        if !matches!(
+            route.position.domain,
+            crate::dvd_navigation::Domain::Title(_)
+        ) {
+            return Ok(());
+        }
+        let chapter = if next {
+            self.chapter.saturating_add(1)
+        } else {
+            self.chapter.saturating_sub(1)
+        };
+        if chapter == 0 || chapter > self.chapters {
+            return Ok(());
+        }
+        let title = u8::try_from(route.position.title)?;
+        let nav = self.navigation.as_mut().ok_or("navigator absent")?;
+        nav.title(false, title, chapter)?;
+        let route = nav.route()?;
+        self.transition(route)
     }
     fn menu_pts(&self) -> u64 {
         let pts = self.position_tick.unwrap_or(0) / 8;
@@ -177,6 +209,17 @@ impl Player {
         self.redraw_menu()
     }
     pub(super) fn menu_key(&mut self, key: &Key) -> Result<()> {
+        if self
+            .route
+            .as_ref()
+            .is_some_and(|r| matches!(r.position.domain, crate::dvd_navigation::Domain::Title(_)))
+        {
+            match key {
+                Key::Named(NamedKey::ArrowRight) => return self.skip_chapter(true),
+                Key::Named(NamedKey::ArrowLeft) => return self.skip_chapter(false),
+                _ => {}
+            }
+        }
         if self.paused_at.is_some()
             && !matches!(key, Key::Character(t) if t.eq_ignore_ascii_case("c") || t.eq_ignore_ascii_case("s") || t.eq_ignore_ascii_case("t"))
         {

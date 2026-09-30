@@ -136,3 +136,94 @@ fn local_iso_menu_return_is_optional() {
         assert!(nav.resume_tick.is_none());
     }
 }
+
+#[test]
+#[ignore = "requires authored ISO: DVDP4_COMPAT_ISO"]
+fn local_authored_iso_chapters_and_subtitle_palette() {
+    let path = std::path::PathBuf::from(
+        std::env::var_os("DVDP4_COMPAT_ISO").expect("set DVDP4_COMPAT_ISO"),
+    );
+    let mut nav = Navigator::open(&path).unwrap();
+    nav.start().unwrap();
+    nav.title(false, 1, 1).unwrap();
+    assert_eq!(nav.chapter_count().unwrap(), 19);
+    let first = nav.route().unwrap();
+    assert_eq!(first.position.chapter, 1);
+    assert_eq!(first.subpicture, Some(0));
+    let luma = |index: usize| (first.palette[index] >> 16) & 255;
+    assert!(luma(1) > luma(0) && luma(0) > luma(2));
+    assert_eq!(
+        &first.palette[..3],
+        &[0x0077_8080, 0x00ca_8080, 0x0025_8080]
+    );
+    nav.title(false, 1, 2).unwrap();
+    assert_eq!(nav.route().unwrap().position.chapter, 2);
+}
+
+#[test]
+#[ignore = "requires authored ISO: DVDP4_COMPAT_ISO"]
+fn local_authored_iso_renders_english_subtitle() {
+    struct SubtitleCheck {
+        pipeline: dvd_p4_playback::overlay::SubtitlePipeline,
+        palette: [u32; 16],
+        frames: usize,
+        found: bool,
+    }
+    impl Observer for SubtitleCheck {
+        fn poll(&mut self) -> io::Result<()> {
+            if self.found || self.frames >= 600 {
+                Err(io::ErrorKind::Interrupted.into())
+            } else {
+                Ok(())
+            }
+        }
+        fn nav(&mut self, nav: dvd_p4_dvd_menu::nav::Nav) -> io::Result<()> {
+            self.pipeline.push_nav(nav)
+        }
+        fn subpicture(&mut self, pts: Option<u64>, payload: &[u8]) -> io::Result<()> {
+            self.pipeline.push(pts, payload)
+        }
+        fn video(
+            &mut self,
+            frame: HostDecodedFrame,
+            pts: VideoTimestamp,
+            _: u16,
+        ) -> io::Result<()> {
+            self.frames += 1;
+            self.pipeline.update(pts.pts_90khz, 1);
+            if let Some(canvas) = self.pipeline.render(
+                pts.pts_90khz,
+                (frame.layout.visible_width, frame.layout.visible_height),
+                &self.palette,
+                false,
+                true,
+            )? {
+                self.found = canvas
+                    .chunks_exact(4)
+                    .any(|pixel| pixel[3] > 128 && pixel[0] > 180 && pixel[1] > 180);
+            }
+            Ok(())
+        }
+    }
+    let path = std::path::PathBuf::from(
+        std::env::var_os("DVDP4_COMPAT_ISO").expect("set DVDP4_COMPAT_ISO"),
+    );
+    let mut nav = Navigator::open(&path).unwrap();
+    nav.start().unwrap();
+    nav.title(false, 1, 1).unwrap();
+    let route = nav.route().unwrap();
+    assert_eq!(route.subpicture, Some(0));
+    let mut sample = SubtitleCheck {
+        pipeline: dvd_p4_playback::overlay::SubtitlePipeline::new(route.subpicture, 128 * 1024)
+            .unwrap(),
+        palette: route.palette,
+        frames: 0,
+        found: false,
+    };
+    let result = dvd_decode::decode_route(&path, &route, &mut sample);
+    assert!(result.is_err());
+    assert!(
+        sample.found,
+        "no light English subtitle in first 600 frames"
+    );
+}
