@@ -29,6 +29,66 @@ pub enum RestartKind {
     Subtitle,
 }
 
+/// Selection and playback position after one title restart.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RestartTarget {
+    pub selection: ChapterSelection,
+    pub audio_track: u16,
+    pub resume_tick: Option<u64>,
+    pub kind: RestartKind,
+}
+
+/// Plans a chapter restart after platform route validation.
+#[must_use]
+pub fn plan_chapter_restart(
+    current: ChapterSelection,
+    audio_track: u16,
+    requested: ChapterSelection,
+    valid: impl FnOnce(ChapterSelection) -> bool,
+) -> Option<RestartTarget> {
+    (requested.title == current.title && requested.chapter != 0 && valid(requested)).then_some(
+        RestartTarget {
+            selection: requested,
+            audio_track,
+            resume_tick: None,
+            kind: RestartKind::Chapter,
+        },
+    )
+}
+
+/// Plans an audio restart at the last observed presentation position.
+#[must_use]
+pub fn plan_audio_restart(
+    selection: ChapterSelection,
+    requested: u16,
+    available: u8,
+    played_tick: Option<u64>,
+) -> Option<RestartTarget> {
+    ((1..=8).contains(&requested) && available & (1 << (requested - 1)) != 0).then_some(
+        RestartTarget {
+            selection,
+            audio_track: requested,
+            resume_tick: played_tick,
+            kind: RestartKind::Audio,
+        },
+    )
+}
+
+/// Plans a time restart on the current title and audio track.
+#[must_use]
+pub const fn plan_time_restart(
+    selection: ChapterSelection,
+    audio_track: u16,
+    tick: u64,
+) -> RestartTarget {
+    RestartTarget {
+        selection,
+        audio_track,
+        resume_tick: Some(tick),
+        kind: RestartKind::Seek,
+    }
+}
+
 /// Maximum number of validated chapters retained for one title.
 pub const MAX_CHAPTERS: usize = 1024;
 
@@ -66,12 +126,12 @@ pub struct PlaybackControl {
     ready: bool,
     paused: bool,
     preferences: PresentationPreferences,
-    pending: Option<ChapterRequest>,
+    pending: Option<(ChapterRequest, RestartTarget)>,
     acknowledgement: u32,
     audio: u16,
     available_audio: u8,
-    pending_audio: Option<(u32, u16, Option<u64>)>,
-    pending_time: Option<(u32, u64)>,
+    pending_audio: Option<(u32, RestartTarget)>,
+    pending_time: Option<(u32, RestartTarget)>,
     subtitle: u16,
     available_subtitles: u32,
     pending_subtitle: Option<(u32, u16, Option<u64>)>,
@@ -247,10 +307,15 @@ impl PlaybackControl {
         if !self.ready {
             return Err(ControlError::NotReady);
         }
-        if !(1..=8).contains(&track) || self.available_audio & (1 << (track - 1)) == 0 {
+        let Some(target) = plan_audio_restart(
+            self.selection,
+            track,
+            self.available_audio,
+            self.played_tick,
+        ) else {
             return Ok(false);
-        }
-        self.pending_audio = Some((token, track, self.played_tick));
+        };
+        self.pending_audio = Some((token, target));
         Ok(true)
     }
 
@@ -422,7 +487,7 @@ impl PlaybackControl {
         if self.navigation_audio.is_some() {
             return Err(ControlError::InvalidRoute);
         }
-        self.pending_time = Some((token, tick));
+        self.pending_time = Some((token, plan_time_restart(self.selection, self.audio, tick)));
         Ok(())
     }
 
@@ -514,15 +579,17 @@ impl PlaybackControl {
         if !self.ready {
             return Err(ControlError::NotReady);
         }
-        let selection = request.selection;
-        let valid = selection.title == self.selection.title
-            && selection.chapter != 0
-            && selection.chapter <= self.chapters
-            && self.valid_chapters[usize::from(selection.chapter - 1)];
-        if valid {
-            self.pending = Some(request);
+        let target =
+            plan_chapter_restart(self.selection, self.audio, request.selection, |selection| {
+                selection.chapter <= self.chapters
+                    && self.valid_chapters[usize::from(selection.chapter - 1)]
+            });
+        if let Some(target) = target {
+            self.pending = Some((request, target));
+            Ok(true)
+        } else {
+            Ok(false)
         }
-        Ok(valid)
     }
 
     #[must_use]
@@ -536,36 +603,43 @@ impl PlaybackControl {
     /// Takes a request after the platform has stopped and joined the old
     /// decoder. This does not acknowledge the request or advance the epoch.
     pub fn take_restart(&mut self) -> Option<ChapterRequest> {
-        let request = if let Some((token, track, tick)) = self.pending_subtitle.take() {
+        let (request, target) = if let Some((token, track, tick)) = self.pending_subtitle.take() {
             self.subtitle = track;
-            self.resume_tick = tick;
-            self.restart_kind = RestartKind::Subtitle;
-            ChapterRequest {
-                token,
-                selection: self.selection,
-            }
-        } else if let Some((token, tick)) = self.pending_time.take() {
-            self.resume_tick = Some(tick);
-            self.restart_kind = RestartKind::Seek;
-            ChapterRequest {
-                token,
-                selection: self.selection,
-            }
-        } else if let Some((token, track, tick)) = self.pending_audio.take() {
-            self.audio = track;
-            self.resume_tick = tick;
-            self.restart_kind = RestartKind::Audio;
-            ChapterRequest {
-                token,
-                selection: self.selection,
-            }
+            (
+                ChapterRequest {
+                    token,
+                    selection: self.selection,
+                },
+                RestartTarget {
+                    selection: self.selection,
+                    audio_track: self.audio,
+                    resume_tick: tick,
+                    kind: RestartKind::Subtitle,
+                },
+            )
+        } else if let Some((token, target)) = self.pending_time.take() {
+            (
+                ChapterRequest {
+                    token,
+                    selection: target.selection,
+                },
+                target,
+            )
+        } else if let Some((token, target)) = self.pending_audio.take() {
+            (
+                ChapterRequest {
+                    token,
+                    selection: target.selection,
+                },
+                target,
+            )
         } else {
-            self.restart_kind = RestartKind::Chapter;
-            let request = self.pending.take()?;
-            self.resume_tick = None;
-            request
+            self.pending.take()?
         };
-        self.selection = request.selection;
+        self.selection = target.selection;
+        self.audio = target.audio_track;
+        self.resume_tick = target.resume_tick;
+        self.restart_kind = target.kind;
         self.acknowledgement = request.token;
         self.ready = false;
         Some(request)
@@ -618,6 +692,51 @@ mod tests {
     use super::*;
 
     #[test]
+    #[test]
+    fn queued_restarts_keep_the_shared_target() {
+        let selection = ChapterSelection::BEGINNING;
+        let mut control = PlaybackControl::new(selection);
+        control.install_route(&[true, true]).unwrap();
+        control.install_audio(0b0000_0101).unwrap();
+        control.commit_epoch(1).unwrap();
+
+        let chapter = ChapterSelection {
+            title: 1,
+            chapter: 2,
+        };
+        let expected = plan_chapter_restart(selection, 1, chapter, |_| true).unwrap();
+        control
+            .request_chapter(ChapterRequest {
+                token: 1,
+                selection: chapter,
+            })
+            .unwrap();
+        control.take_restart().unwrap();
+        assert_eq!(control.selection(), expected.selection);
+        assert_eq!(control.audio_track(), expected.audio_track);
+        assert_eq!(control.resume_tick(), expected.resume_tick);
+        assert_eq!(control.take_restart_kind(), expected.kind);
+        control.commit_epoch(2).unwrap();
+
+        control.played_tick = Some(9_000_000);
+        let expected = plan_audio_restart(chapter, 3, 0b0000_0101, control.played_tick).unwrap();
+        control.request_audio(2, 3).unwrap();
+        control.take_restart().unwrap();
+        assert_eq!(control.selection(), expected.selection);
+        assert_eq!(control.audio_track(), expected.audio_track);
+        assert_eq!(control.resume_tick(), expected.resume_tick);
+        assert_eq!(control.take_restart_kind(), expected.kind);
+        control.commit_epoch(3).unwrap();
+
+        let expected = plan_time_restart(chapter, 3, 12_345_678);
+        control.request_time(3, 12_345_678).unwrap();
+        control.take_restart().unwrap();
+        assert_eq!(control.selection(), expected.selection);
+        assert_eq!(control.audio_track(), expected.audio_track);
+        assert_eq!(control.resume_tick(), expected.resume_tick);
+        assert_eq!(control.take_restart_kind(), expected.kind);
+    }
+
     fn navigation_routes_configure_without_title_maps() {
         let mut control = PlaybackControl::new(ChapterSelection::BEGINNING);
         control.install_route(&[true, true]).unwrap();

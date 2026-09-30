@@ -23,10 +23,13 @@ use dvd_p4_host::{
     video::{GliumVideoSink, VideoSink},
     write_visible_frame,
 };
-use dvd_p4_mpeg2::{AspectRatio, MatrixCoefficients, VideoFormat};
+use dvd_p4_mpeg2::VideoFormat;
+use dvd_p4_playback::video_format;
+use dvd_p4_player_core::control::{
+    RestartTarget, plan_audio_restart, plan_chapter_restart, plan_time_restart,
+};
 use dvd_p4_player_core::presentation::{
-    AudioConfig, AudioData, ColourMatrix, PixelFormat, SampleFormat, VideoConfig, VideoFrame,
-    VideoRange,
+    AudioConfig, AudioData, ChapterSelection, SampleFormat, VideoConfig, VideoFrame,
 };
 use dvd_p4_player_core::{AudioTimeline, PresentationPolicy, VideoDecision, VideoTimestamp};
 use glium::{
@@ -286,10 +289,7 @@ impl Observer for Output<'_> {
             .map_err(invalid)?,
         );
         write_visible_frame(&mut pixels, frame.layout, frame.frame.as_ref())?;
-        let flags = frame.syntax.first_picture().coding.flags;
-        let picture_flags = (u16::from(flags.top_field_first()) * VideoFrame::TOP_FIELD_FIRST)
-            | (u16::from(flags.repeat_first_field()) * VideoFrame::REPEAT_FIRST_FIELD)
-            | (u16::from(flags.progressive_frame()) * VideoFrame::PROGRESSIVE_FRAME);
+        let picture_flags = video_format::picture_flags(&frame);
         let metadata = VideoFrame {
             epoch: self.epoch,
             pts_90khz: pts.pts_90khz,
@@ -378,36 +378,7 @@ fn audio_config(epoch: u32, channels: u8) -> AudioConfig {
 }
 
 fn video_config(epoch: u32, format: VideoFormat) -> io::Result<VideoConfig> {
-    if format.sequence_display.is_some_and(|display| {
-        display.colour_description.is_some_and(|colour| {
-            !matches!(
-                colour.matrix_coefficients,
-                MatrixCoefficients::Unspecified
-                    | MatrixCoefficients::Bt470SystemsBg
-                    | MatrixCoefficients::Smpte170M
-            )
-        })
-    }) {
-        return Err(invalid("unsupported video colour matrix"));
-    }
-    let (num, den) = match format.aspect_ratio {
-        AspectRatio::Square => (format.layout.visible_width, format.layout.visible_height),
-        AspectRatio::Ratio4By3 => (4, 3),
-        AspectRatio::Ratio16By9 => (16, 9),
-        AspectRatio::Ratio221By1 => (221, 100),
-    };
-    Ok(VideoConfig {
-        epoch,
-        width: format.layout.visible_width,
-        height: format.layout.visible_height,
-        pixel_format: PixelFormat::Yuv420Planar,
-        range: VideoRange::Limited,
-        matrix: ColourMatrix::Bt601,
-        frame_rate_num: format.frame_rate.numerator,
-        frame_rate_den: format.frame_rate.denominator,
-        display_aspect_num: num,
-        display_aspect_den: den,
-    })
+    video_format::video_config(epoch, format).map_err(invalid)
 }
 
 /// All queued local media is owned by one discontinuity epoch.
@@ -495,6 +466,27 @@ struct Player {
     last_progress: Instant,
     last_motion: Instant,
     last_rendered: u64,
+}
+
+fn direct_chapter_restart(
+    title: u16,
+    current: u16,
+    requested: u16,
+    audio_track: u16,
+    chapters: u16,
+) -> Option<RestartTarget> {
+    plan_chapter_restart(
+        ChapterSelection {
+            title,
+            chapter: current,
+        },
+        audio_track,
+        ChapterSelection {
+            title,
+            chapter: requested,
+        },
+        |selection| selection.chapter <= chapters,
+    )
 }
 
 impl Player {
@@ -600,8 +592,16 @@ impl Player {
         )
         .to_uppercase();
         if number != self.selected_audio {
-            self.selected_audio = number;
-            if !(self.finished || self.buffers.ended && self.audio.clock().queued_frames == 0) {
+            let available = self.tracks.iter().fold(0_u8, |mask, track| {
+                if (1..=8).contains(&track.number) {
+                    mask | (1 << (track.number - 1))
+                } else {
+                    mask
+                }
+            });
+            let active =
+                !(self.finished || self.buffers.ended && self.audio.clock().queued_frames == 0);
+            if active {
                 if self.anchored {
                     let position = self
                         .timeline
@@ -609,7 +609,21 @@ impl Player {
                         .map_err(|e| invalid(format!("{e:?}")))?;
                     self.position_tick = Some(position.pts_90khz.saturating_mul(8));
                 }
-                self.restart(self.chapter, self.position_tick)?;
+            }
+            if let Some(target) = plan_audio_restart(
+                ChapterSelection {
+                    title: self.title,
+                    chapter: self.chapter,
+                },
+                number,
+                available,
+                self.position_tick,
+            ) {
+                if active {
+                    self.restart(target)?;
+                } else {
+                    self.selected_audio = target.audio_track;
+                }
             }
         }
         self.notice_until = Some(Instant::now() + Duration::from_secs(3));
@@ -644,20 +658,38 @@ impl Player {
             }
             self.transition(route)?;
         } else {
-            self.restart(self.first_chapter, Some(tick))?;
+            if self.chapters == 0 || self.first_chapter > self.chapters {
+                return Ok(());
+            }
+            self.restart(plan_time_restart(
+                ChapterSelection {
+                    title: self.title,
+                    chapter: self.first_chapter,
+                },
+                self.selected_audio,
+                tick,
+            ))?;
             self.has_picture = false;
         }
         Ok(())
     }
 
     fn seek(&mut self, chapter: u16) -> Result<()> {
-        self.restart(chapter, None)
+        if let Some(target) = direct_chapter_restart(
+            self.title,
+            self.chapter,
+            chapter,
+            self.selected_audio,
+            self.chapters,
+        ) {
+            self.restart(target)?;
+        }
+        Ok(())
     }
 
-    fn restart(&mut self, chapter: u16, resume_tick: Option<u64>) -> Result<()> {
-        if chapter == 0 || chapter > self.chapters {
-            return Ok(());
-        }
+    fn restart(&mut self, target: RestartTarget) -> Result<()> {
+        let chapter = target.selection.chapter;
+        let resume_tick = target.resume_tick;
         let epoch = self
             .buffers
             .epoch
@@ -668,7 +700,7 @@ impl Player {
             route: None,
             epoch,
             chapter,
-            audio: self.selected_audio,
+            audio: target.audio_track,
             resume_tick,
         });
         self.buffers.reset(epoch);
@@ -688,6 +720,7 @@ impl Player {
         self.last_motion = Instant::now();
         self.last_rendered = 0;
         self.presented = 0;
+        self.selected_audio = target.audio_track;
         self.dropped = 0;
         self.last_progress = Instant::now();
         if resume_tick.is_none()
@@ -1200,6 +1233,20 @@ mod tests {
             channel: &sender,
             format: None,
             resume_tick: None,
+    #[test]
+    fn direct_chapter_selection_uses_shared_restart_rules() {
+        let target = direct_chapter_restart(1, 1, 2, 3, 2).unwrap();
+        assert_eq!(target.selection.chapter, 2);
+        assert_eq!(target.audio_track, 3);
+        assert_eq!(target.resume_tick, None);
+        assert_eq!(
+            target.kind,
+            dvd_p4_player_core::control::RestartKind::Chapter
+        );
+        assert_eq!(direct_chapter_restart(1, 1, 0, 3, 2), None);
+        assert_eq!(direct_chapter_restart(1, 1, 3, 3, 2), None);
+    }
+
             audio_sample: 0,
             channels: 2,
         };
