@@ -27,7 +27,7 @@ use dvd_p4_mpeg2::{
     FrameLayout, FrameStore, InverseDctKernel, InverseQuantizationKernel, MatrixCoefficients,
     MotionCompensationKernel, Mpeg2Decoder, VideoEvent, VideoFormat,
 };
-use dvd_p4_playback::{audio::Ac3Packets, navigation::Domain};
+use dvd_p4_playback::{audio::Ac3Packets, navigation::Domain, video_format, vob_route};
 use dvd_p4_player_core::control::PlaybackControl;
 use dvd_p4_player_core::presentation::{
     AudioConfig, AudioData, AudioEnd, ColourMatrix, PixelFormat, SampleFormat, VideoConfig,
@@ -1657,7 +1657,7 @@ fn link_run<B: PlaybackBackend>(
                         r.audio() == route.audio()
                             && (r.first_cell()..=r.last_cell()).all(|n| {
                                 r.cell(n)
-                                    .is_ok_and(|c| u64::from(c.last_sector.0) < sectors)
+                                    .is_ok_and(|c| vob_route::valid_cells(&[c], sectors))
                             })
                     });
                 valid_chapters.push(valid);
@@ -2557,13 +2557,18 @@ fn decode_run(
                                 pts_90khz, payload, ..
                             }) => {
                                 report.private_packets = report.private_packets.saturating_add(1);
-                                subtitles.push(pts_90khz, payload)?;
-                                lpcm.push_packet(
-                                    payload,
-                                    pts_90khz,
-                                    current_format.is_some(),
-                                    command_tx,
-                                )?;
+                                if dvd_p4_playback::demux::private_stream_1_kind(payload)
+                                    == dvd_p4_playback::demux::PrivateStream1Kind::Subpicture
+                                {
+                                    subtitles.push(pts_90khz, payload)?;
+                                } else {
+                                    lpcm.push_packet(
+                                        payload,
+                                        pts_90khz,
+                                        current_format.is_some(),
+                                        command_tx,
+                                    )?;
+                                }
                                 let sector_bytes = if batch.navigation.is_some() {
                                     index as u64 * 2048
                                 } else {
@@ -2815,18 +2820,11 @@ where
     let vobs = match domain {
         Domain::Title(set) => find_title_vobs(udf, set)?,
         Domain::Manager | Domain::Menu(_) => {
-            let name = match domain {
-                Domain::Manager => "VIDEO_TS.VOB".to_owned(),
-                Domain::Menu(set) => format!("VTS_{set:02}_0.VOB"),
-                Domain::Title(_) => unreachable!(),
-            };
+            let name = vob_route::menu_vob_name(domain).expect("menu domain has one VOB");
             let file = udf
                 .find(&["VIDEO_TS", &name])
                 .map_err(|error| udf_failure("menu VOB lookup", error))?;
-            if file.is_directory()
-                || file.information_length == 0
-                || !file.information_length.is_multiple_of(2048)
-            {
+            if !vob_route::valid_file(file.information_length, file.is_directory()) {
                 return Err(SessionFailure::Selection(
                     "menu VOB has invalid length or type".into(),
                 ));
@@ -2841,11 +2839,7 @@ where
         .flatten()
         .map(|v| v.information_length / 2048)
         .sum();
-    if cells.is_empty()
-        || cells.iter().any(|cell| {
-            cell.first_sector.0 > cell.last_sector.0 || u64::from(cell.last_sector.0) >= sectors
-        })
-    {
+    if !vob_route::valid_cells(cells, sectors) {
         return Err(SessionFailure::Selection(
             "IFO cells exceed the selected VOB domain".into(),
         ));
@@ -2860,40 +2854,18 @@ fn find_title_vobs<D>(
 where
     D: dvd_p4_media_io::BlockDevice<Error = MmcDeviceError<BackendError>>,
 {
-    let mut vobs = [None; 9];
-    let mut found_gap = false;
-    for (slot, part) in vobs.iter_mut().zip(1_u8..=9) {
-        let name = format!("VTS_{title_set:02}_{part}.VOB");
-        match udf.find(&["VIDEO_TS", name.as_str()]) {
-            Ok(file) => {
-                if found_gap {
-                    return Err(format!("noncontiguous selected-title VOB set at {name}").into());
-                }
-                if file.is_directory()
-                    || file.information_length == 0
-                    || !file.information_length.is_multiple_of(2048)
-                {
-                    return Err(
-                        format!("selected-title VOB {name} has invalid length or type").into(),
-                    );
-                }
-                *slot = Some(file);
-            }
-            Err(UdfError::NotFound) => found_gap = true,
-            Err(error) => {
-                return Err(udf_failure(
-                    &format!("selected-title VOB {name} lookup"),
-                    error,
-                ));
-            }
-        }
-    }
-    if vobs[0].is_none() {
-        return Err(SessionFailure::Media(
-            "selected-title VOB set is absent".into(),
-        ));
-    }
-    Ok(vobs)
+    vob_route::title_vobs(title_set, |name| match udf.find(&["VIDEO_TS", name]) {
+        Ok(file) => Ok(Some((file, file.information_length, file.is_directory()))),
+        Err(UdfError::NotFound) => Ok(None),
+        Err(error) => Err(udf_failure(
+            &format!("selected-title VOB {name} lookup"),
+            error,
+        )),
+    })
+    .map_err(|error| match error {
+        vob_route::TitleVobError::Lookup(error) => error,
+        other => SessionFailure::Media(format!("selected-title VOB set: {other:?}")),
+    })
 }
 
 fn send_lpcm_audio<B: PlaybackBackend>(
@@ -2963,51 +2935,11 @@ fn send_lpcm_audio<B: PlaybackBackend>(
 }
 
 fn video_config(epoch: u32, format: VideoFormat) -> Result<VideoConfig, String> {
-    if format.sequence_display.is_some_and(|display| {
-        display.colour_description.is_some_and(|description| {
-            !matches!(
-                description.matrix_coefficients,
-                MatrixCoefficients::Unspecified
-                    | MatrixCoefficients::Bt470SystemsBg
-                    | MatrixCoefficients::Smpte170M
-            )
-        })
-    }) {
-        return Err("video declares a non-BT.601 colour matrix".into());
-    }
-    let (display_aspect_num, display_aspect_den) = match format.aspect_ratio {
-        AspectRatio::Square => (format.layout.visible_width, format.layout.visible_height),
-        AspectRatio::Ratio4By3 => (4, 3),
-        AspectRatio::Ratio16By9 => (16, 9),
-        AspectRatio::Ratio221By1 => (221, 100),
-    };
-    Ok(VideoConfig {
-        epoch,
-        width: format.layout.visible_width,
-        height: format.layout.visible_height,
-        pixel_format: PixelFormat::Yuv420Planar,
-        range: VideoRange::Limited,
-        matrix: ColourMatrix::Bt601,
-        frame_rate_num: format.frame_rate.numerator,
-        frame_rate_den: format.frame_rate.denominator,
-        display_aspect_num,
-        display_aspect_den,
-    })
+    video_format::video_config(epoch, format).map_err(str::to_owned)
 }
 
 fn picture_flags<B>(frame: &DecodedFrame<B>) -> u16 {
-    let flags = frame.syntax.first_picture().coding.flags;
-    let mut result = 0;
-    if flags.top_field_first() {
-        result |= VideoFrame::TOP_FIELD_FIRST;
-    }
-    if flags.repeat_first_field() {
-        result |= VideoFrame::REPEAT_FIRST_FIELD;
-    }
-    if flags.progressive_frame() {
-        result |= VideoFrame::PROGRESSIVE_FRAME;
-    }
-    result
+    video_format::picture_flags(frame)
 }
 
 #[cfg(feature = "playback-profile")]
