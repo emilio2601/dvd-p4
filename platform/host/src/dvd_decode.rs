@@ -778,17 +778,17 @@ mod tests {
         ] {
             assert!(options(&args).is_err(), "{args:?}");
         }
-    }
-
-    #[test]
-    fn speaker_output_options_are_explicit_and_mutually_exclusive() {
-        use dvd_p4_host::audio::{OutputPreference, SurroundMap};
         assert_eq!(
             options(&["disc.iso", "--first-play", "--audio", "2"])
                 .unwrap()
                 .audio,
             2
         );
+    }
+
+    #[test]
+    fn speaker_output_options_are_explicit_and_mutually_exclusive() {
+        use dvd_p4_host::audio::{OutputPreference, SurroundMap};
         assert_eq!(
             options(&["disc.iso"]).unwrap().output,
             OutputPreference::Auto
