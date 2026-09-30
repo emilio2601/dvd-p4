@@ -235,7 +235,7 @@ pub enum SessionAction<'a> {
     AudioConfig(AudioConfig),
     SilentConfig(u32),
     /// Start draining the declared final PCM samples.
-    AudioEnd,
+    AudioEnd(u64),
     /// Submit one complete canonical PCM packet.
     AudioData(AudioData<'a>),
     /// Configure or replace the video sink for an epoch.
@@ -1136,7 +1136,7 @@ impl PlaybackSession {
             ))?
             .timeline
             .finish_audio_at(end)?;
-        Ok(SessionAction::AudioEnd)
+        Ok(SessionAction::AudioEnd(end.end_sample))
     }
 
     fn audio_is_drained(&self) -> bool {
@@ -2354,13 +2354,12 @@ mod runtime {
                         ))?;
                 send_credit(writer, credit)?;
             }
-            SessionAction::AudioEnd => {
-                audio
-                    .as_ref()
-                    .ok_or(PlaybackProtocolError::InvalidState(
-                        "audio end without sink",
-                    ))?
-                    .play_pending()?;
+            SessionAction::AudioEnd(end_sample) => {
+                let sink = audio.as_ref().ok_or(PlaybackProtocolError::InvalidState(
+                    "audio end without sink",
+                ))?;
+                sink.finish_at(end_sample);
+                sink.play_pending()?;
             }
             SessionAction::AudioData(packet) => {
                 let sink = audio.as_ref().ok_or(PlaybackProtocolError::InvalidState(
@@ -4226,7 +4225,7 @@ mod tests {
         };
         assert_eq!(
             session.accept(frame(FrameKind::AudioEnd, FLAG_END, 0, &end.encode())),
-            Ok(SessionAction::AudioEnd)
+            Ok(SessionAction::AudioEnd(2))
         );
         let mut clock = Clock {
             epoch: 1,

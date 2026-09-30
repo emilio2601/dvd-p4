@@ -28,9 +28,9 @@ mod macos_layout;
 const CHANNELS: usize = 2;
 const SAMPLE_RATE: u32 = 48_000;
 const MAX_CLOCK_SEGMENTS: usize = 64;
-const START_BUFFER_FRAMES: usize = 24_000;
+// Hold each new epoch until decode has one second of PCM.
+const START_BUFFER_FRAMES: usize = 48_000;
 /// A stall shorter than this is only counted, not reported.
-const STALL_REPORT: Duration = Duration::from_millis(100);
 
 /// Failure to configure or feed the platform audio sink.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -230,6 +230,12 @@ impl CpalAudioSink {
             return Err(AudioSinkError::Backend(error.to_string()));
         }
         Ok(())
+    }
+
+    /// Marks the last media sample of this epoch. Device silence after it is
+    /// not a media underrun.
+    pub fn finish_at(&self, end_sample: u64) {
+        lock_recover(&self.shared).end_sample = Some(end_sample);
     }
 
     /// Holds queued samples and the media clock during a local user pause.
@@ -523,11 +529,11 @@ struct CallbackState {
     samples: VecDeque<i16>,
     next_enqueue_sample: Option<u64>,
     next_output_sample: Option<u64>,
+    end_sample: Option<u64>,
     segments: VecDeque<PlaybackSegment>,
     released_frames: u32,
     underruns: u32,
     diagnostics: AudioDiagnostics,
-    late_streak: bool,
     stalled_since: Option<Instant>,
 }
 
@@ -553,11 +559,11 @@ impl CallbackState {
             samples: VecDeque::with_capacity(sample_capacity),
             next_enqueue_sample: None,
             next_output_sample: None,
+            end_sample: None,
             segments: VecDeque::with_capacity(MAX_CLOCK_SEGMENTS),
             released_frames: 0,
             underruns: 0,
             diagnostics: AudioDiagnostics::default(),
-            late_streak: false,
             stalled_since: None,
         }
     }
@@ -652,6 +658,14 @@ impl CallbackState {
             .unwrap_or(0)
             .saturating_sub(u64::try_from(queued_frames).unwrap_or(u64::MAX));
         let first_sample = self.next_output_sample.unwrap_or(queue_first);
+        let active_frames = self.end_sample.map_or(output_frames, |end_sample| {
+            usize::try_from(end_sample.saturating_sub(first_sample))
+                .unwrap_or(usize::MAX)
+                .min(output_frames)
+        });
+        if active_frames == 0 {
+            return;
+        }
 
         // Silence already submitted to the device owns these sample positions.
         // Discard any subsequently arriving media for them and return its
@@ -659,14 +673,6 @@ impl CallbackState {
         let late_frames = usize::try_from(first_sample.saturating_sub(queue_first))
             .unwrap_or(usize::MAX)
             .min(queued_frames);
-        if late_frames != 0 && !self.late_streak {
-            self.late_streak = true;
-            eprintln!(
-                "audio late begins epoch={} clock_sample={first_sample} queue_head={queue_first} \
-                 behind={late_frames} queued={queued_frames}",
-                self.epoch
-            );
-        }
         for _ in 0..late_frames * self.channels {
             self.samples.pop_front();
         }
@@ -675,15 +681,8 @@ impl CallbackState {
             queue_first.saturating_add(u64::try_from(late_frames).unwrap_or(u64::MAX));
         let silence_frames = usize::try_from(queue_first.saturating_sub(first_sample))
             .unwrap_or(usize::MAX)
-            .min(output_frames);
-        let media_frames = (output_frames - silence_frames).min(queued_frames);
-        if self.late_streak && late_frames == 0 && media_frames != 0 {
-            self.late_streak = false;
-            eprintln!(
-                "audio late ends epoch={} clock_sample={first_sample}",
-                self.epoch
-            );
-        }
+            .min(active_frames);
+        let media_frames = (active_frames - silence_frames).min(queued_frames);
         let media_start = silence_frames * self.channels;
         let media_end = media_start + media_frames * self.channels;
         for sample in &mut output[media_start..media_end] {
@@ -699,13 +698,6 @@ impl CallbackState {
         } else if let Some(since) = self.stalled_since.take() {
             let stalled = since.elapsed();
             self.diagnostics.stalled = self.diagnostics.stalled.saturating_add(stalled);
-            if stalled >= STALL_REPORT {
-                eprintln!(
-                    "audio stalled {}ms epoch={} clock_sample={first_sample}",
-                    stalled.as_millis(),
-                    self.epoch
-                );
-            }
         }
         let released_frames = late_frames.saturating_add(media_frames);
         self.released_frames = self
@@ -720,7 +712,7 @@ impl CallbackState {
             .late_frames
             .saturating_add(u64::try_from(late_frames).unwrap_or(u64::MAX));
         self.diagnostics.silence_frames = self.diagnostics.silence_frames.saturating_add(
-            u64::try_from(output_frames.saturating_sub(media_frames)).unwrap_or(u64::MAX),
+            u64::try_from(active_frames.saturating_sub(media_frames)).unwrap_or(u64::MAX),
         );
         self.next_output_sample =
             Some(first_sample.saturating_add(u64::try_from(covered_frames).unwrap_or(u64::MAX)));
@@ -729,7 +721,7 @@ impl CallbackState {
             frames: u32::try_from(covered_frames).unwrap_or(u32::MAX),
             starts_at,
         });
-        if covered_frames < output_frames {
+        if covered_frames < active_frames {
             self.underruns = self.underruns.saturating_add(1);
         }
     }
@@ -810,11 +802,11 @@ impl CallbackState {
         self.samples.clear();
         self.next_enqueue_sample = None;
         self.next_output_sample = None;
+        self.end_sample = None;
         self.segments.clear();
         self.released_frames = 0;
         self.underruns = 0;
         self.diagnostics = AudioDiagnostics::default();
-        self.late_streak = false;
         self.stalled_since = None;
     }
 
@@ -1090,6 +1082,48 @@ mod tests {
             })
         );
         assert_eq!(state.enqueue(packet(4, 12, 1, &[0; 4])), Ok(()));
+        assert!(state.ready_to_start());
+    }
+
+    #[test]
+    fn declared_audio_end_excludes_trailing_device_silence_from_underruns() {
+        let mut state = CallbackState::new(4, 8, 16);
+        state
+            .enqueue(packet(4, 0, 2, &[1, 0, 2, 0, 3, 0, 4, 0]))
+            .unwrap();
+        state.end_sample = Some(2);
+        let mut output = [-1_i16; 8];
+        state.write_output(&mut output, StreamInstant::ZERO, 0);
+        assert_eq!(output, [1, 2, 3, 4, 0, 0, 0, 0]);
+        assert_eq!(state.diagnostics.media_frames, 2);
+        assert_eq!(state.diagnostics.silence_frames, 0);
+        assert_eq!(state.underruns, 0);
+        assert_eq!(state.diagnostics.stalls, 0);
+        state.write_output(
+            &mut output,
+            StreamInstant::ZERO + Duration::from_millis(1),
+            0,
+        );
+        assert_eq!(state.underruns, 0);
+        assert_eq!(state.diagnostics.silence_frames, 0);
+
+        state.start_epoch(5);
+        assert_eq!(state.end_sample, None);
+        state.enqueue(packet(5, 0, 2, &[0; 8])).unwrap();
+        state.end_sample = Some(4);
+        state.write_output(&mut output, StreamInstant::ZERO, 0);
+        assert_eq!(state.diagnostics.silence_frames, 2);
+        assert_eq!(state.underruns, 1);
+    }
+
+    #[test]
+    fn new_epoch_waits_for_start_buffer_below_sink_capacity() {
+        let mut state = CallbackState::new(1, 96_000, 192_000);
+        state
+            .enqueue(packet(1, 0, 47_999, &vec![0; 47_999 * 4]))
+            .unwrap();
+        assert!(!state.ready_to_start());
+        state.enqueue(packet(1, 47_999, 1, &[0; 4])).unwrap();
         assert!(state.ready_to_start());
     }
 
