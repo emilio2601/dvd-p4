@@ -36,6 +36,26 @@ fn pause_request(id: u8, epoch: u8, paused: u8) -> Vec<u8> {
     ]
 }
 #[test]
+fn menu_button_requires_first_play_and_is_consumed_once() {
+    let (mut remote, mut control) = ready();
+    let mut peer = RemotePorts {
+        remote: &mut remote,
+        control: &mut control,
+    };
+    let request = [
+        b'D', b'4', b'A', b'V', 0x5c, 0, 1, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0,
+    ];
+    peer.link.input = Cursor::new(request.to_vec());
+    let frame = read_frame(&mut peer.link).unwrap();
+    assert!(peer.accept_async(&frame).is_err());
+    peer.first_play = true;
+    assert!(peer.accept_async(&frame).unwrap());
+    assert_eq!(peer.take_menu_button(), Some(0));
+    assert_eq!(peer.take_menu_button(), None);
+    assert!(peer.accept_async(&frame).is_err());
+}
+
+#[test]
 fn pause_commands_cross_the_actual_adapter_without_board_access() {
     let (mut remote, mut control) = ready();
     let mut peer = RemotePorts {

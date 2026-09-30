@@ -100,6 +100,8 @@ struct RemoteMmcTransport<L> {
     audio_epoch: Option<u32>,
     video_epoch: Option<u32>,
     last_control_id: u32,
+    first_play: bool,
+    menu_button: Option<u8>,
 }
 
 impl<L: Read + Write> RemoteMmcTransport<L> {
@@ -115,6 +117,8 @@ impl<L: Read + Write> RemoteMmcTransport<L> {
             audio_epoch: None,
             video_epoch: None,
             last_control_id: 0,
+            first_play: false,
+            menu_button: None,
         }
     }
 
@@ -155,10 +159,9 @@ impl<L: Read + Write> RemoteMmcTransport<L> {
         }
         let control = PlaybackControl::with_audio(capabilities.selection, capabilities.audio_track)
             .map_err(|_| RemoteError::InvalidState("invalid initial audio track"))?;
-        Ok((
-            control,
-            capabilities.features & dvd_p4_companion_protocol::features::FIRST_PLAY != 0,
-        ))
+        self.first_play =
+            capabilities.features & dvd_p4_companion_protocol::features::FIRST_PLAY != 0;
+        Ok((control, self.first_play))
     }
 }
 
@@ -640,6 +643,22 @@ impl<L: Read + Write> RemotePorts<'_, L> {
 
     fn accept_async(&mut self, frame: &IncomingFrame) -> Result<bool, RemoteError> {
         match frame.header.kind {
+            FrameKind::ActivateMenuButton if frame.header.flags == FLAG_END => {
+                let button = match frame.payload.as_slice() {
+                    [button @ 0..=36] => *button,
+                    _ => return Err(RemoteError::InvalidState("invalid menu button payload")),
+                };
+                if !self.first_play
+                    || self.video_epoch.is_none()
+                    || frame.header.id <= self.last_control_id
+                    || self.menu_button.is_some()
+                {
+                    return Err(RemoteError::InvalidState("menu button is not ready"));
+                }
+                self.last_control_id = frame.header.id;
+                self.menu_button = Some(button);
+                Ok(true)
+            }
             FrameKind::SetOverlayState if frame.header.flags == FLAG_END => {
                 let state = OverlayState::decode(&frame.payload)?;
                 if frame.header.id <= self.last_control_id || self.video_epoch != Some(state.epoch)
@@ -1233,6 +1252,21 @@ impl<L: Read + Write> ControlBackend for RemotePorts<'_, L> {
     }
     fn receive_async(&mut self) -> Result<(), RemoteError> {
         Self::receive_async(self)
+    }
+    fn take_menu_button(&mut self) -> Option<u8> {
+        self.menu_button.take()
+    }
+    fn menu_waiting(&mut self, count: u8, preferred: u8) -> Result<(), RemoteError> {
+        write_frame(
+            &mut self.link,
+            FrameHeader {
+                kind: FrameKind::MenuWaiting,
+                flags: FLAG_END,
+                id: 0,
+                payload_len: 2,
+            },
+            &[count, preferred],
+        )
     }
     fn report_selection(&mut self, token: u32, applied: bool) -> Result<(), RemoteError> {
         let kind = self.control.take_restart_kind();
