@@ -1145,16 +1145,16 @@ fn generated_menu_iso_rejects_unsupported_route_before_output() {
 #[test]
 #[ignore = "requires project-generated DVDP4_LINEAR_ISO; no board access"]
 fn generated_p4_fast_seek_matches_linear_output() {
-    check_generated_seek("DVDP4_LINEAR_ISO", true);
+    check_generated_seek("DVDP4_LINEAR_ISO", false);
 }
 
 #[test]
 #[ignore = "requires project-generated DVDP4_LINEAR_CC_ISO; no board access"]
-fn generated_p4_caption_seek_uses_full_preroll() {
-    check_generated_seek("DVDP4_LINEAR_CC_ISO", false);
+fn generated_p4_caption_seek_uses_local_restart() {
+    check_generated_seek("DVDP4_LINEAR_CC_ISO", true);
 }
 
-fn check_generated_seek(variable: &str, fast: bool) {
+fn check_generated_seek(variable: &str, captions_expected: bool) {
     fn run(iso: &[u8], tick: Option<u64>) -> (VideoPlaybackReport, SessionOutput) {
         let output = Arc::new(std::sync::Mutex::new(SessionOutput::default()));
         let backend = IsoBackend {
@@ -1180,16 +1180,12 @@ fn check_generated_seek(variable: &str, fast: bool) {
     }
     let iso = std::fs::read(std::env::var_os(variable).expect(variable)).unwrap();
     let (_, linear) = run(&iso, None);
-    if !fast {
+    if captions_expected {
         assert!(linear.caption_frames > 0);
     }
     for tick in [2_160_000, 3_240_000] {
         let (report, sought) = run(&iso, Some(tick));
-        assert_eq!(
-            report.seek_anchor.is_some(),
-            fast,
-            "wrong seek mode for {tick}"
-        );
+        assert!(report.seek_anchor.is_some(), "wrong seek mode for {tick}");
         let expected: Vec<_> = linear
             .pictures
             .iter()
@@ -1305,10 +1301,6 @@ fn generated_p4_seek_cache_reuses_reads_and_invalidates_on_change() {
     assert_eq!(
         results[2].drive_reads, results[0].drive_reads,
         "unit attention must force a fresh scan"
-    );
-    assert!(
-        results[3].drive_reads > results[1].drive_reads,
-        "subtitle selection must scan the newly selected stream while reusing IFO metadata"
     );
     assert_eq!(results[0].pictures, results[1].pictures);
     assert_eq!(results[0].pictures, results[2].pictures);

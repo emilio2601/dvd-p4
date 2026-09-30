@@ -279,8 +279,9 @@ pub(crate) fn decode_cached(
         &mut udf,
         &files,
         &cells,
-        !set.has_declared_captions(),
+        !set.has_declared_captions() || cache.allows_caption_restart(),
         time_map,
+        None,
         observer,
     )?;
     let mut input = vec![0; 32 * 2048];
@@ -394,9 +395,7 @@ pub(crate) fn decode_route_cached_source(
     let mut storage = vec![0; MAX_UNIT_BYTES];
     let mut parser = ProgramStreamParser::new(&mut storage);
     let title_ifo = match route.position.domain {
-        Domain::Title(n) if route.subpicture.is_none() => {
-            Some(read_ifo(&mut udf, &format!("VTS_{n:02}_0.IFO"))?)
-        }
+        Domain::Title(n) => Some(read_ifo(&mut udf, &format!("VTS_{n:02}_0.IFO"))?),
         _ => None,
     };
     let title_set = title_ifo
@@ -404,7 +403,8 @@ pub(crate) fn decode_route_cached_source(
         .map(TitleSet::parse)
         .transpose()
         .map_err(invalid)?;
-    let allow_local = title_set.is_some_and(|set| !set.has_declared_captions());
+    let allow_local =
+        title_set.is_some_and(|set| !set.has_declared_captions() || cache.allows_caption_restart());
     let time_map = title_set.and_then(|set| {
         (route.position.first_cell == 1)
             .then(|| set.time_map(route.position.pgc).ok().flatten())
@@ -416,6 +416,7 @@ pub(crate) fn decode_route_cached_source(
         &route.cells,
         allow_local,
         time_map,
+        route.subpicture,
         observer,
     )?;
     let mut input = vec![0; 32 * 2048];
