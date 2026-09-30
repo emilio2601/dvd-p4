@@ -22,6 +22,9 @@ Choose the DVD source and decoder:
 | ISO image | ESP32-P4 | `./target/release/dvd-p4-host play iso:/path/to/disc.iso --p4 LINK` |
 | DVD drive | ESP32-P4 | `./target/release/dvd-p4-host play --p4 LINK` |
 
+`play` treats a path that ends in `.iso` as an image. Use `iso:PATH` if the
+image has a different file extension.
+
 With no source, `play` selects a USB drive if it is the only USB storage
 candidate. Playback then checks that it is an optical drive. If several USB
 storage devices match, specify `usb:VVVV:PPPP[:SERIAL]`. On Linux, you can also
@@ -29,8 +32,10 @@ use a drive path such as `/dev/bsg/1:0:0:0`. `LINK` is the P4 connection: a CDC
 ACM tty path or `usb[:VVVV:PPPP[:SERIAL]]`. The P4 must have playback firmware;
 see the [ESP32-P4 setup](platform/esp32p4/README.md).
 
-Add `--first-play` to start with the DVD's menus. Use `--title N --chapter N` to
-start at a chapter instead. `--audio N` selects the initial audio track.
+`play` follows the DVD's first-play commands by default. The disc can open a
+menu or start a title. Use `--title N --chapter N` to start at a chapter
+directly. `--first-play` also selects the authored startup path. `--audio N`
+selects the initial audio track.
 
 ### Controls
 
@@ -39,7 +44,7 @@ Shift+J/L seek by 60 seconds. In direct title playback, Left/Right change
 chapters, Home selects chapter 1, R restarts the chapter, and A changes audio
 tracks. Escape quits.
 
-With host decoding and `--first-play`, use arrows or the mouse and Enter for
+With host decoding on a menu, use arrows or the mouse and Enter for
 menu buttons. M opens the root menu; S, T, and C control subtitles and
 captions. With P4 decoding, S, T, and C also work in the video window. Enter
 activates the default menu button. P4 menu arrows, pointer input, and M are

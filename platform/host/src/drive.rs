@@ -28,7 +28,8 @@ pub enum DriveSpec {
 
 impl DriveSpec {
     /// Interprets `usb`, `usb:VVVV:PPPP[:SERIAL]` as a USB selector and any
-    /// `iso:PATH` as a read-only image, and other arguments as device paths.
+    /// `iso:PATH` or a path ending in `.iso` as a read-only image, and other
+    /// arguments as device paths.
     ///
     /// # Errors
     ///
@@ -37,7 +38,18 @@ impl DriveSpec {
         match argument.to_str() {
             Some(text) if text.starts_with("iso:") => Ok(Self::Image(PathBuf::from(&text[4..]))),
             Some(text) if UsbSelector::is_selector(text) => UsbSelector::parse(text).map(Self::Usb),
-            _ => Ok(Self::Path(PathBuf::from(argument))),
+            _ => {
+                let path = PathBuf::from(argument);
+                if path
+                    .extension()
+                    .and_then(OsStr::to_str)
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("iso"))
+                {
+                    Ok(Self::Image(path))
+                } else {
+                    Ok(Self::Path(path))
+                }
+            }
         }
     }
 
@@ -137,7 +149,7 @@ impl fmt::Display for DriveOpenError {
             Self::UnsupportedPath(path) => write!(
                 formatter,
                 "{} is a device path but SCSI passthrough exists only on Linux; select the \
-                 drive with usb or usb:VVVV:PPPP",
+                 drive with usb or usb:VVVV:PPPP, or select an image with iso:PATH",
                 path.display()
             ),
             Self::Find(error) => write!(formatter, "{error}"),
@@ -288,6 +300,14 @@ mod tests {
         assert_eq!(
             DriveSpec::parse(OsStr::new("iso:/tmp/test.iso")),
             Ok(DriveSpec::Image(PathBuf::from("/tmp/test.iso")))
+        );
+        assert_eq!(
+            DriveSpec::parse(OsStr::new("/tmp/test.ISO")),
+            Ok(DriveSpec::Image(PathBuf::from("/tmp/test.ISO")))
+        );
+        assert_eq!(
+            DriveSpec::parse(OsStr::new("disc.iso")),
+            Ok(DriveSpec::Image(PathBuf::from("disc.iso")))
         );
     }
 

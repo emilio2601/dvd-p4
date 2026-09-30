@@ -96,10 +96,8 @@ pub(crate) fn arguments_for_source(
         }
         *slot = Some(number);
     }
-    if first_play
-        && (title.is_some() || chapter.is_some() || end_chapter.is_some() || audio.is_some())
-    {
-        return Err("first-play cannot select a title, chapter, or audio track".into());
+    if first_play && (title.is_some() || chapter.is_some() || end_chapter.is_some()) {
+        return Err("first-play cannot select a title or chapter".into());
     }
     let audio = audio.unwrap_or(1);
     if audio > 8 {
@@ -776,7 +774,6 @@ mod tests {
             vec!["disc.iso", "--first-play", "--title", "1"],
             vec!["disc.iso", "--first-play", "--chapter", "1"],
             vec!["disc.iso", "--first-play", "--end-chapter", "2"],
-            vec!["disc.iso", "--first-play", "--audio", "1"],
         ] {
             assert!(options(&args).is_err(), "{args:?}");
         }
@@ -785,6 +782,12 @@ mod tests {
     #[test]
     fn speaker_output_options_are_explicit_and_mutually_exclusive() {
         use dvd_p4_host::audio::{OutputPreference, SurroundMap};
+        assert_eq!(
+            options(&["disc.iso", "--first-play", "--audio", "2"])
+                .unwrap()
+                .audio,
+            2
+        );
         assert_eq!(
             options(&["disc.iso"]).unwrap().output,
             OutputPreference::Auto

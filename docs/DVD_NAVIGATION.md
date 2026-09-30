@@ -97,8 +97,12 @@ this subset.
 
 ## Menu route and commands
 
-`play iso:IMAGE.iso --first-play` starts at first-play. Without that option,
-`play` selects a direct title. `play DRIVE` uses the same local controls.
+`play iso:IMAGE.iso` starts in the disc's first-play domain. The disc can open
+a menu or start a title. `--first-play` requests this path explicitly.
+`--title`, `--chapter`, or `--end-chapter` selects a direct title route.
+`play DRIVE` uses the same controls. [Microsoft, DVD Basics](https://learn.microsoft.com/en-us/windows/win32/directshow/dvd-basics)
+(accessed 2026-09-29) describes the first-play domain and the next menu or
+title domain.
 The host supports arrow and pointer button input, Enter activation, M menu
 call with title resume, and Escape close. An M request on a title-set without
 menus leaves playback and resume state unchanged. The shared navigator executes
@@ -127,8 +131,14 @@ as `0xFF` at `0xA3` and zero at `0xA2`. The project reads playback mode at
 `0xA2` and still time at `0xA3`; this correction is a documented inference.
 `MenuTiming` pauses action and still deadlines. A still value of zero ends at
 once; 255 holds indefinitely. Button activation waits 120 ms of unpaused
-time. The P4 can resolve menu routes but normal P4 menu input and forced-action
-execution are not connected.
+time. The P4 can start at first-play, resolve menu and title routes, and
+execute a forced button action. On an indefinite menu still, it waits for a
+button command. Use `play DRIVE --p4 LINK` on the host. Press Enter in the
+video window, or enter `enter` on host standard input, to activate the
+authored default button. Enter `button N` to activate button N (1 through 36).
+The P4 checks the button against the last NAV packet in the route. Arrow and
+pointer input are not connected to the P4 menu path. A button command sent
+during route decoding takes effect after that route finishes.
 
 A menu IFO cache may retain 32 MiB on the host. The P4 retains 2 MiB of
 sector-rounded PSRAM IFO allocations per session and evicts least-recently
@@ -149,7 +159,7 @@ Normal visibility follows SPRM 2 bit 6. A forced-display SPU remains visible
 when normal subtitles are off. `spumux` 0.7.2 [authoring options](https://dvdauthor.sourceforge.net/doc/spumux.html)
 (`force`, `start`/`end`, accessed 2026-09-18) corroborate this rule. SPRM 2
 value 62 means no stream; special value 63 is rejected. With
-local `play SOURCE --first-play`, S cycles mapped subtitle tracks and T toggles
+local `play SOURCE` on a menu route, S cycles mapped subtitle tracks and T toggles
 normal visibility; menu subpictures remain enabled. A track change restarts at the played position and
 reconstructs active overlays during pre-roll.
 
@@ -199,10 +209,11 @@ closed-GOP semantics use H.262 (02/2000) 6.2.2.4 and 6.3.8.
 The shared seek scanner reads Program Stream and NAV records without decoding
 PCM or pixels. A fast restart needs a sequence header and a valid first GOP
 in its VOBU, at least one second before the target when available, and must
-not split a subtitle unit. Pre-roll restores subtitles and captions, drops
-pictures before the target, and trims PCM on a 48 kHz sample boundary. If
-caption packets are present, subtitle storage exceeds its bound, NAV time is
-invalid, or no safe GOP exists, use full pre-roll. Drive failures propagate;
+not split a subtitle unit. Pre-roll drops pictures before the target and
+trims PCM on a 48 kHz sample boundary. An exact seek restores subtitles and
+captions from the title start. A live seek starts their state empty and
+decodes the local pre-roll. Invalid NAV time or no safe GOP uses full pre-roll.
+Subtitle storage limits apply to exact index scans. Drive failures propagate;
 index or resource failure falls back to a bounded NAV-only scan. Valid targets
 are clamped to the route start and final 100 ms (or final VOBU start).
 A new epoch cancels old requests and drops old media.

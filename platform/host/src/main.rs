@@ -136,7 +136,7 @@ fn exactly_two_paths(
     Ok((first, second))
 }
 
-/// `[SOURCE] [--p4 LINK] [--first-play | --title N --chapter N --audio N]`.
+/// Follow the disc's first-play path unless a title or chapter is selected.
 fn play_arguments(
     args: &mut impl Iterator<Item = std::ffi::OsString>,
 ) -> Result<(dvd_decode::Options, Option<LinkSpec>), Box<dyn Error>> {
@@ -161,7 +161,16 @@ fn play_arguments(
             selection.push(argument);
         }
     }
-    let options = dvd_decode::arguments_for_source(source, &mut selection.into_iter())?;
+    let direct_selection = selection.iter().any(|argument| {
+        matches!(
+            argument.to_str(),
+            Some("--title" | "--chapter" | "--end-chapter")
+        )
+    });
+    let mut options = dvd_decode::arguments_for_source(source, &mut selection.into_iter())?;
+    if !direct_selection {
+        options.first_play = true;
+    }
     if link.is_some()
         && (options.end_chapter.is_some()
             || options.output != dvd_p4_host::audio::OutputPreference::Auto)
@@ -191,7 +200,7 @@ fn benchmark_arguments(
 fn print_usage(program: &Path) {
     let program = program.file_name().unwrap_or_default().to_string_lossy();
     eprintln!(
-        "usage:\n  {program} play [SOURCE] [--p4 LINK] [--first-play] [--title N] [--chapter N] [--end-chapter N] [--audio N] [--stereo | --speaker-map FL,FR,FC,LFE,SL,SR]\n  {program} inspect-dvd IMAGE.iso\n  {program} decode-dvd IMAGE.iso [--title N] [--chapter N] [--end-chapter N] [--audio N]\n  {program} inspect-ps INPUT.mpg\n  {program} serve LINK DRIVE\n  {program} m2v {{inspect|decode|compare|benchmark}} ...\n  {program} probe {{audio|video|link|drive}} ...\n\nWithout SOURCE, play selects a USB mass-storage device only when one matches. Playback checks that it is an optical drive. SOURCE can be iso:PATH, a Linux SCSI node (/dev/bsg/*, /dev/sg*, /dev/sr*), or usb[:VVVV:PPPP[:SERIAL]]. Without --p4, decoding runs on the host.\n--p4 selects P4 decoding and needs a CDC ACM tty path or usb[:VVVV:PPPP[:SERIAL]] link (default 303a:4001). --end-chapter and speaker options need host decoding.\n--first-play cannot be combined with title, chapter, or audio selection."
+        "usage:\n  {program} play [SOURCE] [--p4 LINK] [--first-play] [--title N] [--chapter N] [--end-chapter N] [--audio N] [--stereo | --speaker-map FL,FR,FC,LFE,SL,SR]\n  {program} inspect-dvd IMAGE.iso\n  {program} decode-dvd IMAGE.iso [--title N] [--chapter N] [--end-chapter N] [--audio N]\n  {program} inspect-ps INPUT.mpg\n  {program} serve LINK DRIVE\n  {program} m2v {{inspect|decode|compare|benchmark}} ...\n  {program} probe {{audio|video|link|drive}} ...\n\nWithout SOURCE, play selects a USB mass-storage device only when one matches. Playback checks that it is an optical drive. SOURCE can be an ISO path, iso:PATH, a Linux SCSI node (/dev/bsg/*, /dev/sg*, /dev/sr*), or usb[:VVVV:PPPP[:SERIAL]]. Without --p4, decoding runs on the host.\nplay follows the disc's first-play commands by default. --title, --chapter, or --end-chapter selects direct title playback. --first-play explicitly requests disc startup.\n--p4 selects P4 decoding and needs a CDC ACM tty path or usb[:VVVV:PPPP[:SERIAL]] link (default 303a:4001). --end-chapter and speaker options need host decoding.\n--first-play cannot be combined with title or chapter selection."
     );
 }
 
@@ -886,23 +895,47 @@ mod tests {
         assert!(matches!(local_iso.source, DriveSpec::Image(_)));
         assert!(link.is_none());
         assert_eq!(local_iso.chapter, 2);
+        assert!(!local_iso.first_play);
+        assert!(parse(&["iso:disc.iso"]).unwrap().0.first_play);
+        assert!(
+            !parse(&["iso:disc.iso", "--end-chapter", "2"])
+                .unwrap()
+                .0
+                .first_play
+        );
         let (local_drive, link) = parse(&["usb"]).unwrap();
         assert!(matches!(local_drive.source, DriveSpec::Usb(_)));
+        assert!(local_drive.first_play);
         assert!(link.is_none());
         let (automatic_drive, link) = parse(&[]).unwrap();
         assert!(matches!(automatic_drive.source, DriveSpec::Usb(_)));
+        assert!(automatic_drive.first_play);
         assert!(link.is_none());
         let (automatic_p4_drive, link) = parse(&["--p4", "usb", "--chapter", "2"]).unwrap();
         assert!(matches!(automatic_p4_drive.source, DriveSpec::Usb(_)));
         assert_eq!(automatic_p4_drive.chapter, 2);
+        assert!(!automatic_p4_drive.first_play);
         assert!(link.is_some());
         let (p4_iso, link) = parse(&["iso:disc.iso", "--p4", "usb"]).unwrap();
         assert!(matches!(p4_iso.source, DriveSpec::Image(_)));
+        assert!(p4_iso.first_play);
         assert!(link.is_some());
         let (p4_drive, link) = parse(&["usb", "--p4", "usb", "--first-play"]).unwrap();
         assert!(matches!(p4_drive.source, DriveSpec::Usb(_)));
         assert!(p4_drive.first_play);
         assert!(link.is_some());
+        assert!(
+            parse(&["iso:disc.iso", "--audio", "2"])
+                .unwrap()
+                .0
+                .first_play
+        );
+        assert!(
+            !parse(&["iso:disc.iso", "--title", "1"])
+                .unwrap()
+                .0
+                .first_play
+        );
         assert_eq!(parse(&["usb"]).unwrap().0.audio, 1);
         for options in [
             vec!["usb", "--audio", "0"],
