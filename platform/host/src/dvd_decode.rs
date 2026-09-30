@@ -16,6 +16,7 @@ use dvd_p4_host::{
 };
 use dvd_p4_mpeg_ps::{Event, MAX_UNIT_BYTES, ProgramStreamParser, Status, VideoPtsAssociator};
 use dvd_p4_mpeg2::{VideoEvent, VideoFormat};
+use dvd_p4_playback::vob_route;
 use dvd_p4_player_core::{VideoTimeline, VideoTimestamp};
 use dvd_p4_udf::{UdfFile, UdfReader};
 use sha2::{Digest, Sha256};
@@ -243,10 +244,10 @@ pub(crate) fn decode_cached(
     let files = vob_files(&mut udf, title.title_set)?;
     let total_sectors: u64 = files
         .iter()
-        .map(|file| file.information_length / 2048)
+        .map(|file| file.information_length / vob_route::SECTOR_BYTES)
         .sum();
     for n in route.first_cell()..=route.last_cell() {
-        if u64::from(route.cell(n).map_err(invalid)?.last_sector.0) >= total_sectors {
+        if !vob_route::valid_cells(&[route.cell(n).map_err(invalid)?], total_sectors) {
             return Err(format!("cell {n} exceeds the title VOB set").into());
         }
     }
@@ -380,13 +381,9 @@ pub(crate) fn decode_route_cached_source(
     let files = match route.position.domain {
         Domain::Title(n) => vob_files(&mut udf, n)?,
         domain => {
-            let name = match domain {
-                Domain::Manager => "VIDEO_TS.VOB".to_owned(),
-                Domain::Menu(n) => format!("VTS_{n:02}_0.VOB"),
-                Domain::Title(_) => unreachable!(),
-            };
+            let name = vob_route::menu_vob_name(domain).expect("menu domain has one VOB");
             let file = udf.find(&["VIDEO_TS", &name]).map_err(invalid)?;
-            if file.is_directory() || !file.information_length.is_multiple_of(2048) {
+            if !vob_route::valid_file(file.information_length, file.is_directory()) {
                 return Err("invalid menu VOB file".into());
             }
             vec![file]
@@ -428,7 +425,7 @@ pub(crate) fn decode_route_cached_source(
         if anchor.is_some_and(|a| cell.last_sector.0 < a) {
             continue;
         }
-        if u64::from(cell.last_sector.0) >= total {
+        if !vob_route::valid_cells(&[*cell], total) {
             return Err("navigation cell exceeds VOB set".into());
         }
         let mut sector = u64::from(cell.first_sector.0.max(anchor.unwrap_or(0)));
@@ -642,7 +639,9 @@ impl Streams {
                 Status::Event(Event::PrivateStream1 {
                     pts_90khz, payload, ..
                 }) => {
-                    if payload.first().is_some_and(|id| (0x20..=0x3f).contains(id)) {
+                    if dvd_p4_playback::demux::private_stream_1_kind(payload)
+                        == dvd_p4_playback::demux::PrivateStream1Kind::Subpicture
+                    {
                         observer.subpicture(pts_90khz, payload)?;
                         continue;
                     }

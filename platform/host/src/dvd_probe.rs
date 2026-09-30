@@ -2,6 +2,7 @@ use std::{error::Error, io, path::Path};
 
 use dvd_p4_dvd_ifo::{TitleSet, VideoManager};
 use dvd_p4_host::drive::DriveSpec;
+use dvd_p4_playback::vob_route::{self, TitleVobError};
 use dvd_p4_udf::{UdfError, UdfFile, UdfReader};
 
 use crate::dvd_source::DvdBlockDevice;
@@ -67,7 +68,7 @@ pub(crate) fn inspect(path: &Path) -> Result<(), Box<dyn Error>> {
             );
             for c in 1..=u16::from(pgc.cell_count()) {
                 let cell = pgc.cell(c).map_err(invalid)?;
-                if u64::from(cell.last_sector.0) >= sectors {
+                if !vob_route::valid_cells(&[cell], sectors) {
                     return Err(
                         format!("PGC {n} cell {c}: sector range exceeds title VOB set").into(),
                     );
@@ -149,27 +150,14 @@ pub(crate) fn vob_files(
     udf: &mut UdfReader<DvdBlockDevice>,
     set: u8,
 ) -> Result<Vec<UdfFile>, Box<dyn Error>> {
-    let mut files = Vec::new();
-    let mut missing = false;
-    for part in 1..=9 {
-        let name = format!("VTS_{set:02}_{part}.VOB");
-        match udf.find(&["VIDEO_TS", &name]) {
-            Ok(file) => {
-                if missing
-                    || file.is_directory()
-                    || file.information_length == 0
-                    || !file.information_length.is_multiple_of(2048)
-                {
-                    return Err(format!("{name}: invalid or nonconsecutive title VOB file").into());
-                }
-                files.push(file);
-            }
-            Err(UdfError::NotFound) => missing = true,
-            Err(error) => return Err(invalid(error).into()),
-        }
-    }
-    if files.is_empty() {
-        return Err("title VOB set is empty".into());
-    }
-    Ok(files)
+    let parts = vob_route::title_vobs(set, |name| match udf.find(&["VIDEO_TS", name]) {
+        Ok(file) => Ok(Some((file, file.information_length, file.is_directory()))),
+        Err(UdfError::NotFound) => Ok(None),
+        Err(error) => Err(invalid(error)),
+    })
+    .map_err(|error| match error {
+        TitleVobError::Lookup(error) => Box::<dyn Error>::from(error),
+        other => format!("title VOB set: {other:?}").into(),
+    })?;
+    Ok(parts.into_iter().flatten().collect())
 }
