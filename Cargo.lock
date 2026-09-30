@@ -502,6 +502,7 @@ dependencies = [
  "dvd-p4-ac3",
  "dvd-p4-cea608",
  "dvd-p4-companion-protocol",
+ "dvd-p4-dts",
  "dvd-p4-dvd-ifo",
  "dvd-p4-dvd-lpcm",
  "dvd-p4-dvd-menu",

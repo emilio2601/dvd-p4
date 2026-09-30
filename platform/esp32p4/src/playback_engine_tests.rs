@@ -92,7 +92,9 @@ fn silent_p4_decode_finishes_without_pcm_and_ignores_unselected_audio() {
                     LinkCommand::Audio(_) => panic!("silent route produced PCM"),
                     LinkCommand::NewFormat(_)
                     | LinkCommand::InputConsumed
-                    | LinkCommand::AudioEnd => {}
+                    | LinkCommand::AudioEnd
+                    | LinkCommand::DtsPacket { .. }
+                    | LinkCommand::DtsReset => {}
                 }
             }
             assert_eq!(pictures, 1);
@@ -686,7 +688,10 @@ fn pre_roll_trims_lpcm_and_rebases_output_samples() {
                     assert_eq!(audio.len, (80 - skip) * 4);
                 }
                 LinkCommand::InputConsumed => input_consumed = true,
-                LinkCommand::NewFormat(_) | LinkCommand::AudioEnd => {}
+                LinkCommand::NewFormat(_)
+                | LinkCommand::AudioEnd
+                | LinkCommand::DtsPacket { .. }
+                | LinkCommand::DtsReset => {}
             }
         }
         assert_eq!(packets, usize::from(target < 1186));

@@ -37,4 +37,5 @@ workspace = true
 
 [dev-dependencies]
 dvd-p4-frame-pool = { path = "../../crates/frame-pool" }
+dvd-p4-dts = { path = "../../crates/dts", features = ["f32-synthesis"] }
 log = "0.4"

@@ -115,6 +115,56 @@ mod psram {
             &mut self.0
         }
     }
+    pub struct PsramF32Buffer(Vec<f32>);
+    impl PsramF32Buffer {
+        pub fn try_allocate(len: usize) -> Result<Self, TryReserveError> {
+            let mut samples = Vec::new();
+            samples.try_reserve_exact(len)?;
+            samples.resize(len, 0.0);
+            Ok(Self(samples))
+        }
+    }
+    impl AsMut<[f32]> for PsramF32Buffer {
+        fn as_mut(&mut self) -> &mut [f32] {
+            &mut self.0
+        }
+    }
+
+    pub struct PsramDtsCoded(Box<dvd_p4_dts::CodedSubframe>);
+    impl PsramDtsCoded {
+        pub fn try_allocate() -> std::io::Result<Self> {
+            Ok(Self(Box::new(dvd_p4_dts::CodedSubframe::empty())))
+        }
+    }
+    impl std::ops::Deref for PsramDtsCoded {
+        type Target = dvd_p4_dts::CodedSubframe;
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+    impl std::ops::DerefMut for PsramDtsCoded {
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            &mut self.0
+        }
+    }
+
+    pub struct PsramDtsSynthesis(Box<dvd_p4_dts::Synthesis>);
+    impl PsramDtsSynthesis {
+        pub fn try_allocate() -> std::io::Result<Self> {
+            Ok(Self(Box::new(dvd_p4_dts::Synthesis::new())))
+        }
+    }
+    impl std::ops::Deref for PsramDtsSynthesis {
+        type Target = dvd_p4_dts::Synthesis;
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+    impl std::ops::DerefMut for PsramDtsSynthesis {
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            &mut self.0
+        }
+    }
     #[derive(Clone, Copy)]
     pub struct PsramFrameFactory;
     impl FrameBufferFactory for PsramFrameFactory {
