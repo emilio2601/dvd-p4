@@ -37,7 +37,7 @@ big-endian order. 16-byte header:
 | Kind | Name | Payload, fields in order |
 |---|---|---|
 | `01h` | HELLO | From the P4. END set, id zero. 32-byte capability layout below |
-| `02h` | CAPABILITIES | END set, id zero. At offsets 0, 4, 8, 12: payload limit, MMC limit, feature bits, audio credit (u32). At 16, 18, 20: video credit, width, height (u16). Initial logical audio track u16 at 22 (1 through 8), meaningful host to P4. One-based title u16 at 24, chapter u16 at 26; meaningful host to P4. Reserved u32 at 28. Required: 16 KiB payload, 128 KiB MMC transfer, MMC/audio/video/clock features, 720x576, nonzero bounded credits |
+| `02h` | CAPABILITIES | END set, id zero. At offsets 0, 4, 8, 12: payload limit, MMC limit, feature bits, audio credit (u32). At 16, 18, 20: video credit, width, height (u16). Initial logical audio track u16 at 22 (1 through 8), meaningful host to P4. One-based title u16 at 24, chapter u16 at 26; meaningful host to P4. Reserved u32 at 28. Required: 16 KiB payload, 128 KiB MMC transfer, MMC/audio/video/clock features, 720x576, nonzero bounded credits. Feature bit 4 selects first-play navigation and menu button input |
 | `10h` | MMC_REQUEST | END set. 28 bytes: LUN u8 (only 0), CDB length u8 (1 to 16), direction u8 (0 none, 1 from drive, 2 to drive), reserved u8, transfer length u32 (at most 128 KiB, 0 for none, else nonzero), timeout u32 ms (nonzero), CDB 16 bytes zero-padded |
 | `11h` | MMC_DATA | offset u32, then at most 16,380 bytes |
 | `12h` | MMC_COMPLETE | END set. 16-byte prefix: SCSI status u8, sense length u8, host status u16, driver status u16, reserved u16, residual u32, duration u32 ms. Then at most 252 sense bytes |
@@ -53,7 +53,7 @@ big-endian order. 16-byte header:
 | `42h` | END_STREAM | Drains a normal epoch |
 | `43h` | VIDEO_CLOCK | END set, id zero, host to P4. Epoch u32 at 0, current PTS u64 at 4 (90 kHz), monotonic nanoseconds u64 at 12. Total 20 bytes. Used before audio establishes an anchor. Pause time does not advance PTS. Stale epochs are discarded; future epochs and regressing observations are rejected |
 | `50h` | SELECT_CHAPTER | END set, strictly increasing nonzero request id. Title u16, chapter u16; both one-based |
-| `51h` | SELECTION_RESULT | END set. Request id, or zero for initial/configuration status. Epoch u32, selected title u16, selected chapter u16, chapter count u16, applied u8 (0 rejected, 1 applied), reserved u8 |
+| `51h` | SELECTION_RESULT | END set. Request id, or zero for initial/configuration status. Epoch u32, selected title u16, selected chapter u16, chapter count u16, applied u8 (0 rejected, 1 applied), reserved u8. Chapter count zero identifies a navigator-owned route only when first-play is negotiated |
 | `52h` | SET_PAUSED | END set, increasing nonzero control id. Current epoch u32, paused u8 (0 resume, 1 pause), three zero bytes |
 | `53h` | PAUSE_STATE | Same payload as SET_PAUSED. Matching request id, or zero after epoch configuration |
 | `54h` | SELECT_AUDIO | END set, increasing nonzero control id. Logical track u16, one-based |
@@ -64,6 +64,8 @@ big-endian order. 16-byte header:
 | `59h` | SUBTITLE_SELECTION_RESULT | END set. Matching id, or zero after configuration. Epoch u32, track u16, applied u8, zero u8, supported-track mask u32, four zero bytes. Track zero requires an empty mask |
 | `5ah` | SET_OVERLAY_STATE | END set, nonzero control id. Epoch u32, caption channel u8 (0=off, 1..4=CC1..CC4), normal subtitles u8 (0 or 1), two zero bytes |
 | `5bh` | OVERLAY_STATE | END set. Matching control id, or zero after configuration. Same eight-byte payload as SET_OVERLAY_STATE |
+| `5ch` | ACTIVATE_MENU_BUTTON | Host to P4. END set, increasing nonzero control id. One u8 button number (1 through 36); zero selects the authored default. The P4 validates the number against the active NAV button table and runs its command after route decoding ends |
+| `5dh` | MENU_WAITING | P4 to host. END set, id zero. Two u8 values: NAV button count (0 through 36) and preferred button (0 through count). The P4 sends it at an indefinite menu still. The host suspends its peer-silence watchdog until a button request or a new video epoch |
 | `7fh` | ERROR | END set. code u16, reserved u16, optional UTF-8 text |
 
 - MMC requests and A/V streams use their own monotonic nonzero ids after
@@ -190,7 +192,9 @@ from an older epoch are ignored; a future epoch is a protocol error.
 
 `AUDIO_END` gives the exclusive final PCM sample. The host starts any short
 remaining buffer, uses the consumed-sample clock until drain, then sends
-`VIDEO_CLOCK` from a pause-aware monotonic tail clock. The engine currently
+`VIDEO_CLOCK` from a pause-aware monotonic tail clock. The host fills device
+callbacks after the final sample with silence. This silence is not a media
+underrun and does not increase the underrun or stall counters. The engine
 reports completion at route decode end. A long video tail can still block
 completion behind video credit. The bounded regression in `docs/TESTING.md`
 reproduces this failure.

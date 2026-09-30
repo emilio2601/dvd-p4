@@ -218,9 +218,10 @@ index or resource failure falls back to a bounded NAV-only scan. Valid targets
 are clamped to the route start and final 100 ms (or final VOBU start).
 A new epoch cancels old requests and drops old media.
 
-On the host and P4, a title route without a selected subtitle stream or
-declared line-21 captions first tries bounded NAV time search and a local GOP
-scan.
+On the host and P4, a live title seek first tries a NAV time search and a
+local GOP scan. It decodes from about ten seconds before the requested time.
+This starts new caption and subtitle state. Text or a subpicture that began
+before the restart can be absent until the next command or subpicture arrives.
 The IFO caption flags are at VTS video-attribute byte `0x201`, bits 7 and 6
 (SourceForge IFO header, "Video Attributes"). The local search uses a
 validated IFO time-map hint when one is available. Otherwise it uses sector
