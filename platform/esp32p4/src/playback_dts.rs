@@ -9,14 +9,16 @@ use dvd_p4_dts::{
     DvdFrameAssembler, MAX_FRAME_LEN, MAX_PRIMARY_CHANNELS, MAX_SAMPLES_PER_FRAME, PacketError,
     PredictionState,
 };
-use dvd_p4_playback::audio::{DtsDecodeProfile, DtsDecodeStorage, decode_dts_frame, dts_timestamp};
+use dvd_p4_playback::audio::{
+    DtsDecodeProfile, DtsDecodeStorage, DtsPacketStream, decode_dts_frame,
+};
 use std::{io, ops::DerefMut, time::Instant};
 
 const PCM_BYTES: usize = MAX_SAMPLES_PER_FRAME * 4;
 const PRIMARY_SAMPLES: usize = MAX_PRIMARY_CHANNELS * 1024;
 
 struct DtsRuntime {
-    assembler: DvdFrameAssembler<PsramBuffer>,
+    packets: DtsPacketStream<PsramBuffer>,
     synth: PsramDtsSynthesis,
     prediction: PsramArray<PredictionState>,
     coded: PsramDtsCoded,
@@ -24,8 +26,6 @@ struct DtsRuntime {
     primary: PsramF32Buffer,
     lfe: PsramF32Buffer,
     pcm: PsramBuffer,
-    anchor: Option<u64>,
-    sample: u64,
     channels: u8,
 }
 
@@ -49,7 +49,7 @@ impl DtsRuntime {
                 .map_err(|_| SessionFailure::Media("DTS subband slot".into()))?;
         }
         Ok(Self {
-            assembler,
+            packets: DtsPacketStream::with_assembler(assembler),
             synth: PsramDtsSynthesis::try_allocate()
                 .map_err(|error| SessionFailure::Media(format!("DTS synthesis: {error}")))?,
             prediction,
@@ -62,22 +62,18 @@ impl DtsRuntime {
                 .map_err(|error| SessionFailure::Media(format!("DTS LFE PCM: {error}")))?,
             pcm: PsramBuffer::try_allocate(PCM_BYTES)
                 .map_err(|error| SessionFailure::Media(format!("DTS output PCM: {error}")))?,
-            anchor: None,
-            sample: 0,
             channels,
         })
     }
 
     fn reset(&mut self) {
-        self.assembler.reset();
+        self.packets.reset();
         self.synth.reset();
         self.prediction.as_mut()[0].start_frame(false);
-        self.anchor = None;
-        self.sample = 0;
     }
 
     fn finish(&self) -> Result<(), SessionFailure> {
-        self.assembler
+        self.packets
             .finish()
             .map_err(|error| SessionFailure::Media(format!("DVD DTS end: {error:?}")))
     }
@@ -140,7 +136,7 @@ impl LinkDtsState {
         let resume_tick = self.resume_tick;
         let mut delivery_error = None;
         let DtsRuntime {
-            assembler,
+            packets,
             synth,
             prediction,
             coded,
@@ -148,14 +144,10 @@ impl LinkDtsState {
             primary,
             lfe,
             pcm,
-            anchor,
-            sample,
             channels,
         } = runtime;
-        let result = assembler.push_packet(payload, pts_90khz, |frame, frame_pts| {
+        let result = packets.push_packet(payload, pts_90khz, |frame, start| {
             let delivery = (|| {
-                let tick = dts_timestamp(anchor, *sample, frame_pts)
-                    .map_err(|error| SessionFailure::Stream(format!("DVD DTS time: {error}")))?;
                 let subbands: &mut [[[f32; 32]; 32]; MAX_PRIMARY_CHANNELS] = subbands
                     .as_mut()
                     .try_into()
@@ -212,18 +204,12 @@ impl LinkDtsState {
                     buffer,
                     offset: 0,
                     len,
-                    first_sample: *sample,
-                    first_timestamp_720khz: tick,
+                    first_sample: start.first_sample,
+                    first_timestamp_720khz: start.first_tick_720khz,
                 };
-                *sample =
-                    sample
-                        .checked_add(u64::try_from(frames).map_err(|_| {
-                            SessionFailure::Media("DTS sample count overflow".into())
-                        })?)
-                        .ok_or_else(|| SessionFailure::Media("DTS sample index overflow".into()))?;
                 if !trim_audio(&mut audio, resume_tick, first_kept_sample)? {
                     free.push(audio.buffer);
-                    return Ok(());
+                    return Ok(frames);
                 }
                 if av.epoch == 0 {
                     pending.push(audio);
@@ -236,19 +222,21 @@ impl LinkDtsState {
                     report.audio_frames = report.audio_frames.saturating_add(sent);
                     free.push(audio.buffer);
                 }
-                Ok(())
+                Ok(frames)
             })();
-            if let Err(error) = delivery {
-                delivery_error = Some(error);
-                return Err(io::Error::other("DTS output cancelled"));
+            match delivery {
+                Ok(samples) => Ok(samples),
+                Err(error) => {
+                    delivery_error = Some(error);
+                    Err(io::Error::other("DTS output cancelled"))
+                }
             }
-            Ok(())
         });
         if let Some(error) = delivery_error {
             return Err(error);
         }
         result.map_err(|error| match error {
-            PacketError::Sink(error) => SessionFailure::Stream(format!("DVD DTS output: {error}")),
+            PacketError::Sink(error) => SessionFailure::Stream(format!("DVD DTS time: {error}")),
             other => SessionFailure::Stream(format!("DVD DTS packet: {other:?}")),
         })
     }

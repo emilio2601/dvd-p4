@@ -1,7 +1,7 @@
 //! DVD audio routing and PCM output. See `docs/DVD_FORMATS.md` and `docs/AC3.md`.
 use dvd_p4_ac3::{AudioFormat, Decoder, FrameHeader, MixMetadata, Workspace};
 use dvd_p4_dts::{
-    CodedSubframe, CoreHeader, DvdFrameAssembler, MAX_PRIMARY_CHANNELS,
+    CodedSubframe, CoreHeader, DvdFrameAssembler, Frame as DtsFrame, MAX_PRIMARY_CHANNELS,
     PacketError as DtsPacketError, PredictionState, Sample as DtsSample, SubframeSideInfo,
     Synthesis,
 };
@@ -153,9 +153,9 @@ impl Audio {
                 Err(invalid("incomplete final AC-3 frame"))
             }
             Codec::Ac3(decoder) => Ok(decoder.filled),
-            Codec::Dts(decoder) if cut_selection => Ok(decoder.assembler.pending_bytes()),
+            Codec::Dts(decoder) if cut_selection => Ok(decoder.packets.pending_bytes()),
             Codec::Dts(decoder) => {
-                decoder.assembler.finish().map_err(invalid)?;
+                decoder.packets.finish().map_err(invalid)?;
                 Ok(0)
             }
         }
@@ -164,15 +164,99 @@ impl Audio {
 
 /// DVD DTS Core packet assembly and scalar PCM conversion.
 struct DtsPackets {
-    assembler: Box<DvdFrameAssembler>,
+    packets: Box<DtsPacketStream>,
     synth: Box<Synthesis>,
     prediction: Box<PredictionState>,
     work: DtsWorkspace,
     pcm: Vec<u8>,
     source_channels: u8,
     output_channels: u8,
+}
+
+/// The first sample and clock tick of one assembled DTS Core frame.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DtsFrameStart {
+    pub first_sample: u64,
+    pub first_tick_720khz: u64,
+}
+
+/// Reassemble DVD DTS frames and track their shared 48 kHz sample clock.
+/// The caller supplies encoded-frame storage and owns PCM decode storage.
+pub struct DtsPacketStream<B = [u8; dvd_p4_dts::MAX_FRAME_LEN]> {
+    assembler: DvdFrameAssembler<B>,
     anchor: Option<u64>,
     sample: u64,
+}
+
+impl DtsPacketStream {
+    /// Select a DVD DTS stream with inline encoded-frame storage.
+    /// # Errors
+    /// Rejects a stream number outside `0..=7`.
+    pub fn new(stream: u8) -> io::Result<Self> {
+        Ok(Self::with_assembler(
+            DvdFrameAssembler::new(stream).map_err(invalid)?,
+        ))
+    }
+}
+
+impl<B: AsRef<[u8]> + AsMut<[u8]>> DtsPacketStream<B> {
+    /// Use a DVD DTS assembler with caller-owned encoded-frame storage.
+    #[must_use]
+    pub fn with_assembler(assembler: DvdFrameAssembler<B>) -> Self {
+        Self {
+            assembler,
+            anchor: None,
+            sample: 0,
+        }
+    }
+
+    /// Number of encoded bytes retained from a partial Core frame.
+    #[must_use]
+    pub fn pending_bytes(&self) -> usize {
+        self.assembler.pending_bytes()
+    }
+
+    /// Reject a partial final Core frame.
+    /// # Errors
+    /// Reports a trailing partial frame.
+    pub fn finish(&self) -> Result<(), DtsPacketError<()>> {
+        self.assembler.finish()
+    }
+
+    /// Start a new selection with an empty frame and sample clock.
+    pub fn reset(&mut self) {
+        self.assembler.reset();
+        self.anchor = None;
+        self.sample = 0;
+    }
+
+    /// Reassemble a DVD packet and deliver each frame with its sample clock.
+    /// The callback returns the number of decoded sample frames.
+    /// # Errors
+    /// Rejects invalid packets, timestamps, sample counts, and callback errors.
+    pub fn push_packet(
+        &mut self,
+        payload: &[u8],
+        pts_90khz: Option<u64>,
+        mut emit: impl FnMut(DtsFrame<'_>, DtsFrameStart) -> io::Result<usize>,
+    ) -> Result<(), DtsPacketError<io::Error>> {
+        let Self {
+            assembler,
+            anchor,
+            sample,
+        } = self;
+        assembler.push_packet(payload, pts_90khz, |frame, frame_pts| {
+            let start = DtsFrameStart {
+                first_sample: *sample,
+                first_tick_720khz: dts_timestamp(anchor, *sample, frame_pts)?,
+            };
+            let frames = emit(frame, start)?;
+            *sample = sample
+                .checked_add(u64::try_from(frames).map_err(invalid)?)
+                .ok_or_else(|| invalid("DTS audio sample overflow"))?;
+            Ok(())
+        })
+    }
 }
 
 struct DtsWorkspace {
@@ -213,15 +297,13 @@ impl DtsPackets {
             .map_err(io::Error::other)?;
         pcm.resize(4096 * usize::from(output_channels) * 2, 0);
         Ok(Self {
-            assembler: Box::new(DvdFrameAssembler::new(stream).map_err(invalid)?),
+            packets: Box::new(DtsPacketStream::new(stream)?),
             synth: Box::new(Synthesis::new()),
             prediction: Box::new(PredictionState::new()),
             work: DtsWorkspace::new()?,
             pcm,
             source_channels,
             output_channels,
-            anchor: None,
-            sample: 0,
         })
     }
 
@@ -232,19 +314,16 @@ impl DtsPackets {
         emit: &mut impl FnMut(AudioOutput, &[u8]) -> io::Result<()>,
     ) -> io::Result<()> {
         let Self {
-            assembler,
+            packets,
             synth,
             prediction,
             work,
             pcm,
             source_channels,
             output_channels,
-            anchor,
-            sample,
         } = self;
-        assembler
-            .push_packet(payload, pts, |frame, frame_pts| {
-                let tick = dts_timestamp(anchor, *sample, frame_pts)?;
+        packets
+            .push_packet(payload, pts, |frame, start| {
                 let mut storage = DtsDecodeStorage {
                     coded: &mut work.coded,
                     subbands: &mut work.subbands,
@@ -264,16 +343,13 @@ impl DtsPackets {
                 )?;
                 emit(
                     AudioOutput {
-                        first_sample: *sample,
+                        first_sample: start.first_sample,
                         sample_frames: samples,
-                        first_tick_720khz: tick,
+                        first_tick_720khz: start.first_tick_720khz,
                     },
                     &pcm[..samples * usize::from(*output_channels) * 2],
                 )?;
-                *sample = sample
-                    .checked_add(u64::try_from(samples).map_err(invalid)?)
-                    .ok_or_else(|| invalid("DTS audio sample overflow"))?;
-                Ok(())
+                Ok(samples)
             })
             .map_err(|error| match error {
                 DtsPacketError::Sink(error) => error,
