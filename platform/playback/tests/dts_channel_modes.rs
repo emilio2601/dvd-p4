@@ -103,7 +103,9 @@ fn each_primary_channel_reaches_its_output_speakers() {
                     .push(&packet, Some(90_000), |info, pcm| {
                         assert_eq!(info.sample_frames, 256);
                         for sample_frame in pcm.chunks_exact(usize::from(output_channels) * 2) {
-                            for (speaker, sample) in sample_frame.chunks_exact(2).enumerate() {
+                            for (speaker, sample) in
+                                sample_frame.as_chunks::<2>().0.iter().enumerate()
+                            {
                                 if i16::from_le_bytes([sample[0], sample[1]]) != 0 {
                                     observed |= 1 << speaker;
                                 }
@@ -159,7 +161,7 @@ fn flagged_sum_difference_routes_restored_speakers() {
         audio
             .push(&packet, Some(90_000), |_, pcm| {
                 for sample_frame in pcm.chunks_exact(usize::from(output_channels) * 2) {
-                    for (speaker, sample) in sample_frame.chunks_exact(2).enumerate() {
+                    for (speaker, sample) in sample_frame.as_chunks::<2>().0.iter().enumerate() {
                         if i16::from_le_bytes([sample[0], sample[1]]) != 0 {
                             observed |= 1 << speaker;
                         }
