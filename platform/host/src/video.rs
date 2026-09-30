@@ -415,6 +415,7 @@ fn proxy_key_input(
         Key::Named(NamedKey::ArrowLeft) => Some(ProxyControl::ChapterBy(-1)),
         Key::Named(NamedKey::ArrowRight) => Some(ProxyControl::ChapterBy(1)),
         Key::Named(NamedKey::Home) => Some(ProxyControl::FirstChapter),
+        Key::Named(NamedKey::Enter) => Some(PlayerCommand::MenuButton(0).into()),
         Key::Character(text) if text.eq_ignore_ascii_case("j") => {
             Some(ProxyControl::SeekBySeconds(if text.as_str() == "J" {
                 -60
@@ -1131,6 +1132,10 @@ mod tests {
         assert_eq!(
             input(Key::Character("s".into())),
             Some(ProxyControl::NextSubtitle)
+        );
+        assert_eq!(
+            input(Key::Named(NamedKey::Enter)),
+            Some(ProxyControl::Direct(PlayerCommand::MenuButton(0)))
         );
     }
 

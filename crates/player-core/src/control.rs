@@ -190,6 +190,7 @@ impl PlaybackControl {
             return Err(ControlError::NotReady);
         }
         match command {
+            PlayerCommand::MenuButton(_) => Err(ControlError::InvalidRoute),
             PlayerCommand::Chapter(selection) => {
                 if self.request_chapter(ChapterRequest { token, selection })? {
                     Ok(CommandOutcome::RestartQueued)
@@ -692,7 +693,6 @@ mod tests {
     use super::*;
 
     #[test]
-    #[test]
     fn queued_restarts_keep_the_shared_target() {
         let selection = ChapterSelection::BEGINNING;
         let mut control = PlaybackControl::new(selection);
@@ -737,6 +737,7 @@ mod tests {
         assert_eq!(control.take_restart_kind(), expected.kind);
     }
 
+    #[test]
     fn navigation_routes_configure_without_title_maps() {
         let mut control = PlaybackControl::new(ChapterSelection::BEGINNING);
         control.install_route(&[true, true]).unwrap();

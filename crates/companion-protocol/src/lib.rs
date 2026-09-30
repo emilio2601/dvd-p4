@@ -88,6 +88,8 @@ pub enum FrameKind {
     SubtitleSelectionResult = 0x59,
     SetOverlayState = 0x5a,
     OverlayState = 0x5b,
+    ActivateMenuButton = 0x5c,
+    MenuWaiting = 0x5d,
     Error = 0x7f,
 }
 
@@ -124,6 +126,8 @@ impl TryFrom<u8> for FrameKind {
             0x59 => Ok(Self::SubtitleSelectionResult),
             0x5a => Ok(Self::SetOverlayState),
             0x5b => Ok(Self::OverlayState),
+            0x5c => Ok(Self::ActivateMenuButton),
+            0x5d => Ok(Self::MenuWaiting),
             0x7f => Ok(Self::Error),
             value => Err(value),
         }
@@ -329,6 +333,7 @@ impl FrameHeader {
                 | FrameKind::SeekResult
                 | FrameKind::SelectSubtitle
                 | FrameKind::SetOverlayState
+                | FrameKind::ActivateMenuButton
         );
         let requires_zero = !requires_id
             && !matches!(

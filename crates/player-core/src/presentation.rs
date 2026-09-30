@@ -190,6 +190,8 @@ impl VideoConfig {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PlayerCommand {
     Chapter(ChapterSelection),
+    /// Activate an authored menu button. Zero means the current default.
+    MenuButton(u8),
     Pause(bool),
     /// Absolute target on the 720 kHz presentation clock.
     Seek(u64),

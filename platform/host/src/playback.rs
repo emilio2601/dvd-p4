@@ -231,6 +231,11 @@ pub enum SessionAction<'a> {
         /// Complete data-to-drive phase, empty for other directions.
         data: Vec<u8>,
     },
+    /// The P4 is holding an indefinite menu still for user input.
+    MenuWaiting {
+        count: u8,
+        preferred: u8,
+    },
     /// Configure or replace the audio sink for an epoch.
     AudioConfig(AudioConfig),
     SilentConfig(u32),
@@ -344,6 +349,7 @@ pub struct PlaybackSession {
     subtitle_selection: Option<SubtitleSelectionResult>,
     pending_seek: Option<(u32, u32)>,
     audio_selection: Option<AudioSelectionResult>,
+    menu_waiting: bool,
     next_control_id: u32,
 }
 
@@ -381,6 +387,7 @@ impl PlaybackSession {
             subtitle_selection: None,
             pending_seek: None,
             audio_selection: None,
+            menu_waiting: false,
             next_control_id: 1,
         }
     }
@@ -417,10 +424,12 @@ impl PlaybackSession {
             | FrameKind::SelectAudio
             | FrameKind::Seek
             | FrameKind::SetOverlayState
-            | FrameKind::SelectSubtitle => Err(PlaybackProtocolError::InvalidState(
-                "host received chapter command",
+            | FrameKind::SelectSubtitle
+            | FrameKind::ActivateMenuButton => Err(PlaybackProtocolError::InvalidState(
+                "host received control command",
             )),
             FrameKind::SelectionResult => self.accept_selection(frame),
+            FrameKind::MenuWaiting => self.accept_menu_waiting(frame),
             FrameKind::SeekResult => self.accept_seek(frame),
             FrameKind::SubtitleSelectionResult => self.accept_subtitle_selection(frame),
             FrameKind::PauseState => self.accept_pause(frame),
@@ -444,6 +453,47 @@ impl PlaybackSession {
             FrameKind::EndStream => self.accept_end(frame),
             FrameKind::Error => self.accept_peer_error(frame),
         }
+    }
+
+    /// Registers a menu activation. Button zero selects the authored default.
+    /// # Errors
+    /// Rejects an unavailable menu session, invalid button, or exhausted ID.
+    pub fn request_menu_button(&mut self, button: u8) -> Result<u32, PlaybackProtocolError> {
+        if self.host_capabilities.features & dvd_p4_companion_protocol::features::FIRST_PLAY == 0
+            || self.selection.is_none()
+            || self.phase != Phase::Active
+            || button > 36
+        {
+            return Err(PlaybackProtocolError::InvalidState(
+                "menu button is not ready",
+            ));
+        }
+        let id = self.next_control_id;
+        self.next_control_id = id
+            .checked_add(1)
+            .ok_or(PlaybackProtocolError::InvalidState(
+                "menu request ID overflow",
+            ))?;
+        self.menu_waiting = false;
+        Ok(id)
+    }
+
+    fn accept_menu_waiting(
+        &mut self,
+        frame: Frame<'_>,
+    ) -> Result<SessionAction<'static>, PlaybackProtocolError> {
+        require_fixed(&frame, FrameKind::MenuWaiting, 2)?;
+        let [count, preferred] = *<&[u8; 2]>::try_from(frame.payload)
+            .map_err(|_| PlaybackProtocolError::InvalidState("menu state length"))?;
+        if self.host_capabilities.features & dvd_p4_companion_protocol::features::FIRST_PLAY == 0
+            || self.selection.is_none()
+            || count > 36
+            || preferred > count
+        {
+            return Err(PlaybackProtocolError::InvalidState("invalid menu still"));
+        }
+        self.menu_waiting = true;
+        Ok(SessionAction::MenuWaiting { count, preferred })
     }
 
     /// Registers one chapter command after the initial route is ready.
@@ -997,7 +1047,9 @@ impl PlaybackSession {
     /// live and the P4 is not waiting on a local SCSI job.
     #[must_use]
     pub fn expects_peer_frames(&self) -> bool {
-        self.phase != Phase::Ended && !matches!(self.mmc, Some(MmcState::Executing { .. }))
+        self.phase != Phase::Ended
+            && !self.menu_waiting
+            && !matches!(self.mmc, Some(MmcState::Executing { .. }))
     }
 
     /// Active video discontinuity epoch, if configured.
@@ -1203,6 +1255,7 @@ impl PlaybackSession {
             accounted_id: 0,
             pending: None,
         });
+        self.menu_waiting = false;
         Ok(SessionAction::VideoConfig(config))
     }
 
@@ -1957,6 +2010,17 @@ mod runtime {
                 )?;
                 if let Some(command) = command {
                     match command {
+                        PlayerCommand::MenuButton(button) => {
+                            let id = session.request_menu_button(button)?;
+                            send_payload(
+                                writer,
+                                FrameKind::ActivateMenuButton,
+                                FLAG_END,
+                                id,
+                                &[button],
+                            )?;
+                            eprintln!("menu button request id={id} button={button}");
+                        }
                         PlayerCommand::Chapter(selection) => {
                             let id = session.request_chapter(selection)?;
                             send_payload(
@@ -2253,6 +2317,9 @@ mod runtime {
     ) -> Result<bool, PlaybackRunError> {
         match action {
             SessionAction::None => {}
+            SessionAction::MenuWaiting { count, preferred } => eprintln!(
+                "menu waiting: {count} buttons, default {preferred}; press Enter or type button N"
+            ),
             SessionAction::Seek { id, position } => eprintln!(
                 "seek result id={id} epoch={} tick_720khz={}",
                 position.epoch, position.tick_720khz
@@ -2593,6 +2660,10 @@ mod runtime {
         };
 
         let command = match input {
+            ProxyControl::Direct(PlayerCommand::MenuButton(button)) => session
+                .selection
+                .is_some_and(|selection| selection.chapters == 0)
+                .then_some(PlayerCommand::MenuButton(button)),
             ProxyControl::Direct(command) => Some(command),
             ProxyControl::TogglePause => {
                 Some(PlayerCommand::Pause(!output_is_paused(audio, silent)))
@@ -4764,6 +4835,22 @@ mod tests {
             .accept(frame(FrameKind::Error, FLAG_END, 0, &payload[..length]))
             .unwrap();
         assert!(!session.expects_peer_frames());
+    }
+
+    #[test]
+    fn menu_waiting_suspends_silence_watchdog_until_button_request() {
+        let mut session = chapter_session();
+        session.host_capabilities.features |= dvd_p4_companion_protocol::features::FIRST_PLAY;
+        assert_eq!(
+            session.accept(frame(FrameKind::MenuWaiting, FLAG_END, 0, &[2, 1])),
+            Ok(SessionAction::MenuWaiting {
+                count: 2,
+                preferred: 1,
+            })
+        );
+        assert!(!session.expects_peer_frames());
+        assert_eq!(session.request_menu_button(0), Ok(1));
+        assert!(session.expects_peer_frames());
     }
 
     #[test]

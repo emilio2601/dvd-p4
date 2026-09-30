@@ -390,11 +390,17 @@ fn play_p4(
                 ["subtitles", "off"] => Some(PlayerCommand::Subtitles(false)),
                 ["pause"] => Some(PlayerCommand::Pause(true)),
                 ["resume"] => Some(PlayerCommand::Pause(false)),
+                ["button", number] => number
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|&number| number <= 36)
+                    .map(PlayerCommand::MenuButton),
+                ["enter"] => Some(PlayerCommand::MenuButton(0)),
                 _ => None,
             };
             let Some(command) = command else {
                 eprintln!(
-                    "proxy control: expected chapter N, seek SECONDS, audio N, subtitle N, cc 0..4, subtitles on/off, pause, or resume"
+                    "proxy control: expected button 0..36, enter, chapter N, seek SECONDS, audio N, subtitle N, cc 0..4, subtitles on/off, pause, or resume"
                 );
                 continue;
             };
