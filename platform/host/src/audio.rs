@@ -30,8 +30,6 @@ const SAMPLE_RATE: u32 = 48_000;
 const MAX_CLOCK_SEGMENTS: usize = 64;
 // Hold each new epoch until decode has one second of PCM.
 const START_BUFFER_FRAMES: usize = 48_000;
-/// A stall shorter than this is only counted, not reported.
-
 /// Failure to configure or feed the platform audio sink.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AudioSinkError {
