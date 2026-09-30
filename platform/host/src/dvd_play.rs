@@ -333,7 +333,7 @@ fn worker(
     channel: &mpsc::SyncSender<Envelope>,
     output_channels: u8,
 ) {
-    let mut cache = crate::dvd_seek::Cache::default();
+    let mut cache = crate::dvd_seek::Cache::for_live_playback();
     while let Some(request) = control.next() {
         options.chapter = request.chapter;
         if request.audio != 0 {
@@ -535,15 +535,32 @@ impl Player {
         let seconds = self.position_tick.unwrap_or(0) / 720_000;
         let time = format!("{:02}:{:02}", seconds / 60, seconds % 60);
         if let Some(route) = &self.route {
+            let location = if matches!(
+                route.position.domain,
+                crate::dvd_navigation::Domain::Title(_)
+            ) {
+                format!(
+                    "Title {} · Chapter {}/{}",
+                    self.title, self.chapter, self.chapters
+                )
+            } else {
+                format!("{:?} · PGC {}", route.position.domain, route.position.pgc)
+            };
+            let arrows = if matches!(
+                route.position.domain,
+                crate::dvd_navigation::Domain::Title(_)
+            ) {
+                "←/→ chapters"
+            } else {
+                "arrows select · Enter activate"
+            };
             return format!(
-                "dvd-p4 {time}{} · {:?} · PGC {} · {} · {} (C) · S subtitles · T on/off · arrows select · Enter activate · M menu · Space pause · J/L seek · Esc quit",
+                "dvd-p4 {time}{} · {location} · {} · {} (C) · S subtitles · T on/off · {arrows} · M menu · Space pause · J/L seek · Esc quit",
                 if self.paused_at.is_some() {
                     " · Paused"
                 } else {
                     ""
                 },
-                route.position.domain,
-                route.position.pgc,
                 route.subtitle_label,
                 if self.cc_channel == 0 {
                     "CC off".into()
@@ -703,6 +720,7 @@ impl Player {
             audio: target.audio_track,
             resume_tick,
         });
+        self.selected_audio = target.audio_track;
         self.buffers.reset(epoch);
         self.audio
             .start_epoch(audio_config(epoch, self.audio.channels()))?;
@@ -720,7 +738,6 @@ impl Player {
         self.last_motion = Instant::now();
         self.last_rendered = 0;
         self.presented = 0;
-        self.selected_audio = target.audio_track;
         self.dropped = 0;
         self.last_progress = Instant::now();
         if resume_tick.is_none()
@@ -789,6 +806,10 @@ impl Player {
                             self.anchored = true;
                         }
                         Err(AudioSinkError::QueueFull { .. }) => {
+                            // A packet can cross the one-second startup threshold
+                            // without fitting in the queue. Start the PCM already
+                            // queued so the deferred packet can make progress.
+                            self.audio.play_pending()?;
                             self.buffers.defer(Media::Audio { output, samples });
                             break;
                         }
@@ -1212,6 +1233,83 @@ fn run_mode(options: &Options, menus: bool) -> Result<()> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn direct_chapter_selection_uses_shared_restart_rules() {
+        let target = direct_chapter_restart(1, 1, 2, 3, 2).unwrap();
+        assert_eq!(target.selection.chapter, 2);
+        assert_eq!(target.audio_track, 3);
+        assert_eq!(target.resume_tick, None);
+        assert_eq!(
+            target.kind,
+            dvd_p4_player_core::control::RestartKind::Chapter
+        );
+        assert_eq!(direct_chapter_restart(1, 1, 0, 3, 2), None);
+        assert_eq!(direct_chapter_restart(1, 1, 3, 3, 2), None);
+    }
+
+    #[test]
+    #[ignore = "requires a local DVD image: DVDP4_LOCAL_SEEK_ISO"]
+    fn local_seek_reports_first_audio_and_video_timestamps() {
+        let source = image_from_env("DVDP4_LOCAL_SEEK_ISO");
+        let mut nav = crate::dvd_navigation::Navigator::open_source(&source).unwrap();
+        nav.start().unwrap();
+        nav.activate([0x30, 2, 0, 0, 0, 1, 0, 0]).unwrap().unwrap();
+        let target: u64 = std::env::var("DVDP4_SEEK_TARGET").unwrap().parse().unwrap();
+        let subtitles = std::env::var("DVDP4_SEEK_SUBTITLES").is_ok();
+        let route = nav.subtitles(subtitles, target).unwrap().unwrap();
+        let options = Options {
+            source,
+            first_play: false,
+            title: 1,
+            chapter: 1,
+            end_chapter: None,
+            audio: 1,
+            output: dvd_p4_host::audio::OutputPreference::Stereo,
+        };
+        let control = Arc::new(Control::new(1));
+        control.seek(Request {
+            epoch: 1,
+            route: Some(Arc::new(route)),
+            chapter: 1,
+            audio: 1,
+            resume_tick: Some(target),
+        });
+        let (sender, receiver) = mpsc::sync_channel(64);
+        let worker_control = Arc::clone(&control);
+        let worker = thread::spawn(move || super::worker(options, &worker_control, &sender, 2));
+        let started = Instant::now();
+        let mut video = Vec::new();
+        let mut audio = Vec::new();
+        loop {
+            let envelope = receiver.recv_timeout(Duration::from_secs(20)).unwrap();
+            match envelope.media {
+                Media::Video(picture) => {
+                    if video.len() < 10 {
+                        video.push(picture.frame.pts_90khz);
+                    }
+                }
+                Media::Audio { output, .. } => {
+                    if audio.len() < 10 {
+                        audio.push((output.first_tick_720khz / 8, output.sample_frames));
+                    }
+                }
+                Media::Failed(error) => panic!("{error}"),
+                _ => (),
+            }
+            if video.len() >= 10 && audio.len() >= 10 {
+                break;
+            }
+        }
+        eprintln!(
+            "seek timing elapsed={:?} target={} video={video:?} audio={audio:?}",
+            started.elapsed(),
+            target / 8
+        );
+        control.stop();
+        worker.join().unwrap();
+        assert!(video[0].abs_diff(audio[0].0) < 90_000);
+    }
+
     fn image_from_env(name: &str) -> dvd_p4_host::drive::DriveSpec {
         dvd_p4_host::drive::DriveSpec::Image(
             std::env::var_os(name)
@@ -1233,20 +1331,6 @@ mod tests {
             channel: &sender,
             format: None,
             resume_tick: None,
-    #[test]
-    fn direct_chapter_selection_uses_shared_restart_rules() {
-        let target = direct_chapter_restart(1, 1, 2, 3, 2).unwrap();
-        assert_eq!(target.selection.chapter, 2);
-        assert_eq!(target.audio_track, 3);
-        assert_eq!(target.resume_tick, None);
-        assert_eq!(
-            target.kind,
-            dvd_p4_player_core::control::RestartKind::Chapter
-        );
-        assert_eq!(direct_chapter_restart(1, 1, 0, 3, 2), None);
-        assert_eq!(direct_chapter_restart(1, 1, 3, 3, 2), None);
-    }
-
             audio_sample: 0,
             channels: 2,
         };
