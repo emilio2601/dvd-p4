@@ -8,6 +8,8 @@ publish.workspace = true
 [features]
 default = ["visible-hash"]
 visible-hash = ["dep:sha2"]
+# Select the P4 coefficient decode path on a host for parity tests.
+fused-coefficients = []
 
 [dependencies]
 sha2 = { version = "0.11.0", default-features = false, optional = true }

@@ -1,10 +1,10 @@
 //! Shared intra-macroblock decoding used by I- and P-picture slice state machines.
 
-#[cfg(not(target_os = "espidf"))]
+#[cfg(not(any(target_os = "espidf", feature = "fused-coefficients")))]
 use crate::IntraQuantizationSettings;
-#[cfg(not(target_os = "espidf"))]
+#[cfg(not(any(target_os = "espidf", feature = "fused-coefficients")))]
 use crate::block::decode_intra_block_with_options_from_reader_profiled;
-#[cfg(target_os = "espidf")]
+#[cfg(any(target_os = "espidf", feature = "fused-coefficients"))]
 use crate::block::decode_quantized_intra_block_from_reader_profiled;
 use crate::{
     BitReader, DecodeError, FrameLayout, IntraDcComponent, IntraMacroblockReconstructionError,
@@ -146,14 +146,14 @@ pub(crate) fn decode_and_reconstruct_intra_macroblock_from_reader_profiled<
     quantizer: &mut Quantizer,
     idct: &mut Idct,
 ) -> Result<(), IntraMacroblockDecodeError> {
-    #[cfg(target_os = "espidf")]
+    #[cfg(any(target_os = "espidf", feature = "fused-coefficients"))]
     let quantizer_scale = context.scale_type.resolve(context.quantizer_scale_code)?;
-    #[cfg(target_os = "espidf")]
+    #[cfg(any(target_os = "espidf", feature = "fused-coefficients"))]
     let _ = quantizer;
     let mut blocks = [SpatialBlock { samples: [0; 64] }; 6];
     for (component, spatial) in BLOCK_COMPONENTS.iter().zip(blocks.iter_mut()) {
         profiler.begin(DecodeProfileStage::IntraCoefficientDecode);
-        #[cfg(not(target_os = "espidf"))]
+        #[cfg(not(any(target_os = "espidf", feature = "fused-coefficients")))]
         let block = decode_intra_block_with_options_from_reader_profiled(
             reader,
             base_offset,
@@ -162,7 +162,7 @@ pub(crate) fn decode_and_reconstruct_intra_macroblock_from_reader_profiled<
             context.options,
             profiler,
         );
-        #[cfg(target_os = "espidf")]
+        #[cfg(any(target_os = "espidf", feature = "fused-coefficients"))]
         let block = decode_quantized_intra_block_from_reader_profiled(
             reader,
             base_offset,
@@ -176,11 +176,11 @@ pub(crate) fn decode_and_reconstruct_intra_macroblock_from_reader_profiled<
         profiler.end(DecodeProfileStage::IntraCoefficientDecode);
         let block = block?;
         profiler.intra_block_density(block.non_zero_count);
-        #[cfg(not(target_os = "espidf"))]
+        #[cfg(not(any(target_os = "espidf", feature = "fused-coefficients")))]
         let dc_only = block.non_zero_count == u8::from(block.coefficients[0] != 0);
-        #[cfg(target_os = "espidf")]
+        #[cfg(any(target_os = "espidf", feature = "fused-coefficients"))]
         let dc_only = block.non_zero_count == u8::from(block.coefficients.coefficients[0] != 0);
-        #[cfg(not(target_os = "espidf"))]
+        #[cfg(not(any(target_os = "espidf", feature = "fused-coefficients")))]
         let transformed = {
             profiler.begin(DecodeProfileStage::InverseQuantization);
             let settings = IntraQuantizationSettings {
@@ -208,7 +208,7 @@ pub(crate) fn decode_and_reconstruct_intra_macroblock_from_reader_profiled<
             profiler.end(DecodeProfileStage::InverseDct);
             transformed
         };
-        #[cfg(target_os = "espidf")]
+        #[cfg(any(target_os = "espidf", feature = "fused-coefficients"))]
         let transformed = {
             profiler.begin(DecodeProfileStage::InverseQuantization);
             profiler.end(DecodeProfileStage::InverseQuantization);

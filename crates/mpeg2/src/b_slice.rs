@@ -37,9 +37,9 @@ use crate::{
     vlc::VlcLookup,
 };
 
-#[cfg(not(target_os = "espidf"))]
+#[cfg(not(any(target_os = "espidf", feature = "fused-coefficients")))]
 use crate::block::decode_non_intra_block_into_from_reader;
-#[cfg(target_os = "espidf")]
+#[cfg(any(target_os = "espidf", feature = "fused-coefficients"))]
 use crate::block::decode_quantized_non_intra_block_into_from_reader;
 
 /// Semantic temporal prediction selected by one Table B.4 macroblock type.
@@ -825,9 +825,9 @@ fn decode_residuals_into<
     idct: &mut Idct,
     residuals: &mut CodedResiduals,
 ) -> Result<(), PredictedSliceDecodeError> {
-    #[cfg(target_os = "espidf")]
+    #[cfg(any(target_os = "espidf", feature = "fused-coefficients"))]
     let _ = quantizer;
-    #[cfg(not(target_os = "espidf"))]
+    #[cfg(not(any(target_os = "espidf", feature = "fused-coefficients")))]
     let _ = linear_default;
     profiler.begin(DecodeProfileStage::NonIntraResidualBlockLoop);
     let decoded = (|| {
@@ -838,7 +838,7 @@ fn decode_residuals_into<
                     profiler.event(DecodeProfileEvent::NonIntraCodedBlock);
                     profiler.begin(DecodeProfileStage::NonIntraCoefficientDecode);
                     let mut block = NonIntraBlock::empty();
-                    #[cfg(target_os = "espidf")]
+                    #[cfg(any(target_os = "espidf", feature = "fused-coefficients"))]
                     let decoded = if linear_default {
                         decode_quantized_non_intra_block_into_from_reader::<true>(
                             reader,
@@ -860,7 +860,7 @@ fn decode_residuals_into<
                             matrix.raster_order(),
                         )
                     };
-                    #[cfg(not(target_os = "espidf"))]
+                    #[cfg(not(any(target_os = "espidf", feature = "fused-coefficients")))]
                     let decoded = decode_non_intra_block_into_from_reader(
                         reader,
                         options.scan,
@@ -871,7 +871,7 @@ fn decode_residuals_into<
                     decoded?;
                     profiler.non_intra_block_density(block.non_zero_count);
                     profiler.begin(DecodeProfileStage::NonIntraInverseQuantization);
-                    #[cfg(not(target_os = "espidf"))]
+                    #[cfg(not(any(target_os = "espidf", feature = "fused-coefficients")))]
                     let quantization = quantizer.inverse_quantize_non_intra_in_place(
                         &mut block,
                         quantizer_scale_code,
@@ -879,7 +879,7 @@ fn decode_residuals_into<
                         scale_type,
                     );
                     profiler.end(DecodeProfileStage::NonIntraInverseQuantization);
-                    #[cfg(not(target_os = "espidf"))]
+                    #[cfg(not(any(target_os = "espidf", feature = "fused-coefficients")))]
                     quantization?;
                     profiler.begin(DecodeProfileStage::NonIntraInverseDct);
                     residuals.push_transformed(

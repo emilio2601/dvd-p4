@@ -33,9 +33,9 @@ use crate::{
     vlc::VlcLookup,
 };
 
-#[cfg(not(target_os = "espidf"))]
+#[cfg(not(any(target_os = "espidf", feature = "fused-coefficients")))]
 use crate::block::decode_non_intra_block_into_from_reader;
-#[cfg(target_os = "espidf")]
+#[cfg(any(target_os = "espidf", feature = "fused-coefficients"))]
 use crate::block::decode_quantized_non_intra_block_into_from_reader;
 
 #[allow(clippy::struct_excessive_bools)]
@@ -319,7 +319,7 @@ pub(crate) fn decode_prepared_progressive_p_slice_profiled<
     } = context;
     let linear_default_non_intra = scale_type == QuantizerScaleType::Linear
         && *non_intra_matrix == NonIntraQuantizerMatrix::DEFAULT;
-    #[cfg(not(target_os = "espidf"))]
+    #[cfg(not(any(target_os = "espidf", feature = "fused-coefficients")))]
     let _ = linear_default_non_intra;
     validate_frame_len(layout, frame.len())?;
     let base_offset = unit.start_code.payload_offset;
@@ -498,7 +498,7 @@ pub(crate) fn decode_prepared_progressive_p_slice_profiled<
                                 profiler.event(DecodeProfileEvent::NonIntraCodedBlock);
                                 profiler.begin(DecodeProfileStage::NonIntraCoefficientDecode);
                                 let mut block = NonIntraBlock::empty();
-                                #[cfg(target_os = "espidf")]
+                                #[cfg(any(target_os = "espidf", feature = "fused-coefficients"))]
                                 let decoded = if linear_default_non_intra {
                                     decode_quantized_non_intra_block_into_from_reader::<true>(
                                         &mut reader,
@@ -520,7 +520,10 @@ pub(crate) fn decode_prepared_progressive_p_slice_profiled<
                                         non_intra_matrix.raster_order(),
                                     )
                                 };
-                                #[cfg(not(target_os = "espidf"))]
+                                #[cfg(not(any(
+                                    target_os = "espidf",
+                                    feature = "fused-coefficients"
+                                )))]
                                 let decoded = decode_non_intra_block_into_from_reader(
                                     &mut reader,
                                     options.scan,
@@ -531,7 +534,10 @@ pub(crate) fn decode_prepared_progressive_p_slice_profiled<
                                 decoded?;
                                 profiler.non_intra_block_density(block.non_zero_count);
                                 profiler.begin(DecodeProfileStage::NonIntraInverseQuantization);
-                                #[cfg(not(target_os = "espidf"))]
+                                #[cfg(not(any(
+                                    target_os = "espidf",
+                                    feature = "fused-coefficients"
+                                )))]
                                 let quantization = quantizer.inverse_quantize_non_intra_in_place(
                                     &mut block,
                                     draft_quantizer_scale_code,
@@ -539,7 +545,10 @@ pub(crate) fn decode_prepared_progressive_p_slice_profiled<
                                     scale_type,
                                 );
                                 profiler.end(DecodeProfileStage::NonIntraInverseQuantization);
-                                #[cfg(not(target_os = "espidf"))]
+                                #[cfg(not(any(
+                                    target_os = "espidf",
+                                    feature = "fused-coefficients"
+                                )))]
                                 quantization?;
                                 profiler.begin(DecodeProfileStage::NonIntraInverseDct);
                                 residuals.push_transformed(

@@ -2,7 +2,7 @@
 //! clauses 6.2.6, 7.2.2, and 7.3, Table 7-3, Figures 7-2 and 7-3, and
 //! Annex B Tables B.14 to B.16.
 
-#[cfg(any(target_os = "espidf", test))]
+#[cfg(any(target_os = "espidf", feature = "fused-coefficients", test))]
 use crate::InverseQuantizedIntraBlock;
 use crate::{
     BitReader, CoefficientScan, DecodeError, DecodeProfileEvent, DecodeProfileStage,
@@ -285,20 +285,20 @@ static ALTERNATE_AC_LOOKUP: TwoLevelVlcLookup<'static, AcCode, 1024, 8> =
         None => panic!("Table B.15 must fit its ten-bit primary lookup"),
     };
 
-#[cfg(any(target_os = "espidf", test))]
+#[cfg(any(target_os = "espidf", feature = "fused-coefficients", test))]
 const PACKED_AC_ESCAPE: u16 = 1 << 15;
 
-#[cfg(any(target_os = "espidf", test))]
+#[cfg(any(target_os = "espidf", feature = "fused-coefficients", test))]
 const NO_PACKED_AC_PAGE: u8 = u8::MAX;
 
-#[cfg(any(target_os = "espidf", test))]
+#[cfg(any(target_os = "espidf", feature = "fused-coefficients", test))]
 struct PackedAcLookup {
     primary: [u16; 1024],
     page_by_primary: [u8; 1024],
     secondary: [[u16; 64]; 8],
 }
 
-#[cfg(any(target_os = "espidf", test))]
+#[cfg(any(target_os = "espidf", feature = "fused-coefficients", test))]
 const fn pack_ac_match(code: AcCode, bit_len: u8) -> u16 {
     let encoded_len = (bit_len - 1) as u16;
     match code {
@@ -310,7 +310,7 @@ const fn pack_ac_match(code: AcCode, bit_len: u8) -> u16 {
     }
 }
 
-#[cfg(any(target_os = "espidf", test))]
+#[cfg(any(target_os = "espidf", feature = "fused-coefficients", test))]
 #[allow(clippy::cast_possible_truncation)]
 const fn build_packed_ac_lookup(entries: &[VlcEntry<AcCode>]) -> PackedAcLookup {
     let mut primary = [0_u16; 1024];
@@ -366,12 +366,12 @@ const fn build_packed_ac_lookup(entries: &[VlcEntry<AcCode>]) -> PackedAcLookup 
     }
 }
 
-#[cfg(any(target_os = "espidf", test))]
+#[cfg(any(target_os = "espidf", feature = "fused-coefficients", test))]
 #[cfg_attr(target_os = "espidf", allow(unsafe_code))]
 #[cfg_attr(target_os = "espidf", unsafe(link_section = ".dram1"))]
 static DEFAULT_AC_PACKED: PackedAcLookup = build_packed_ac_lookup(DEFAULT_AC_CODES);
 
-#[cfg(any(target_os = "espidf", test))]
+#[cfg(any(target_os = "espidf", feature = "fused-coefficients", test))]
 #[cfg_attr(target_os = "espidf", allow(unsafe_code))]
 #[cfg_attr(target_os = "espidf", unsafe(link_section = ".dram1"))]
 static ALTERNATE_AC_PACKED: PackedAcLookup = build_packed_ac_lookup(ALTERNATE_AC_CODES);
@@ -406,7 +406,7 @@ pub struct IntraBlock {
 }
 
 /// Intra coefficients reconstructed during VLC placement by the ESP hot path.
-#[cfg(any(target_os = "espidf", test))]
+#[cfg(any(target_os = "espidf", feature = "fused-coefficients", test))]
 pub(crate) struct FusedIntraBlock {
     pub coefficients: InverseQuantizedIntraBlock,
     pub non_zero_count: u8,
@@ -555,7 +555,7 @@ pub(crate) fn decode_intra_block_with_options_from_reader_profiled<Profiler: Dec
 /// This platform-selected path preserves the checked VLC and predictor
 /// transaction boundaries while removing the second complete coefficient
 /// pass performed by the general policy API.
-#[cfg(any(target_os = "espidf", test))]
+#[cfg(any(target_os = "espidf", feature = "fused-coefficients", test))]
 #[cfg_attr(target_os = "espidf", allow(unsafe_code))]
 #[cfg_attr(target_os = "espidf", unsafe(link_section = ".iram1"))]
 #[allow(clippy::too_many_arguments)]
@@ -648,7 +648,7 @@ pub(crate) fn decode_non_intra_block_into_from_reader(
 /// This hot platform path is numerically identical to applying H.262 clause
 /// 7.4.2.3 inverse quantization and mismatch control after VLC decoding, but it
 /// avoids revisiting the sparse coefficient set in a second pass.
-#[cfg(any(target_os = "espidf", test))]
+#[cfg(any(target_os = "espidf", feature = "fused-coefficients", test))]
 #[cfg_attr(target_os = "espidf", allow(unsafe_code))]
 #[cfg_attr(target_os = "espidf", unsafe(link_section = ".iram1"))]
 #[cfg_attr(test, allow(dead_code))]
@@ -995,7 +995,7 @@ fn decode_ac_coefficients_from_reader_profiled<Profiler: DecodeProfiler>(
     }
 }
 
-#[cfg(any(target_os = "espidf", test))]
+#[cfg(any(target_os = "espidf", feature = "fused-coefficients", test))]
 #[cfg_attr(target_os = "espidf", allow(unsafe_code))]
 #[cfg_attr(target_os = "espidf", unsafe(link_section = ".iram1"))]
 #[allow(clippy::too_many_arguments)]
@@ -1094,7 +1094,7 @@ fn decode_quantized_intra_ac_from_reader_profiled<Profiler: DecodeProfiler>(
     }
 }
 
-#[cfg(any(target_os = "espidf", test))]
+#[cfg(any(target_os = "espidf", feature = "fused-coefficients", test))]
 #[allow(clippy::inline_always)]
 #[inline(always)]
 fn unpack_ac_match(packed: u16) -> (u8, AcCode) {
@@ -1125,7 +1125,7 @@ fn peek_packed_ac_match(
     peek_packed_ac_match_impl::<false>(reader, vlc_format)
 }
 
-#[cfg(any(target_os = "espidf", test))]
+#[cfg(any(target_os = "espidf", feature = "fused-coefficients", test))]
 #[allow(clippy::inline_always)]
 #[inline(always)]
 fn peek_packed_ac_match_impl<const FAST_WINDOW: bool>(
@@ -1187,7 +1187,7 @@ fn read_decoded_ac_code_impl<const FAST_WINDOW: bool>(
     base_offset: u64,
     vlc_format: IntraVlcFormat,
 ) -> Result<DecodedAcCode, DecodeError> {
-    #[cfg(target_os = "espidf")]
+    #[cfg(any(target_os = "espidf", feature = "fused-coefficients"))]
     if let Some((window, bit_len, code)) =
         peek_packed_ac_match_impl::<FAST_WINDOW>(reader, vlc_format)
     {
@@ -1215,9 +1215,9 @@ fn read_decoded_ac_code_impl<const FAST_WINDOW: bool>(
         });
     }
 
-    #[cfg(target_os = "espidf")]
+    #[cfg(any(target_os = "espidf", feature = "fused-coefficients"))]
     let code = read_ac_code_checked(reader, base_offset, vlc_format)?;
-    #[cfg(not(target_os = "espidf"))]
+    #[cfg(not(any(target_os = "espidf", feature = "fused-coefficients")))]
     let code = read_ac_code(reader, base_offset, vlc_format)?;
     Ok(match code {
         AcCode::EndOfBlock => DecodedAcCode::EndOfBlock,
@@ -1236,7 +1236,7 @@ fn read_decoded_ac_code_impl<const FAST_WINDOW: bool>(
     })
 }
 
-#[cfg(not(target_os = "espidf"))]
+#[cfg(not(any(target_os = "espidf", feature = "fused-coefficients")))]
 fn read_ac_code(
     reader: &mut BitReader<'_>,
     base_offset: u64,
