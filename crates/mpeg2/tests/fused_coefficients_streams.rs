@@ -4,7 +4,7 @@
 
 mod support;
 
-use std::{convert::Infallible, fs, path::Path};
+use std::{convert::Infallible, fmt::Write, fs, path::Path};
 
 use dvd_p4_mpeg2::{DecodeLimits, FrameLayout, FrameStore, Mpeg2Decoder, VideoEvent};
 use sha2::{Digest, Sha256};
@@ -114,12 +114,12 @@ fn complete_i_p_b_streams_match_checked_manifest_output() {
             "{name} frame count"
         );
         let actual = digest.finalize();
-        let actual = actual
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>();
+        let mut actual_hex = String::with_capacity(actual.len() * 2);
+        for byte in actual {
+            write!(&mut actual_hex, "{byte:02x}").expect("write to a string");
+        }
         assert_eq!(
-            actual,
+            actual_hex,
             manifest_value(&manifest, "decoder_output_sha256"),
             "{name} reconstructed visible frames"
         );

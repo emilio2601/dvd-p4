@@ -538,6 +538,7 @@ pub fn find_nav_forward_window(
 /// Finds the target and earlier NAV with caller-owned 16-sector read storage.
 /// # Errors
 /// Rejects short storage and the same invalid data as [`find_nav_forward_window`].
+#[allow(clippy::too_many_arguments)] // Keep caller-owned read storage and callbacks explicit.
 pub fn find_nav_forward_window_with_input(
     cells: &[Cell],
     start: NavPoint,

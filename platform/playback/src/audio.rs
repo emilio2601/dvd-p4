@@ -552,6 +552,7 @@ pub struct DtsDecodeProfile {
 /// # Errors
 /// Validates Core syntax, IFO channel agreement, and output storage size.
 #[allow(clippy::too_many_lines)] // One frame has several subframes and one PCM output.
+#[allow(clippy::too_many_arguments)] // One frame needs caller-owned codec state and output.
 pub fn decode_dts_frame(
     frame: &[u8],
     synth: &mut Synthesis,
