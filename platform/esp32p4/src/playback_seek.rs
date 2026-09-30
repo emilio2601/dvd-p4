@@ -103,6 +103,7 @@ impl From<Option<u64>> for DecodeStart {
     }
 }
 
+#[allow(clippy::too_many_arguments)] // Reuse caller-owned route and sector storage.
 pub(super) fn prepare<B: PlaybackBackend>(
     udf: &mut LinkUdf<'_, B>,
     vobs: &[Option<UdfFile>; 9],
@@ -421,6 +422,7 @@ impl<B: PlaybackBackend> seek::LocalSearchOps for LocalIo<'_, '_, B> {
     }
 }
 
+#[allow(clippy::too_many_arguments)] // Reuse caller-owned search and parser storage.
 fn local_seek<B: PlaybackBackend>(
     udf: &mut LinkUdf<'_, B>,
     vobs: &[Option<UdfFile>; 9],

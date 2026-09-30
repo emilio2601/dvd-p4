@@ -342,6 +342,7 @@ impl Cache {
     }
 
     #[allow(clippy::too_many_lines)] // Keep the two seek costs and their common fallback together.
+    #[allow(clippy::too_many_arguments)] // Pass route state and seek options without allocation.
     pub fn prepare_with_map(
         &mut self,
         udf: &mut UdfReader<DvdBlockDevice>,

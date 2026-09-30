@@ -199,7 +199,9 @@ fn local_authored_iso_renders_english_subtitle() {
                 true,
             )? {
                 self.found = canvas
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .any(|pixel| pixel[3] > 128 && pixel[0] > 180 && pixel[1] > 180);
             }
             Ok(())

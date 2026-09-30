@@ -132,6 +132,7 @@ mod psram {
 
     pub struct PsramDtsCoded(Box<dvd_p4_dts::CodedSubframe>);
     impl PsramDtsCoded {
+        #[allow(clippy::unnecessary_wraps)] // Match the fallible P4 storage API.
         pub fn try_allocate() -> std::io::Result<Self> {
             Ok(Self(Box::new(dvd_p4_dts::CodedSubframe::empty())))
         }
@@ -150,6 +151,7 @@ mod psram {
 
     pub struct PsramDtsSynthesis(Box<dvd_p4_dts::Synthesis>);
     impl PsramDtsSynthesis {
+        #[allow(clippy::unnecessary_wraps)] // Match the fallible P4 storage API.
         pub fn try_allocate() -> std::io::Result<Self> {
             Ok(Self(Box::new(dvd_p4_dts::Synthesis::new())))
         }

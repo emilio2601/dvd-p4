@@ -618,14 +618,12 @@ impl Player {
             });
             let active =
                 !(self.finished || self.buffers.ended && self.audio.clock().queued_frames == 0);
-            if active {
-                if self.anchored {
-                    let position = self
-                        .timeline
-                        .observe_clock(self.audio.clock())
-                        .map_err(|e| invalid(format!("{e:?}")))?;
-                    self.position_tick = Some(position.pts_90khz.saturating_mul(8));
-                }
+            if active && self.anchored {
+                let position = self
+                    .timeline
+                    .observe_clock(self.audio.clock())
+                    .map_err(|e| invalid(format!("{e:?}")))?;
+                self.position_tick = Some(position.pts_90khz.saturating_mul(8));
             }
             if let Some(target) = plan_audio_restart(
                 ChapterSelection {
