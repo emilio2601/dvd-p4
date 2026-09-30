@@ -10,6 +10,11 @@ standalone P4 path will use DSI and I2S; those sinks are not implemented.
 
 `player-core` owns presentation types, audio-master timing, device contracts,
 and bounded control state. `companion-protocol` encodes them on the USB link.
+`playback` owns common DVD route checks, video output format decisions,
+subpicture packet routing, DTS packet timing, and the local seek planner.
+The host and P4 supply file reads, buffers, decoder storage, and output tasks.
+The P4 uses PIE kernels through the portable MPEG-2 kernel traits. The host
+uses scalar kernels. Both use the same MPEG-2 decoder.
 The P4 engine owns route loading, decoder lifecycle, and cancellation. Its
 `DriveBackend`, `ControlBackend`, and `OutputBackend` keep USB framing out of
 DVD control. A chapter or track restart joins the old decoder and publishes a

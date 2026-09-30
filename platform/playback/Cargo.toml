@@ -15,6 +15,7 @@ dvd-p4-mpeg-ps = { path = "../../crates/mpeg-ps" }
 dvd-p4-cea608 = { path = "../../crates/cea608" }
 dvd-p4-dvd-menu = { path = "../../crates/dvd-menu" }
 dvd-p4-mpeg2 = { path = "../../crates/mpeg2" }
+dvd-p4-player-core = { path = "../../crates/player-core" }
 
 [lints]
 workspace = true

@@ -569,6 +569,7 @@ dependencies = [
  "dvd-p4-dvd-menu",
  "dvd-p4-mpeg-ps",
  "dvd-p4-mpeg2",
+ "dvd-p4-player-core",
 ]
 
 [[package]]
