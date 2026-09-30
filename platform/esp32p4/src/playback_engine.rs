@@ -23,15 +23,14 @@ use dvd_p4_mpeg_ps::{
     Event as PsEvent, MAX_UNIT_BYTES, ProgramStreamParser, Status as PsStatus, VideoPtsAssociator,
 };
 use dvd_p4_mpeg2::{
-    AspectRatio, DecodeLimits, DecodeProfiler, DecodeStatus, DecodedFrame, FinishProgress,
-    FrameLayout, FrameStore, InverseDctKernel, InverseQuantizationKernel, MatrixCoefficients,
-    MotionCompensationKernel, Mpeg2Decoder, VideoEvent, VideoFormat,
+    DecodeLimits, DecodeProfiler, DecodeStatus, DecodedFrame, FinishProgress, FrameLayout,
+    FrameStore, InverseDctKernel, InverseQuantizationKernel, MotionCompensationKernel,
+    Mpeg2Decoder, VideoEvent, VideoFormat,
 };
 use dvd_p4_playback::{audio::Ac3Packets, navigation::Domain, video_format, vob_route};
 use dvd_p4_player_core::control::PlaybackControl;
 use dvd_p4_player_core::presentation::{
-    AudioConfig, AudioData, AudioEnd, ColourMatrix, PixelFormat, SampleFormat, VideoConfig,
-    VideoFrame, VideoRange,
+    AudioConfig, AudioData, AudioEnd, SampleFormat, VideoConfig, VideoFrame,
 };
 use dvd_p4_player_core::{PresentationError, VideoTimeline};
 use dvd_p4_udf::{UdfError, UdfFile, UdfReader};
@@ -1471,6 +1470,7 @@ fn resolve_resume_target<B: PlaybackBackend>(
     vobs: &[Option<UdfFile>; 9],
     cells: &[Cell],
     requested: Option<u64>,
+    sector_input: &mut [u8],
 ) -> Result<Option<u64>, SessionFailure> {
     let Some(target) = requested else {
         return Ok(None);
@@ -1478,6 +1478,7 @@ fn resolve_resume_target<B: PlaybackBackend>(
     let mut read_error = None;
     let bounds = dvd_p4_playback::seek::scan_bounds_with_input(
         cells,
+        sector_input,
         |sector, dst| {
             let read = locate_vob(
                 vobs.iter()
@@ -1621,8 +1622,8 @@ fn link_run<B: PlaybackBackend>(
                     palette: route.palette,
                 },
                 false,
-                None,
                 [None; 4],
+                None,
             )
         } else {
             let manager_bytes = metadata.load(&mut udf, 0)?;
@@ -1769,6 +1770,7 @@ fn link_run<B: PlaybackBackend>(
             map_rate,
         },
         seek_cache,
+        free[0].as_mut(),
     )?;
     if let Some(audio) = selected_audio {
         start.audio_end = Some(locate_audio_end(&mut udf, &vobs, &cells, audio)?);
@@ -1868,7 +1870,6 @@ fn link_run<B: PlaybackBackend>(
             }
             None => break,
         }
-    sector_input: &mut [u8],
     }
     Ok(report)
 }
@@ -1876,7 +1877,6 @@ fn link_run<B: PlaybackBackend>(
 /// Waits for a video presentation credit without trapping later audio behind
 /// the pending frame. Host clock/credit telemetry wakes the loop at least once
 /// per clock interval, at which point newly decoded audio is drained first.
-        sector_input,
 #[allow(clippy::too_many_arguments)]
 fn send_frame_without_starving_audio<B: PlaybackBackend>(
     transport: &mut B,
@@ -2161,7 +2161,6 @@ fn read_batch<B: PlaybackBackend>(
             gap: true,
         });
     }
-        free[0].as_mut(),
     let file_offset = u64::from(block) * 2_048;
     let len = usize::try_from(vob.information_length.saturating_sub(file_offset))
         .unwrap_or(usize::MAX)
