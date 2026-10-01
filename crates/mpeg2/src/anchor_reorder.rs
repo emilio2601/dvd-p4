@@ -169,6 +169,16 @@ where
         })
     }
 
+    /// An open GOP can start at its I picture. Its leading B pictures need
+    /// the pre-GOP anchor, which a fresh seek does not have.
+    #[allow(
+        dead_code,
+        reason = "standalone state-machine tests include this module without decoder gating"
+    )]
+    pub(crate) fn skip_unavailable_leading_b(&self) -> bool {
+        self.leading_b_policy == Some(GopReferencePolicy::Open) && self.past.is_none()
+    }
+
     /// Whether a B frame would violate the most recently decoded anchor's
     /// dual-prime no-intervening-B constraint.
     #[allow(

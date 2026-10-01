@@ -176,6 +176,48 @@ fn coded_i_p_b_then_malformed_b() -> Vec<u8> {
     bytes
 }
 
+fn coded_open_i_b_p() -> Vec<u8> {
+    let mut bytes = GRAY_16_HEX
+        .split_ascii_whitespace()
+        .map(|byte| u8::from_str_radix(byte, 16).expect("fixture hex is valid"))
+        .collect::<Vec<_>>();
+    let picture = bytes
+        .windows(4)
+        .position(|window| window == [0, 0, 1, 0x00])
+        .expect("I fixture has a picture");
+    let mut group = Bits::default();
+    group.push(0, 1); // no drop frame
+    group.push(0, 5); // hours
+    group.push(0, 6); // minutes
+    group.push(1, 1); // marker
+    group.push(0, 6); // seconds
+    group.push(0, 6); // pictures
+    group.push(0, 1); // open GOP
+    group.push(0, 1); // no broken link
+    let mut header = Vec::new();
+    append_unit(&mut header, 0xb8, &group.finish());
+    bytes.splice(picture..picture, header);
+    let sequence_end = bytes
+        .windows(4)
+        .position(|window| window == [0, 0, 1, 0xb7])
+        .expect("I fixture has sequence end");
+    bytes.truncate(sequence_end);
+    append_b_picture(&mut bytes, 1, false);
+    append_p_picture(&mut bytes, 3);
+    append_unit(&mut bytes, 0xb7, &[]);
+    bytes
+}
+
+#[test]
+fn fresh_open_gop_skips_b_without_older_anchor_and_decodes_next_p() {
+    let bytes = coded_open_i_b_p();
+    let expected = [(0, PictureCodingType::I), (3, PictureCodingType::P)];
+    assert_eq!(decode_order(&bytes, None), expected);
+    for split in 0..=bytes.len() {
+        assert_eq!(decode_order(&bytes, Some(split)), expected, "split {split}");
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct VecStore;
 

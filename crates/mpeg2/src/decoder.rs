@@ -607,6 +607,9 @@ where
                 non_intra_quantizer_matrix,
                 ..
             } => {
+                if matches!(self.assembly, FrameAssembly::Skipping) {
+                    return Ok(());
+                }
                 if let Some(matrix) = intra_quantizer_matrix {
                     self.decoding_picture_mut().intra_quantizer_matrix = matrix;
                 }
@@ -615,14 +618,20 @@ where
                 }
             }
             HeaderTraceEvent::Slice(slice) => {
-                self.decode_slice(unit, slice, profiler, quantizer, idct, motion_kernel)?;
+                if !matches!(self.assembly, FrameAssembly::Skipping) {
+                    self.decode_slice(unit, slice, profiler, quantizer, idct, motion_kernel)?;
+                }
                 if let Some(next_start_code) = boundary
                     && !(0x01..=0xaf).contains(&next_start_code.code)
                 {
-                    self.complete_picture(
-                        StreamPosition::byte(next_start_code.prefix_offset),
-                        emit,
-                    )?;
+                    if matches!(self.assembly, FrameAssembly::Skipping) {
+                        self.assembly = FrameAssembly::Idle;
+                    } else {
+                        self.complete_picture(
+                            StreamPosition::byte(next_start_code.prefix_offset),
+                            emit,
+                        )?;
+                    }
                 }
             }
             HeaderTraceEvent::SequenceEnd(start_code) => self.anchors.end(
@@ -691,6 +700,12 @@ where
                 );
             }
             FrameAssembly::Idle => {
+                if picture.coding_type == crate::PictureCodingType::B
+                    && self.anchors.skip_unavailable_leading_b()
+                {
+                    self.assembly = FrameAssembly::Skipping;
+                    return Ok(());
+                }
                 if coding.picture_structure == PictureStructure::Frame {
                     match picture.coding_type {
                         crate::PictureCodingType::I => {}
@@ -718,7 +733,9 @@ where
                 });
                 let _ = self.retry_pending_allocation()?;
             }
-            FrameAssembly::PendingAllocation(_) | FrameAssembly::Decoding(_) => {
+            FrameAssembly::PendingAllocation(_)
+            | FrameAssembly::Decoding(_)
+            | FrameAssembly::Skipping => {
                 unreachable!("header state completes one picture before beginning another")
             }
         }
@@ -760,7 +777,8 @@ where
             FrameAssembly::PendingAllocation(pending) => Some(pending.layout),
             FrameAssembly::Idle
             | FrameAssembly::Decoding(_)
-            | FrameAssembly::AwaitingSecondField(_) => None,
+            | FrameAssembly::AwaitingSecondField(_)
+            | FrameAssembly::Skipping => None,
         }
     }
 
@@ -1102,6 +1120,7 @@ struct PendingFormat {
 #[allow(clippy::large_enum_variant)]
 enum FrameAssembly<Frame> {
     Idle,
+    Skipping,
     PendingAllocation(PendingPicture),
     Decoding(ActivePicture<Frame>),
     AwaitingSecondField(FrameAssembler<Frame>),
