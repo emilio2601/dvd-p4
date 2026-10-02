@@ -52,7 +52,7 @@ published example in ETSI TS 102 114 V1.4.1, D.10.1.
 - Before you implement a format boundary, its design note names specification,
   edition, and exact clauses for field syntax, address origins, constraints,
   and error handling, when the project has that material.
-- This applies to MMC, USB bulk-only transport, UDF, IFO/navigation data,
+- This applies to MMC, UDF, IFO/navigation data,
   MPEG program streams, and DVD LPCM.
 
 ### DVD-Book exception

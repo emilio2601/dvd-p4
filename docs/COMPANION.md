@@ -138,23 +138,18 @@ usb-storage's 240-sector limit, and reject nonzero residuals.
 | [MMC-6](https://www.t10.org/members/w_mmc6.htm), INCITS 468-2010, T10/1836-D rev 2g, 2009-12-11 | 3.8; 5.3.3; 6.8; 6.15.2–6.15.3; 6.18; 6.30; 3.1.1–3.1.2; 6.44 |
 | [SPC-3](https://www.t10.org/drafts.htm), INCITS 408-2005, T10/1416-D rev 23, 2005-05-04 | 4.5.3, 4.5.6, 6.4, 6.27, 6.33 |
 | SAM-5, INCITS 515-2016, T10/2104-D rev 21, 2015-07-22 | 5.3; GOOD (`00h`) is success |
-| [USB MSC Bulk-Only Transport 1.0](https://www.usb.org/sites/default/files/usbmassbulk_10.pdf), 1999 | 3.1–3.4; 5.1–5.3.4; 6 data-phase cases |
 
-A tty path selects kernel CDC ACM. `usb[:VVVV:PPPP[:SERIAL]]` selects raw
-CDC or USB mass storage through `nusb`. On Linux, the raw backend detaches
-its kernel class driver for the claim and needs `/dev/bus/usb` permission.
-On macOS, Apple class drivers prevent that claim; a `/dev/cu.usbmodem*` tty
-link works. A Linux device path selects SG v3 for `/dev/sg*` or `/dev/sr*`
+A tty path selects kernel CDC ACM. The P4 link selector
+`usb[:VVVV:PPPP[:SERIAL]]` selects raw CDC through `nusb`. On Linux, the
+raw CDC link detaches its kernel class driver for the claim and needs
+`/dev/bus/usb` permission. A `/dev/cu.usbmodem*` tty link also works on
+macOS. A Linux drive path selects SG v3 for `/dev/sg*` or `/dev/sr*`
 and BSG v4 for `/dev/bsg/*`. UAPI layouts are Linux 6.18
 `include/uapi/scsi/sg.h` and `include/uapi/linux/bsg.h` at
 <https://github.com/torvalds/linux/blob/v6.18/>. The backend validates
-sense lengths, status widths, and residual ranges.
+sense lengths, status widths, and residual ranges. A macOS drive path selects
+native IOKit SCSI task passthrough.
 
-The raw USB drive backend checks the 31-byte CBW, data phase, and 13-byte CSW.
-It clears one bulk IN stall before another CSW read. A failed CSW gets an
-18-byte REQUEST SENSE. A stalled CBW, phase error, invalid CSW, or timeout
-runs Bulk-Only Reset plus both endpoint-halt clears. A recovered failure
-returns `DID_ERROR` (`07h`) or `DID_TIME_OUT` (`03h`) and keeps the session.
 The `iso:PATH` backend accepts only the project's read-only MMC subset; it
 does not emulate a full optical drive.
 
@@ -238,7 +233,6 @@ they survive route restarts.
 
 CDC transport follows ESP-IDF v5.5.3 `tusb_serial_device`, `esp_tinyusb` 2.2.1
 (`components_esp32p4.lock`), and USB CDC PSTN 1.2 clause 6.3.12 for DTR.
-Drive USB follows Bulk-Only Transport 1.0 clauses 3.1, 5.1–5.3, 6.3–6.7.
 UDF, Program Stream, and IFO/navigation sources are in
 `docs/DVD_NAVIGATION.md`; DVD LPCM and AC-3 sources are in
 `docs/AUDIO_FORMATS.md`. No DVD, player, or codec implementation source was
