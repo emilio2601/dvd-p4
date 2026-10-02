@@ -17,6 +17,7 @@ use std::{
 use crate::dvd_audio::AudioOutput;
 use crate::dvd_navigation::{Navigator, Route};
 use crate::dvd_overlay::{Assembly, Overlays};
+use dvd_p4_dvd_menu::vm::Action;
 use dvd_p4_host::{
     HostDecodedFrame,
     audio::{AudioSink, AudioSinkError, CpalAudioSink},
@@ -991,18 +992,26 @@ pub(crate) fn run(options: &Options) -> Result<()> {
 }
 #[allow(deprecated, clippy::too_many_lines)]
 fn run_mode(options: &Options, menus: bool) -> Result<()> {
-    let mut navigation = if menus {
+    let mut navigation = if menus || options.end_chapter.is_none() {
         Some(Navigator::open_source(&options.source)?)
     } else {
         None
     };
     let route = navigation
         .as_mut()
-        .map(|nav| nav.start())
+        .map(|nav| {
+            if menus {
+                nav.start()
+            } else {
+                nav.machine.system[1] = options.audio - 1;
+                nav.title(false, u8::try_from(options.title)?, options.chapter)?;
+                nav.follow(Action::Continue, true)
+            }
+        })
         .transpose()?
         .flatten()
         .map(Arc::new);
-    if menus && route.is_none() {
+    if navigation.is_some() && route.is_none() {
         return Ok(());
     }
     let audio = CpalAudioSink::open_local(1, AUDIO_CAPACITY, options.output)?;
@@ -1024,8 +1033,8 @@ fn run_mode(options: &Options, menus: bool) -> Result<()> {
         control.seek(Request {
             route: route.clone(),
             epoch: 1,
-            chapter: 1,
-            audio: 1,
+            chapter: route.as_ref().map_or(1, |route| route.position.chapter),
+            audio: options.audio,
             resume_tick: None,
         });
     }

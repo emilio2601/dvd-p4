@@ -138,6 +138,26 @@ fn local_iso_menu_return_is_optional() {
 }
 
 #[test]
+#[ignore = "requires authored menu-return ISO: DVDP4_MENU_RETURN_ISO"]
+fn local_authored_iso_direct_title_runs_post_command() {
+    let path = std::path::PathBuf::from(
+        std::env::var_os("DVDP4_MENU_RETURN_ISO").expect("set DVDP4_MENU_RETURN_ISO"),
+    );
+    let mut nav = Navigator::open(&path).unwrap();
+    nav.title(false, 1, 1).unwrap();
+    let movie = nav.follow(Action::Continue, true).unwrap().unwrap();
+    assert_eq!(movie.position.domain, Domain::Title(1));
+    let menu = nav.end(&movie).unwrap().unwrap();
+    assert_eq!(menu.position.domain, Domain::Menu(1));
+
+    let mut nav = Navigator::open(&path).unwrap();
+    assert_eq!(
+        nav.title(false, 2, 1).unwrap_err().to_string(),
+        "title 2 does not exist; disc has 1 title"
+    );
+}
+
+#[test]
 #[ignore = "requires authored ISO: DVDP4_COMPAT_ISO"]
 fn local_authored_iso_chapters_and_subtitle_palette() {
     let path = std::path::PathBuf::from(

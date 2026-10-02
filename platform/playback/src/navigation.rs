@@ -196,6 +196,13 @@ impl<B: AsRef<[u8]>> Navigator<B> {
         } else {
             u16::from(number)
         };
+        if disc > manager.title_count() {
+            let count = manager.title_count();
+            let suffix = if count == 1 { "" } else { "s" };
+            return Err(
+                format!("title {disc} does not exist; disc has {count} title{suffix}").into(),
+            );
+        }
         let title = manager.title(disc).map_err(invalid)?;
         if title.angles != 1 {
             return Err("menu route does not support multiple angles".into());

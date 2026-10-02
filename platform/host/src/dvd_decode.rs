@@ -225,10 +225,17 @@ pub(crate) fn decode_cached(
     let started = Instant::now();
     let mut udf = UdfReader::mount(DvdBlockDevice::open(&options.source)?).map_err(invalid)?;
     let manager_bytes = read_ifo(&mut udf, "VIDEO_TS.IFO")?;
-    let title = VideoManager::parse(&manager_bytes)
-        .map_err(invalid)?
-        .title(options.title)
-        .map_err(invalid)?;
+    let manager = VideoManager::parse(&manager_bytes).map_err(invalid)?;
+    if options.title > manager.title_count() {
+        let count = manager.title_count();
+        let suffix = if count == 1 { "" } else { "s" };
+        return Err(format!(
+            "title {} does not exist; disc has {count} title{suffix}",
+            options.title
+        )
+        .into());
+    }
+    let title = manager.title(options.title).map_err(invalid)?;
     let set_bytes = read_ifo(&mut udf, &format!("VTS_{:02}_0.IFO", title.title_set))?;
     let set = TitleSet::parse(&set_bytes).map_err(invalid)?;
     let route = LinearTitle::select_audio(
