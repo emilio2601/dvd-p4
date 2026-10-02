@@ -18,7 +18,7 @@ members = [
     "platform/host",
     "platform/playback",
     "platform/linux-scsi",
-    "platform/usb-bot",
+    "platform/macos-scsi",
 ]
 exclude = ["platform/esp32p4"]
 resolver = "3"

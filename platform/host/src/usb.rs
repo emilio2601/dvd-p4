@@ -1,4 +1,4 @@
-//! USB device selection shared by the link and drive backends.
+//! USB device selection for the P4 CDC link.
 
 use std::{error::Error, fmt};
 

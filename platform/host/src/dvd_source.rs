@@ -19,7 +19,7 @@ impl DvdBlockDevice {
     pub(crate) fn open(source: &DriveSpec) -> Result<Self, Box<dyn Error>> {
         match source {
             DriveSpec::Image(path) => Ok(Self::Image(FileBlockDevice::open(path)?)),
-            DriveSpec::Path(_) | DriveSpec::Usb(_) => {
+            DriveSpec::Auto | DriveSpec::Path(_) => {
                 let drive = DvdMmcDevice::probe(source.open()?)
                     .map_err(|error| io::Error::other(format!("drive probe: {error:?}")))?;
                 Ok(Self::Drive(drive))

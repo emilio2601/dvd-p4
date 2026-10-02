@@ -24,7 +24,7 @@ use io_retry::read_retrying_interrupted;
 
 use dvd_p4_host::{
     DEFAULT_CHUNK_BYTES, PlaneMetrics, benchmark_m2v, compare_m2v, decode_m2v, drive::DriveSpec,
-    link::LinkSpec, usb::UsbSelector, write_visible_frame,
+    link::LinkSpec, write_visible_frame,
 };
 use dvd_p4_mpeg2::{
     AspectRatio, ChromaFormat, DecodeError, DecodeLimits, FrameRate, HeaderTraceEvent,
@@ -147,7 +147,7 @@ fn play_arguments(
     {
         DriveSpec::parse(&args.next().expect("source is present"))?
     } else {
-        DriveSpec::Usb(UsbSelector::default())
+        DriveSpec::Auto
     };
     let mut link = None;
     let mut selection = Vec::new();
@@ -200,7 +200,7 @@ fn benchmark_arguments(
 fn print_usage(program: &Path) {
     let program = program.file_name().unwrap_or_default().to_string_lossy();
     eprintln!(
-        "usage:\n  {program} play [SOURCE] [--p4 LINK] [--first-play] [--title N] [--chapter N] [--end-chapter N] [--audio N] [--stereo | --speaker-map FL,FR,FC,LFE,SL,SR]\n  {program} inspect-dvd IMAGE.iso\n  {program} decode-dvd IMAGE.iso [--title N] [--chapter N] [--end-chapter N] [--audio N]\n  {program} inspect-ps INPUT.mpg\n  {program} serve LINK DRIVE\n  {program} m2v {{inspect|decode|compare|benchmark}} ...\n  {program} probe {{audio|video|link|drive}} ...\n\nWithout SOURCE, play selects a USB mass-storage device only when one matches. Playback checks that it is an optical drive. SOURCE can be an ISO path, iso:PATH, a Linux SCSI node (/dev/bsg/*, /dev/sg*, /dev/sr*), or usb[:VVVV:PPPP[:SERIAL]]. Without --p4, decoding runs on the host.\nplay follows the disc's first-play commands by default. --title, --chapter, or --end-chapter selects direct title playback. --first-play explicitly requests disc startup.\n--p4 selects P4 decoding and needs a CDC ACM tty path or usb[:VVVV:PPPP[:SERIAL]] link (default 303a:4001). --end-chapter and speaker options need host decoding.\n--first-play cannot be combined with title or chapter selection."
+        "usage:\n  {program} play [SOURCE] [--p4 LINK] [--first-play] [--title N] [--chapter N] [--end-chapter N] [--audio N] [--stereo | --speaker-map FL,FR,FC,LFE,SL,SR]\n  {program} inspect-dvd IMAGE.iso\n  {program} decode-dvd IMAGE.iso [--title N] [--chapter N] [--end-chapter N] [--audio N]\n  {program} inspect-ps INPUT.mpg\n  {program} serve LINK DRIVE\n  {program} m2v {{inspect|decode|compare|benchmark}} ...\n  {program} probe {{audio|video|link|drive}} ...\n\nWithout SOURCE, play selects one optical /dev/diskN drive on macOS or one /dev/srN drive on Linux. Playback checks that it is an optical drive. SOURCE can be an ISO path, iso:PATH, a Linux SCSI node (/dev/bsg/*, /dev/sg*, /dev/sr*), or a macOS optical drive (/dev/diskN). Without --p4, decoding runs on the host.\nplay follows the disc's first-play commands by default. --title, --chapter, or --end-chapter selects direct title playback. --first-play explicitly requests disc startup.\n--p4 selects P4 decoding and needs a CDC ACM tty path or usb[:VVVV:PPPP[:SERIAL]] link (default 303a:4001). --end-chapter and speaker options need host decoding.\n--first-play cannot be combined with title or chapter selection."
     );
 }
 
@@ -909,16 +909,16 @@ mod tests {
                 .0
                 .first_play
         );
-        let (local_drive, link) = parse(&["usb"]).unwrap();
-        assert!(matches!(local_drive.source, DriveSpec::Usb(_)));
+        let (local_drive, link) = parse(&["/dev/sr0"]).unwrap();
+        assert!(matches!(local_drive.source, DriveSpec::Path(_)));
         assert!(local_drive.first_play);
         assert!(link.is_none());
         let (automatic_drive, link) = parse(&[]).unwrap();
-        assert!(matches!(automatic_drive.source, DriveSpec::Usb(_)));
+        assert!(matches!(automatic_drive.source, DriveSpec::Auto));
         assert!(automatic_drive.first_play);
         assert!(link.is_none());
         let (automatic_p4_drive, link) = parse(&["--p4", "usb", "--chapter", "2"]).unwrap();
-        assert!(matches!(automatic_p4_drive.source, DriveSpec::Usb(_)));
+        assert!(matches!(automatic_p4_drive.source, DriveSpec::Auto));
         assert_eq!(automatic_p4_drive.chapter, 2);
         assert!(!automatic_p4_drive.first_play);
         assert!(link.is_some());
@@ -926,8 +926,8 @@ mod tests {
         assert!(matches!(p4_iso.source, DriveSpec::Image(_)));
         assert!(p4_iso.first_play);
         assert!(link.is_some());
-        let (p4_drive, link) = parse(&["usb", "--p4", "usb", "--first-play"]).unwrap();
-        assert!(matches!(p4_drive.source, DriveSpec::Usb(_)));
+        let (p4_drive, link) = parse(&["/dev/sr0", "--p4", "usb", "--first-play"]).unwrap();
+        assert!(matches!(p4_drive.source, DriveSpec::Path(_)));
         assert!(p4_drive.first_play);
         assert!(link.is_some());
         assert!(
@@ -942,18 +942,20 @@ mod tests {
                 .0
                 .first_play
         );
-        assert_eq!(parse(&["usb"]).unwrap().0.audio, 1);
+        assert_eq!(parse(&["/dev/sr0"]).unwrap().0.audio, 1);
+        assert!(parse(&["usb"]).is_err());
+        assert!(parse(&["usb:0e8d:1887"]).is_err());
         for options in [
-            vec!["usb", "--audio", "0"],
-            vec!["usb", "--audio", "9"],
-            vec!["usb", "--audio"],
-            vec!["usb", "--audio", "2", "--audio", "3"],
-            vec!["usb", "--first-play", "--chapter", "2"],
-            vec!["usb", "--first-play", "--first-play"],
-            vec!["usb", "--p4"],
-            vec!["usb", "--p4", "usb", "--p4", "usb"],
-            vec!["usb", "--p4", "usb", "--end-chapter", "2"],
-            vec!["usb", "--p4", "usb", "--stereo"],
+            vec!["/dev/sr0", "--audio", "0"],
+            vec!["/dev/sr0", "--audio", "9"],
+            vec!["/dev/sr0", "--audio"],
+            vec!["/dev/sr0", "--audio", "2", "--audio", "3"],
+            vec!["/dev/sr0", "--first-play", "--chapter", "2"],
+            vec!["/dev/sr0", "--first-play", "--first-play"],
+            vec!["/dev/sr0", "--p4"],
+            vec!["/dev/sr0", "--p4", "usb", "--p4", "usb"],
+            vec!["/dev/sr0", "--p4", "usb", "--end-chapter", "2"],
+            vec!["/dev/sr0", "--p4", "usb", "--stereo"],
         ] {
             assert!(parse(&options).is_err());
         }

@@ -23,7 +23,6 @@ dvd-p4-mpeg-ps = { path = "../../crates/mpeg-ps" }
 dvd-p4-mpeg2 = { path = "../../crates/mpeg2" }
 dvd-p4-player-core = { path = "../../crates/player-core" }
 dvd-p4-udf = { path = "../../crates/udf" }
-dvd-p4-usb-bot = { path = "../usb-bot" }
 glium = "0.36.0"
 nusb = "0.2.7"
 serial2 = "0.2.38"
@@ -31,6 +30,9 @@ sha2 = { version = "0.11.0", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 dvd-p4-linux-scsi = { path = "../linux-scsi" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+dvd-p4-macos-scsi = { path = "../macos-scsi" }
 
 [lints]
 workspace = true

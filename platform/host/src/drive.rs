@@ -1,43 +1,50 @@
-//! Optical-drive transports: Linux SCSI passthrough and USB Bulk-Only.
+//! Optical-drive transports: platform SCSI passthrough and ISO images.
 //!
-//! A device path selects the kernel passthrough (`/dev/bsg/*`, `/dev/sg*`,
-//! `/dev/sr*`), which stays the Linux default. A `usb` selector claims the
-//! drive's mass-storage interface directly and works on Linux and, where the
-//! operating system does not bind its own driver, on macOS.
+//! A device path selects kernel passthrough (`/dev/bsg/*`, `/dev/sg*`,
+//! `/dev/sr*`, or `/dev/diskN`). Automatic selection uses one optical
+//! `/dev/diskN` node on macOS or one `/dev/srN` node on Linux.
 
 use std::{error::Error, ffi::OsStr, fmt, path::PathBuf};
 
+#[cfg(target_os = "macos")]
+use std::{thread, time::Duration};
+
 #[cfg(target_os = "linux")]
 use dvd_p4_linux_scsi::{LinuxScsiError, LinuxScsiTransport};
+#[cfg(target_os = "macos")]
+use dvd_p4_macos_scsi::{MacScsiError, MacScsiTransport};
 use dvd_p4_mmc::{MmcCompletion, MmcRequest, MmcTransport};
-use dvd_p4_usb_bot::{TransportFault, UsbBotError, UsbBotOpenError, UsbBotTransport};
 
 use crate::image_drive::ImageDrive;
-use crate::usb::{self, UsbFindError, UsbSelector, UsbSelectorError};
 
 /// How to reach the drive, as given on the command line.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DriveSpec {
-    /// A Linux SCSI device node.
+    /// Select one optical drive by the platform default.
+    Auto,
+    /// A platform SCSI device node.
     Path(PathBuf),
     /// A read-only sector image.
     Image(PathBuf),
-    /// A USB selector; without identifiers, an unambiguous Bulk-Only device.
-    Usb(UsbSelector),
 }
 
 impl DriveSpec {
-    /// Interprets `usb`, `usb:VVVV:PPPP[:SERIAL]` as a USB selector and any
-    /// `iso:PATH` or a path ending in `.iso` as a read-only image, and other
-    /// arguments as device paths.
+    /// Interprets `auto` as one optical drive, `iso:PATH` or a `.iso` path as
+    /// a read-only image, and other arguments as device paths.
     ///
     /// # Errors
     ///
-    /// Returns the selector error for a malformed `usb:` argument.
-    pub fn parse(argument: &OsStr) -> Result<Self, UsbSelectorError> {
+    /// Rejects the removed USB mass-storage drive selector.
+    pub fn parse(argument: &OsStr) -> Result<Self, &'static str> {
         match argument.to_str() {
             Some(text) if text.starts_with("iso:") => Ok(Self::Image(PathBuf::from(&text[4..]))),
-            Some(text) if UsbSelector::is_selector(text) => UsbSelector::parse(text).map(Self::Usb),
+            Some("auto") => Ok(Self::Auto),
+            Some("usb") => Err(
+                "USB mass-storage drive access was removed; omit SOURCE or select a native optical drive path",
+            ),
+            Some(text) if text.starts_with("usb:") => {
+                Err("USB mass-storage drive access was removed; select a native optical drive path")
+            }
             _ => {
                 let path = PathBuf::from(argument);
                 if path
@@ -57,11 +64,36 @@ impl DriveSpec {
     ///
     /// # Errors
     ///
-    /// Returns [`DriveOpenError`]: a path on a platform without SCSI
-    /// passthrough, an absent USB device, or a mass-storage interface that
-    /// cannot be claimed.
+    /// Returns [`DriveOpenError`] if the native drive is absent or inaccessible.
     pub fn open(&self) -> Result<DriveTransport, DriveOpenError> {
         match self {
+            #[cfg(target_os = "macos")]
+            Self::Auto => {
+                let mut paths = Vec::new();
+                for attempt in 0..30 {
+                    paths = MacScsiTransport::optical_drives().map_err(DriveOpenError::MacScsi)?;
+                    if !paths.is_empty() || attempt == 29 {
+                        break;
+                    }
+                    // Releasing an exclusive SCSI task restarts the kernel
+                    // driver. Its IOMedia node can disappear briefly.
+                    thread::sleep(Duration::from_millis(100));
+                }
+                let path = unique_optical(paths)?;
+                MacScsiTransport::open(&path)
+                    .map(DriveTransport::MacScsi)
+                    .map_err(DriveOpenError::MacScsi)
+            }
+            #[cfg(target_os = "linux")]
+            Self::Auto => {
+                let path =
+                    unique_optical(linux_optical_paths().map_err(DriveOpenError::Discovery)?)?;
+                LinuxScsiTransport::open(&path)
+                    .map(DriveTransport::LinuxScsi)
+                    .map_err(DriveOpenError::LinuxScsi)
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            Self::Auto => Err(DriveOpenError::UnsupportedAuto),
             Self::Image(path) => ImageDrive::open(path)
                 .map(DriveTransport::Image)
                 .map_err(DriveOpenError::Image),
@@ -69,53 +101,51 @@ impl DriveSpec {
             Self::Path(path) => LinuxScsiTransport::open(path)
                 .map(DriveTransport::LinuxScsi)
                 .map_err(DriveOpenError::LinuxScsi),
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(target_os = "macos")]
+            Self::Path(path) => MacScsiTransport::open(path)
+                .map(DriveTransport::MacScsi)
+                .map_err(DriveOpenError::MacScsi),
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             Self::Path(path) => Err(DriveOpenError::UnsupportedPath(path.clone())),
-            Self::Usb(selector) => open_usb_drive(selector).map(DriveTransport::UsbBot),
         }
     }
 }
 
-fn open_usb_drive(selector: &UsbSelector) -> Result<UsbBotTransport, DriveOpenError> {
-    let devices = usb::list_devices().map_err(DriveOpenError::Find)?;
-    let candidates: Vec<_> = devices
-        .iter()
-        .filter(|info| {
-            selector.matches(info) && UsbBotTransport::bulk_only_interface(info).is_some()
-        })
-        .map(|info| (usb::describe(info), info.clone()))
-        .collect();
-    if candidates.is_empty() {
-        return Err(DriveOpenError::Find(UsbFindError::NotFound {
-            role: "drive",
-            selector: selector.clone(),
-            connected: devices.iter().map(usb::describe).collect(),
-        }));
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn unique_optical(mut paths: Vec<PathBuf>) -> Result<PathBuf, DriveOpenError> {
+    match paths.len() {
+        0 => Err(DriveOpenError::NoOpticalDrive),
+        1 => Ok(paths.pop().expect("one path is present")),
+        _ => Err(DriveOpenError::AmbiguousOptical(paths)),
     }
-
-    let (description, info) = choose_unique_drive(candidates)?;
-    eprintln!("USB drive candidate: {description}");
-    UsbBotTransport::open(&info).map_err(DriveOpenError::UsbBot)
 }
 
-fn choose_unique_drive<T>(mut candidates: Vec<(String, T)>) -> Result<(String, T), DriveOpenError> {
-    if candidates.len() > 1 {
-        return Err(DriveOpenError::AmbiguousUsb(
-            candidates
-                .into_iter()
-                .map(|(description, _)| description)
-                .collect(),
-        ));
+#[cfg(target_os = "linux")]
+fn linux_optical_paths() -> std::io::Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    for entry in std::fs::read_dir("/sys/class/block")? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name.strip_prefix("sr").is_some_and(|number| {
+            !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+        }) {
+            let path = PathBuf::from("/dev").join(name);
+            if path.exists() {
+                paths.push(path);
+            }
+        }
     }
-    Ok(candidates.pop().expect("candidate list is not empty"))
+    paths.sort();
+    Ok(paths)
 }
 
 impl fmt::Display for DriveSpec {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Auto => formatter.write_str("auto"),
             Self::Path(path) => write!(formatter, "{}", path.display()),
             Self::Image(path) => write!(formatter, "iso:{}", path.display()),
-            Self::Usb(selector) => write!(formatter, "{selector}"),
         }
     }
 }
@@ -123,47 +153,62 @@ impl fmt::Display for DriveSpec {
 /// Failure to open the selected drive transport.
 #[derive(Debug)]
 pub enum DriveOpenError {
+    /// No optical drive is available.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    NoOpticalDrive,
+    /// More than one optical drive is available.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    AmbiguousOptical(Vec<PathBuf>),
+    /// Linux optical-drive discovery failed.
+    #[cfg(target_os = "linux")]
+    Discovery(std::io::Error),
     /// Image I/O or unsupported command.
     Image(std::io::Error),
     /// The Linux passthrough node could not be opened.
     #[cfg(target_os = "linux")]
     LinuxScsi(LinuxScsiError),
+    /// The macOS optical drive could not be opened through `IOKit`.
+    #[cfg(target_os = "macos")]
+    MacScsi(MacScsiError),
     /// A device path was given on a platform without SCSI passthrough.
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     UnsupportedPath(PathBuf),
-    /// No connected USB device matched.
-    Find(UsbFindError),
-    /// More than one USB mass-storage device matched.
-    AmbiguousUsb(Vec<String>),
-    /// The Bulk-Only interface could not be claimed or opened.
-    UsbBot(UsbBotOpenError),
+    /// Automatic optical-drive discovery is unavailable on this platform.
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    UnsupportedAuto,
 }
 
 impl fmt::Display for DriveOpenError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Image(error) => write!(formatter, "image drive: {error}"),
-            #[cfg(target_os = "linux")]
-            Self::LinuxScsi(error) => write!(formatter, "{error}"),
-            #[cfg(not(target_os = "linux"))]
-            Self::UnsupportedPath(path) => write!(
-                formatter,
-                "{} is a device path but SCSI passthrough exists only on Linux; select the \
-                 drive with usb or usb:VVVV:PPPP, or select an image with iso:PATH",
-                path.display()
-            ),
-            Self::Find(error) => write!(formatter, "{error}"),
-            Self::AmbiguousUsb(drives) => {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Self::NoOpticalDrive => formatter.write_str("no optical drive found"),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Self::AmbiguousOptical(paths) => {
                 write!(
                     formatter,
-                    "more than one USB mass-storage device matches; select the DVD drive with usb:VVVV:PPPP[:SERIAL] or a device path:"
+                    "more than one optical drive found; select a path:"
                 )?;
-                for drive in drives {
-                    write!(formatter, " [{drive}]")?;
+                for path in paths {
+                    write!(formatter, " {}", path.display())?;
                 }
                 Ok(())
             }
-            Self::UsbBot(error) => write!(formatter, "USB Bulk-Only drive: {error}"),
+            #[cfg(target_os = "linux")]
+            Self::Discovery(error) => write!(formatter, "optical-drive discovery: {error}"),
+            Self::Image(error) => write!(formatter, "image drive: {error}"),
+            #[cfg(target_os = "linux")]
+            Self::LinuxScsi(error) => write!(formatter, "{error}"),
+            #[cfg(target_os = "macos")]
+            Self::MacScsi(error) => write!(formatter, "{error}"),
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            Self::UnsupportedPath(path) => write!(
+                formatter,
+                "{} is a device path but native SCSI passthrough is available only on Linux and macOS; select an image with iso:PATH",
+                path.display()
+            ),
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            Self::UnsupportedAuto => formatter.write_str("automatic optical-drive discovery is available only on Linux and macOS; select an image with iso:PATH"),
         }
     }
 }
@@ -171,14 +216,19 @@ impl fmt::Display for DriveOpenError {
 impl Error for DriveOpenError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Self::NoOpticalDrive | Self::AmbiguousOptical(_) => None,
+            #[cfg(target_os = "linux")]
+            Self::Discovery(error) => Some(error),
             Self::Image(error) => Some(error),
             #[cfg(target_os = "linux")]
             Self::LinuxScsi(error) => Some(error),
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(target_os = "macos")]
+            Self::MacScsi(error) => Some(error),
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             Self::UnsupportedPath(_) => None,
-            Self::Find(error) => Some(error),
-            Self::AmbiguousUsb(_) => None,
-            Self::UsbBot(error) => Some(error),
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            Self::UnsupportedAuto => None,
         }
     }
 }
@@ -191,8 +241,9 @@ pub enum DriveTransport {
     /// Kernel SG v3 or BSG v4 passthrough.
     #[cfg(target_os = "linux")]
     LinuxScsi(LinuxScsiTransport),
-    /// Bulk-Only Transport on the claimed USB interface.
-    UsbBot(UsbBotTransport),
+    /// Native macOS `IOKit` SCSI task passthrough.
+    #[cfg(target_os = "macos")]
+    MacScsi(MacScsiTransport),
 }
 
 impl DriveTransport {
@@ -203,19 +254,8 @@ impl DriveTransport {
             Self::Image(_) => "read-only ISO image".to_owned(),
             #[cfg(target_os = "linux")]
             Self::LinuxScsi(transport) => format!("linux {:?}", transport.abi()),
-            Self::UsbBot(transport) => transport.description().to_owned(),
-        }
-    }
-
-    /// Returns the transport fault behind the last nonzero host status, when
-    /// the backend records one.
-    #[must_use]
-    pub fn last_fault(&self) -> Option<TransportFault> {
-        match self {
-            Self::Image(_) => None,
-            #[cfg(target_os = "linux")]
-            Self::LinuxScsi(_) => None,
-            Self::UsbBot(transport) => transport.last_fault(),
+            #[cfg(target_os = "macos")]
+            Self::MacScsi(transport) => format!("macOS IOKit /dev/{}", transport.bsd_name()),
         }
     }
 }
@@ -228,8 +268,9 @@ pub enum DriveError {
     /// Linux passthrough failure.
     #[cfg(target_os = "linux")]
     LinuxScsi(LinuxScsiError),
-    /// USB Bulk-Only failure.
-    UsbBot(UsbBotError),
+    /// Native macOS SCSI task failure.
+    #[cfg(target_os = "macos")]
+    MacScsi(MacScsiError),
 }
 
 impl fmt::Display for DriveError {
@@ -238,7 +279,8 @@ impl fmt::Display for DriveError {
             Self::Image(error) => write!(formatter, "image drive: {error}"),
             #[cfg(target_os = "linux")]
             Self::LinuxScsi(error) => write!(formatter, "{error}"),
-            Self::UsbBot(error) => write!(formatter, "{error}"),
+            #[cfg(target_os = "macos")]
+            Self::MacScsi(error) => write!(formatter, "{error}"),
         }
     }
 }
@@ -249,7 +291,8 @@ impl Error for DriveError {
             Self::Image(error) => Some(error),
             #[cfg(target_os = "linux")]
             Self::LinuxScsi(error) => Some(error),
-            Self::UsbBot(error) => Some(error),
+            #[cfg(target_os = "macos")]
+            Self::MacScsi(error) => Some(error),
         }
     }
 }
@@ -268,7 +311,10 @@ impl MmcTransport for DriveTransport {
             Self::LinuxScsi(transport) => transport
                 .execute(request, data)
                 .map_err(DriveError::LinuxScsi),
-            Self::UsbBot(transport) => transport.execute(request, data).map_err(DriveError::UsbBot),
+            #[cfg(target_os = "macos")]
+            Self::MacScsi(transport) => transport
+                .execute(request, data)
+                .map_err(DriveError::MacScsi),
         }
     }
 }
@@ -278,24 +324,16 @@ mod tests {
     use std::{ffi::OsStr, path::PathBuf};
 
     use super::DriveSpec;
-    use crate::usb::UsbSelector;
 
     #[test]
-    fn drive_spec_parses_paths_and_selectors_without_default_ids() {
+    fn drive_spec_parses_paths_and_rejects_usb_sources() {
         assert_eq!(
             DriveSpec::parse(OsStr::new("/dev/bsg/1:0:0:0")),
             Ok(DriveSpec::Path(PathBuf::from("/dev/bsg/1:0:0:0")))
         );
-        assert_eq!(
-            DriveSpec::parse(OsStr::new("usb")),
-            Ok(DriveSpec::Usb(UsbSelector::default()))
-        );
-        assert_eq!(
-            DriveSpec::parse(OsStr::new("usb:0e8d:1887"))
-                .unwrap()
-                .to_string(),
-            "usb:0e8d:1887"
-        );
+        assert_eq!(DriveSpec::parse(OsStr::new("auto")), Ok(DriveSpec::Auto));
+        assert!(DriveSpec::parse(OsStr::new("usb")).is_err());
+        assert!(DriveSpec::parse(OsStr::new("usb:0e8d:1887")).is_err());
         assert!(DriveSpec::parse(OsStr::new("usb:x")).is_err());
         assert_eq!(
             DriveSpec::parse(OsStr::new("iso:/tmp/test.iso")),
@@ -313,17 +351,15 @@ mod tests {
 
     #[test]
     fn automatic_drive_selection_rejects_multiple_matches() {
-        use super::{DriveOpenError, choose_unique_drive};
+        use super::{DriveOpenError, unique_optical};
 
         assert_eq!(
-            choose_unique_drive(vec![("candidate".into(), 7)])
-                .unwrap()
-                .1,
-            7
+            unique_optical(vec![PathBuf::from("/dev/sr0")]).unwrap(),
+            PathBuf::from("/dev/sr0")
         );
         assert!(matches!(
-            choose_unique_drive(vec![("candidate-a".into(), 1), ("candidate-b".into(), 2)]),
-            Err(DriveOpenError::AmbiguousUsb(_))
+            unique_optical(vec![PathBuf::from("/dev/sr0"), PathBuf::from("/dev/sr1")]),
+            Err(DriveOpenError::AmbiguousOptical(_))
         ));
     }
 }

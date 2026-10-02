@@ -2587,11 +2587,10 @@ mod runtime {
                 .map(|completion| {
                     if completion.host_status != 0 {
                         eprintln!(
-                            "drive transport fault id={} cdb={:02x?} host_status={:#x} fault={:?}",
+                            "drive transport fault id={} cdb={:02x?} host_status={:#x}",
                             job.id,
                             job.request.cdb.as_bytes(),
-                            completion.host_status,
-                            drive.last_fault()
+                            completion.host_status
                         );
                     }
                     ScsiDone {
