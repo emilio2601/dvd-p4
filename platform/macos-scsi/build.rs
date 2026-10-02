@@ -6,7 +6,7 @@ fn main() {
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
         return;
     }
-    println!("cargo:rerun-if-changed=src/apple_ffi.h");
+    println!("cargo:rerun-if-changed=build.rs");
     for framework in ["IOKit", "CoreFoundation", "DiskArbitration"] {
         println!("cargo:rustc-link-lib=framework={framework}");
     }
@@ -39,7 +39,16 @@ fn main() {
     assert!(sdk.status.success(), "xcrun could not locate the macOS SDK");
     let sdk_path = String::from_utf8(sdk.stdout).expect("SDK path is UTF-8");
     let bindings = bindgen::Builder::default()
-        .header("src/apple_ffi.h")
+        .header_contents(
+            "apple_ffi.h",
+            "#include <CoreFoundation/CoreFoundation.h>\n\
+             #include <DiskArbitration/DiskArbitration.h>\n\
+             #include <IOKit/IOCFPlugIn.h>\n\
+             #include <IOKit/IOBSD.h>\n\
+             #include <IOKit/IOKitLib.h>\n\
+             #include <IOKit/scsi/SCSITaskLib.h>\n\
+             #include <IOKit/storage/IOMedia.h>\n",
+        )
         .clang_args(["-isysroot", sdk_path.trim()])
         .parse_callbacks(Box::new(bindgen::CargoCallbacks::new()))
         .allowlist_function("(CF|IO|DA|DASession|DADisk|DADissenter).*|IODestroyPlugInInterface")
