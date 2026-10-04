@@ -23,6 +23,7 @@ mod macroblock;
 mod motion;
 mod output;
 mod p_slice;
+mod parallel_slice;
 mod picture;
 mod predicted_slice;
 mod profile;
@@ -76,6 +77,10 @@ pub use macroblock::{IntraMacroblockHeader, IntraSliceStart, parse_intra_slice_s
 pub use output::{
     ExactFrameRate, FieldParity, PictureDuration, PresentationCadence, PresentationInfo,
     VideoFormat,
+};
+pub use parallel_slice::{
+    ParallelSliceError, ParallelSliceJob, ParallelSliceReferences, ParallelSliceResult,
+    ParallelSliceWorker,
 };
 pub use picture::{
     CompositeDisplay, CopyrightExtension, FrameCentreOffset, FrameCentreOffsets, GroupHeader,

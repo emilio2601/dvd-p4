@@ -36,7 +36,10 @@ use crate::{
 #[cfg(not(any(target_os = "espidf", feature = "fused-coefficients")))]
 use crate::block::decode_non_intra_block_into_from_reader;
 #[cfg(any(target_os = "espidf", feature = "fused-coefficients"))]
-use crate::block::decode_quantized_non_intra_block_into_from_reader;
+use crate::block::{
+    decode_quantized_default_matrix_non_intra_block_into_from_reader,
+    decode_quantized_non_intra_block_into_from_reader,
+};
 
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -317,10 +320,10 @@ pub(crate) fn decode_prepared_progressive_p_slice_profiled<
         options,
         coding,
     } = context;
-    let linear_default_non_intra = scale_type == QuantizerScaleType::Linear
-        && *non_intra_matrix == NonIntraQuantizerMatrix::DEFAULT;
+    let default_non_intra = *non_intra_matrix == NonIntraQuantizerMatrix::DEFAULT;
+    let linear_default_non_intra = scale_type == QuantizerScaleType::Linear && default_non_intra;
     #[cfg(not(any(target_os = "espidf", feature = "fused-coefficients")))]
-    let _ = linear_default_non_intra;
+    let _ = (linear_default_non_intra, default_non_intra);
     validate_frame_len(layout, frame.len())?;
     let base_offset = unit.start_code.payload_offset;
     let width = layout.coded_width / 16;
@@ -508,6 +511,14 @@ pub(crate) fn decode_prepared_progressive_p_slice_profiled<
                                         scale_type.resolve(draft_quantizer_scale_code)?,
                                         draft_quantizer_scale_code,
                                         non_intra_matrix.raster_order(),
+                                    )
+                                } else if default_non_intra {
+                                    decode_quantized_default_matrix_non_intra_block_into_from_reader(
+                                        &mut reader,
+                                        options.scan,
+                                        base_offset,
+                                        &mut block,
+                                        scale_type.resolve(draft_quantizer_scale_code)?,
                                     )
                                 } else {
                                     decode_quantized_non_intra_block_into_from_reader::<false>(

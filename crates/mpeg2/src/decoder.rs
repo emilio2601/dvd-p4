@@ -4,6 +4,8 @@
 //! 6.2.3.2, 6.2.4 through 6.2.6, 6.3.11, 6.3.16 through 6.3.18,
 //! 7.1 through 7.4, and Table 8-5.
 
+use alloc::boxed::Box;
+
 use crate::{
     CodedFrameSyntax, CodedPictureInfo, CodedPictureRange, DecodeError, DecodeLimits,
     DecodeProfileStage, DecodeProfiler, FrameAllocation, FrameLayout, FrameStore, HeaderTraceEvent,
@@ -27,6 +29,9 @@ use crate::{
     motion::FrameMotionFCode,
     output::{field_pair_presentation, frame_presentation},
     p_slice::{PredictedSliceContext, decode_prepared_progressive_p_slice_profiled},
+    parallel_slice::{
+        ParallelSliceError, ParallelSliceJob, ParallelSliceReferences, ParallelSliceWorker,
+    },
     predicted_slice::{PredictedSliceStart, parse_predicted_slice_start},
     stream::HeaderState,
 };
@@ -52,6 +57,8 @@ pub enum StreamingDecodeError<AllocationError> {
         /// Position of the predicted picture coding type.
         position: StreamPosition,
     },
+    /// A caller-owned progressive slice worker failed.
+    ParallelSliceWorker(ParallelSliceError),
 }
 
 impl<AllocationError> From<DecodeError> for StreamingDecodeError<AllocationError> {
@@ -174,6 +181,7 @@ pub struct Mpeg2Decoder<
     idct: Idct,
     quantizer: Quantizer,
     motion_kernel: MotionKernel,
+    parallel_worker: Option<Box<dyn ParallelSliceWorker<Store::SharedFrame>>>,
 }
 
 impl<Store>
@@ -299,7 +307,17 @@ where
             idct,
             quantizer,
             motion_kernel,
+            parallel_worker: None,
         }
+    }
+
+    /// Enables a caller-owned worker for selected progressive slice rows.
+    /// Field pictures continue to use the serial decoder.
+    pub fn set_parallel_slice_worker(
+        &mut self,
+        worker: Box<dyn ParallelSliceWorker<Store::SharedFrame>>,
+    ) {
+        self.parallel_worker = Some(worker);
     }
 
     /// Forgets every parsed header, half-assembled picture, anchor, and
@@ -307,6 +325,10 @@ where
     /// keeping the frame store and kernels. Used to resume after a skipped
     /// read or a corrupt unit.
     pub fn reset(&mut self) {
+        if let Some(worker) = self.parallel_worker.as_mut() {
+            worker.reset();
+        }
+        self.profiler.stream_reset();
         let limits = self.state.limits;
         self.assembler = Some(StartCodeUnitAssembler::new(limits.max_unit_bytes));
         self.state.header = HeaderState::new(limits);
@@ -322,6 +344,18 @@ where
     #[must_use]
     pub const fn profiler(&self) -> &Profiler {
         &self.profiler
+    }
+
+    /// Current start-code payload storage for platform memory diagnostics.
+    pub fn unit_storage_address_and_capacity(&self) -> Option<(usize, usize)> {
+        self.assembler
+            .as_ref()
+            .map(StartCodeUnitAssembler::storage_address_and_capacity)
+    }
+
+    /// Returns the decoder's mutable stage observer.
+    pub fn profiler_mut(&mut self) -> &mut Profiler {
+        &mut self.profiler
     }
 
     /// Consumes the decoder and returns its stage observer.
@@ -384,23 +418,28 @@ where
             let idct = &mut self.idct;
             let quantizer = &mut self.quantizer;
             let motion_kernel = &mut self.motion_kernel;
+            let parallel_worker = &mut self.parallel_worker;
             let mut decode_error = None;
             let step_consumed = assembler
                 .push_one_with_boundary(&bytes[consumed..], |unit, boundary| {
-                    if decode_error.is_none()
-                        && let Err(error) = state.process_unit(
+                    if decode_error.is_none() {
+                        profiler.begin(DecodeProfileStage::UnitProcess);
+                        let result = state.process_unit(
                             unit,
                             Some(boundary),
                             profiler,
                             quantizer,
                             idct,
                             motion_kernel,
+                            parallel_worker,
                             &mut |event| {
                                 events.push(event);
                             },
-                        )
-                    {
-                        decode_error = Some(error);
+                        );
+                        profiler.end(DecodeProfileStage::UnitProcess);
+                        if let Err(error) = result {
+                            decode_error = Some(error);
+                        }
                     }
                 })
                 .map_err(StreamingDecodeError::Stream)?;
@@ -453,6 +492,7 @@ where
         let idct = &mut self.idct;
         let quantizer = &mut self.quantizer;
         let motion_kernel = &mut self.motion_kernel;
+        let parallel_worker = &mut self.parallel_worker;
         let mut decode_error = None;
         assembler
             .finish(|unit| {
@@ -464,6 +504,7 @@ where
                         quantizer,
                         idct,
                         motion_kernel,
+                        parallel_worker,
                         &mut |event| {
                             events.push(event);
                         },
@@ -479,10 +520,14 @@ where
         self.state.header.finish(position)?;
         if !self.state.header.ended() {
             if self.state.picture_is_active() {
-                self.state
-                    .complete_picture(StreamPosition::byte(position), &mut |event| {
+                self.state.complete_picture(
+                    StreamPosition::byte(position),
+                    profiler,
+                    &mut self.parallel_worker,
+                    &mut |event| {
                         self.events.push(event);
-                    })?;
+                    },
+                )?;
             }
             self.state.anchors.end(
                 StreamPosition::byte(position),
@@ -555,7 +600,7 @@ where
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn process_unit<
         Profiler: DecodeProfiler,
         Quantizer: InverseQuantizationKernel,
@@ -569,9 +614,18 @@ where
         quantizer: &mut Quantizer,
         idct: &mut Idct,
         motion_kernel: &mut MotionKernel,
+        parallel_worker: &mut Option<Box<dyn ParallelSliceWorker<Store::SharedFrame>>>,
         emit: &mut impl FnMut(VideoEvent<Store::SharedFrame>),
     ) -> Result<(), StreamingDecodeError<Store::Error>> {
-        let event = self.header.process_unit(unit)?;
+        if unit.start_code.code == 0x00
+            && !matches!(self.assembly, FrameAssembly::AwaitingSecondField(_))
+        {
+            profiler.picture_started();
+        }
+        profiler.begin(DecodeProfileStage::HeaderProcess);
+        let event = self.header.process_unit(unit);
+        profiler.end(DecodeProfileStage::HeaderProcess);
+        let event = event?;
         if !matches!(
             event,
             HeaderTraceEvent::SequenceExtension { .. }
@@ -600,7 +654,10 @@ where
                 coding,
                 parameters,
             } => {
-                self.begin_picture(picture, coding, parameters)?;
+                profiler.begin(DecodeProfileStage::PictureWork);
+                let result = self.begin_picture(picture, coding, parameters);
+                profiler.end(DecodeProfileStage::PictureWork);
+                result?;
             }
             HeaderTraceEvent::QuantMatrixExtension {
                 intra_quantizer_matrix,
@@ -619,7 +676,18 @@ where
             }
             HeaderTraceEvent::Slice(slice) => {
                 if !matches!(self.assembly, FrameAssembly::Skipping) {
-                    self.decode_slice(unit, slice, profiler, quantizer, idct, motion_kernel)?;
+                    profiler.begin(DecodeProfileStage::PictureWork);
+                    let result = self.decode_slice(
+                        unit,
+                        slice,
+                        profiler,
+                        quantizer,
+                        idct,
+                        motion_kernel,
+                        parallel_worker,
+                    );
+                    profiler.end(DecodeProfileStage::PictureWork);
+                    result?;
                 }
                 if let Some(next_start_code) = boundary
                     && !(0x01..=0xaf).contains(&next_start_code.code)
@@ -629,6 +697,8 @@ where
                     } else {
                         self.complete_picture(
                             StreamPosition::byte(next_start_code.prefix_offset),
+                            profiler,
+                            parallel_worker,
                             emit,
                         )?;
                     }
@@ -793,7 +863,22 @@ where
         active
     }
 
-    #[allow(clippy::too_many_lines)]
+    fn finish_parallel_row(
+        active: &mut ActivePicture<Store::WritableFrame>,
+        worker: &mut dyn ParallelSliceWorker<Store::SharedFrame>,
+    ) -> Result<u16, StreamingDecodeError<Store::Error>> {
+        let row = active
+            .pending_parallel_row
+            .take()
+            .expect("a parallel slice row is pending");
+        let result = worker
+            .finish(active.frame.as_mut(), active.layout, row)
+            .map_err(parallel_slice_error)?;
+        active.used_dual_prime |= result.used_dual_prime;
+        Ok(result.last_macroblock_address)
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     #[cfg_attr(target_os = "espidf", allow(unsafe_code))]
     #[cfg_attr(target_os = "espidf", unsafe(link_section = ".iram1"))]
     fn decode_slice<
@@ -809,6 +894,7 @@ where
         quantizer: &mut Quantizer,
         idct: &mut Idct,
         motion_kernel: &mut MotionKernel,
+        parallel_worker: &mut Option<Box<dyn ParallelSliceWorker<Store::SharedFrame>>>,
     ) -> Result<(), StreamingDecodeError<Store::Error>> {
         let (assembly, anchors) = (&mut self.assembly, &self.anchors);
         let FrameAssembly::Decoding(active) = assembly else {
@@ -835,6 +921,13 @@ where
             ),
         };
         let (first_position, first_address) = prepared.position_and_address();
+        if active.pending_parallel_row.is_some() && first_address != active.next_uncovered_address {
+            let Some(worker) = parallel_worker.as_deref_mut() else {
+                unreachable!("a pending row has a worker")
+            };
+            let last = Self::finish_parallel_row(active, worker)?;
+            active.next_uncovered_address = last.saturating_add(1);
+        }
         if first_address < active.next_uncovered_address {
             return Err(coverage_error(
                 first_position,
@@ -854,10 +947,73 @@ where
             ));
         }
 
+        profiler.begin(DecodeProfileStage::MatrixPreparation);
         quantizer.prepare_matrices(
             &active.intra_quantizer_matrix,
             &active.non_intra_quantizer_matrix,
         );
+        profiler.end(DecodeProfileStage::MatrixPreparation);
+
+        profiler.slice_payload(unit.payload);
+        profiler.slice_row(slice.macroblock_row);
+
+        let width = active.layout.coded_width / 16;
+        let row_start = slice.macroblock_row * width;
+        let worker_row = match active.picture.coding_type {
+            crate::PictureCodingType::I => {
+                matches!(slice.macroblock_row % 5, 0 | 2)
+            }
+            crate::PictureCodingType::P => {
+                matches!(slice.macroblock_row % 5, 0 | 2)
+            }
+            crate::PictureCodingType::B => slice.macroblock_row.is_multiple_of(2),
+        };
+        if active.coding.picture_structure == PictureStructure::Frame
+            && worker_row
+            && first_address == row_start
+            && active.pending_parallel_row.is_none()
+            && let Some(worker) = parallel_worker.as_deref_mut()
+        {
+            let references = match active.picture.coding_type {
+                crate::PictureCodingType::I => ParallelSliceReferences::Intra,
+                crate::PictureCodingType::P => ParallelSliceReferences::Forward(
+                    anchors
+                        .p_reference()
+                        .expect("P frame picture began with a reference")
+                        .clone(),
+                ),
+                crate::PictureCodingType::B => {
+                    let references = anchors
+                        .b_references()
+                        .expect("B picture began with a future anchor");
+                    ParallelSliceReferences::Bidirectional {
+                        past: references.past.cloned(),
+                        future: references.future.clone(),
+                    }
+                }
+            };
+            worker
+                .submit(
+                    ParallelSliceJob {
+                        start_code: unit.start_code,
+                        slice,
+                        layout: active.layout,
+                        sequence: active.sequence,
+                        coding: active.coding,
+                        intra_matrix: active.intra_quantizer_matrix,
+                        non_intra_matrix: active.non_intra_quantizer_matrix,
+                        scale_type: active.quantizer_scale_type,
+                        options: active.block_coding_options,
+                        references,
+                    },
+                    unit.payload,
+                )
+                .map_err(parallel_slice_error)?;
+            active.next_uncovered_address = row_start + width;
+            active.pending_parallel_row = Some(slice.macroblock_row);
+            active.slice_count = active.slice_count.saturating_add(1);
+            return Ok(());
+        }
 
         let last_address = match active.picture.coding_type {
             crate::PictureCodingType::I => {
@@ -1011,18 +1167,43 @@ where
         };
         active.next_uncovered_address = last_address.saturating_add(1);
         active.slice_count = active.slice_count.saturating_add(1);
+        if let Some(row) = active.pending_parallel_row {
+            let Some(worker) = parallel_worker.as_deref_mut() else {
+                unreachable!("a pending row has a worker")
+            };
+            let last = Self::finish_parallel_row(active, worker)?;
+            let expected = row.saturating_add(1) * width;
+            if last.saturating_add(1) != expected {
+                return Err(coverage_error(
+                    first_position,
+                    MalformedKind::MissingMacroblocks {
+                        first_address: last.saturating_add(1),
+                        count: expected.saturating_sub(last.saturating_add(1)),
+                    },
+                ));
+            }
+        }
         Ok(())
     }
 
-    fn complete_picture(
+    fn complete_picture<Profiler: DecodeProfiler>(
         &mut self,
         boundary: StreamPosition,
+        profiler: &mut Profiler,
+        parallel_worker: &mut Option<Box<dyn ParallelSliceWorker<Store::SharedFrame>>>,
         emit: &mut impl FnMut(VideoEvent<Store::SharedFrame>),
     ) -> Result<(), StreamingDecodeError<Store::Error>> {
         let previous = core::mem::replace(&mut self.assembly, FrameAssembly::Idle);
-        let FrameAssembly::Decoding(active) = previous else {
+        let FrameAssembly::Decoding(mut active) = previous else {
             unreachable!("a decoded slice belongs to an active picture")
         };
+        if active.pending_parallel_row.is_some() {
+            let Some(worker) = parallel_worker.as_deref_mut() else {
+                unreachable!("a pending row has a worker")
+            };
+            let last = Self::finish_parallel_row(&mut active, worker)?;
+            active.next_uncovered_address = last.saturating_add(1);
+        }
         let macroblock_count = (active.layout.coded_width / 16)
             * match active.coding.picture_structure {
                 PictureStructure::Frame => active.layout.coded_height / 16,
@@ -1087,6 +1268,7 @@ where
         self.anchors
             .preflight_complete_frame(&candidate)
             .map_err(|error| reference_error(error, position))?;
+        profiler.frame_completed(&candidate.syntax, candidate.presentation);
         let DecodedFrame {
             syntax,
             layout,
@@ -1120,10 +1302,10 @@ struct PendingFormat {
 #[allow(clippy::large_enum_variant)]
 enum FrameAssembly<Frame> {
     Idle,
-    Skipping,
     PendingAllocation(PendingPicture),
     Decoding(ActivePicture<Frame>),
     AwaitingSecondField(FrameAssembler<Frame>),
+    Skipping,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1156,6 +1338,7 @@ impl PendingPicture {
             block_coding_options: PictureBlockCodingOptions::for_picture(self.coding),
             frame,
             next_uncovered_address: 0,
+            pending_parallel_row: None,
             slice_count: 0,
             presentation: frame_presentation(self.sequence, self.coding),
             role,
@@ -1207,6 +1390,7 @@ struct ActivePicture<Frame> {
     block_coding_options: PictureBlockCodingOptions,
     frame: Frame,
     next_uncovered_address: u16,
+    pending_parallel_row: Option<u16>,
     slice_count: u16,
     presentation: PresentationInfo,
     role: PictureAssemblyRole,
@@ -1235,6 +1419,18 @@ fn coverage_error<AllocationError>(
         }
         .into(),
     )
+}
+
+fn parallel_slice_error<AllocationError>(
+    error: ParallelSliceError,
+) -> StreamingDecodeError<AllocationError> {
+    match error {
+        ParallelSliceError::Intra(error) => StreamingDecodeError::IntraSlice(error),
+        ParallelSliceError::Predicted(error) => StreamingDecodeError::PredictedSlice(error),
+        ParallelSliceError::Unavailable => {
+            StreamingDecodeError::ParallelSliceWorker(ParallelSliceError::Unavailable)
+        }
+    }
 }
 
 fn reference_error<AllocationError>(

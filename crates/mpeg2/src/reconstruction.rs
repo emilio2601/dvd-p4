@@ -800,6 +800,20 @@ pub(crate) fn reconstruct_frame_predicted_macroblock_profiled<
         });
     }
 
+    let coded_blocks = match residuals {
+        ResidualBlocks::Dense {
+            coded_block_pattern,
+            ..
+        } => coded_block_pattern.map_or(6, |pattern| {
+            u8::try_from(pattern.count_ones()).expect("coded block count fits in u8")
+        }),
+        ResidualBlocks::Coded(blocks) => {
+            u8::try_from(blocks.len()).expect("coded block count fits in u8")
+        }
+    };
+    profiler
+        .inter_macroblock_residual_density(coded_blocks, matches!(dct_type, LumaDctType::Field));
+
     match prediction {
         FramePrediction::Forward { reference, vector } => {
             profiler.event(DecodeProfileEvent::InterUnidirectionalMacroblock);

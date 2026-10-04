@@ -1,8 +1,18 @@
 //! Optional decoder-stage observation without platform clocks or I/O.
 
+use crate::{CodedFrameSyntax, PresentationInfo};
+
 /// Decoder operations, including nested detail within the coefficient stage.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DecodeProfileStage {
+    /// One completed start-code unit, including header and picture work.
+    UnitProcess,
+    /// Syntax and state checks for one completed start-code unit.
+    HeaderProcess,
+    /// Prepare quantizer matrices before one slice is decoded.
+    MatrixPreparation,
+    /// Picture setup or one complete slice, outside input and output waits.
+    PictureWork,
     /// One complete intra slice, including all nested macroblock stages.
     IntraSliceDecode,
     /// DC and AC coefficient syntax, including VLC lookup and inverse scan.
@@ -111,11 +121,20 @@ pub enum DecodeProfileEvent {
 /// Implementations own any clock, counter, or storage policy. The decoder
 /// invokes `end` for a stage before propagating an error from that stage.
 pub trait DecodeProfiler {
+    /// Marks the first coded picture of a frame before picture setup.
+    fn picture_started(&mut self) {}
+
     /// Marks entry into `stage`.
     fn begin(&mut self, stage: DecodeProfileStage);
 
     /// Marks exit from the matching `stage`.
     fn end(&mut self, stage: DecodeProfileStage);
+
+    /// Reports one coded frame before presentation-order reordering.
+    fn frame_completed(&mut self, _syntax: &CodedFrameSyntax, _presentation: PresentationInfo) {}
+
+    /// Discards work for an incomplete picture after a decoder reset.
+    fn stream_reset(&mut self) {}
 
     /// Records one untimed occurrence of `event`.
     fn event(&mut self, _event: DecodeProfileEvent) {}
@@ -126,6 +145,16 @@ pub trait DecodeProfiler {
     /// Records the number of coded coefficients in one non-intra block before
     /// mismatch control possibly toggles coefficient 63.
     fn non_intra_block_density(&mut self, _non_zero_count: u8) {}
+
+    /// Records the compressed payload storage of one complete slice unit.
+    fn slice_payload(&mut self, _payload: &[u8]) {}
+
+    /// Identifies the coded macroblock row before its slice work begins.
+    fn slice_row(&mut self, _macroblock_row: u16) {}
+
+    /// Records the coded residual block count and luma DCT layout of one
+    /// frame-predicted macroblock.
+    fn inter_macroblock_residual_density(&mut self, _coded_blocks: u8, _field_dct: bool) {}
 }
 
 /// Zero-sized profiler used by the normal decoder constructor.

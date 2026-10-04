@@ -4,6 +4,8 @@
 
 #[cfg(any(target_os = "espidf", feature = "fused-coefficients", test))]
 use crate::InverseQuantizedIntraBlock;
+#[cfg(any(target_os = "espidf", feature = "fused-coefficients", test))]
+use crate::NonIntraQuantizerMatrix;
 use crate::{
     BitReader, CoefficientScan, DecodeError, DecodeProfileEvent, DecodeProfileStage,
     DecodeProfiler, IncompleteError, IntraDcCoefficient, IntraDcComponent, IntraVlcFormat,
@@ -629,7 +631,7 @@ pub(crate) fn decode_non_intra_block_into_from_reader(
     base_offset: u64,
     block: &mut NonIntraBlock,
 ) -> Result<(), DecodeError> {
-    decode_non_intra_block_into_from_reader_impl::<false, false, false>(
+    decode_non_intra_block_into_from_reader_impl::<false, false, false, false>(
         reader,
         scan,
         base_offset,
@@ -670,7 +672,7 @@ pub(crate) fn decode_quantized_non_intra_block_into_from_reader<const LINEAR_DEF
         sum: 0,
     };
     if fast_window {
-        decode_non_intra_block_into_from_reader_impl::<true, LINEAR_DEFAULT, true>(
+        decode_non_intra_block_into_from_reader_impl::<true, LINEAR_DEFAULT, false, true>(
             reader,
             scan,
             base_offset,
@@ -678,7 +680,45 @@ pub(crate) fn decode_quantized_non_intra_block_into_from_reader<const LINEAR_DEF
             &mut quantization,
         )
     } else {
-        decode_non_intra_block_into_from_reader_impl::<true, LINEAR_DEFAULT, false>(
+        decode_non_intra_block_into_from_reader_impl::<true, LINEAR_DEFAULT, false, false>(
+            reader,
+            scan,
+            base_offset,
+            block,
+            &mut quantization,
+        )
+    }
+}
+
+/// Uses the default matrix's exact constant weight with non-linear scales.
+#[cfg(any(target_os = "espidf", feature = "fused-coefficients", test))]
+#[cfg_attr(target_os = "espidf", allow(unsafe_code))]
+#[cfg_attr(target_os = "espidf", unsafe(link_section = ".iram1"))]
+pub(crate) fn decode_quantized_default_matrix_non_intra_block_into_from_reader(
+    reader: &mut BitReader<'_>,
+    scan: CoefficientScan,
+    base_offset: u64,
+    block: &mut NonIntraBlock,
+    quantizer_scale: i32,
+) -> Result<(), DecodeError> {
+    const MAX_COEFFICIENT_BITS: usize = 64 * 24;
+    let fast_window = reader.remaining() >= MAX_COEFFICIENT_BITS;
+    let mut quantization = FusedNonIntraQuantization {
+        quantizer_scale,
+        quantizer_scale_code: 0,
+        weights: NonIntraQuantizerMatrix::DEFAULT.raster_order(),
+        sum: 0,
+    };
+    if fast_window {
+        decode_non_intra_block_into_from_reader_impl::<true, false, true, true>(
+            reader,
+            scan,
+            base_offset,
+            block,
+            &mut quantization,
+        )
+    } else {
+        decode_non_intra_block_into_from_reader_impl::<true, false, true, false>(
             reader,
             scan,
             base_offset,
@@ -701,6 +741,7 @@ struct FusedNonIntraQuantization<'a> {
 fn decode_non_intra_block_into_from_reader_impl<
     const QUANTIZED: bool,
     const LINEAR_DEFAULT: bool,
+    const DEFAULT_MATRIX: bool,
     const FAST_WINDOW: bool,
 >(
     reader: &mut BitReader<'_>,
@@ -720,7 +761,7 @@ fn decode_non_intra_block_into_from_reader_impl<
     let scan_to_raster = scan_to_raster(scan);
 
     let code_position = reader.position();
-    let first_coefficient_sign = if FAST_WINDOW || reader.remaining() >= 16 {
+    let first_direct_coefficient = if FAST_WINDOW || reader.remaining() >= 16 {
         let window = if FAST_WINDOW {
             reader.peek_u16_wide_validated()
         } else {
@@ -728,24 +769,42 @@ fn decode_non_intra_block_into_from_reader_impl<
         };
         if window & 0x8000 != 0 {
             reader.advance_validated(2);
-            Some(window & 0x4000 != 0)
+            Some((0, if window & 0x4000 != 0 { -1 } else { 1 }))
+        } else if QUANTIZED && FAST_WINDOW && window & 0x4000 != 0 {
+            // H.262 (02/2000), Table B.14: all `01` codes are one of
+            // three run-level values followed by a sign bit.
+            let (run, magnitude, negative, bits) = if window & 0x2000 != 0 {
+                (1, 1, window & 0x1000 != 0, 4)
+            } else if window & 0x1000 == 0 {
+                (0, 2, window & 0x0800 != 0, 5)
+            } else {
+                (2, 1, window & 0x0800 != 0, 5)
+            };
+            reader.advance_validated(bits);
+            Some((run, if negative { -magnitude } else { magnitude }))
         } else {
             None
         }
     } else {
         let saved_reader = *reader;
         if read_bits(reader, 1, base_offset, SyntaxContext::Block)? != 0 {
-            Some(read_bits(reader, 1, base_offset, SyntaxContext::Block)? != 0)
+            Some((
+                0,
+                if read_bits(reader, 1, base_offset, SyntaxContext::Block)? != 0 {
+                    -1
+                } else {
+                    1
+                },
+            ))
         } else {
             *reader = saved_reader;
             None
         }
     };
-    if let Some(negative) = first_coefficient_sign {
-        let level = if negative { -1 } else { 1 };
+    if let Some((run, level)) = first_direct_coefficient {
         let raster_index = coefficient_raster_index_from_map(
             &mut scan_index,
-            0,
+            run,
             scan_to_raster,
             0,
             base_offset,
@@ -754,7 +813,7 @@ fn decode_non_intra_block_into_from_reader_impl<
         if !QUANTIZED {
             block.coefficients[raster_index] = level;
         }
-        inverse_quantize_placed_coefficient::<QUANTIZED, LINEAR_DEFAULT>(
+        inverse_quantize_placed_coefficient::<QUANTIZED, LINEAR_DEFAULT, DEFAULT_MATRIX>(
             block,
             raster_index,
             level,
@@ -778,7 +837,7 @@ fn decode_non_intra_block_into_from_reader_impl<
             base_offset,
             code_position,
         )?;
-        inverse_quantize_placed_coefficient::<QUANTIZED, LINEAR_DEFAULT>(
+        inverse_quantize_placed_coefficient::<QUANTIZED, LINEAR_DEFAULT, DEFAULT_MATRIX>(
             block,
             raster_index,
             level,
@@ -788,6 +847,123 @@ fn decode_non_intra_block_into_from_reader_impl<
 
     loop {
         let code_position = reader.position();
+        #[cfg(any(target_os = "espidf", feature = "fused-coefficients", test))]
+        if QUANTIZED && FAST_WINDOW && scan_index < 64 {
+            let window = reader.peek_u16_wide_validated();
+            // H.262 (02/2000), Table B.14: every code beginning with one is
+            // either end-of-block (10) or run zero, level one (11 + sign).
+            if window & 0x8000 != 0 {
+                if window & 0x4000 == 0 {
+                    reader.advance_validated(2);
+                    finish_fused_non_intra_quantization::<QUANTIZED>(block, quantization);
+                    block.non_zero_count = non_zero_count;
+                    block.next_bit_offset = reader.position();
+                    return Ok(());
+                }
+                let negative = window & 0x2000 != 0;
+                reader.advance_validated(3);
+                let raster_index = coefficient_raster_index_from_map(
+                    &mut scan_index,
+                    0,
+                    scan_to_raster,
+                    0,
+                    base_offset,
+                    code_position,
+                )?;
+                inverse_quantize_placed_coefficient::<QUANTIZED, LINEAR_DEFAULT, DEFAULT_MATRIX>(
+                    block,
+                    raster_index,
+                    if negative { -1 } else { 1 },
+                    quantization,
+                );
+                non_zero_count += 1;
+                continue;
+            }
+            if window & 0x4000 != 0 {
+                // H.262 (02/2000), Table B.14: prefix `01` contains
+                // `011`, `0100`, and `0101`, each followed by a sign bit.
+                let (run, magnitude, negative, bits) = if window & 0x2000 != 0 {
+                    (1, 1, window & 0x1000 != 0, 4)
+                } else if window & 0x1000 == 0 {
+                    (0, 2, window & 0x0800 != 0, 5)
+                } else {
+                    (2, 1, window & 0x0800 != 0, 5)
+                };
+                reader.advance_validated(bits);
+                let raster_index = coefficient_raster_index_from_map(
+                    &mut scan_index,
+                    run,
+                    scan_to_raster,
+                    0,
+                    base_offset,
+                    code_position,
+                )?;
+                inverse_quantize_placed_coefficient::<QUANTIZED, LINEAR_DEFAULT, DEFAULT_MATRIX>(
+                    block,
+                    raster_index,
+                    if negative { -magnitude } else { magnitude },
+                    quantization,
+                );
+                non_zero_count += 1;
+                continue;
+            }
+            if let Some(packed) = lookup_packed_ac_window(window, IntraVlcFormat::Default) {
+                let bit_len = ((packed & 0x0f) as u8) + 1;
+                if packed & PACKED_AC_ESCAPE == 0 {
+                    let magnitude = ((packed >> 9) & 0x3f).cast_signed();
+                    // Table B.14 has only one end code, `10`. The prefix-one
+                    // path above consumed it, so this entry has a level.
+                    debug_assert_ne!(magnitude, 0);
+                    let negative = if bit_len < 16 {
+                        let negative = window & (0x8000_u16 >> bit_len) != 0;
+                        reader.advance_validated(bit_len + 1);
+                        negative
+                    } else {
+                        reader.advance_validated(bit_len);
+                        read_bits(reader, 1, base_offset, SyntaxContext::Block)? != 0
+                    };
+                    let run = ((packed >> 4) & 0x1f) as u8;
+                    let raster_index = coefficient_raster_index_from_map(
+                        &mut scan_index,
+                        run,
+                        scan_to_raster,
+                        0,
+                        base_offset,
+                        code_position,
+                    )?;
+                    inverse_quantize_placed_coefficient::<QUANTIZED, LINEAR_DEFAULT, DEFAULT_MATRIX>(
+                        block,
+                        raster_index,
+                        if negative { -magnitude } else { magnitude },
+                        quantization,
+                    );
+                    non_zero_count += 1;
+                    continue;
+                }
+                reader.advance_validated(bit_len);
+                let run = u8::try_from(read_bits(reader, 6, base_offset, SyntaxContext::Block)?)
+                    .expect("six-bit run fits u8");
+                let level_position = reader.position();
+                let raw_level = read_bits(reader, 12, base_offset, SyntaxContext::Block)?;
+                let level = decode_escape_level(raw_level, base_offset, level_position)?;
+                let raster_index = coefficient_raster_index_from_map(
+                    &mut scan_index,
+                    run,
+                    scan_to_raster,
+                    0,
+                    base_offset,
+                    code_position,
+                )?;
+                inverse_quantize_placed_coefficient::<QUANTIZED, LINEAR_DEFAULT, DEFAULT_MATRIX>(
+                    block,
+                    raster_index,
+                    level,
+                    quantization,
+                );
+                non_zero_count += 1;
+                continue;
+            }
+        }
         let code = if FAST_WINDOW && scan_index < 64 {
             read_decoded_ac_code_impl::<true>(reader, base_offset, IntraVlcFormat::Default)?
         } else {
@@ -810,7 +986,7 @@ fn decode_non_intra_block_into_from_reader_impl<
             base_offset,
             code_position,
         )?;
-        inverse_quantize_placed_coefficient::<QUANTIZED, LINEAR_DEFAULT>(
+        inverse_quantize_placed_coefficient::<QUANTIZED, LINEAR_DEFAULT, DEFAULT_MATRIX>(
             block,
             raster_index,
             level,
@@ -820,7 +996,11 @@ fn decode_non_intra_block_into_from_reader_impl<
 }
 
 #[inline]
-fn inverse_quantize_placed_coefficient<const QUANTIZED: bool, const LINEAR_DEFAULT: bool>(
+fn inverse_quantize_placed_coefficient<
+    const QUANTIZED: bool,
+    const LINEAR_DEFAULT: bool,
+    const DEFAULT_MATRIX: bool,
+>(
     block: &mut NonIntraBlock,
     raster_index: usize,
     quantized: i16,
@@ -830,9 +1010,14 @@ fn inverse_quantize_placed_coefficient<const QUANTIZED: bool, const LINEAR_DEFAU
         return;
     }
     let quantized = i32::from(quantized);
-    let signed_odd = 2 * quantized + quantized.signum();
+    // AC run-level and escape syntax reject zero. A signed shift gives the
+    // nonzero sign without the zero case needed by i32::signum.
+    debug_assert_ne!(quantized, 0);
+    let signed_odd = (quantized << 1) + ((quantized >> 31) | 1);
     let reconstructed = if LINEAR_DEFAULT {
         signed_odd * i32::from(quantization.quantizer_scale_code)
+    } else if DEFAULT_MATRIX {
+        signed_odd * quantization.quantizer_scale / 2
     } else {
         signed_odd * i32::from(quantization.weights[raster_index]) * quantization.quantizer_scale
             / 32
@@ -1069,24 +1254,13 @@ fn decode_quantized_intra_ac_from_reader_profiled<Profiler: DecodeProfiler>(
         };
 
         profiler.begin(DecodeProfileStage::IntraCoefficientPlacement);
-        let placement = place_coefficient(
-            &mut coefficients,
-            &mut scan_index,
-            run,
-            level,
-            scan,
-            1,
-            base_offset,
-            code_position,
-        );
+        let placement =
+            coefficient_raster_index(&mut scan_index, run, scan, 1, base_offset, code_position);
         profiler.end(DecodeProfileStage::IntraCoefficientPlacement);
         let raster_index = placement?;
-        let reconstructed = (i32::from(coefficients[raster_index])
-            * i32::from(weights[raster_index])
-            * quantizer_scale
-            * 2
-            / 32)
-            .clamp(-2048, 2047);
+        let reconstructed =
+            (i32::from(level) * i32::from(weights[raster_index]) * quantizer_scale * 2 / 32)
+                .clamp(-2048, 2047);
         coefficients[raster_index] =
             i16::try_from(reconstructed).expect("clamped coefficient fits i16");
         sum += reconstructed;
@@ -1094,7 +1268,7 @@ fn decode_quantized_intra_ac_from_reader_profiled<Profiler: DecodeProfiler>(
     }
 }
 
-#[cfg(any(target_os = "espidf", feature = "fused-coefficients", test))]
+#[cfg(any(target_os = "espidf", test))]
 #[allow(clippy::inline_always)]
 #[inline(always)]
 fn unpack_ac_match(packed: u16) -> (u8, AcCode) {
@@ -1125,24 +1299,43 @@ fn peek_packed_ac_match(
     peek_packed_ac_match_impl::<false>(reader, vlc_format)
 }
 
-#[cfg(any(target_os = "espidf", feature = "fused-coefficients", test))]
+#[cfg(any(target_os = "espidf", test))]
 #[allow(clippy::inline_always)]
 #[inline(always)]
 fn peek_packed_ac_match_impl<const FAST_WINDOW: bool>(
     reader: &BitReader<'_>,
     vlc_format: IntraVlcFormat,
 ) -> Option<(u16, u8, AcCode)> {
+    let (window, packed) = peek_packed_ac_raw_impl::<FAST_WINDOW>(reader, vlc_format)?;
+    let (bit_len, code) = unpack_ac_match(packed);
+    Some((window, bit_len, code))
+}
+
+#[cfg(any(target_os = "espidf", test))]
+#[allow(clippy::inline_always)]
+#[inline(always)]
+fn peek_packed_ac_raw_impl<const FAST_WINDOW: bool>(
+    reader: &BitReader<'_>,
+    vlc_format: IntraVlcFormat,
+) -> Option<(u16, u16)> {
     if !FAST_WINDOW && reader.remaining() < 16 {
         return None;
     }
-    let lookup = match vlc_format {
-        IntraVlcFormat::Default => &DEFAULT_AC_PACKED,
-        IntraVlcFormat::Alternate => &ALTERNATE_AC_PACKED,
-    };
     let window = if FAST_WINDOW {
         reader.peek_u16_wide_validated()
     } else {
         reader.peek_u16_validated()
+    };
+    Some((window, lookup_packed_ac_window(window, vlc_format)?))
+}
+
+#[cfg(any(target_os = "espidf", feature = "fused-coefficients", test))]
+#[allow(clippy::inline_always)]
+#[inline(always)]
+fn lookup_packed_ac_window(window: u16, vlc_format: IntraVlcFormat) -> Option<u16> {
+    let lookup = match vlc_format {
+        IntraVlcFormat::Default => &DEFAULT_AC_PACKED,
+        IntraVlcFormat::Alternate => &ALTERNATE_AC_PACKED,
     };
     let primary = usize::from(window >> 6);
     let mut packed = lookup.primary[primary];
@@ -1155,8 +1348,7 @@ fn peek_packed_ac_match_impl<const FAST_WINDOW: bool>(
     if packed == 0 {
         return None;
     }
-    let (bit_len, code) = unpack_ac_match(packed);
-    Some((window, bit_len, code))
+    Some(packed)
 }
 
 #[cfg(test)]
@@ -1187,7 +1379,7 @@ fn read_decoded_ac_code_impl<const FAST_WINDOW: bool>(
     base_offset: u64,
     vlc_format: IntraVlcFormat,
 ) -> Result<DecodedAcCode, DecodeError> {
-    #[cfg(any(target_os = "espidf", feature = "fused-coefficients"))]
+    #[cfg(target_os = "espidf")]
     if let Some((window, bit_len, code)) =
         peek_packed_ac_match_impl::<FAST_WINDOW>(reader, vlc_format)
     {
@@ -1215,9 +1407,9 @@ fn read_decoded_ac_code_impl<const FAST_WINDOW: bool>(
         });
     }
 
-    #[cfg(any(target_os = "espidf", feature = "fused-coefficients"))]
+    #[cfg(target_os = "espidf")]
     let code = read_ac_code_checked(reader, base_offset, vlc_format)?;
-    #[cfg(not(any(target_os = "espidf", feature = "fused-coefficients")))]
+    #[cfg(not(target_os = "espidf"))]
     let code = read_ac_code(reader, base_offset, vlc_format)?;
     Ok(match code {
         AcCode::EndOfBlock => DecodedAcCode::EndOfBlock,
@@ -1236,7 +1428,7 @@ fn read_decoded_ac_code_impl<const FAST_WINDOW: bool>(
     })
 }
 
-#[cfg(not(any(target_os = "espidf", feature = "fused-coefficients")))]
+#[cfg(not(target_os = "espidf"))]
 fn read_ac_code(
     reader: &mut BitReader<'_>,
     base_offset: u64,
@@ -1452,12 +1644,151 @@ fn skip_to_ac(
 }
 
 #[cfg(test)]
+mod packed_non_intra_tests {
+    use alloc::vec;
+
+    use super::{
+        NonIntraBlock, decode_non_intra_block_into_from_reader,
+        decode_quantized_default_matrix_non_intra_block_into_from_reader,
+        decode_quantized_non_intra_block_into_from_reader,
+    };
+    use crate::{
+        BitReader, CoefficientScan, NonIntraQuantizerMatrix, QuantizerScaleType,
+        inverse_quantize_non_intra_block,
+    };
+
+    #[test]
+    fn packed_fast_loop_matches_scalar_for_signed_run_and_escape_coefficients() {
+        let mut bytes = vec![0_u8; 192];
+        let mut bit_position = 0;
+        for (code, width) in [
+            (0b01000, 5),   // first coefficient: run 0, level +2
+            (0b111, 3),     // run 0, level -1
+            (0b0110, 4),    // run 1, level +1
+            (0b01000, 5),   // run 0, level +2
+            (0b01011, 5),   // run 2, level -1
+            (0b00_0001, 6), // escape
+            (0, 6),         // escape run 0
+            (5, 12),        // escape level +5
+            (0b10, 2),      // end of block
+        ] {
+            for shift in (0..width).rev() {
+                let bit = (code >> shift) & 1;
+                bytes[bit_position / 8] |= u8::from(bit != 0) << (7 - bit_position % 8);
+                bit_position += 1;
+            }
+        }
+
+        for scan in [CoefficientScan::ZigZag, CoefficientScan::Alternate] {
+            for (linear_default, default_matrix, matrix, scale_type) in [
+                (
+                    true,
+                    true,
+                    NonIntraQuantizerMatrix::DEFAULT,
+                    QuantizerScaleType::Linear,
+                ),
+                (
+                    false,
+                    true,
+                    NonIntraQuantizerMatrix::DEFAULT,
+                    QuantizerScaleType::NonLinear,
+                ),
+                (
+                    false,
+                    false,
+                    NonIntraQuantizerMatrix::from_raster_order([17; 64]).unwrap(),
+                    QuantizerScaleType::NonLinear,
+                ),
+            ] {
+                let mut scalar_reader = BitReader::new(&bytes);
+                let mut scalar = NonIntraBlock::empty();
+                decode_non_intra_block_into_from_reader(&mut scalar_reader, scan, 0, &mut scalar)
+                    .unwrap();
+                for scale_code in 1..=31 {
+                    let expected =
+                        inverse_quantize_non_intra_block(&scalar, scale_code, &matrix, scale_type)
+                            .unwrap();
+
+                    let mut packed_reader = BitReader::new(&bytes);
+                    let mut packed = NonIntraBlock::empty();
+                    let result = if linear_default {
+                        decode_quantized_non_intra_block_into_from_reader::<true>(
+                            &mut packed_reader,
+                            scan,
+                            0,
+                            &mut packed,
+                            scale_type.resolve(scale_code).unwrap(),
+                            scale_code,
+                            matrix.raster_order(),
+                        )
+                    } else if default_matrix {
+                        decode_quantized_default_matrix_non_intra_block_into_from_reader(
+                            &mut packed_reader,
+                            scan,
+                            0,
+                            &mut packed,
+                            scale_type.resolve(scale_code).unwrap(),
+                        )
+                    } else {
+                        decode_quantized_non_intra_block_into_from_reader::<false>(
+                            &mut packed_reader,
+                            scan,
+                            0,
+                            &mut packed,
+                            scale_type.resolve(scale_code).unwrap(),
+                            scale_code,
+                            matrix.raster_order(),
+                        )
+                    };
+                    result.unwrap();
+                    assert_eq!(packed.coefficients, expected.coefficients);
+                    assert_eq!(packed.non_zero_count, scalar.non_zero_count);
+                    assert_eq!(packed_reader.position(), scalar_reader.position());
+                    assert_eq!(packed.next_bit_offset, scalar.next_bit_offset);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod lookup_tests {
-    use super::{ALTERNATE_AC_LOOKUP, ALTERNATE_AC_TABLE, DEFAULT_AC_LOOKUP, DEFAULT_AC_TABLE};
+    use super::{
+        ALTERNATE_AC_LOOKUP, ALTERNATE_AC_TABLE, AcCode, DEFAULT_AC_LOOKUP, DEFAULT_AC_TABLE,
+        PACKED_AC_ESCAPE, lookup_packed_ac_window,
+    };
     use crate::BitReader;
 
     use super::read_packed_ac_match;
     use crate::IntraVlcFormat;
+
+    #[test]
+    fn default_codes_after_short_prefix_have_nonzero_level_or_escape() {
+        for prefix in 0_u16..=0x7fff {
+            if let Some(packed) = lookup_packed_ac_window(prefix, IntraVlcFormat::Default) {
+                assert!(packed & PACKED_AC_ESCAPE != 0 || packed & (0x3f << 9) != 0);
+            }
+        }
+    }
+
+    #[test]
+    fn direct_01_codes_match_scalar_table_for_every_prefix() {
+        for prefix in 0x4000_u16..=0x7fff {
+            let bytes = prefix.to_be_bytes();
+            let mut reader = BitReader::new(&bytes);
+            let code = DEFAULT_AC_TABLE.read(&mut reader).unwrap();
+            let (expected, bits, sign) = if prefix & 0x2000 != 0 {
+                (AcCode::RunLevel { run: 1, level: 1 }, 3, 0x1000)
+            } else if prefix & 0x1000 == 0 {
+                (AcCode::RunLevel { run: 0, level: 2 }, 4, 0x0800)
+            } else {
+                (AcCode::RunLevel { run: 2, level: 1 }, 4, 0x0800)
+            };
+            assert_eq!(code, expected);
+            assert_eq!(reader.position(), bits);
+            assert_eq!(prefix & sign != 0, prefix & (0x8000 >> bits) != 0);
+        }
+    }
 
     #[test]
     fn packed_ac_lookups_match_scalar_tables_for_every_sixteen_bit_prefix() {

@@ -6,8 +6,11 @@ use std::{
 };
 
 use dvd_p4_mpeg2::{
-    DecodeLimits, FrameLayout, FrameStore, Mpeg2Decoder, PictureCodingType, StreamingDecodeError,
-    VideoEvent,
+    CodedFrameKind, CodedFrameSyntax, DecodeLimits, DecodeProfileStage, DecodeProfiler,
+    DecodeStatus, FinishProgress, FrameLayout, FrameStore, Mpeg2Decoder, ParallelSliceError,
+    ParallelSliceJob, ParallelSliceResult, ParallelSliceWorker, PictureCodingType,
+    PresentationInfo, ScalarInverseDct, ScalarInverseQuantization, ScalarMotionCompensation,
+    StreamingDecodeError, VideoEvent,
 };
 use support::PullDecoderTestExt;
 
@@ -243,6 +246,68 @@ impl FrameStore for VecStore {
     }
 }
 
+#[derive(Default)]
+struct OneRowWorker {
+    pending: Option<(ParallelSliceJob<Vec<u8>>, Vec<u8>)>,
+    scratch: Vec<u8>,
+}
+
+impl ParallelSliceWorker<Vec<u8>> for OneRowWorker {
+    fn submit(
+        &mut self,
+        job: ParallelSliceJob<Vec<u8>>,
+        payload: &[u8],
+    ) -> Result<(), ParallelSliceError> {
+        assert!(self.pending.is_none());
+        self.pending = Some((job, payload.to_vec()));
+        Ok(())
+    }
+
+    fn finish(
+        &mut self,
+        frame: &mut [u8],
+        layout: FrameLayout,
+        row: u16,
+    ) -> Result<ParallelSliceResult, ParallelSliceError> {
+        assert_eq!(row, 0);
+        assert_eq!(layout.coded_height, 16);
+        let (job, payload) = self.pending.take().expect("one pending slice");
+        self.scratch.resize(layout.allocation_len(), 0xdd);
+        let result = job.decode(
+            &payload,
+            &mut self.scratch,
+            &mut ScalarInverseQuantization,
+            &mut ScalarInverseDct,
+            &mut ScalarMotionCompensation,
+        )?;
+        frame.copy_from_slice(&self.scratch);
+        Ok(result)
+    }
+
+    fn reset(&mut self) {
+        self.pending = None;
+    }
+}
+
+#[test]
+fn parallel_slice_worker_keeps_i_p_b_b_output() {
+    let bytes = coded_i_p_b_b();
+    let mut serial = Mpeg2Decoder::new(DecodeLimits::default(), VecStore);
+    let mut parallel = Mpeg2Decoder::new(DecodeLimits::default(), VecStore);
+    parallel.set_parallel_slice_worker(Box::new(OneRowWorker::default()));
+    let mut expected = Vec::new();
+    let mut actual = Vec::new();
+    serial
+        .push(&bytes, |event| expected.push(event))
+        .expect("serial I/P/B/B");
+    parallel
+        .push(&bytes, |event| actual.push(event))
+        .expect("parallel I/P/B/B");
+    serial.finish(|event| expected.push(event)).unwrap();
+    parallel.finish(|event| actual.push(event)).unwrap();
+    assert_eq!(actual, expected);
+}
+
 fn decode_order(bytes: &[u8], split: Option<usize>) -> Vec<(u16, PictureCodingType)> {
     let mut decoder = Mpeg2Decoder::new(DecodeLimits::default(), VecStore);
     let mut pictures = Vec::new();
@@ -283,6 +348,78 @@ fn coded_i_p_b_b_is_published_as_i_b_b_p_at_every_split() {
     for split in 0..=bytes.len() {
         assert_eq!(decode_order(&bytes, Some(split)), expected, "split {split}");
     }
+}
+
+#[derive(Default)]
+struct CompletionProbe {
+    coded: Vec<(u16, CodedFrameKind)>,
+    picture_work_calls: u32,
+    picture_starts: u32,
+}
+
+impl DecodeProfiler for CompletionProbe {
+    fn picture_started(&mut self) {
+        self.picture_starts += 1;
+    }
+
+    fn begin(&mut self, _stage: DecodeProfileStage) {}
+
+    fn end(&mut self, stage: DecodeProfileStage) {
+        self.picture_work_calls += u32::from(stage == DecodeProfileStage::PictureWork);
+    }
+
+    fn frame_completed(&mut self, syntax: &CodedFrameSyntax, _presentation: PresentationInfo) {
+        self.coded.push((
+            syntax.first_picture().header.temporal_reference,
+            syntax.kind().unwrap(),
+        ));
+    }
+}
+
+#[test]
+fn picture_work_is_attributed_in_coded_order_before_reordering() {
+    let bytes = coded_i_p_b_b();
+    let mut decoder = Mpeg2Decoder::new_profiled(
+        DecodeLimits::default(),
+        VecStore,
+        CompletionProbe::default(),
+    );
+    let mut output = Vec::new();
+    let mut remaining = bytes.as_slice();
+    loop {
+        let progress = decoder.step(remaining).unwrap();
+        remaining = &remaining[progress.consumed..];
+        match progress.status {
+            DecodeStatus::Event(VideoEvent::Frame(frame)) => {
+                output.push(frame.syntax.first_picture().header.temporal_reference);
+            }
+            DecodeStatus::Event(_) => {}
+            DecodeStatus::NeedInput => break,
+            DecodeStatus::NeedFrame(_) => panic!("test store always allocates"),
+        }
+    }
+    loop {
+        match decoder.finish_step().unwrap() {
+            FinishProgress::Event(VideoEvent::Frame(frame)) => {
+                output.push(frame.syntax.first_picture().header.temporal_reference);
+            }
+            FinishProgress::Event(_) => {}
+            FinishProgress::Finished => break,
+            FinishProgress::NeedFrame(_) => panic!("test store always allocates"),
+        }
+    }
+    assert_eq!(
+        decoder.profiler().coded,
+        [
+            (0, CodedFrameKind::I),
+            (3, CodedFrameKind::P),
+            (1, CodedFrameKind::B),
+            (2, CodedFrameKind::B),
+        ]
+    );
+    assert_eq!(output, [0, 1, 2, 3]);
+    assert_eq!(decoder.profiler().picture_starts, 4);
+    assert!(decoder.profiler().picture_work_calls >= 8);
 }
 
 #[test]

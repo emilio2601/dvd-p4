@@ -275,6 +275,7 @@ fn observe_error(error: &StreamingDecodeError<Infallible>) -> ErrorObservation {
         )
         | StreamingDecodeError::ReferenceUnavailable { position } => Some(position.byte_offset),
         StreamingDecodeError::Allocation { .. }
+        | StreamingDecodeError::ParallelSliceWorker(_)
         | StreamingDecodeError::PredictedSlice(
             PredictedSliceDecodeError::InverseQuantization(_)
             | PredictedSliceDecodeError::FrameStorage(_)

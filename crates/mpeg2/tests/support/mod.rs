@@ -1,5 +1,7 @@
 use dvd_p4_mpeg2::{
-    DecodeStatus, FinishProgress, FrameStore, Mpeg2Decoder, StreamingDecodeError, VideoEvent,
+    DecodeProfiler, DecodeStatus, FinishProgress, FrameStore, InverseDctKernel,
+    InverseQuantizationKernel, MotionCompensationKernel, Mpeg2Decoder, StreamingDecodeError,
+    VideoEvent,
 };
 
 /// Test-only adapter that drives the public pull API while preserving callback-
@@ -20,9 +22,14 @@ where
     ) -> Result<(), StreamingDecodeError<Store::Error>>;
 }
 
-impl<Store> PullDecoderTestExt<Store> for Mpeg2Decoder<Store>
+impl<Store, Profiler, Idct, Quantizer, MotionKernel> PullDecoderTestExt<Store>
+    for Mpeg2Decoder<Store, Profiler, Idct, Quantizer, MotionKernel>
 where
     Store: FrameStore,
+    Profiler: DecodeProfiler,
+    Idct: InverseDctKernel,
+    Quantizer: InverseQuantizationKernel,
+    MotionKernel: MotionCompensationKernel,
 {
     fn push(
         &mut self,

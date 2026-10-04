@@ -5,9 +5,10 @@ use core::convert::Infallible;
 use std::{cell::Cell, rc::Rc};
 
 use dvd_p4_mpeg2::{
-    CodedFrameKind, DecodeError, DecodeLimits, FieldParity, FrameLayout, FrameStore,
-    MalformedError, MalformedKind, Mpeg2Decoder, PictureCodingType, PictureStructure,
-    PresentationCadence, StreamPosition, StreamingDecodeError, SyntaxContext, VideoEvent,
+    CodedFrameKind, DecodeError, DecodeLimits, DecodeProfileStage, DecodeProfiler, FieldParity,
+    FrameLayout, FrameStore, MalformedError, MalformedKind, Mpeg2Decoder, PictureCodingType,
+    PictureStructure, PresentationCadence, StreamPosition, StreamingDecodeError, SyntaxContext,
+    VideoEvent,
 };
 
 use field_picture_fixture_support::{
@@ -86,12 +87,29 @@ fn expected_parity(parity: LiteralFieldParity) -> FieldParity {
     }
 }
 
+struct PictureStartProbe(Rc<Cell<u32>>);
+
+impl DecodeProfiler for PictureStartProbe {
+    fn picture_started(&mut self) {
+        self.0.set(self.0.get() + 1);
+    }
+
+    fn begin(&mut self, _stage: DecodeProfileStage) {}
+
+    fn end(&mut self, _stage: DecodeProfileStage) {}
+}
+
 #[test]
 fn reconstructs_i_i_into_one_neutral_frame_with_one_allocation_and_freeze() {
     for first_parity in [LiteralFieldParity::Top, LiteralFieldParity::Bottom] {
         let fixture = neutral_i_i_stream(first_parity);
         let counts = StoreCounts::default();
-        let mut decoder = Mpeg2Decoder::new(DecodeLimits::default(), CountingStore(counts.clone()));
+        let starts = Rc::new(Cell::new(0));
+        let mut decoder = Mpeg2Decoder::new_profiled(
+            DecodeLimits::default(),
+            CountingStore(counts.clone()),
+            PictureStartProbe(starts.clone()),
+        );
         let mut frames = Vec::new();
         let mut ends = 0;
         decoder
@@ -107,6 +125,7 @@ fn reconstructs_i_i_into_one_neutral_frame_with_one_allocation_and_freeze() {
         );
         assert_eq!(counts.allocations.get(), 1);
         assert_eq!(counts.freezes.get(), 1);
+        assert_eq!(starts.get(), 1);
         decoder
             .finish(|event| match event {
                 VideoEvent::Frame(frame) => frames.push(frame),

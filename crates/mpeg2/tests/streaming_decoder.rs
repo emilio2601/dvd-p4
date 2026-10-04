@@ -1,13 +1,18 @@
 mod support;
 
 use core::convert::Infallible;
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU32, Ordering},
+};
 
 use dvd_p4_mpeg2::{
     ColourPrimaries, DecodeError, DecodeLimits, DecodeStatus, DecodedFrame, ExactFrameRate,
     FinishProgress, FrameAllocation, FrameLayout, FrameStore, IntraDcPrecision,
     IntraSliceDecodeError, MalformedError, MalformedKind, MatrixCoefficients, Mpeg2Decoder,
-    PictureDuration, PresentationCadence, SequenceVideoFormat, StreamEndReason, StreamPosition,
+    ParallelSliceError, ParallelSliceJob, ParallelSliceResult, ParallelSliceWorker,
+    PictureDuration, PresentationCadence, ScalarInverseDct, ScalarInverseQuantization,
+    ScalarMotionCompensation, SequenceVideoFormat, StreamEndReason, StreamPosition,
     StreamingDecodeError, SyntaxContext, SyntaxField, TransferCharacteristics, VideoEvent,
 };
 use support::PullDecoderTestExt;
@@ -475,6 +480,84 @@ fn with_zero_concealment_vector(mut bytes: Vec<u8>, marker: bool) -> Vec<u8> {
 
 fn decode_events(bytes: &[u8]) -> Vec<VideoEvent<Vec<u8>>> {
     decode_event_chunks(&[bytes])
+}
+
+struct TestSliceWorker {
+    pending: Option<(ParallelSliceJob<Vec<u8>>, Vec<u8>)>,
+    scratch: Vec<u8>,
+    jobs: Arc<AtomicU32>,
+}
+
+impl ParallelSliceWorker<Vec<u8>> for TestSliceWorker {
+    fn submit(
+        &mut self,
+        job: ParallelSliceJob<Vec<u8>>,
+        payload: &[u8],
+    ) -> Result<(), ParallelSliceError> {
+        assert!(self.pending.is_none());
+        self.jobs.fetch_add(1, Ordering::Relaxed);
+        self.pending = Some((job, payload.to_vec()));
+        Ok(())
+    }
+
+    fn finish(
+        &mut self,
+        frame: &mut [u8],
+        layout: FrameLayout,
+        row: u16,
+    ) -> Result<ParallelSliceResult, ParallelSliceError> {
+        let (job, payload) = self.pending.take().expect("one pending slice");
+        assert_eq!(job.slice.macroblock_row, row);
+        if self.scratch.len() != layout.allocation_len() {
+            self.scratch = vec![0xdd; layout.allocation_len()];
+        }
+        let result = job.decode(
+            &payload,
+            &mut self.scratch,
+            &mut ScalarInverseQuantization,
+            &mut ScalarInverseDct,
+            &mut ScalarMotionCompensation,
+        )?;
+        for (plane, lines, stride) in [
+            (0, 16, layout.y_stride),
+            (layout.cb_offset, 8, layout.chroma_stride),
+            (layout.cr_offset, 8, layout.chroma_stride),
+        ] {
+            for line in 0..lines {
+                let index = plane + (usize::from(row) * lines + line) * stride;
+                frame[index..index + stride].copy_from_slice(&self.scratch[index..index + stride]);
+            }
+        }
+        Ok(result)
+    }
+
+    fn reset(&mut self) {
+        self.pending = None;
+    }
+}
+
+#[test]
+fn parallel_slice_rows_match_serial_progressive_frames() {
+    for source in [MULTISLICE_32_HEX, PROGRESSIVE_P_MOTION_32_HEX] {
+        let bytes = fixture_bytes(source);
+        let expected = decode_events(&bytes);
+        let jobs = Arc::new(AtomicU32::new(0));
+        let mut decoder = Mpeg2Decoder::new(DecodeLimits::default(), VecFrameStore);
+        decoder.set_parallel_slice_worker(Box::new(TestSliceWorker {
+            pending: None,
+            scratch: Vec::new(),
+            jobs: Arc::clone(&jobs),
+        }));
+        let mut actual = Vec::new();
+        decoder
+            .push(&bytes, |event| actual.push(event))
+            .expect("parallel slice fixture");
+        decoder
+            .finish(|event| actual.push(event))
+            .expect("parallel slice completion");
+        assert_eq!(actual, expected);
+        assert!(jobs.load(Ordering::Relaxed) > 0);
+    }
 }
 
 fn decode_event_chunks(chunks: &[&[u8]]) -> Vec<VideoEvent<Vec<u8>>> {

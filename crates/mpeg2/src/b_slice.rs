@@ -40,7 +40,10 @@ use crate::{
 #[cfg(not(any(target_os = "espidf", feature = "fused-coefficients")))]
 use crate::block::decode_non_intra_block_into_from_reader;
 #[cfg(any(target_os = "espidf", feature = "fused-coefficients"))]
-use crate::block::decode_quantized_non_intra_block_into_from_reader;
+use crate::block::{
+    decode_quantized_default_matrix_non_intra_block_into_from_reader,
+    decode_quantized_non_intra_block_into_from_reader,
+};
 
 /// Semantic temporal prediction selected by one Table B.4 macroblock type.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -288,8 +291,8 @@ pub(crate) fn decode_prepared_progressive_b_slice_profiled<
         options,
         coding,
     } = context;
-    let linear_default_non_intra = scale_type == QuantizerScaleType::Linear
-        && *non_intra_matrix == crate::NonIntraQuantizerMatrix::DEFAULT;
+    let default_non_intra = *non_intra_matrix == crate::NonIntraQuantizerMatrix::DEFAULT;
+    let linear_default_non_intra = scale_type == QuantizerScaleType::Linear && default_non_intra;
     validate_frame_len(layout, frame.len())?;
     let base_offset = unit.start_code.payload_offset;
     let width = layout.coded_width / 16;
@@ -493,6 +496,7 @@ pub(crate) fn decode_prepared_progressive_b_slice_profiled<
                     non_intra_matrix,
                     scale_type,
                     linear_default_non_intra,
+                    default_non_intra,
                     options,
                     profiler,
                     quantizer,
@@ -819,6 +823,7 @@ fn decode_residuals_into<
     matrix: &crate::NonIntraQuantizerMatrix,
     scale_type: QuantizerScaleType,
     linear_default: bool,
+    default_matrix: bool,
     options: PictureBlockCodingOptions,
     profiler: &mut Profiler,
     quantizer: &mut Quantizer,
@@ -828,7 +833,7 @@ fn decode_residuals_into<
     #[cfg(any(target_os = "espidf", feature = "fused-coefficients"))]
     let _ = quantizer;
     #[cfg(not(any(target_os = "espidf", feature = "fused-coefficients")))]
-    let _ = linear_default;
+    let _ = (linear_default, default_matrix);
     profiler.begin(DecodeProfileStage::NonIntraResidualBlockLoop);
     let decoded = (|| {
         for index in 0..6 {
@@ -848,6 +853,14 @@ fn decode_residuals_into<
                             scale_type.resolve(quantizer_scale_code)?,
                             quantizer_scale_code,
                             matrix.raster_order(),
+                        )
+                    } else if default_matrix {
+                        decode_quantized_default_matrix_non_intra_block_into_from_reader(
+                            reader,
+                            options.scan,
+                            unit.start_code.payload_offset,
+                            &mut block,
+                            scale_type.resolve(quantizer_scale_code)?,
                         )
                     } else {
                         decode_quantized_non_intra_block_into_from_reader::<false>(

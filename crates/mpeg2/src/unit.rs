@@ -65,6 +65,10 @@ impl StartCodeUnitAssembler {
         self.payload_len
     }
 
+    pub(crate) fn storage_address_and_capacity(&self) -> (usize, usize) {
+        (self.payload.as_ptr() as usize, self.payload.capacity())
+    }
+
     /// Pushes arbitrary bytes and emits each unit closed by a following start code.
     ///
     /// # Errors
