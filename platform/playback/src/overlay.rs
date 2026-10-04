@@ -123,6 +123,16 @@ pub struct MenuSelection {
 pub const BUTTON_ACTION_DELAY_MS: u64 = 120;
 
 impl Overlays {
+    fn highlight_appearance(&self, pts: u64) -> Option<(dvd_p4_dvd_menu::nav::Rect, [u32; 2])> {
+        let highlight = self.highlights.as_ref().filter(|h| h.active(pts))?;
+        let button = highlight
+            .button(self.selected)
+            .filter(|button| button.colour != 0)?;
+        Some((
+            button.bounds,
+            highlight.colours[usize::from(button.colour - 1)],
+        ))
+    }
     /// Applies authored neighbour, hit-test, activation, and UOP rules.
     /// Returns no selection while paused, while an action is pending, outside
     /// the highlight interval, or when button selection is prohibited.
@@ -162,7 +172,8 @@ impl Overlays {
         while self.nav.front().is_some_and(|n| u64::from(n.start) <= pts) {
             let nav = self.nav.pop_front()?;
             let h = nav.highlights;
-            self.revision = self.revision.wrapping_add(1);
+            let previous_appearance = self.highlight_appearance(pts);
+            let previous_selection = self.selected;
             if h.status == 2 {
                 if let Some(old) = &mut self.highlights {
                     old.prohibited = h.prohibited;
@@ -188,10 +199,20 @@ impl Overlays {
                 self.forced_fired = false;
                 self.highlights = Some(h);
             }
+            if self.highlight_appearance(pts) != previous_appearance
+                || self.selected != previous_selection
+            {
+                self.revision = self.revision.wrapping_add(1);
+            }
         }
         while self.spu.front().is_some_and(|(start, _)| *start <= pts) {
-            self.current = self.spu.pop_front();
-            self.revision = self.revision.wrapping_add(1);
+            let next = self.spu.pop_front();
+            let same_unit = self.current.as_ref().map(|(_, bytes)| bytes.as_slice())
+                == next.as_ref().map(|(_, bytes)| bytes.as_slice());
+            self.current = next;
+            if !same_unit {
+                self.revision = self.revision.wrapping_add(1);
+            }
         }
         if !self.forced_fired
             && let Some(h) = self.highlights.as_ref().filter(|h| h.active(pts))
@@ -414,6 +435,72 @@ mod tests {
                 .unwrap()
                 .unwrap()
         ));
+    }
+    #[test]
+    fn repeated_spu_and_control_only_nav_keep_the_cached_canvas() {
+        let bytes = vec![
+            0, 36, 0, 6, 0x90, 0xa0, 0, 0, 0, 30, 1, 3, 0x32, 0x10, 4, 0xff, 0xff, 5, 0, 0, 1, 0,
+            0, 1, 6, 0, 4, 0, 5, 0xff, 0, 1, 0, 30, 2, 0xff,
+        ];
+        let palette = [0; 16];
+        let mut overlays = Overlays::default();
+        overlays.spu.push_back((90_000, bytes.clone()));
+        overlays.update(90_000, 1);
+        assert!(
+            overlays
+                .render(90_000, (2, 2), &palette, false, true)
+                .unwrap()
+                .is_some()
+        );
+
+        overlays.spu.push_back((90_100, bytes));
+        overlays.update(90_100, 1);
+        assert!(
+            overlays
+                .render(90_100, (2, 2), &palette, false, true)
+                .unwrap()
+                .is_none()
+        );
+
+        let mut pci = [0; 979];
+        pci[0x61] = 1;
+        pci[0x6e] = 0x10;
+        pci[0x71] = 1;
+        pci[0x62..0x66].copy_from_slice(&90_000_u32.to_be_bytes());
+        pci[0x66..0x6e].fill(255);
+        let mut highlight = Highlights::parse(&pci).unwrap();
+        highlight.buttons[0].colour = 1;
+        highlight.colours[0] = [1, 2];
+        let nav = Nav {
+            sector: 0,
+            end_sector: 1,
+            vob: 1,
+            cell: 1,
+            start: 90_100,
+            end: 180_000,
+            highlights: highlight,
+        };
+        overlays.nav.push_back(nav.clone());
+        overlays.update(90_100, 1);
+        assert!(
+            overlays
+                .render(90_100, (2, 2), &palette, false, true)
+                .unwrap()
+                .is_some()
+        );
+
+        let mut control_only = nav;
+        control_only.start = 90_200;
+        control_only.highlights.status = 2;
+        control_only.highlights.prohibited = 1;
+        overlays.nav.push_back(control_only);
+        overlays.update(90_200, 1);
+        assert!(
+            overlays
+                .render(90_200, (2, 2), &palette, false, true)
+                .unwrap()
+                .is_none()
+        );
     }
     #[test]
     fn assembly_preserves_first_pts_across_every_split() {

@@ -139,6 +139,8 @@ impl VideoGate {
 pub trait VideoTiming: Send + Sync {
     fn is_paused(&self) -> bool;
     fn pause_offset_ns(&self) -> u64;
+    /// Current time in the same monotonic domain as presentation deadlines.
+    fn monotonic_now_ns(&self) -> u64;
     fn remaining_until(&self, monotonic_ns: u64) -> core::time::Duration;
 }
 

@@ -103,7 +103,7 @@ impl CpalAudioSink {
         Self::open_device(&device, config, capacity_frames, None)
     }
 
-    /// Opens local DVD output with verified 5.1 mapping or stereo fallback.
+    /// Opens local DVD output with a known 5.1 map or stereo output.
     ///
     /// # Errors
     /// Returns an error if even stereo output cannot be opened.
@@ -134,8 +134,6 @@ impl CpalAudioSink {
                 }
                 Err(error) => eprintln!("local 5.1 unavailable: {error}; falling back to stereo"),
             }
-        } else if preference == OutputPreference::Auto {
-            eprintln!("local 5.1 layout is not verified; falling back to stereo");
         }
         Self::open_device(
             &device,
@@ -312,18 +310,23 @@ impl CpalAudioSink {
         state.clock_with_pause(now, self.monotonic_origin, underruns)
     }
 
-    /// Converts a sink-clock deadline into a duration from the current host
-    /// monotonic instant.
+    /// Reads the current time in the sink clock's monotonic domain.
     #[must_use]
-    pub fn remaining_until(&self, monotonic_ns: u64) -> Duration {
-        let now = u64::try_from(
+    pub fn monotonic_now_ns(&self) -> u64 {
+        u64::try_from(
             self.stream
                 .now()
                 .duration_since(self.monotonic_origin)
                 .as_nanos(),
         )
-        .unwrap_or(u64::MAX);
-        Duration::from_nanos(monotonic_ns.saturating_sub(now))
+        .unwrap_or(u64::MAX)
+    }
+
+    /// Converts a sink-clock deadline into a duration from the current host
+    /// monotonic instant.
+    #[must_use]
+    pub fn remaining_until(&self, monotonic_ns: u64) -> Duration {
+        Duration::from_nanos(monotonic_ns.saturating_sub(self.monotonic_now_ns()))
     }
 
     /// Returns cumulative media, late-discard, silence, and stall counts.
@@ -496,8 +499,9 @@ where
             move |output: &mut [T], info| {
                 write_callback(output, info, &shared);
             },
-            move |_| {
+            move |error| {
                 underrun_events.fetch_add(1, Ordering::Relaxed);
+                eprintln!("audio output error: {error}");
             },
             None,
         )
@@ -845,6 +849,9 @@ impl dvd_p4_player_core::output::VideoTiming for CpalAudioSink {
     }
     fn pause_offset_ns(&self) -> u64 {
         self.pause_offset_ns()
+    }
+    fn monotonic_now_ns(&self) -> u64 {
+        self.monotonic_now_ns()
     }
     fn remaining_until(&self, monotonic_ns: u64) -> Duration {
         self.remaining_until(monotonic_ns)

@@ -379,6 +379,9 @@ pub enum VideoCommand {
         overlay: Vec<u8>,
         deadline_ns: Option<u64>,
         drop_after_ns: u64,
+        target_ns: i128,
+        ready_headroom_us: Option<i64>,
+        audio_queue_frames: Option<u32>,
         pause_offset_ns: u64,
         clock: Arc<dyn VideoTiming>,
     },
@@ -399,7 +402,7 @@ pub enum VideoFeedback {
     Drained,
     /// The user closed the window or pressed Escape.
     Closed,
-    /// The display backend failed.
+    /// The display backend failed or the user closed the window.
     Failed(String),
 }
 
@@ -476,6 +479,10 @@ pub fn run_video_session(
     let mut ending = false;
     let mut presented_frames = 0_u64;
     let mut dropped_frames = 0_u64;
+    let mut display_window_start = std::time::Instant::now();
+    let mut display_window_presented = 0_u32;
+    let mut display_window_dropped = 0_u32;
+    let mut headroom = HeadroomWindow::default();
     let mut late_streak = false;
     let mut caption_channel = CaptionChannel::OFF;
     let mut last_captions = None;
@@ -544,6 +551,7 @@ pub fn run_video_session(
                         match command {
                             VideoCommand::Flush(epoch) => {
                                 queued.clear();
+                                headroom.clear();
                                 send_feedback(&feedback, VideoFeedback::Flushed(epoch));
                             }
                             VideoCommand::Subtitles(enabled) => {
@@ -591,6 +599,10 @@ pub fn run_video_session(
                                 }
                             }
                             VideoCommand::Configure(config) => {
+                                display_window_start = std::time::Instant::now();
+                                display_window_presented = 0;
+                                display_window_dropped = 0;
+                                headroom.clear();
                                 presentation_gate = Some(VideoGate::new(config.epoch));
                                 last_captions = None;
                                 last_overlay.clear();
@@ -628,6 +640,9 @@ pub fn run_video_session(
                                 pixels,
                                 deadline_ns,
                                 drop_after_ns,
+                                target_ns,
+                                ready_headroom_us,
+                                audio_queue_frames,
                                 pause_offset_ns,
                                 clock,
                             } => queued.push_back(ScheduledFrame {
@@ -637,6 +652,9 @@ pub fn run_video_session(
                                 pixels,
                                 deadline_ns,
                                 drop_after_ns,
+                                target_ns,
+                                ready_headroom_us,
+                                audio_queue_frames,
                                 pause_offset_ns,
                                 clock,
                             }),
@@ -692,6 +710,25 @@ pub fn run_video_session(
                         let Some(scheduled) = queued.pop_front() else {
                             break;
                         };
+                        let frame_period_us =
+                            i64::from(scheduled.frame.duration_90khz) * 1_000_000 / 90_000;
+                        let ready_us = if !preview && pause_shift == 0 {
+                            scheduled.ready_headroom_us
+                        } else {
+                            None
+                        };
+                        let timed = ready_us.is_some();
+                        if let Some(ready_us) = ready_us {
+                            headroom.ready.record(
+                                ready_us,
+                                scheduled.frame.pts_90khz,
+                                frame_period_us,
+                            );
+                            if let Some(queued_frames) = scheduled.audio_queue_frames {
+                                headroom.audio_queue_min =
+                                    headroom.audio_queue_min.min(queued_frames);
+                            }
+                        }
                         let released = VideoFeedback::Released {
                             epoch: scheduled.frame.epoch,
                             frames: 1,
@@ -705,6 +742,7 @@ pub fn run_video_session(
                                 .is_zero()
                         {
                             dropped_frames = dropped_frames.saturating_add(1);
+                            display_window_dropped = display_window_dropped.saturating_add(1);
                             if !late_streak {
                                 late_streak = true;
                                 eprintln!(
@@ -721,6 +759,14 @@ pub fn run_video_session(
                         let result = sink.as_mut().ok_or_else(|| {
                             VideoSinkError::Backend("video frame before configuration".into())
                         });
+                        let target_ns = scheduled.target_ns + i128::from(pause_shift);
+                        if timed {
+                            headroom.render_start.record(
+                                signed_headroom_us(target_ns, scheduled.clock.monotonic_now_ns()),
+                                scheduled.frame.pts_90khz,
+                                frame_period_us,
+                            );
+                        }
                         let started = std::time::Instant::now();
                         let outcome = result.and_then(|renderer| {
                             let forced =
@@ -754,6 +800,16 @@ pub fn run_video_session(
                         }
                         match outcome {
                             Ok(()) => {
+                                if timed {
+                                    headroom.render_done.record(
+                                        signed_headroom_us(
+                                            target_ns,
+                                            scheduled.clock.monotonic_now_ns(),
+                                        ),
+                                        scheduled.frame.pts_90khz,
+                                        frame_period_us,
+                                    );
+                                }
                                 if late_streak {
                                     late_streak = false;
                                     eprintln!(
@@ -770,6 +826,8 @@ pub fn run_video_session(
                                     return;
                                 }
                                 presented_frames = presented_frames.saturating_add(1);
+                                display_window_presented =
+                                    display_window_presented.saturating_add(1);
                                 log_video_outcomes(presented_frames, dropped_frames);
                                 send_feedback(&feedback, released);
                             }
@@ -786,6 +844,21 @@ pub fn run_video_session(
                     }
                 }
                 _ => {}
+            }
+            let elapsed = display_window_start.elapsed();
+            if elapsed >= Duration::from_secs(5) {
+                eprintln!(
+                    "video display window presented={} dropped={} elapsed_ms={} fps={:.3}",
+                    display_window_presented,
+                    display_window_dropped,
+                    elapsed.as_millis(),
+                    f64::from(display_window_presented) / elapsed.as_secs_f64()
+                );
+                headroom.log();
+                headroom.clear();
+                display_window_start = std::time::Instant::now();
+                display_window_presented = 0;
+                display_window_dropped = 0;
             }
             let _ = &window;
         })
@@ -808,8 +881,115 @@ struct ScheduledFrame {
     pixels: Vec<u8>,
     deadline_ns: Option<u64>,
     drop_after_ns: u64,
+    target_ns: i128,
+    ready_headroom_us: Option<i64>,
+    audio_queue_frames: Option<u32>,
     pause_offset_ns: u64,
     clock: Arc<dyn VideoTiming>,
+}
+
+/// Signed time to the picture PTS. Negative values mean that PTS passed.
+pub(crate) fn signed_headroom_us(target_ns: i128, now_ns: u64) -> i64 {
+    i64::try_from(
+        ((target_ns - i128::from(now_ns)) / 1_000)
+            .clamp(i128::from(i64::MIN), i128::from(i64::MAX)),
+    )
+    .expect("clamped deadline fits in i64")
+}
+
+#[derive(Default)]
+struct HeadroomSamples {
+    values: Vec<i64>,
+    worst_us: i64,
+    worst_pts: u64,
+    below_frame: u32,
+    late: u32,
+}
+
+impl HeadroomSamples {
+    fn record(&mut self, value_us: i64, pts: u64, frame_period_us: i64) {
+        if self.values.is_empty() || value_us < self.worst_us {
+            self.worst_us = value_us;
+            self.worst_pts = pts;
+        }
+        self.values.push(value_us);
+        self.below_frame += u32::from(value_us < frame_period_us);
+        self.late += u32::from(value_us < 0);
+    }
+
+    fn summary(&mut self) -> (usize, i64, i64, i64, u32, u32, u64) {
+        self.values.sort_unstable();
+        let count = self.values.len();
+        if count == 0 {
+            return (0, 0, 0, 0, 0, 0, 0);
+        }
+        (
+            count,
+            self.values[0],
+            self.values[(count - 1) / 100],
+            self.values[count / 2],
+            self.below_frame,
+            self.late,
+            self.worst_pts,
+        )
+    }
+
+    fn clear(&mut self) {
+        self.values.clear();
+        self.worst_us = 0;
+        self.worst_pts = 0;
+        self.below_frame = 0;
+        self.late = 0;
+    }
+}
+
+struct HeadroomWindow {
+    ready: HeadroomSamples,
+    render_start: HeadroomSamples,
+    render_done: HeadroomSamples,
+    audio_queue_min: u32,
+}
+
+impl Default for HeadroomWindow {
+    fn default() -> Self {
+        Self {
+            ready: HeadroomSamples::default(),
+            render_start: HeadroomSamples::default(),
+            render_done: HeadroomSamples::default(),
+            audio_queue_min: u32::MAX,
+        }
+    }
+}
+
+impl HeadroomWindow {
+    fn log(&mut self) {
+        let (ready_n, ready_min, ready_p01, ready_p50, ready_lt_frame, ready_late, ready_pts) =
+            self.ready.summary();
+        let (start_n, start_min, start_p01, _, _, start_late, _) = self.render_start.summary();
+        let (done_n, done_min, done_p01, _, _, done_late, done_pts) = self.render_done.summary();
+        eprintln!(
+            "video headroom ready_n={ready_n} ready_min_us={ready_min} \
+             ready_p01_us={ready_p01} ready_p50_us={ready_p50} \
+             ready_lt_frame={ready_lt_frame} ready_late={ready_late} \
+             ready_worst_pts={ready_pts} start_n={start_n} start_min_us={start_min} \
+             start_p01_us={start_p01} start_late={start_late} \
+             done_n={done_n} done_min_us={done_min} done_p01_us={done_p01} \
+             done_late={done_late} done_worst_pts={done_pts} \
+             audio_queue_min_frames={}",
+            if self.audio_queue_min == u32::MAX {
+                0
+            } else {
+                self.audio_queue_min
+            },
+        );
+    }
+
+    fn clear(&mut self) {
+        self.ready.clear();
+        self.render_start.clear();
+        self.render_done.clear();
+        self.audio_queue_min = u32::MAX;
+    }
 }
 
 fn send_feedback(sender: &mpsc::SyncSender<VideoFeedback>, feedback: VideoFeedback) {

@@ -52,6 +52,8 @@ pub mod features {
     pub const CLOCK: u32 = 1 << 3;
     /// Start at authored first-play and follow DVD navigation routes.
     pub const FIRST_PLAY: u32 = 1 << 4;
+    /// Reuse the immediately prior decoded DVD overlay rectangle.
+    pub const OVERLAY_REUSE: u32 = 1 << 8;
     /// Complete M3 feature set.
     pub const M3: u32 = MMC | AUDIO | VIDEO | CLOCK;
 }
@@ -72,6 +74,8 @@ pub enum FrameKind {
     VideoFrame = 0x31,
     VideoData = 0x32,
     OverlayData = 0x33,
+    OverlayReuse = 0x37,
+    OverlayRefresh = 0x38,
     Credit = 0x40,
     Clock = 0x41,
     EndStream = 0x42,
@@ -110,6 +114,8 @@ impl TryFrom<u8> for FrameKind {
             0x31 => Ok(Self::VideoFrame),
             0x32 => Ok(Self::VideoData),
             0x33 => Ok(Self::OverlayData),
+            0x37 => Ok(Self::OverlayReuse),
+            0x38 => Ok(Self::OverlayRefresh),
             0x40 => Ok(Self::Credit),
             0x41 => Ok(Self::Clock),
             0x42 => Ok(Self::EndStream),
@@ -326,6 +332,7 @@ impl FrameHeader {
                 | FrameKind::VideoFrame
                 | FrameKind::VideoData
                 | FrameKind::OverlayData
+                | FrameKind::OverlayReuse
                 | FrameKind::SelectChapter
                 | FrameKind::SetPaused
                 | FrameKind::SelectAudio

@@ -65,6 +65,9 @@ impl VideoTiming for HostVideoClock {
     fn pause_offset_ns(&self) -> u64 {
         self.snapshot().1
     }
+    fn monotonic_now_ns(&self) -> u64 {
+        self.now()
+    }
     fn remaining_until(&self, monotonic_ns: u64) -> Duration {
         Duration::from_nanos(monotonic_ns.saturating_sub(self.now()))
     }

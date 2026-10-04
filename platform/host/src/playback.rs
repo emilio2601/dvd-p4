@@ -281,12 +281,26 @@ struct AudioState {
 #[derive(Debug)]
 struct VideoState {
     config: VideoConfig,
+    overlay_reuse_enabled: bool,
     credit: CreditWindow,
     last_id: u32,
     /// Highest picture identifier whose peer credit spend the receiver has
     /// matched, by consuming it or by refunding it after a drop.
     accounted_id: u32,
     pending: Option<PendingVideo>,
+    overlay_reference: Option<(u32, OverlayRect, Vec<u8>)>,
+    overlay_refresh_outstanding: bool,
+    overlay_refresh_pending: bool,
+    discarded_id: Option<u32>,
+}
+
+impl VideoState {
+    fn request_overlay_refresh(&mut self) {
+        if self.overlay_reuse_enabled && !self.overlay_refresh_outstanding {
+            self.overlay_refresh_outstanding = true;
+            self.overlay_refresh_pending = true;
+        }
+    }
 }
 
 fn decode_video_captions(bytes: &[u8]) -> Result<Option<CaptionScreens>, PlaybackProtocolError> {
@@ -316,6 +330,7 @@ struct PendingVideo {
     id: u32,
     frame: VideoFrame,
     pixels: Vec<u8>,
+    discard: bool,
 }
 
 #[derive(Debug)]
@@ -350,6 +365,7 @@ pub struct PlaybackSession {
     pending_seek: Option<(u32, u32)>,
     audio_selection: Option<AudioSelectionResult>,
     menu_waiting: bool,
+    overlay_reuse: bool,
     next_control_id: u32,
 }
 
@@ -388,6 +404,7 @@ impl PlaybackSession {
             pending_seek: None,
             audio_selection: None,
             menu_waiting: false,
+            overlay_reuse: false,
             next_control_id: 1,
         }
     }
@@ -425,7 +442,8 @@ impl PlaybackSession {
             | FrameKind::Seek
             | FrameKind::SetOverlayState
             | FrameKind::SelectSubtitle
-            | FrameKind::ActivateMenuButton => Err(PlaybackProtocolError::InvalidState(
+            | FrameKind::ActivateMenuButton
+            | FrameKind::OverlayRefresh => Err(PlaybackProtocolError::InvalidState(
                 "host received control command",
             )),
             FrameKind::SelectionResult => self.accept_selection(frame),
@@ -447,6 +465,7 @@ impl PlaybackSession {
             FrameKind::VideoFrame => self.accept_video_frame(frame),
             FrameKind::VideoData => self.accept_video_data(frame),
             FrameKind::OverlayData => self.accept_overlay_data(frame),
+            FrameKind::OverlayReuse => self.accept_overlay_reuse(frame),
             FrameKind::Credit | FrameKind::Clock | FrameKind::VideoClock => Err(
                 PlaybackProtocolError::InvalidState("host received receiver telemetry"),
             ),
@@ -994,13 +1013,26 @@ impl PlaybackSession {
             self.mmc = None;
         }
         let video = self.video.as_mut()?;
-        video.pending.take()?;
+        let pending = video.pending.take()?;
+        video.discarded_id = Some(pending.id);
+        video.overlay_reference = None;
+        video.request_overlay_refresh();
         video.credit.release(1).ok()?;
         Some(Credit {
             stream: CreditStream::Video,
             epoch: video.config.epoch,
             units: 1,
         })
+    }
+
+    /// Returns one request for a full overlay in the current video epoch.
+    pub fn take_overlay_refresh_request(&mut self) -> Option<u32> {
+        let video = self.video.as_mut()?;
+        if !video.overlay_refresh_pending {
+            return None;
+        }
+        video.overlay_refresh_pending = false;
+        Some(video.config.epoch)
     }
 
     /// Correlates a backend rendered-sample observation with the active audio
@@ -1076,6 +1108,10 @@ impl PlaybackSession {
             return Err(PlaybackProtocolError::UnsupportedCapabilities);
         }
         self.phase = Phase::Active;
+        self.overlay_reuse = self.host_capabilities.features
+            & capabilities.features
+            & dvd_p4_companion_protocol::features::OVERLAY_REUSE
+            != 0;
         Ok(SessionAction::Hello(capabilities))
     }
 
@@ -1224,6 +1260,18 @@ impl PlaybackSession {
             .ok_or(PlaybackProtocolError::InvalidState(
                 "audio data before configuration",
             ))?;
+        if frame.header.id <= audio.last_id {
+            eprintln!(
+                "audio continuity fault previous_id={} received_id={} epoch={} \
+                 first_sample={} frames={} timeline={:?}",
+                audio.last_id,
+                frame.header.id,
+                packet.epoch,
+                packet.first_sample,
+                packet.frames,
+                audio.timeline,
+            );
+        }
         require_next_id(audio.last_id, frame.header.id)?;
         let missing = audio.timeline.accept_audio(&packet)?;
         let requested = u32::try_from(missing)
@@ -1250,15 +1298,22 @@ impl PlaybackSession {
         )?;
         self.video = Some(VideoState {
             config,
+            overlay_reuse_enabled: self.overlay_reuse,
             credit: CreditWindow::new(u32::from(Capabilities::M3.video_credit_frames)),
             last_id: 0,
             accounted_id: 0,
             pending: None,
+            overlay_reference: None,
+            overlay_refresh_outstanding: false,
+            overlay_refresh_pending: false,
+            discarded_id: None,
         });
         self.menu_waiting = false;
         Ok(SessionAction::VideoConfig(config))
     }
 
+    // Keep frame validation and its credit rollback in one transaction.
+    #[allow(clippy::too_many_lines)]
     fn accept_video_frame<'a>(
         &mut self,
         frame: Frame<'a>,
@@ -1321,6 +1376,10 @@ impl PlaybackSession {
             }
             .into());
         }
+        if lost != 0 {
+            video.overlay_reference = None;
+            video.request_overlay_refresh();
+        }
         video.credit.consume(1)?;
         let length =
             usize::try_from(metadata.data_len).map_err(|_| PlaybackProtocolError::Allocation)?;
@@ -1347,7 +1406,9 @@ impl PlaybackSession {
             id: frame.header.id,
             frame: metadata,
             pixels,
+            discard: false,
         });
+        video.discarded_id = None;
         video.accounted_id = frame.header.id;
         if lost == 0 {
             return Ok(SessionAction::None);
@@ -1370,6 +1431,9 @@ impl PlaybackSession {
             .ok_or(PlaybackProtocolError::InvalidState(
                 "video data before configuration",
             ))?;
+        if video.pending.is_none() && video.discarded_id == Some(frame.header.id) {
+            return Ok(SessionAction::None);
+        }
         let pending = video
             .pending
             .as_mut()
@@ -1409,6 +1473,33 @@ impl PlaybackSession {
         let Some(pending) = video.pending.take() else {
             return Err(PlaybackProtocolError::InvalidState("lost video frame"));
         };
+        if pending.discard {
+            video.last_id = pending.id;
+            video.overlay_reference = None;
+            video.request_overlay_refresh();
+            video.credit.release(1)?;
+            return Ok(SessionAction::LostCredit(Credit {
+                stream: CreditStream::Video,
+                epoch: video.config.epoch,
+                units: 1,
+            }));
+        }
+        if video.overlay_reuse_enabled {
+            video.overlay_reference = if let Some(rectangle) = pending.rectangle {
+                let mut bytes = Vec::new();
+                bytes
+                    .try_reserve_exact(pending.overlay.len())
+                    .map_err(|_| PlaybackProtocolError::Allocation)?;
+                bytes.extend_from_slice(&pending.overlay);
+                Some((pending.id, rectangle, bytes))
+            } else {
+                None
+            };
+        }
+        if pending.rectangle.is_none() {
+            video.overlay_refresh_outstanding = false;
+            video.overlay_refresh_pending = false;
+        }
         let overlay = if let Some(rectangle) = pending.rectangle {
             let stride = usize::from(video.config.width) * 4;
             let length = stride * usize::from(video.config.height);
@@ -1450,6 +1541,9 @@ impl PlaybackSession {
             .ok_or(PlaybackProtocolError::InvalidState(
                 "overlay before configuration",
             ))?;
+        if video.pending.is_none() && video.discarded_id == Some(frame.header.id) {
+            return Ok(SessionAction::None);
+        }
         let pending = video
             .pending
             .as_mut()
@@ -1476,6 +1570,57 @@ impl PlaybackSession {
         if !complete {
             return Ok(SessionAction::None);
         }
+        video.overlay_refresh_outstanding = false;
+        video.overlay_refresh_pending = false;
+        Self::take_ready_video(video)
+    }
+
+    fn accept_overlay_reuse<'a>(
+        &mut self,
+        frame: Frame<'a>,
+    ) -> Result<SessionAction<'a>, PlaybackProtocolError> {
+        if !self.overlay_reuse || frame.header.flags != FLAG_END || frame.payload.len() != 4 {
+            return Err(PlaybackProtocolError::InvalidState(
+                "unnegotiated or malformed overlay reuse",
+            ));
+        }
+        let base_id = u32::from_le_bytes(frame.payload.try_into().expect("four bytes"));
+        let video = self
+            .video
+            .as_mut()
+            .ok_or(PlaybackProtocolError::InvalidState(
+                "overlay reuse before configuration",
+            ))?;
+        if video.pending.is_none() && video.discarded_id == Some(frame.header.id) {
+            return Ok(SessionAction::None);
+        }
+        let pending = video
+            .pending
+            .as_mut()
+            .ok_or(PlaybackProtocolError::InvalidState(
+                "overlay reuse without frame",
+            ))?;
+        if pending.pixels.len() != pending.frame.data_len as usize
+            || pending.overlay_len == 0
+            || !pending.overlay.is_empty()
+            || pending.id != frame.header.id
+        {
+            return Err(PlaybackProtocolError::InvalidState(
+                "overlay reuse identifier or order",
+            ));
+        }
+        let Some((id, rectangle, bytes)) = video.overlay_reference.as_ref() else {
+            pending.discard = true;
+            return Self::take_ready_video(video);
+        };
+        if *id != base_id
+            || pending.rectangle != Some(*rectangle)
+            || bytes.len() != pending.overlay_len
+        {
+            pending.discard = true;
+            return Self::take_ready_video(video);
+        }
+        pending.overlay.extend_from_slice(bytes);
         Self::take_ready_video(video)
     }
 
@@ -1759,12 +1904,13 @@ mod runtime {
     }
 
     impl LinkWriter {
-        fn spawn(link: Arc<Link>) -> Self {
+        fn spawn(link: &Arc<Link>) -> Self {
             let (frames, queue) = mpsc::channel::<Vec<u8>>();
             let failure = Arc::new(Mutex::new(None));
             let worker_failure = Arc::clone(&failure);
+            let worker_link = Arc::clone(link);
             let worker = thread::spawn(move || {
-                let mut sink: &Link = &link;
+                let mut sink: &Link = &worker_link;
                 for frame in queue {
                     if let Err(error) = sink.write_all(&frame).and_then(|()| sink.flush()) {
                         *worker_failure
@@ -1892,11 +2038,12 @@ mod runtime {
         let link = Arc::new(Link::open(link, LINK_READ_TIMEOUT, LINK_WRITE_TIMEOUT)?);
         eprintln!("link {}", link.description());
         let reader = LinkReader::spawn(Arc::clone(&link));
-        let writer = LinkWriter::spawn(Arc::clone(&link));
+        let writer = LinkWriter::spawn(&link);
         let capabilities = Capabilities {
             selection: start.selection,
             audio_track: start.audio.track,
             features: Capabilities::M3.features
+                | dvd_p4_companion_protocol::features::OVERLAY_REUSE
                 | if first_play {
                     dvd_p4_companion_protocol::features::FIRST_PLAY
                 } else {
@@ -1976,6 +2123,7 @@ mod runtime {
         let mut total_bytes_skipped: u64 = 0;
         let mut total_frames: u64 = 0;
         let mut resync_carry: Vec<u8> = Vec::new();
+        let mut first_resync_header_pending: Option<u64> = None;
         let mut last_peer_frame = Instant::now();
         let mut timing = StageTiming::default();
         let mut total_link_bytes: u64 = 0;
@@ -2177,6 +2325,22 @@ mod runtime {
                 combined.extend_from_slice(&input[..count]);
                 input = combined;
                 count = input.len();
+                if let Some(fault_offset) = first_resync_header_pending
+                    && let Some(start) = super::scan_frame_header(&input, 0, |_| true)
+                {
+                    let absolute = total_link_bytes.saturating_sub(count as u64) + start as u64;
+                    let header = FrameHeader::decode(
+                        input[start..start + HEADER_LEN]
+                            .try_into()
+                            .expect("scan found a complete header"),
+                    )
+                    .expect("scan found a valid header");
+                    eprintln!(
+                        "link first_decodable_header rx_offset={absolute} delta_from_fault={} header={header:?}",
+                        absolute.saturating_sub(fault_offset)
+                    );
+                    first_resync_header_pending = None;
+                }
                 let Some(start) = super::scan_next_frame(&input, 0) else {
                     if input.len() > MAX_RESYNC_BYTES {
                         send_error_frame(writer, 0, ErrorCode::Malformed, "resync overflow")?;
@@ -2273,6 +2437,7 @@ mod runtime {
                         &mut total_resyncs,
                         &mut total_bytes_skipped,
                         &mut resync_carry,
+                        &mut first_resync_header_pending,
                         &recent_link_bytes,
                         reason.as_debug(),
                         last_link_frame,
@@ -2315,6 +2480,9 @@ mod runtime {
         fallback_video_clock: &mut VideoClockFallback,
         timing: &mut StageTiming,
     ) -> Result<bool, PlaybackRunError> {
+        if let Some(epoch) = session.take_overlay_refresh_request() {
+            send_overlay_refresh(writer, epoch)?;
+        }
         match action {
             SessionAction::None => {}
             SessionAction::MenuWaiting { count, preferred } => eprintln!(
@@ -2455,7 +2623,7 @@ mod runtime {
                 captions,
                 overlay,
             } => {
-                let (sink, observation) = if let Some(sink) = audio.as_ref() {
+                let (sink, observation, audio_queue_frames) = if let Some(sink) = audio.as_ref() {
                     let (clock, paused_ns) = sink.clock_with_pause();
                     let observation = select_video_clock(
                         fallback_video_clock,
@@ -2468,6 +2636,7 @@ mod runtime {
                     (
                         Arc::clone(sink) as Arc<dyn dvd_p4_player_core::output::VideoTiming>,
                         observation,
+                        Some(clock.queued_frames),
                     )
                 } else {
                     let (now, paused) = silent_clock.snapshot();
@@ -2478,6 +2647,7 @@ mod runtime {
                         Arc::clone(silent_clock)
                             as Arc<dyn dvd_p4_player_core::output::VideoTiming>,
                         observation,
+                        None,
                     )
                 };
                 dispatch_video(
@@ -2488,6 +2658,7 @@ mod runtime {
                     captions,
                     overlay,
                     observation,
+                    audio_queue_frames,
                     timing,
                 )?;
             }
@@ -2533,8 +2704,14 @@ mod runtime {
         captions: Option<dvd_p4_playback::captions::CaptionScreens>,
         overlay: Vec<u8>,
         observation: dvd_p4_player_core::PresentationClock,
+        audio_queue_frames: Option<u32>,
         timing: &mut StageTiming,
     ) -> Result<(), PlaybackRunError> {
+        let target_ns = i128::from(observation.monotonic_ns)
+            + (i128::from(frame.pts_90khz) - i128::from(observation.pts_90khz)) * 1_000_000_000
+                / 90_000;
+        let ready_headroom_us = (!clock.is_paused())
+            .then(|| crate::video::signed_headroom_us(target_ns, clock.monotonic_now_ns()));
         let (deadline_ns, drop_after_ns) = match PresentationPolicy::default()
             .decide(frame.epoch, frame.pts_90khz, observation)
             .map_err(PlaybackProtocolError::Presentation)?
@@ -2559,6 +2736,9 @@ mod runtime {
             pixels,
             deadline_ns,
             drop_after_ns,
+            target_ns,
+            ready_headroom_us,
+            audio_queue_frames,
             pause_offset_ns: clock.pause_offset_ns(),
             clock,
         });
@@ -2625,6 +2805,12 @@ mod runtime {
                         let valid =
                             usize::try_from(done.request.transfer_len - done.completion.residual)
                                 .map_err(|_| PlaybackProtocolError::Allocation)?;
+                        if valid > done.data.len() {
+                            return Err(PlaybackProtocolError::InvalidState(
+                                "SCSI result is shorter than valid length",
+                            )
+                            .into());
+                        }
                         send_chunked_data(
                             writer,
                             FrameKind::MmcData,
@@ -3040,6 +3226,16 @@ mod runtime {
         send_payload(writer, FrameKind::Credit, FLAG_END, 0, &credit.encode())
     }
 
+    fn send_overlay_refresh(writer: &LinkWriter, epoch: u32) -> Result<(), PlaybackRunError> {
+        send_payload(
+            writer,
+            FrameKind::OverlayRefresh,
+            FLAG_END,
+            0,
+            &epoch.to_le_bytes(),
+        )
+    }
+
     fn send_completion(
         writer: &LinkWriter,
         id: u32,
@@ -3148,6 +3344,7 @@ mod runtime {
         total_resyncs: &mut u64,
         total_bytes_skipped: &mut u64,
         resync_carry: &mut Vec<u8>,
+        first_resync_header_pending: &mut Option<u64>,
         recent: &RecentLinkBytes,
         error: &dyn fmt::Debug,
         last_link_frame: Option<(FrameHeader, [u8; 8], usize)>,
@@ -3162,7 +3359,27 @@ mod runtime {
             recent.as_slice(),
             &input[scan_from..unread_end],
         );
-        if let Some(credit) = session.recover_after_drop() {
+        if let Some(start) = super::scan_frame_header(input, scan_from, |_| true) {
+            let absolute = input_rx_offset + start as u64;
+            let header = FrameHeader::decode(
+                input[start..start + HEADER_LEN]
+                    .try_into()
+                    .expect("scan found a complete header"),
+            )
+            .expect("scan found a valid header");
+            eprintln!(
+                "link first_decodable_header rx_offset={absolute} delta_from_fault={} header={header:?}",
+                absolute.saturating_sub(rx_offset)
+            );
+            *first_resync_header_pending = None;
+        } else {
+            *first_resync_header_pending = Some(rx_offset);
+        }
+        let credit = session.recover_after_drop();
+        if let Some(epoch) = session.take_overlay_refresh_request() {
+            send_overlay_refresh(writer, epoch)?;
+        }
+        if let Some(credit) = credit {
             send_credit(writer, credit)?;
         }
         decoder.reset();
@@ -4618,6 +4835,157 @@ mod tests {
                 .accept(frame(FrameKind::OverlayData, FLAG_END, 1, &last))
                 .is_err()
         );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn overlay_reuse_repeats_the_prior_rectangle() {
+        let capabilities = Capabilities {
+            features: Capabilities::M3.features
+                | dvd_p4_companion_protocol::features::OVERLAY_REUSE,
+            ..Capabilities::M3
+        };
+        let mut session = PlaybackSession::announcing(capabilities);
+        session
+            .accept(frame(FrameKind::Hello, FLAG_END, 0, &capabilities.encode()))
+            .unwrap();
+        session
+            .accept(frame(
+                FrameKind::VideoConfig,
+                FLAG_END,
+                0,
+                &video_config(1).encode(),
+            ))
+            .unwrap();
+        let mut metadata = video_meta(1, 0);
+        metadata.picture_flags = VideoFrame::HAS_DVD_OVERLAY;
+        let mut header = metadata.encode().to_vec();
+        header.extend_from_slice(&[0, 0, 0, 0, 2, 0, 2, 0]);
+        session
+            .accept(frame(FrameKind::VideoFrame, 0, 1, &header))
+            .unwrap();
+        session
+            .accept(frame(
+                FrameKind::VideoData,
+                FLAG_END,
+                1,
+                &[0, 0, 0, 0, 1, 2, 3, 4, 5, 6],
+            ))
+            .unwrap();
+        let first = [0_u8; 8];
+        let mut first_chunk = vec![0, 0, 0, 0];
+        first_chunk.extend_from_slice(&first);
+        assert_eq!(
+            session.accept(frame(FrameKind::OverlayData, 0, 1, &first_chunk)),
+            Ok(SessionAction::None)
+        );
+        let last = [8, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8];
+        let SessionAction::VideoReady { overlay, .. } = session
+            .accept(frame(FrameKind::OverlayData, FLAG_END, 1, &last))
+            .unwrap()
+        else {
+            panic!("incomplete overlay");
+        };
+        assert_eq!(overlay[..8], first);
+        assert_eq!(overlay[8..], last[4..]);
+        let mut second = video_meta(1, 3_600);
+        second.picture_flags = VideoFrame::HAS_DVD_OVERLAY;
+        let mut second_header = second.encode().to_vec();
+        second_header.extend_from_slice(&[0, 0, 0, 0, 2, 0, 2, 0]);
+        session
+            .accept(frame(FrameKind::VideoFrame, 0, 2, &second_header))
+            .unwrap();
+        session
+            .accept(frame(
+                FrameKind::VideoData,
+                FLAG_END,
+                2,
+                &[0, 0, 0, 0, 1, 2, 3, 4, 5, 6],
+            ))
+            .unwrap();
+        let SessionAction::VideoReady {
+            overlay: reused, ..
+        } = session
+            .accept(frame(
+                FrameKind::OverlayReuse,
+                FLAG_END,
+                2,
+                &1_u32.to_le_bytes(),
+            ))
+            .unwrap()
+        else {
+            panic!("overlay reuse did not complete the picture");
+        };
+        assert_eq!(reused, overlay);
+
+        session
+            .accept(frame(FrameKind::VideoFrame, 0, 3, &second_header))
+            .unwrap();
+        assert_eq!(session.recover_after_drop().unwrap().units, 1);
+        assert_eq!(session.take_overlay_refresh_request(), Some(1));
+        assert_eq!(session.take_overlay_refresh_request(), None);
+
+        session
+            .accept(frame(FrameKind::VideoFrame, 0, 4, &second_header))
+            .unwrap();
+        session
+            .accept(frame(
+                FrameKind::VideoData,
+                FLAG_END,
+                4,
+                &[0, 0, 0, 0, 1, 2, 3, 4, 5, 6],
+            ))
+            .unwrap();
+        assert!(matches!(
+            session.accept(frame(
+                FrameKind::OverlayReuse,
+                FLAG_END,
+                4,
+                &3_u32.to_le_bytes(),
+            )),
+            Ok(SessionAction::LostCredit(_))
+        ));
+        assert_eq!(session.take_overlay_refresh_request(), None);
+
+        session
+            .accept(frame(FrameKind::VideoFrame, 0, 5, &second_header))
+            .unwrap();
+        session
+            .accept(frame(
+                FrameKind::VideoData,
+                FLAG_END,
+                5,
+                &[0, 0, 0, 0, 1, 2, 3, 4, 5, 6],
+            ))
+            .unwrap();
+        let mut full = vec![0, 0, 0, 0];
+        full.extend_from_slice(&overlay);
+        assert!(matches!(
+            session.accept(frame(FrameKind::OverlayData, FLAG_END, 5, &full)),
+            Ok(SessionAction::VideoReady { .. })
+        ));
+        assert_eq!(session.take_overlay_refresh_request(), None);
+
+        session
+            .accept(frame(FrameKind::VideoFrame, 0, 6, &second_header))
+            .unwrap();
+        session
+            .accept(frame(
+                FrameKind::VideoData,
+                FLAG_END,
+                6,
+                &[0, 0, 0, 0, 1, 2, 3, 4, 5, 6],
+            ))
+            .unwrap();
+        assert!(matches!(
+            session.accept(frame(
+                FrameKind::OverlayReuse,
+                FLAG_END,
+                6,
+                &5_u32.to_le_bytes(),
+            )),
+            Ok(SessionAction::VideoReady { .. })
+        ));
     }
 
     #[test]
