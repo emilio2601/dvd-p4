@@ -1,7 +1,7 @@
 //! Integer bit allocation, ETSI TS 102 366 V1.4.1, 6.2.2 and 6.2.3.
-use crate::numeric::LOG_ADD;
+use crate::{Coefficient, numeric::LOG_ADD};
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
 pub(crate) struct Parameters {
     pub(crate) slow_decay: i32,
     pub(crate) fast_decay: i32,
@@ -13,18 +13,34 @@ pub(crate) struct Parameters {
     pub(crate) slow_leak: i32,
 }
 
+// Reuse is valid only when every input to the normative allocation is equal.
+// The key is discarded at each AC-3 frame boundary by Channel::reset.
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct AllocationKey {
+    start: usize,
+    end: usize,
+    exponents: [u8; 256],
+    fine_snr: i32,
+    fast_gain: i32,
+    delta: [i32; 50],
+    parameters: Parameters,
+    rate: usize,
+    all_zero_snr: bool,
+}
+
 pub(crate) struct Channel {
     pub(crate) start: usize,
     pub(crate) end: usize,
     pub(crate) exponents: [u8; 256],
     pub(crate) bap: [u8; 256],
-    pub(crate) coeff: [f64; 256],
+    pub(crate) coeff: [Coefficient; 256],
     pub(crate) fine_snr: i32,
     pub(crate) fast_gain: i32,
     pub(crate) delta: [i32; 50],
     pub(crate) has_exponents: bool,
     pub(crate) has_snr: bool,
     pub(crate) has_delta: bool,
+    allocation_key: Option<AllocationKey>,
 }
 impl Default for Channel {
     fn default() -> Self {
@@ -40,6 +56,7 @@ impl Default for Channel {
             has_exponents: false,
             has_snr: false,
             has_delta: false,
+            allocation_key: None,
         }
     }
 }
@@ -57,6 +74,7 @@ impl Channel {
         self.has_exponents = false;
         self.has_snr = false;
         self.has_delta = false;
+        self.allocation_key = None;
     }
 }
 
@@ -126,6 +144,21 @@ fn pointer(address: i32) -> u8 {
 }
 
 pub(crate) fn allocate(ch: &mut Channel, p: &Parameters, rate: usize, all_zero_snr: bool) {
+    let key = AllocationKey {
+        start: ch.start,
+        end: ch.end,
+        exponents: ch.exponents,
+        fine_snr: ch.fine_snr,
+        fast_gain: ch.fast_gain,
+        delta: ch.delta,
+        parameters: *p,
+        rate,
+        all_zero_snr,
+    };
+    if ch.allocation_key == Some(key) {
+        return;
+    }
+    ch.allocation_key = Some(key);
     ch.bap.fill(0);
     if all_zero_snr {
         return;
@@ -195,5 +228,68 @@ pub(crate) fn allocate(ch: &mut Channel, p: &Parameters, rate: usize, all_zero_s
         for (bin, &value) in psd.iter().enumerate().take(end).skip(start) {
             ch.bap[bin] = pointer(((value - quantized) >> 5).clamp(0, 63));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Channel, Parameters, allocate};
+
+    fn matches_fresh(ch: &mut Channel, parameters: &Parameters, rate: usize, zero: bool) {
+        let mut fresh = Channel {
+            start: ch.start,
+            end: ch.end,
+            exponents: ch.exponents,
+            fine_snr: ch.fine_snr,
+            fast_gain: ch.fast_gain,
+            delta: ch.delta,
+            ..Channel::default()
+        };
+        allocate(ch, parameters, rate, zero);
+        allocate(&mut fresh, parameters, rate, zero);
+        assert_eq!(ch.bap, fresh.bap);
+    }
+
+    #[test]
+    fn allocation_reuse_tracks_every_normative_input() {
+        let mut ch = Channel {
+            end: 253,
+            fine_snr: 8,
+            fast_gain: 256,
+            ..Channel::default()
+        };
+        for (bin, exponent) in ch.exponents.iter_mut().enumerate() {
+            *exponent = 8 + u8::try_from(bin % 8).unwrap();
+        }
+        let mut parameters = Parameters {
+            slow_decay: 64,
+            fast_decay: 128,
+            slow_gain: 384,
+            knee: 2048,
+            floor: 512,
+            coarse_snr: 32,
+            ..Parameters::default()
+        };
+        matches_fresh(&mut ch, &parameters, 0, false);
+        matches_fresh(&mut ch, &parameters, 0, false);
+        ch.exponents[49] += 1;
+        matches_fresh(&mut ch, &parameters, 0, false);
+        ch.delta[17] = 64;
+        matches_fresh(&mut ch, &parameters, 0, false);
+        ch.fine_snr += 1;
+        matches_fresh(&mut ch, &parameters, 0, false);
+        ch.fast_gain += 64;
+        matches_fresh(&mut ch, &parameters, 0, false);
+        parameters.floor += 64;
+        matches_fresh(&mut ch, &parameters, 0, false);
+        matches_fresh(&mut ch, &parameters, 1, false);
+        matches_fresh(&mut ch, &parameters, 1, true);
+        matches_fresh(&mut ch, &parameters, 1, false);
+        ch.start = 37;
+        matches_fresh(&mut ch, &parameters, 1, false);
+        ch.reset();
+        ch.start = 37;
+        ch.end = 253;
+        matches_fresh(&mut ch, &parameters, 1, false);
     }
 }

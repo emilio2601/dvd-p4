@@ -13,6 +13,10 @@ pub const SAMPLES_PER_FRAME: usize = 1536;
 pub const MAX_CHANNELS: usize = 6;
 const LFE: usize = 5;
 const COUPLING: usize = 6;
+#[cfg(feature = "f32-synthesis")]
+type DelaySample = f32;
+#[cfg(not(feature = "f32-synthesis"))]
+type DelaySample = f64;
 
 /// A deterministic decoding failure. Output and persistent state are unchanged.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -91,9 +95,45 @@ pub struct DecodedFrame {
 /// Persistent synthesis state for one elementary stream.
 /// Call [`Self::reset`] after a seek or discontinuity.
 pub struct Decoder {
-    delay: [[f64; 256]; MAX_CHANNELS],
+    delay: [[DelaySample; 256]; MAX_CHANNELS],
     random: u32,
     format: Option<AudioFormat>,
+    #[cfg(feature = "profile")]
+    profile_clock: Option<fn() -> u64>,
+    #[cfg(feature = "profile")]
+    profile: DecodeProfile,
+}
+/// Cumulative decode-phase timing in caller-defined clock ticks.
+#[cfg(feature = "profile")]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DecodeProfile {
+    pub crc: u64,
+    pub bsi: u64,
+    pub block_syntax: u64,
+    pub allocation: u64,
+    pub mantissas: u64,
+    pub coupling: u64,
+    pub synthesis: u64,
+    pub frames: u64,
+}
+#[cfg(feature = "profile")]
+impl DecodeProfile {
+    const ZERO: Self = Self {
+        crc: 0,
+        bsi: 0,
+        block_syntax: 0,
+        allocation: 0,
+        mantissas: 0,
+        coupling: 0,
+        synthesis: 0,
+        frames: 0,
+    };
+}
+#[cfg(feature = "profile")]
+fn record_phase(clock: Option<fn() -> u64>, started: Option<u64>, total: &mut u64) {
+    if let (Some(clock), Some(started)) = (clock, started) {
+        *total = total.saturating_add(clock().saturating_sub(started));
+    }
 }
 impl Default for Decoder {
     fn default() -> Self {
@@ -108,7 +148,21 @@ impl Decoder {
             delay: [[0.0; 256]; MAX_CHANNELS],
             random: 0x6d2b_79f5,
             format: None,
+            #[cfg(feature = "profile")]
+            profile_clock: None,
+            #[cfg(feature = "profile")]
+            profile: DecodeProfile::ZERO,
         }
+    }
+    /// Sets a monotonic clock for phase-level profiling.
+    #[cfg(feature = "profile")]
+    pub fn set_profile_clock(&mut self, clock: fn() -> u64) {
+        self.profile_clock = Some(clock);
+    }
+    /// Returns and clears cumulative phase-level timings.
+    #[cfg(feature = "profile")]
+    pub fn take_profile(&mut self) -> DecodeProfile {
+        core::mem::take(&mut self.profile)
     }
     /// Discard prior overlap, format, and dither state.
     pub fn reset(&mut self) {
@@ -132,10 +186,20 @@ impl Decoder {
         work: &mut Workspace,
     ) -> Result<DecodedFrame, DecodeError> {
         let (frame, _) = Frame::parse(input).map_err(DecodeError::Header)?;
+        #[cfg(feature = "profile")]
+        let clock = self.profile_clock;
+        #[cfg(feature = "profile")]
+        let started = clock.map(|clock| clock());
         check_crc(frame.bytes)?;
+        #[cfg(feature = "profile")]
+        record_phase(clock, started, &mut self.profile.crc);
         // The final CRC word is outside the syntax reader's view.
         let mut bits = Bits::new(&frame.bytes[..frame.bytes.len() - 2], 48);
+        #[cfg(feature = "profile")]
+        let started = clock.map(|clock| clock());
         let (format, mix) = parse_bsi(&mut bits, frame.header.sample_rate_hz)?;
+        #[cfg(feature = "profile")]
+        record_phase(clock, started, &mut self.profile.bsi);
         let count = format.channels() * SAMPLES_PER_FRAME;
         if output.len() < count {
             return Err(DecodeError::OutputTooSmall {
@@ -150,8 +214,18 @@ impl Decoder {
         work.delay = self.delay;
         let mut random = self.random;
         for block in 0..6 {
-            work.state
-                .decode_block(&mut bits, format, block, &mut random)?;
+            work.state.decode_block(
+                &mut bits,
+                format,
+                block,
+                &mut random,
+                #[cfg(feature = "profile")]
+                clock,
+                #[cfg(feature = "profile")]
+                &mut self.profile,
+            )?;
+            #[cfg(feature = "profile")]
+            let started = clock.map(|clock| clock());
             for channel in 0..format.channels() {
                 let index = if channel == format.full_bandwidth_channels() {
                     LFE
@@ -169,6 +243,8 @@ impl Decoder {
                     work.pcm[(block * 256 + sample) * format.channels() + channel] = value;
                 }
             }
+            #[cfg(feature = "profile")]
+            record_phase(clock, started, &mut self.profile.synthesis);
         }
         // At least the reserved CRC bit precedes the final CRC word (4.3.5).
         if bits.position >= (frame.bytes.len() - 2) * 8 {
@@ -178,6 +254,10 @@ impl Decoder {
         self.delay = work.delay;
         self.random = random;
         self.format = Some(format);
+        #[cfg(feature = "profile")]
+        {
+            self.profile.frames += 1;
+        }
         Ok(DecodedFrame {
             mix,
             header: frame.header,
@@ -199,7 +279,7 @@ impl Decoder {
 /// they contain no references, pointers, enums, or drop obligations.
 pub struct Workspace {
     state: FrameState,
-    delay: [[f64; 256]; MAX_CHANNELS],
+    delay: [[DelaySample; 256]; MAX_CHANNELS],
     pcm: [f32; MAX_CHANNELS * SAMPLES_PER_FRAME],
 }
 // Fixed caller-owned staging makes failure transactional without allocation.
@@ -218,13 +298,29 @@ fn crc_split(bytes: usize) -> usize {
     let words = bytes / 2;
     ((words / 2) + (words / 8)) * 2
 }
+// ETSI TS 102 366 V1.4.1, 6.10.1-6.10.2: advance the MSB-first
+// x^16 + x^15 + x^2 + 1 remainder by one byte at a time.
+#[allow(clippy::cast_possible_truncation)] // The table index is 0..=255.
+const CRC_TABLE: [u16; 256] = {
+    let mut table = [0; 256];
+    let mut byte = 0;
+    while byte < table.len() {
+        let mut crc = (byte as u16) << 8;
+        let mut bit = 0;
+        while bit < 8 {
+            crc = (crc << 1) ^ if crc & 0x8000 != 0 { 0x8005 } else { 0 };
+            bit += 1;
+        }
+        table[byte] = crc;
+        byte += 1;
+    }
+    table
+};
 fn residue(data: &[u8]) -> u16 {
     let mut crc = 0_u16;
     for &byte in data {
-        crc ^= u16::from(byte) << 8;
-        for _ in 0..8 {
-            crc = (crc << 1) ^ if crc & 0x8000 != 0 { 0x8005 } else { 0 };
-        }
+        let index = usize::from((crc >> 8) as u8 ^ byte);
+        crc = (crc << 8) ^ CRC_TABLE[index];
     }
     crc
 }
@@ -311,7 +407,7 @@ struct FrameState {
     coupling_end: usize,
     band_map: [usize; 18],
     bands: usize,
-    coordinates: [[f64; 18]; 5],
+    coordinates: [[crate::Coefficient; 18]; 5],
     has_coordinates: [bool; 5],
     phase_enabled: bool,
     phase: [bool; 18],
@@ -446,6 +542,13 @@ impl FrameState {
                     for band in 0..self.bands {
                         let exp = small(bits, 4)?;
                         let mantissa = bits.read(4)?;
+                        #[cfg(feature = "f32-synthesis")]
+                        let fraction = if exp == 15 {
+                            f32::from(mantissa) / 16.0
+                        } else {
+                            f32::from(mantissa + 16) / 32.0
+                        };
+                        #[cfg(not(feature = "f32-synthesis"))]
                         let fraction = if exp == 15 {
                             f64::from(mantissa) / 16.0
                         } else {
@@ -593,13 +696,18 @@ impl FrameState {
         Ok(())
     }
 
+    #[allow(clippy::too_many_lines)] // The ordered AC-3 block phases share syntax state.
     fn decode_block(
         &mut self,
         bits: &mut Bits<'_>,
         format: AudioFormat,
         block: usize,
         random: &mut u32,
+        #[cfg(feature = "profile")] clock: Option<fn() -> u64>,
+        #[cfg(feature = "profile")] profile: &mut DecodeProfile,
     ) -> Result<(), DecodeError> {
+        #[cfg(feature = "profile")]
+        let started = clock.map(|clock| clock());
         let nf = format.full_bandwidth_channels();
         for flag in &mut self.short[..nf] {
             *flag = bits.flag()?;
@@ -614,6 +722,10 @@ impl FrameState {
         self.coupling_info(bits, format, block)?;
         self.exponents(bits, format)?;
         self.allocation_info(bits, format)?;
+        #[cfg(feature = "profile")]
+        record_phase(clock, started, &mut profile.block_syntax);
+        #[cfg(feature = "profile")]
+        let started = clock.map(|clock| clock());
         let active =
             |ch: usize| ch < nf || (ch == LFE && format.lfe) || (ch == COUPLING && self.coupling);
         let zero = self.parameters.coarse_snr == 0
@@ -637,6 +749,10 @@ impl FrameState {
                 channel.coeff.fill(0.0);
             }
         }
+        #[cfg(feature = "profile")]
+        record_phase(clock, started, &mut profile.allocation);
+        #[cfg(feature = "profile")]
+        let started = clock.map(|clock| clock());
         let mut groups = Groups::default();
         let mut coupling_read = false;
         for ch in 0..nf {
@@ -661,6 +777,10 @@ impl FrameState {
         if format.lfe {
             unpack(bits, &mut groups, &mut self.channels[LFE], false, random)?;
         }
+        #[cfg(feature = "profile")]
+        record_phase(clock, started, &mut profile.mantissas);
+        #[cfg(feature = "profile")]
+        let started = clock.map(|clock| clock());
         if self.coupling {
             for ch in 0..nf {
                 if !self.coupled[ch] {
@@ -699,6 +819,8 @@ impl FrameState {
                 }
             }
         }
+        #[cfg(feature = "profile")]
+        record_phase(clock, started, &mut profile.coupling);
         Ok(())
     }
 }
@@ -802,18 +924,36 @@ fn unpack(
 
 #[cfg(test)]
 mod tests {
-    use super::{Channel, decode_exponents};
+    use super::{Channel, decode_exponents, residue};
     use crate::bits::Bits;
+
+    #[test]
+    fn crc_byte_table_matches_bit_serial_remainder() {
+        let mut data = [0; 2048];
+        let mut state = 0x54a3_951du32;
+        for byte in &mut data {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *byte = (state >> 24) as u8;
+        }
+        for len in [0, 1, 2, 17, 255, 1024, data.len()] {
+            let mut serial = 0_u16;
+            for &byte in &data[..len] {
+                serial ^= u16::from(byte) << 8;
+                for _ in 0..8 {
+                    serial = (serial << 1) ^ if serial & 0x8000 != 0 { 0x8005 } else { 0 };
+                }
+            }
+            assert_eq!(residue(&data[..len]), serial);
+        }
+    }
 
     #[test]
     fn expands_all_exponent_strategies_and_coupling_origin() {
         // Absolute 10, then base-5 digits 3,1,2: deltas +1,-1,0.
         let data = [0b1010_1010, 0b0100_0000];
         for (strategy, repeat) in [(1, 1), (2, 2), (3, 4)] {
-            let mut channel = Channel {
-                end: 1 + 3 * repeat,
-                ..Channel::default()
-            };
+            let mut channel = Channel::default();
+            channel.end = 1 + 3 * repeat;
             let mut bits = Bits::new(&data, 0);
             decode_exponents(&mut bits, &mut channel, strategy, false).unwrap();
             assert_eq!(channel.exponents[0], 10);
@@ -825,11 +965,9 @@ mod tests {
             );
             assert_eq!(bits.position, 11);
         }
-        let mut coupled = Channel {
-            start: 37,
-            end: 40,
-            ..Channel::default()
-        };
+        let mut coupled = Channel::default();
+        coupled.start = 37;
+        coupled.end = 40;
         decode_exponents(&mut Bits::new(&data, 0), &mut coupled, 1, true).unwrap();
         assert_eq!(&coupled.exponents[37..40], &[21, 20, 20]);
         assert_eq!(coupled.exponents[36], 0);
@@ -837,10 +975,8 @@ mod tests {
 
     #[test]
     fn rejects_exponent_underflow_and_missing_reuse() {
-        let mut channel = Channel {
-            end: 4,
-            ..Channel::default()
-        };
+        let mut channel = Channel::default();
+        channel.end = 4;
         assert!(decode_exponents(&mut Bits::new(&[], 0), &mut channel, 0, false).is_err());
         assert!(decode_exponents(&mut Bits::new(&[0, 0], 0), &mut channel, 1, false).is_err());
     }

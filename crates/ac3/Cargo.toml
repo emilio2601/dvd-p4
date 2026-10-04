@@ -11,3 +11,4 @@ workspace = true
 [features]
 default = []
 f32-synthesis = []
+profile = []

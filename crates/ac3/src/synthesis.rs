@@ -99,6 +99,19 @@ macro_rules! synthesis_kernel {
 
         type Inverse = fn(&[$scalar; 256], usize, usize, &mut [$scalar; 128], &mut [$scalar; 128]);
 
+        #[inline(always)]
+        #[allow(clippy::cast_possible_truncation)]
+        fn write_sample(
+            index: usize,
+            current: $scalar,
+            next: $scalar,
+            delay: &mut [$scalar; 256],
+            output: &mut [f32; 256],
+        ) {
+            output[index] = (2.0 * (current + delay[index])).clamp(-1.0, 1.0) as f32;
+            delay[index] = next;
+        }
+
         pub(super) fn transform_with(
             coeff: &[$scalar; 256],
             short: bool,
@@ -108,42 +121,73 @@ macro_rules! synthesis_kernel {
         ) {
             let mut re = [0.0; 128];
             let mut im = [0.0; 128];
-            let mut time = [0.0; 512];
             if short {
                 let mut re2 = [0.0; 128];
                 let mut im2 = [0.0; 128];
                 inverse(coeff, 2, 0, &mut re, &mut im);
                 inverse(coeff, 2, 1, &mut re2, &mut im2);
                 for n in 0..64 {
-                    time[2 * n] = -im[n] * WINDOW[2 * n];
-                    time[2 * n + 1] = re[63 - n] * WINDOW[2 * n + 1];
-                    time[128 + 2 * n] = -re[n] * WINDOW[128 + 2 * n];
-                    time[129 + 2 * n] = im[63 - n] * WINDOW[129 + 2 * n];
-                    time[256 + 2 * n] = -re2[n] * WINDOW[255 - 2 * n];
-                    time[257 + 2 * n] = im2[63 - n] * WINDOW[254 - 2 * n];
-                    time[384 + 2 * n] = im2[n] * WINDOW[127 - 2 * n];
-                    time[385 + 2 * n] = -re2[63 - n] * WINDOW[126 - 2 * n];
+                    write_sample(
+                        2 * n,
+                        -im[n] * WINDOW[2 * n],
+                        -re2[n] * WINDOW[255 - 2 * n],
+                        delay,
+                        output,
+                    );
+                    write_sample(
+                        2 * n + 1,
+                        re[63 - n] * WINDOW[2 * n + 1],
+                        im2[63 - n] * WINDOW[254 - 2 * n],
+                        delay,
+                        output,
+                    );
+                    write_sample(
+                        128 + 2 * n,
+                        -re[n] * WINDOW[128 + 2 * n],
+                        im2[n] * WINDOW[127 - 2 * n],
+                        delay,
+                        output,
+                    );
+                    write_sample(
+                        129 + 2 * n,
+                        im[63 - n] * WINDOW[129 + 2 * n],
+                        -re2[63 - n] * WINDOW[126 - 2 * n],
+                        delay,
+                        output,
+                    );
                 }
             } else {
                 inverse(coeff, 1, 0, &mut re, &mut im);
                 for n in 0..64 {
-                    time[2 * n] = -im[64 + n] * WINDOW[2 * n];
-                    time[2 * n + 1] = re[63 - n] * WINDOW[2 * n + 1];
-                    time[128 + 2 * n] = -re[n] * WINDOW[128 + 2 * n];
-                    time[129 + 2 * n] = im[127 - n] * WINDOW[129 + 2 * n];
-                    time[256 + 2 * n] = -re[64 + n] * WINDOW[255 - 2 * n];
-                    time[257 + 2 * n] = im[63 - n] * WINDOW[254 - 2 * n];
-                    time[384 + 2 * n] = im[n] * WINDOW[127 - 2 * n];
-                    time[385 + 2 * n] = -re[127 - n] * WINDOW[126 - 2 * n];
+                    write_sample(
+                        2 * n,
+                        -im[64 + n] * WINDOW[2 * n],
+                        -re[64 + n] * WINDOW[255 - 2 * n],
+                        delay,
+                        output,
+                    );
+                    write_sample(
+                        2 * n + 1,
+                        re[63 - n] * WINDOW[2 * n + 1],
+                        im[63 - n] * WINDOW[254 - 2 * n],
+                        delay,
+                        output,
+                    );
+                    write_sample(
+                        128 + 2 * n,
+                        -re[n] * WINDOW[128 + 2 * n],
+                        im[n] * WINDOW[127 - 2 * n],
+                        delay,
+                        output,
+                    );
+                    write_sample(
+                        129 + 2 * n,
+                        im[127 - n] * WINDOW[129 + 2 * n],
+                        -re[127 - n] * WINDOW[126 - 2 * n],
+                        delay,
+                        output,
+                    );
                 }
-            }
-            for n in 0..256 {
-                // Output is bounded floating-point PCM. The overlap remains unclipped.
-                #[allow(clippy::cast_possible_truncation)]
-                {
-                    output[n] = (2.0 * (time[n] + delay[n])).clamp(-1.0, 1.0) as f32;
-                }
-                delay[n] = time[256 + n];
             }
         }
     };
@@ -177,19 +221,25 @@ mod single {
     synthesis_kernel!(f32);
 }
 
+#[cfg(feature = "f32-synthesis")]
+type DelaySample = f32;
+#[cfg(not(feature = "f32-synthesis"))]
+type DelaySample = f64;
+
+#[allow(clippy::cast_possible_truncation)]
 pub(crate) fn transform(
-    coeff: &[f64; 256],
+    coeff: &[crate::Coefficient; 256],
     short: bool,
-    delay: &mut [f64; 256],
+    delay: &mut [DelaySample; 256],
     output: &mut [f32; 256],
 ) {
     #[cfg(feature = "f32-synthesis")]
-    transform_single(coeff, short, delay, output);
+    single::transform_with(coeff, short, delay, output, single::inverse);
     #[cfg(not(feature = "f32-synthesis"))]
     scalar::transform_with(coeff, short, delay, output, scalar::inverse);
 }
 
-#[cfg(any(feature = "f32-synthesis", test))]
+#[cfg(test)]
 #[allow(clippy::cast_possible_truncation)]
 fn transform_single(
     coeff: &[f64; 256],
