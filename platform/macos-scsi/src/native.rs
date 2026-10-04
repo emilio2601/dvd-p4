@@ -101,7 +101,9 @@ struct CfObject(sys::CFTypeRef);
 
 impl CfObject {
     fn new(value: sys::CFTypeRef) -> Option<Self> {
-        (!value.is_null()).then_some(Self(value))
+        // Create the owner only for a live pointer. Dropping a null owner
+        // calls CFRelease with null and traps on macOS.
+        (!value.is_null()).then(|| Self(value))
     }
 
     fn string(value: &CStr) -> Result<Self, MacScsiError> {
@@ -657,3 +659,14 @@ pub(crate) struct RawCompletion {
 // The host moves this owned connection to one worker. Commands require &mut
 // self, and the connection is released only after that worker drops it.
 unsafe impl Send for NativeDevice {}
+
+#[cfg(test)]
+mod tests {
+    use super::CfObject;
+    use std::ptr;
+
+    #[test]
+    fn missing_cf_property_has_no_object_to_release() {
+        assert!(CfObject::new(ptr::null()).is_none());
+    }
+}
