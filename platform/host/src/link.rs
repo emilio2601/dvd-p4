@@ -51,9 +51,8 @@ const TTY_BAUD_RATE: u32 = 115_200;
 const IN_QUEUE_DEPTH: usize = 64;
 /// Bytes requested by each bulk IN transfer; rounded up to whole packets.
 ///
-/// A transfer completes only on a short packet or when it fills, and the P4
-/// streams frames back to back, so a 64 KiB transfer held the stream back
-/// long enough to starve playback. Stay near the kernel `cdc_acm` read size.
+/// A transfer completes only on a short packet or when it fills. Larger
+/// transfers delayed the stream in raw DVD playback checks.
 const IN_TRANSFER_BYTES: usize = 2 * 1024;
 /// Bulk OUT transfers that may be in flight before a write blocks.
 const OUT_QUEUE_DEPTH: usize = 16;
@@ -374,9 +373,14 @@ impl Outbound {
     }
 
     fn recycle(&mut self, completion: Completion) -> io::Result<()> {
+        let expected = completion.buffer.len();
+        let actual = completion.actual_len;
         self.idle.push(completion.buffer);
         match completion.status {
-            Ok(()) => Ok(()),
+            Ok(()) if actual == expected => Ok(()),
+            Ok(()) => Err(io::Error::other(format!(
+                "short USB OUT transfer: {actual} of {expected} bytes"
+            ))),
             Err(TransferError::Cancelled) => Err(io::Error::from(io::ErrorKind::TimedOut)),
             Err(error) => Err(io::Error::from(error)),
         }

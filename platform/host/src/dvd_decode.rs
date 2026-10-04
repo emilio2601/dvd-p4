@@ -126,6 +126,7 @@ pub(crate) struct AudioTrack {
 }
 
 pub(crate) trait Observer {
+    fn startup_stage(&mut self, _stage: &'static str) {}
     fn seek_target(&self) -> Option<u64> {
         None
     }
@@ -223,7 +224,10 @@ pub(crate) fn decode_cached(
 ) -> Result<()> {
     observer.poll()?;
     let started = Instant::now();
-    let mut udf = UdfReader::mount(DvdBlockDevice::open(&options.source)?).map_err(invalid)?;
+    let device = DvdBlockDevice::open(&options.source)?;
+    observer.startup_stage("drive open");
+    let mut udf = UdfReader::mount(device).map_err(invalid)?;
+    observer.startup_stage("source mounted");
     let manager_bytes = read_ifo(&mut udf, "VIDEO_TS.IFO")?;
     let manager = VideoManager::parse(&manager_bytes).map_err(invalid)?;
     if options.title > manager.title_count() {
@@ -247,6 +251,7 @@ pub(crate) fn decode_cached(
     )
     .map_err(invalid)?;
     let files = vob_files(&mut udf, title.title_set)?;
+    observer.startup_stage("VOB files located");
     let total_sectors: u64 = files
         .iter()
         .map(|file| file.information_length / vob_route::SECTOR_BYTES)
@@ -274,6 +279,9 @@ pub(crate) fn decode_cached(
         Streams::with_output(route.audio(), cut_selection, observer.output_channels())?;
     observer.tracks(audio_tracks(route, set, options.audio))?;
     streams.output.hash = hash;
+    if hash {
+        streams.video.enable_picture_budget();
+    }
     let cells = (route.first_cell()..=route.last_cell())
         .map(|n| route.cell(n).map_err(invalid))
         .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -291,6 +299,7 @@ pub(crate) fn decode_cached(
         None,
         observer,
     )?;
+    observer.startup_stage("seek cache ready");
     let mut input = vec![0; 32 * 2048];
     let mut ps_digest = Sha256::new();
     let mut sectors = 0_u64;
@@ -381,11 +390,24 @@ pub(crate) fn decode_route_cached_source(
     observer: &mut dyn Observer,
     cache: &mut crate::dvd_seek::Cache,
 ) -> Result<()> {
+    observer.poll()?;
+    let device = DvdBlockDevice::open(source)?;
+    observer.startup_stage("drive open");
+    let mut udf = UdfReader::mount(device).map_err(invalid)?;
+    observer.startup_stage("source mounted");
+    decode_route_cached_udf(&mut udf, route, observer, cache)
+}
+
+pub(crate) fn decode_route_cached_udf(
+    udf: &mut UdfReader<DvdBlockDevice>,
+    route: &crate::dvd_navigation::Route,
+    observer: &mut dyn Observer,
+    cache: &mut crate::dvd_seek::Cache,
+) -> Result<()> {
     use crate::dvd_navigation::Domain;
     observer.poll()?;
-    let mut udf = UdfReader::mount(DvdBlockDevice::open(source)?).map_err(invalid)?;
     let files = match route.position.domain {
-        Domain::Title(n) => vob_files(&mut udf, n)?,
+        Domain::Title(n) => vob_files(udf, n)?,
         domain => {
             let name = vob_route::menu_vob_name(domain).expect("menu domain has one VOB");
             let file = udf.find(&["VIDEO_TS", &name]).map_err(invalid)?;
@@ -395,6 +417,7 @@ pub(crate) fn decode_route_cached_source(
             vec![file]
         }
     };
+    observer.startup_stage("VOB files located");
     let total: u64 = files.iter().map(|f| f.information_length / 2048).sum();
     let mut streams = Streams::with_output(route.audio, true, observer.output_channels())?;
     streams.output.hash = false;
@@ -402,7 +425,7 @@ pub(crate) fn decode_route_cached_source(
     let mut storage = vec![0; MAX_UNIT_BYTES];
     let mut parser = ProgramStreamParser::new(&mut storage);
     let title_ifo = match route.position.domain {
-        Domain::Title(n) => Some(read_ifo(&mut udf, &format!("VTS_{n:02}_0.IFO"))?),
+        Domain::Title(n) => Some(read_ifo(udf, &format!("VTS_{n:02}_0.IFO"))?),
         _ => None,
     };
     let title_set = title_ifo
@@ -418,7 +441,7 @@ pub(crate) fn decode_route_cached_source(
             .flatten()
     });
     let anchor = cache.prepare_with_map(
-        &mut udf,
+        udf,
         &files,
         &route.cells,
         allow_local,
@@ -426,6 +449,7 @@ pub(crate) fn decode_route_cached_source(
         route.subpicture,
         observer,
     )?;
+    observer.startup_stage("seek cache ready");
     let mut input = vec![0; 32 * 2048];
     for cell in &route.cells {
         if anchor.is_some_and(|a| cell.last_sector.0 < a) {
@@ -709,6 +733,7 @@ impl Streams {
         }
         self.video
             .finish(|event| self.output.event(event, observer))?;
+        self.video.finish_picture_budget();
         if self.video.report().frames == 0 || (self.audio.is_some() && self.sample_frames == 0) {
             return Err(
                 "selected range contains no decoded video or selected audio samples".into(),

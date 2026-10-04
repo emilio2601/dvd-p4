@@ -2,12 +2,15 @@ use std::{
     error::Error,
     fmt,
     io::{self, Read, Write},
+    time::Instant,
 };
 
 use dvd_p4_mpeg2::{
-    DecodeLimits, DecodeStatus, DecodedFrame, FinishProgress, FrameLayout, Mpeg2Decoder,
+    CodedFrameKind, CodedFrameSyntax, DecodeLimits, DecodeProfileStage, DecodeProfiler,
+    DecodeStatus, DecodedFrame, FinishProgress, FrameLayout, Mpeg2Decoder, PresentationInfo,
     StreamingDecodeError, VideoEvent,
 };
+use dvd_p4_player_core::decode_budget::{DecodeBudgetSummary, DecodeBudgetWindow, PictureKind};
 
 use crate::{HostFrame, HostFrameStore, io_retry::read_retrying_interrupted};
 
@@ -29,14 +32,18 @@ pub struct DecodeReport {
 
 /// Host video decoder driven by elementary-stream payloads from a demuxer.
 pub struct IncrementalVideoDecoder {
-    decoder: Mpeg2Decoder<HostFrameStore>,
+    decoder: Mpeg2Decoder<HostFrameStore, HostFrameBudgetProfiler>,
     report: DecodeReport,
 }
 
 impl Default for IncrementalVideoDecoder {
     fn default() -> Self {
         Self {
-            decoder: Mpeg2Decoder::new(DecodeLimits::default(), HostFrameStore),
+            decoder: Mpeg2Decoder::new_profiled(
+                DecodeLimits::default(),
+                HostFrameStore,
+                HostFrameBudgetProfiler::default(),
+            ),
             report: DecodeReport::default(),
         }
     }
@@ -55,6 +62,11 @@ impl IncrementalVideoDecoder {
         push_and_emit(&mut self.decoder, bytes, &mut self.report, &mut emit)
     }
 
+    /// Enables coded-frame work reports for diagnostic ISO decoding.
+    pub fn enable_picture_budget(&mut self) {
+        self.decoder.profiler_mut().enabled = true;
+    }
+
     /// Drains reordered frames at the selected range's end.
     ///
     /// # Errors
@@ -66,10 +78,121 @@ impl IncrementalVideoDecoder {
         finish_and_emit(&mut self.decoder, &mut self.report, &mut emit)
     }
 
+    /// Prints a final partial coded-frame work window, if enabled.
+    pub fn finish_picture_budget(&mut self) {
+        self.decoder.profiler_mut().finish();
+    }
+
     #[must_use]
     pub const fn report(&self) -> DecodeReport {
         self.report
     }
+}
+
+#[derive(Default)]
+struct HostFrameBudgetProfiler {
+    enabled: bool,
+    started: Option<Instant>,
+    picture_work_ns: u64,
+    total_frames: u64,
+    window: DecodeBudgetWindow,
+}
+
+impl HostFrameBudgetProfiler {
+    fn finish(&mut self) {
+        if self.enabled
+            && let Some(summary) = self.window.finish()
+        {
+            print_picture_budget(summary, self.total_frames);
+        }
+    }
+}
+
+impl DecodeProfiler for HostFrameBudgetProfiler {
+    fn begin(&mut self, stage: DecodeProfileStage) {
+        if self.enabled && stage == DecodeProfileStage::PictureWork {
+            self.started = Some(Instant::now());
+        }
+    }
+
+    fn end(&mut self, stage: DecodeProfileStage) {
+        if self.enabled
+            && stage == DecodeProfileStage::PictureWork
+            && let Some(started) = self.started.take()
+        {
+            self.picture_work_ns = self
+                .picture_work_ns
+                .saturating_add(u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        }
+    }
+
+    fn frame_completed(&mut self, syntax: &CodedFrameSyntax, presentation: PresentationInfo) {
+        if !self.enabled {
+            return;
+        }
+        let duration = presentation.duration;
+        let budget_ns = u64::try_from(
+            u128::from(duration.numerator) * 1_000_000_000 / u128::from(duration.denominator),
+        )
+        .unwrap_or(u64::MAX);
+        let kind = match syntax.kind().expect("validated coded frame") {
+            CodedFrameKind::I => PictureKind::I,
+            CodedFrameKind::P => PictureKind::P,
+            CodedFrameKind::B => PictureKind::B,
+        };
+        self.total_frames += 1;
+        if let Some(summary) = self.window.record(
+            std::mem::take(&mut self.picture_work_ns),
+            budget_ns,
+            syntax.first_picture().source_range.start,
+            kind,
+        ) {
+            print_picture_budget(summary, self.total_frames);
+        }
+    }
+
+    fn stream_reset(&mut self) {
+        self.started = None;
+        self.picture_work_ns = 0;
+        self.finish();
+    }
+}
+
+fn print_picture_budget(summary: DecodeBudgetSummary, total_frames: u64) {
+    println!(
+        "host_picture_budget end_coded_frame={} frames={} frames_i={} frames_p={} frames_b={} \
+         over={} over_i={} over_p={} over_b={} \
+         work_total_us={} budget_total_us={} excess_total_us={} \
+         work_p50_us={} work_p95_us={} work_max_us={} \
+         excess_p50_us={} excess_p95_us={} excess_max_us={} \
+         first_source_offset={} last_source_offset={} \
+         work_max_source_offset={} work_max_kind={:?} \
+         worst_source_offset={} worst_kind={:?}",
+        total_frames,
+        summary.frames,
+        summary.frames_i,
+        summary.frames_p,
+        summary.frames_b,
+        summary.over_budget,
+        summary.over_i,
+        summary.over_p,
+        summary.over_b,
+        summary.total_work_us,
+        summary.total_budget_us,
+        summary.total_excess_us,
+        summary.median_work_us,
+        summary.p95_work_us,
+        summary.max_work_us,
+        summary.median_excess_us,
+        summary.p95_excess_us,
+        summary.max_excess_us,
+        summary.first_source_offset,
+        summary.last_source_offset,
+        summary.max_work_source_offset,
+        summary.max_work_kind,
+        summary.worst_source_offset,
+        summary.worst_kind,
+    );
 }
 
 /// Failure at a host I/O or portable decoder boundary.
@@ -263,8 +386,8 @@ pub(crate) fn visible_sample_count(layout: FrameLayout) -> u64 {
     luma + 2 * chroma
 }
 
-fn push_and_emit(
-    decoder: &mut Mpeg2Decoder<HostFrameStore>,
+fn push_and_emit<Profiler: DecodeProfiler>(
+    decoder: &mut Mpeg2Decoder<HostFrameStore, Profiler>,
     bytes: &[u8],
     report: &mut DecodeReport,
     emit: &mut impl FnMut(HostVideoEvent) -> io::Result<()>,
@@ -286,8 +409,8 @@ fn push_and_emit(
     }
 }
 
-fn finish_and_emit(
-    decoder: &mut Mpeg2Decoder<HostFrameStore>,
+fn finish_and_emit<Profiler: DecodeProfiler>(
+    decoder: &mut Mpeg2Decoder<HostFrameStore, Profiler>,
     report: &mut DecodeReport,
     emit: &mut impl FnMut(HostVideoEvent) -> io::Result<()>,
 ) -> Result<(), HostDecodeError> {

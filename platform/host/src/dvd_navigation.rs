@@ -32,8 +32,19 @@ impl Navigator {
         Self::open_source(&DriveSpec::Image(path.to_path_buf()))
     }
 
+    #[cfg(test)]
     pub fn open_source(source: &DriveSpec) -> Result<Self> {
-        let mut udf = UdfReader::mount(DvdBlockDevice::open(source)?).map_err(invalid)?;
+        Self::open_source_with_progress(source, |_| {}).map(|(navigation, _)| navigation)
+    }
+
+    pub fn open_source_with_progress(
+        source: &DriveSpec,
+        mut progress: impl FnMut(&'static str),
+    ) -> Result<(Self, UdfReader<DvdBlockDevice>)> {
+        let device = DvdBlockDevice::open(source)?;
+        progress("drive open");
+        let mut udf = UdfReader::mount(device).map_err(invalid)?;
+        progress("UDF mounted");
         let manager = read_ifo(&mut udf, "VIDEO_TS.IFO")?;
         let count = VideoManager::parse(&manager)
             .map_err(invalid)?
@@ -48,11 +59,15 @@ impl Navigator {
             }
             sets.push(bytes);
         }
-        Ok(Self(dvd_p4_playback::navigation::Navigator::from_metadata(
-            manager,
-            sets,
-            32 * 1024 * 1024,
-        )?))
+        progress("IFO metadata read");
+        Ok((
+            Self(dvd_p4_playback::navigation::Navigator::from_metadata(
+                manager,
+                sets,
+                32 * 1024 * 1024,
+            )?),
+            udf,
+        ))
     }
 }
 

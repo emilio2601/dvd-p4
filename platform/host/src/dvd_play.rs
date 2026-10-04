@@ -17,6 +17,8 @@ use std::{
 use crate::dvd_audio::AudioOutput;
 use crate::dvd_navigation::{Navigator, Route};
 use crate::dvd_overlay::{Assembly, Overlays};
+use crate::dvd_source::DvdBlockDevice;
+use dvd_p4_dvd_ifo::{AudioCodec, AudioStream};
 use dvd_p4_dvd_menu::vm::Action;
 use dvd_p4_host::{
     HostDecodedFrame,
@@ -33,6 +35,7 @@ use dvd_p4_player_core::presentation::{
     AudioConfig, AudioData, ChapterSelection, SampleFormat, VideoConfig, VideoFrame,
 };
 use dvd_p4_player_core::{AudioTimeline, PresentationPolicy, VideoDecision, VideoTimestamp};
+use dvd_p4_udf::UdfReader;
 use glium::{
     Surface,
     glutin::surface::WindowSurface,
@@ -49,6 +52,36 @@ const VIDEO_QUEUE: usize = 32;
 const CHANNEL_CAPACITY: usize = 16;
 const AUDIO_CAPACITY: u32 = 48_000;
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+fn local_log(started: Instant, message: std::fmt::Arguments<'_>) {
+    eprintln!("local +{:.3}s {message}", started.elapsed().as_secs_f64());
+}
+
+fn log_selected_audio(started: Instant, stream: AudioStream, output_channels: u8) {
+    let codec = match stream.codec {
+        AudioCodec::Lpcm => "LPCM",
+        AudioCodec::Ac3 => "AC-3",
+        AudioCodec::Dts => "DTS",
+        AudioCodec::Mp2 => "MP2",
+    };
+    if output_channels == 2 && stream.channels > 2 {
+        local_log(
+            started,
+            format_args!(
+                "audio selected codec={codec} source_channels={} output_channels=2 downmix=on",
+                stream.channels
+            ),
+        );
+    } else {
+        local_log(
+            started,
+            format_args!(
+                "audio selected codec={codec} source_channels={} output_channels={output_channels}",
+                stream.channels
+            ),
+        );
+    }
+}
 
 #[derive(Clone, Debug)]
 struct Request {
@@ -173,6 +206,7 @@ fn send(
 }
 
 struct Output<'a> {
+    started: Instant,
     captions: dvd_p4_cea608::Decoder,
     route: Option<Arc<Route>>,
     assembly: Assembly,
@@ -197,6 +231,12 @@ impl Output<'_> {
     }
 }
 impl Observer for Output<'_> {
+    fn startup_stage(&mut self, stage: &'static str) {
+        local_log(
+            self.started,
+            format_args!("decode {stage} epoch={}", self.epoch),
+        );
+    }
     fn seek_target(&self) -> Option<u64> {
         self.resume_tick
     }
@@ -333,6 +373,8 @@ fn worker(
     control: &Control,
     channel: &mpsc::SyncSender<Envelope>,
     output_channels: u8,
+    started: Instant,
+    mut initial_udf: Option<UdfReader<DvdBlockDevice>>,
 ) {
     let mut cache = crate::dvd_seek::Cache::for_live_playback();
     while let Some(request) = control.next() {
@@ -341,6 +383,7 @@ fn worker(
             options.audio = request.audio;
         }
         let mut output = Output {
+            started,
             captions: dvd_p4_cea608::Decoder::default(),
             route: None,
             assembly: Assembly::default(),
@@ -353,9 +396,35 @@ fn worker(
             channels: output_channels,
         };
         output.route.clone_from(&request.route);
+        if let Some(stream) = request.route.as_ref().and_then(|route| route.audio) {
+            log_selected_audio(started, stream, output_channels);
+        }
+        local_log(
+            started,
+            format_args!(
+                "decode start epoch={} chapter={} route={}",
+                request.epoch,
+                request.chapter,
+                if request.route.is_some() {
+                    "navigation"
+                } else {
+                    "direct"
+                }
+            ),
+        );
         let result = if let Some(route) = &request.route {
-            dvd_decode::decode_route_cached_source(&options.source, route, &mut output, &mut cache)
-                .and_then(|()| output.assembly.finish().map_err(Into::into))
+            let decoded = if let Some(mut udf) = initial_udf.take() {
+                output.startup_stage("source reused from navigation");
+                dvd_decode::decode_route_cached_udf(&mut udf, route, &mut output, &mut cache)
+            } else {
+                dvd_decode::decode_route_cached_source(
+                    &options.source,
+                    route,
+                    &mut output,
+                    &mut cache,
+                )
+            };
+            decoded.and_then(|()| output.assembly.finish().map_err(Into::into))
         } else {
             dvd_decode::decode_cached(&options, &mut output, false, &mut cache)
         };
@@ -429,6 +498,12 @@ impl Buffers {
 
 #[allow(clippy::struct_excessive_bools)] // Independent decoder, output, and menu completion states.
 struct Player {
+    started: Instant,
+    last_startup_log: Instant,
+    first_video_received: bool,
+    first_audio_received: bool,
+    first_audio_rendered: bool,
+    first_frame_presented: bool,
     first_chapter: u16,
     paused_at: Option<Instant>,
     cc_channel: usize,
@@ -516,10 +591,13 @@ impl Player {
                 .set_paused(self.menu_time_origin.elapsed(), true);
             self.paused_at = Some(Instant::now());
         }
-        eprintln!(
-            "local paused={} position_tick={:?}",
-            self.paused_at.is_some(),
-            self.position_tick
+        local_log(
+            self.started,
+            format_args!(
+                "paused={} position_tick={:?}",
+                self.paused_at.is_some(),
+                self.position_tick
+            ),
         );
         Ok(())
     }
@@ -646,9 +724,9 @@ impl Player {
         if let Some(renderer) = &mut self.renderer {
             renderer.set_overlay(&label)?;
         }
-        eprintln!(
-            "local audio track={number} resume_tick={:?}",
-            self.position_tick
+        local_log(
+            self.started,
+            format_args!("audio track={number} resume_tick={:?}", self.position_tick),
         );
         Ok(())
     }
@@ -744,7 +822,10 @@ impl Player {
         {
             renderer.clear()?;
         }
-        eprintln!("local seek epoch={epoch} chapter={chapter}");
+        local_log(
+            self.started,
+            format_args!("seek epoch={epoch} chapter={chapter}"),
+        );
         Ok(())
     }
 
@@ -772,6 +853,12 @@ impl Player {
                 }
                 Media::Opened(chapters) => self.chapters = chapters,
                 Media::Tracks(tracks) => {
+                    if let Some(track) = tracks
+                        .iter()
+                        .find(|track| track.number == self.selected_audio)
+                    {
+                        log_selected_audio(self.started, track.stream, self.audio.channels());
+                    }
                     self.tracks = tracks;
                 }
                 Media::Failed(error) => return Err(error.into()),
@@ -780,6 +867,16 @@ impl Player {
                     self.audio.play_pending()?;
                 }
                 Media::Video(picture) => {
+                    if !self.first_video_received {
+                        self.first_video_received = true;
+                        local_log(
+                            self.started,
+                            format_args!(
+                                "first video decoded epoch={} pts={}",
+                                self.buffers.epoch, picture.frame.pts_90khz
+                            ),
+                        );
+                    }
                     // A sparse audio mux can fill video before the normal audio prefill.
                     if self.buffers.video.len() == VIDEO_QUEUE {
                         self.audio.play_pending()?;
@@ -789,6 +886,16 @@ impl Player {
                     self.buffers.video.push_back(picture);
                 }
                 Media::Audio { output, samples } => {
+                    if !self.first_audio_received {
+                        self.first_audio_received = true;
+                        local_log(
+                            self.started,
+                            format_args!(
+                                "first audio decoded epoch={} frames={}",
+                                self.buffers.epoch, output.sample_frames
+                            ),
+                        );
+                    }
                     let packet = AudioData {
                         epoch: self.buffers.epoch,
                         pts_90khz: output.first_tick_720khz / 8,
@@ -832,6 +939,20 @@ impl Player {
             }
         }
         self.receive_media()?;
+        if !self.first_frame_presented && self.last_startup_log.elapsed() >= Duration::from_secs(2)
+        {
+            self.last_startup_log = Instant::now();
+            local_log(
+                self.started,
+                format_args!(
+                    "waiting for first frame video_decoded={} audio_decoded={} audio_queued={} video_queued={}",
+                    self.first_video_received,
+                    self.first_audio_received,
+                    self.audio.clock().queued_frames,
+                    self.buffers.video.len()
+                ),
+            );
+        }
         if self.paused_at.is_some() {
             if !self.has_picture
                 && let Some(tick) = self.position_tick
@@ -859,6 +980,16 @@ impl Player {
         }
         self.audio.take_released_frames();
         let clock = self.audio.clock();
+        if !self.first_audio_rendered && clock.rendered_frames != 0 {
+            self.first_audio_rendered = true;
+            local_log(
+                self.started,
+                format_args!(
+                    "audio rendering started queued_frames={}",
+                    clock.queued_frames
+                ),
+            );
+        }
         if clock.rendered_frames != self.last_rendered {
             self.last_motion = Instant::now();
             self.last_rendered = clock.rendered_frames;
@@ -927,26 +1058,32 @@ impl Player {
             && !self.finished
         {
             self.finished = true;
-            eprintln!(
-                "local finished epoch={} presented={} dropped={} audio={:?}",
-                self.buffers.epoch,
-                self.presented,
-                self.dropped,
-                self.audio.diagnostics()
+            local_log(
+                self.started,
+                format_args!(
+                    "finished epoch={} presented={} dropped={} audio={:?}",
+                    self.buffers.epoch,
+                    self.presented,
+                    self.dropped,
+                    self.audio.diagnostics()
+                ),
             );
         }
         self.menu_tick(presentation.pts_90khz)?;
         if !self.finished && self.last_progress.elapsed() >= Duration::from_secs(5) {
             self.last_progress = Instant::now();
-            eprintln!(
-                "local progress epoch={} chapter={} presented={} dropped={} audio_rendered={} audio_queued={} video_queued={}",
-                self.buffers.epoch,
-                self.chapter,
-                self.presented,
-                self.dropped,
-                clock.rendered_frames,
-                clock.queued_frames,
-                self.buffers.video.len()
+            local_log(
+                self.started,
+                format_args!(
+                    "progress epoch={} chapter={} presented={} dropped={} audio_rendered={} audio_queued={} video_queued={}",
+                    self.buffers.epoch,
+                    self.chapter,
+                    self.presented,
+                    self.dropped,
+                    clock.rendered_frames,
+                    clock.queued_frames,
+                    self.buffers.video.len()
+                ),
             );
         }
         Ok(())
@@ -976,6 +1113,13 @@ impl Player {
         self.chapter = picture.chapter;
         self.has_picture = true;
         self.presented += 1;
+        if !self.first_frame_presented {
+            self.first_frame_presented = true;
+            local_log(
+                self.started,
+                format_args!("first frame presented epoch={}", self.buffers.epoch),
+            );
+        }
         Ok(())
     }
 }
@@ -992,11 +1136,23 @@ pub(crate) fn run(options: &Options) -> Result<()> {
 }
 #[allow(deprecated, clippy::too_many_lines)]
 fn run_mode(options: &Options, menus: bool) -> Result<()> {
-    let mut navigation = if menus || options.end_chapter.is_none() {
-        Some(Navigator::open_source(&options.source)?)
+    let started = Instant::now();
+    local_log(
+        started,
+        format_args!("startup source={:?} first_play={menus}", options.source),
+    );
+    let (mut navigation, initial_udf) = if menus || options.end_chapter.is_none() {
+        local_log(started, format_args!("opening navigation metadata"));
+        let (navigation, udf) = Navigator::open_source_with_progress(&options.source, |stage| {
+            local_log(started, format_args!("navigation {stage}"));
+        })?;
+        (Some(navigation), Some(udf))
     } else {
-        None
+        (None, None)
     };
+    if navigation.is_some() {
+        local_log(started, format_args!("navigation metadata ready"));
+    }
     let route = navigation
         .as_mut()
         .map(|nav| {
@@ -1012,13 +1168,21 @@ fn run_mode(options: &Options, menus: bool) -> Result<()> {
         .flatten()
         .map(Arc::new);
     if navigation.is_some() && route.is_none() {
+        local_log(
+            started,
+            format_args!("navigation ended without a playback route"),
+        );
         return Ok(());
     }
+    local_log(started, format_args!("playback route ready"));
     let audio = CpalAudioSink::open_local(1, AUDIO_CAPACITY, options.output)?;
     let output_channels = audio.channels();
-    eprintln!(
-        "local audio={} output_channels={output_channels}",
-        audio.device_description()
+    local_log(
+        started,
+        format_args!(
+            "audio ready device={} output_channels={output_channels}",
+            audio.device_description()
+        ),
     );
     let event_loop = EventLoop::builder().build()?;
     let (window, display) = glium::backend::glutin::SimpleWindowBuilder::new()
@@ -1028,6 +1192,7 @@ fn run_mode(options: &Options, menus: bool) -> Result<()> {
     let mut initial = display.draw();
     initial.clear_color(0.0, 0.0, 0.0, 1.0);
     initial.finish()?;
+    local_log(started, format_args!("window ready"));
     let control = Arc::new(Control::new(options.chapter));
     if route.is_some() {
         control.seek(Request {
@@ -1041,9 +1206,23 @@ fn run_mode(options: &Options, menus: bool) -> Result<()> {
     let (sender, receiver) = mpsc::sync_channel(CHANNEL_CAPACITY);
     let worker_control = Arc::clone(&control);
     let worker_options = options.clone();
-    let decode =
-        thread::spawn(move || worker(worker_options, &worker_control, &sender, output_channels));
+    let decode = thread::spawn(move || {
+        worker(
+            worker_options,
+            &worker_control,
+            &sender,
+            output_channels,
+            started,
+            initial_udf,
+        );
+    });
     let mut player = Player {
+        started,
+        last_startup_log: started,
+        first_video_received: false,
+        first_audio_received: false,
+        first_audio_rendered: false,
+        first_frame_presented: false,
         first_chapter: options.chapter,
         paused_at: None,
         cc_channel: 0,
@@ -1283,7 +1462,9 @@ mod tests {
         });
         let (sender, receiver) = mpsc::sync_channel(64);
         let worker_control = Arc::clone(&control);
-        let worker = thread::spawn(move || super::worker(options, &worker_control, &sender, 2));
+        let worker = thread::spawn(move || {
+            super::worker(options, &worker_control, &sender, 2, Instant::now(), None);
+        });
         let started = Instant::now();
         let mut video = Vec::new();
         let mut audio = Vec::new();
@@ -1330,6 +1511,7 @@ mod tests {
         let control = Control::new(1);
         let (sender, _) = mpsc::sync_channel(2);
         let mut output = Output {
+            started: Instant::now(),
             captions: dvd_p4_cea608::Decoder::default(),
             route: None,
             assembly: Assembly::default(),
@@ -1359,6 +1541,7 @@ mod tests {
         let control = Control::new(1);
         let (sender, receiver) = mpsc::sync_channel(2);
         let mut output = Output {
+            started: Instant::now(),
             captions: dvd_p4_cea608::Decoder::default(),
             route: None,
             assembly: Assembly::default(),
@@ -1425,7 +1608,14 @@ mod tests {
             let worker_control = Arc::clone(&control);
             let worker_options = options.clone();
             let worker = thread::spawn(move || {
-                super::worker(worker_options, &worker_control, &sender, output_channels);
+                super::worker(
+                    worker_options,
+                    &worker_control,
+                    &sender,
+                    output_channels,
+                    Instant::now(),
+                    None,
+                );
             });
             for (epoch, audio, tick) in [(1, 1, None), (2, 2, Some(800_003)), (3, 1, Some(800_003))]
             {
@@ -1509,7 +1699,9 @@ mod tests {
         });
         let (sender, receiver) = mpsc::sync_channel(16);
         let worker_control = Arc::clone(&control);
-        let worker = thread::spawn(move || super::worker(options, &worker_control, &sender, 2));
+        let worker = thread::spawn(move || {
+            super::worker(options, &worker_control, &sender, 2, Instant::now(), None);
+        });
         let mut tick = None;
         for epoch in 1..=3 {
             let mut overlays = Overlays::default();
@@ -1613,7 +1805,9 @@ mod tests {
         });
         let (sender, receiver) = mpsc::sync_channel(16);
         let worker_control = Arc::clone(&control);
-        let worker = thread::spawn(move || super::worker(options, &worker_control, &sender, 2));
+        let worker = thread::spawn(move || {
+            super::worker(options, &worker_control, &sender, 2, Instant::now(), None);
+        });
         let mut first = true;
         loop {
             match receiver

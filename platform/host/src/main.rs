@@ -100,9 +100,12 @@ fn run_probe(args: &mut impl Iterator<Item = std::ffi::OsString>) -> Result<(), 
         Some("link") => {
             exactly_one_path(args).and_then(|link| probe_link(&LinkSpec::parse(&link)?))
         }
+        Some("throughput") => {
+            exactly_one_path(args).and_then(|link| probe_link_throughput(&LinkSpec::parse(&link)?))
+        }
         Some("drive") => exactly_one_path(args)
             .and_then(|drive| scsi_probe::probe_drive(&DriveSpec::parse(&drive)?)),
-        _ => Err("probe needs audio, video, link, or drive".into()),
+        _ => Err("probe needs audio, video, link, throughput, or drive".into()),
     }
 }
 
@@ -200,7 +203,7 @@ fn benchmark_arguments(
 fn print_usage(program: &Path) {
     let program = program.file_name().unwrap_or_default().to_string_lossy();
     eprintln!(
-        "usage:\n  {program} play [SOURCE] [--p4 LINK] [--first-play] [--title N] [--chapter N] [--end-chapter N] [--audio N] [--stereo | --speaker-map FL,FR,FC,LFE,SL,SR]\n  {program} inspect-dvd IMAGE.iso\n  {program} decode-dvd IMAGE.iso [--title N] [--chapter N] [--end-chapter N] [--audio N]\n  {program} inspect-ps INPUT.mpg\n  {program} serve LINK DRIVE\n  {program} m2v {{inspect|decode|compare|benchmark}} ...\n  {program} probe {{audio|video|link|drive}} ...\n\nWithout SOURCE, play selects one optical /dev/diskN drive on macOS or one /dev/srN drive on Linux. Playback checks that it is an optical drive. SOURCE can be an ISO path, iso:PATH, a Linux SCSI node (/dev/bsg/*, /dev/sg*, /dev/sr*), or a macOS optical drive (/dev/diskN). Without --p4, decoding runs on the host.\nplay follows the disc's first-play commands by default. --title, --chapter, or --end-chapter selects direct title playback. --first-play explicitly requests disc startup.\n--p4 selects P4 decoding and needs a CDC ACM tty path or usb[:VVVV:PPPP[:SERIAL]] link (default 303a:4001). --end-chapter and speaker options need host decoding.\n--first-play cannot be combined with title or chapter selection."
+        "usage:\n  {program} play [SOURCE] [--p4 LINK] [--first-play] [--title N] [--chapter N] [--end-chapter N] [--audio N] [--stereo | --speaker-map FL,FR,FC,LFE,SL,SR]\n  {program} inspect-dvd IMAGE.iso\n  {program} decode-dvd IMAGE.iso [--title N] [--chapter N] [--end-chapter N] [--audio N]\n  {program} inspect-ps INPUT.mpg\n  {program} serve LINK DRIVE\n  {program} m2v {{inspect|decode|compare|benchmark}} ...\n  {program} probe {{audio|video|link|throughput|drive}} ...\n\nWithout SOURCE, play selects one optical /dev/diskN drive on macOS or one /dev/srN drive on Linux. Playback checks that it is an optical drive. SOURCE can be an ISO path, iso:PATH, a Linux SCSI node (/dev/bsg/*, /dev/sg*, /dev/sr*), or a macOS optical drive (/dev/diskN). Without --p4, decoding runs on the host.\nplay follows the disc's first-play commands by default. --title, --chapter, or --end-chapter selects direct title playback. --first-play explicitly requests disc startup.\n--p4 selects P4 decoding and needs a CDC ACM tty path or usb[:VVVV:PPPP[:SERIAL]] link (default 303a:4001). --end-chapter and speaker options need host decoding.\n--first-play cannot be combined with title or chapter selection."
     );
 }
 
@@ -303,6 +306,67 @@ fn probe_link(spec: &LinkSpec) -> Result<(), Box<dyn Error>> {
                     }
                 }
             }
+        }
+    }
+}
+
+fn probe_link_throughput(spec: &LinkSpec) -> Result<(), Box<dyn Error>> {
+    use std::{io::Read, time::Duration};
+
+    use dvd_p4_host::link::Link;
+
+    const EXPECTED_BYTES: u32 = 64 * 1024 * 1024;
+    const EXPECTED_PATTERN: u8 = 0xa5;
+
+    let mut link = Link::open(spec, Duration::from_secs(10), Duration::from_secs(10))?;
+    println!("link={}", link.description());
+    link.write_all(b"DVDP4-TX/1\n")?;
+    link.flush()?;
+    let ready = read_link_line(&mut link)?;
+    if ready != format!("DVDP4-TX-READY/1 bytes={EXPECTED_BYTES}") {
+        return Err(format!("unexpected throughput response: {ready}").into());
+    }
+
+    let started = Instant::now();
+    let mut remaining = usize::try_from(EXPECTED_BYTES)?;
+    let mut buffer = vec![0_u8; 256 * 1024];
+    while remaining != 0 {
+        let request = remaining.min(buffer.len());
+        link.read_exact(&mut buffer[..request])?;
+        if buffer[..request]
+            .iter()
+            .any(|&byte| byte != EXPECTED_PATTERN)
+        {
+            return Err("throughput payload pattern mismatch".into());
+        }
+        remaining -= request;
+    }
+    let elapsed = started.elapsed();
+    let result = read_link_line(&mut link)?;
+    if !result.starts_with("DVDP4-TX-OK/1 ") {
+        return Err(format!("unexpected throughput result: {result}").into());
+    }
+    let mib_per_second = f64::from(EXPECTED_BYTES) / elapsed.as_secs_f64() / (1024.0 * 1024.0);
+    println!(
+        "host_receive bytes={EXPECTED_BYTES} elapsed_us={} mib_s={mib_per_second:.3}",
+        elapsed.as_micros()
+    );
+    println!("{result}");
+    Ok(())
+}
+
+fn read_link_line(link: &mut dvd_p4_host::link::Link) -> Result<String, Box<dyn Error>> {
+    use std::io::Read;
+
+    let mut response = Vec::with_capacity(128);
+    let mut byte = [0_u8; 1];
+    loop {
+        link.read_exact(&mut byte)?;
+        match byte[0] {
+            b'\n' => return Ok(String::from_utf8(response)?),
+            b'\r' => {}
+            _ if response.len() < 512 => response.push(byte[0]),
+            _ => return Err("link response line exceeds 512 bytes".into()),
         }
     }
 }

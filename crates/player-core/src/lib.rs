@@ -2,6 +2,7 @@
 #![doc = "Portable audio-master presentation timing and bounded credit policy."]
 
 pub mod control;
+pub mod decode_budget;
 pub mod geometry;
 pub mod menu_timing;
 pub mod output;
