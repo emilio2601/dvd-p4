@@ -271,6 +271,7 @@ fn audio(
         0 if channels <= 6 => crate::AudioCodec::Ac3,
         4 if channels == 2 && format & 0xc0 == 0 => crate::AudioCodec::Lpcm,
         6 => crate::AudioCodec::Dts,
+        2 if channels <= 2 && format & 0xc0 == 0 => crate::AudioCodec::Mp2,
         _ => return Err(file.error(offset, ErrorKind::Reference)),
     };
     if attribute & 0x13 != 0 || format & 0x38 != 0 {

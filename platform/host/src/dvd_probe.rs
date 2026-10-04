@@ -56,6 +56,17 @@ pub(crate) fn inspect(path: &Path) -> Result<(), Box<dyn Error>> {
             title.playback_flags,
             set.pgc_count()
         );
+        let first_pgc = set
+            .pgc(set.chapter(local_title, 1).map_err(invalid)?.pgc)
+            .map_err(invalid)?;
+        for track in 1..=8 {
+            if let Ok(Some(stream)) = set.audio(false, first_pgc, track) {
+                println!(
+                    "title={number} audio_track={track} codec={:?} channels={}",
+                    stream.codec, stream.channels
+                );
+            }
+        }
         for n in 1..=set.pgc_count() {
             let pgc = set.pgc(n).map_err(invalid)?;
             println!(

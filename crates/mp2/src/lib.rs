@@ -1,7 +1,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-//! Allocation-free scalar MPEG-1 Layer II decoding. See `docs/MP2.md`.
+//! Allocation-free scalar MPEG-1 Layer II decoding. See `docs/AUDIO_FORMATS.md`.
 //! The caller supplies complete elementary-stream frames and all storage.
 
 mod allocation;

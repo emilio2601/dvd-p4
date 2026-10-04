@@ -1,4 +1,5 @@
 //! DVD audio routing and PCM output. See `docs/DVD_FORMATS.md` and `docs/AC3.md`.
+use crate::mp2_audio::Mp2PacketStream;
 use dvd_p4_ac3::{AudioFormat, Decoder, FrameHeader, MixMetadata, Workspace};
 use dvd_p4_dts::{
     CodedSubframe, CoreHeader, DvdFrameAssembler, Frame as DtsFrame, MAX_PRIMARY_CHANNELS,
@@ -7,6 +8,7 @@ use dvd_p4_dts::{
 };
 use dvd_p4_dvd_ifo::{AudioCodec, AudioStream};
 use dvd_p4_dvd_lpcm::Decoder as LpcmDecoder;
+use dvd_p4_mp2::{Decoder as Mp2Decoder, SAMPLES_PER_FRAME, Workspace as Mp2Workspace};
 use dvd_p4_mpeg_ps::MAX_UNIT_BYTES;
 use std::{io, time::Instant};
 
@@ -25,6 +27,7 @@ enum Codec {
     Lpcm(LpcmDecoder, Vec<u8>),
     Ac3(Box<Ac3Packets>),
     Dts(Box<DtsPackets>),
+    Mp2(Box<Mp2Packets>),
 }
 pub struct Audio {
     selected: AudioStream,
@@ -64,6 +67,10 @@ impl Audio {
             )?)),
             AudioCodec::Dts => Codec::Dts(Box::new(DtsPackets::new(
                 selected.stream_number,
+                selected.channels,
+                output_channels,
+            )?)),
+            AudioCodec::Mp2 => Codec::Mp2(Box::new(Mp2Packets::new(
                 selected.channels,
                 output_channels,
             )?)),
@@ -137,6 +144,27 @@ impl Audio {
                 decoder.push(payload, pts, &mut emit)?;
                 Ok(0)
             }
+            Codec::Mp2(_) => Ok(0),
+        }
+    }
+
+    /// Routes a selected MPEG audio PES payload to MP2 PCM.
+    /// # Errors
+    /// Rejects malformed frames, timestamps, or failed output delivery.
+    pub fn push_mpeg(
+        &mut self,
+        stream_id: u8,
+        payload: &[u8],
+        pts: Option<u64>,
+        mut emit: impl FnMut(AudioOutput, &[u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        if self.selected.codec != AudioCodec::Mp2 || stream_id != self.selected.substream_id() {
+            return Ok(());
+        }
+        if let Codec::Mp2(decoder) = &mut self.codec {
+            decoder.push(payload, pts, &mut emit)
+        } else {
+            Err(invalid("MP2 route without decoder"))
         }
     }
     /// A selected chapter range can end within a coded frame. Discard only that
@@ -158,7 +186,88 @@ impl Audio {
                 decoder.packets.finish().map_err(invalid)?;
                 Ok(0)
             }
+            Codec::Mp2(decoder) => decoder.packets.finish(cut_selection),
         }
+    }
+}
+
+struct Mp2Packets {
+    packets: Mp2PacketStream,
+    decoder: Box<Mp2Decoder>,
+    work: Box<Mp2Workspace>,
+    native: Vec<f32>,
+    pcm: Vec<u8>,
+    source_channels: usize,
+    output_channels: usize,
+}
+
+impl Mp2Packets {
+    fn new(channels: u8, output_channels: u8) -> io::Result<Self> {
+        let mut native = Vec::new();
+        native
+            .try_reserve_exact(SAMPLES_PER_FRAME * 2)
+            .map_err(io::Error::other)?;
+        native.resize(SAMPLES_PER_FRAME * 2, 0.0);
+        let mut pcm = Vec::new();
+        pcm.try_reserve_exact(SAMPLES_PER_FRAME * usize::from(output_channels) * 2)
+            .map_err(io::Error::other)?;
+        pcm.resize(SAMPLES_PER_FRAME * usize::from(output_channels) * 2, 0);
+        Ok(Self {
+            packets: Mp2PacketStream::new(channels)?,
+            decoder: Box::new(Mp2Decoder::new()),
+            work: Box::new(Mp2Workspace::default()),
+            native,
+            pcm,
+            source_channels: usize::from(channels),
+            output_channels: usize::from(output_channels),
+        })
+    }
+
+    #[allow(clippy::cast_possible_truncation)]
+    fn push(
+        &mut self,
+        payload: &[u8],
+        pts: Option<u64>,
+        emit: &mut impl FnMut(AudioOutput, &[u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let Self {
+            packets,
+            decoder,
+            work,
+            native,
+            pcm,
+            source_channels,
+            output_channels,
+        } = self;
+        packets.push_packet(payload, pts, |frame, start| {
+            decoder.decode_frame(frame, native, work).map_err(invalid)?;
+            let Some(start) = start else {
+                return Ok(());
+            };
+            for (index, samples) in native[..SAMPLES_PER_FRAME * *source_channels]
+                .chunks_exact(*source_channels)
+                .enumerate()
+            {
+                for channel in 0..*output_channels {
+                    let value = match channel {
+                        0 => samples[0],
+                        1 => *samples.get(1).unwrap_or(&samples[0]),
+                        _ => 0.0,
+                    };
+                    let quantized = (value * 32768.0).round().clamp(-32768.0, 32767.0) as i16;
+                    let at = (index * *output_channels + channel) * 2;
+                    pcm[at..at + 2].copy_from_slice(&quantized.to_le_bytes());
+                }
+            }
+            emit(
+                AudioOutput {
+                    first_sample: start.first_sample,
+                    sample_frames: SAMPLES_PER_FRAME,
+                    first_tick_720khz: start.first_tick_720khz,
+                },
+                pcm,
+            )
+        })
     }
 }
 
@@ -723,11 +832,11 @@ fn dts_pcm16(value: DtsSample, output: &mut [u8]) {
 }
 
 /// Bounded DVD AC-3 packet assembly and PCM conversion.
-pub struct Ac3Packets<W = Box<Workspace>> {
+pub struct Ac3Packets<W = Box<Workspace>, N = Vec<f32>, P = Vec<u8>> {
     decoder: Box<Decoder>,
     work: W,
-    native: Vec<f32>,
-    pcm: Vec<u8>,
+    native: N,
+    pcm: P,
     output_channels: u8,
     encoded: [u8; 3840],
     filled: usize,
@@ -736,6 +845,10 @@ pub struct Ac3Packets<W = Box<Workspace>> {
     anchor: Option<u64>,
     sample: u64,
     channels: u8,
+    #[cfg(feature = "ac3-profile")]
+    convert_micros: u64,
+    #[cfg(feature = "ac3-profile")]
+    convert_frames: u64,
 }
 // Keep the decoder's overlap initialization off the caller's stack frame.
 #[inline(never)]
@@ -755,9 +868,6 @@ impl<W: core::ops::DerefMut<Target = Workspace>> Ac3Packets<W> {
     /// Rejects unsupported channel counts or a failed bounded allocation.
     #[inline(never)]
     pub fn with_workspace(channels: u8, output_channels: u8, work: W) -> io::Result<Self> {
-        if !(1..=6).contains(&channels) || !matches!(output_channels, 2 | 6) {
-            return Err(invalid("audio channels"));
-        }
         let mut native = Vec::new();
         native.try_reserve_exact(9216).map_err(io::Error::other)?;
         native.resize(9216, 0.0);
@@ -765,6 +875,52 @@ impl<W: core::ops::DerefMut<Target = Workspace>> Ac3Packets<W> {
         let pcm_len = 1536 * usize::from(output_channels) * 2;
         pcm.try_reserve_exact(pcm_len).map_err(io::Error::other)?;
         pcm.resize(pcm_len, 0);
+        Self::with_storage(channels, output_channels, work, native, pcm)
+    }
+}
+impl<W, N, P> Ac3Packets<W, N, P>
+where
+    W: core::ops::DerefMut<Target = Workspace>,
+    N: AsMut<[f32]>,
+    P: AsMut<[u8]>,
+{
+    /// Enables platform-supplied timing for AC-3 decode phases.
+    #[cfg(feature = "ac3-profile")]
+    pub fn set_profile_clock(&mut self, clock: fn() -> u64) {
+        self.decoder.set_profile_clock(clock);
+    }
+    /// Returns and clears the AC-3 decode-phase timings.
+    #[cfg(feature = "ac3-profile")]
+    pub fn take_profile(&mut self) -> dvd_p4_ac3::DecodeProfile {
+        self.decoder.take_profile()
+    }
+    /// Returns and clears time spent converting decoded AC-3 samples to PCM.
+    #[cfg(feature = "ac3-profile")]
+    pub fn take_convert_profile(&mut self) -> (u64, u64) {
+        let result = (self.convert_micros, self.convert_frames);
+        self.convert_micros = 0;
+        self.convert_frames = 0;
+        result
+    }
+    /// Uses platform-owned AC-3 sample buffers. The native buffer holds 9216
+    /// samples. The PCM buffer holds 1536 frames at the output channel count.
+    /// # Errors
+    /// Rejects unsupported channel counts or undersized buffers.
+    pub fn with_storage(
+        channels: u8,
+        output_channels: u8,
+        work: W,
+        mut native: N,
+        mut pcm: P,
+    ) -> io::Result<Self> {
+        if !(1..=6).contains(&channels) || !matches!(output_channels, 2 | 6) {
+            return Err(invalid("audio channels"));
+        }
+        if native.as_mut().len() != 9216
+            || pcm.as_mut().len() != 1536 * usize::from(output_channels) * 2
+        {
+            return Err(invalid("AC-3 buffer length"));
+        }
         Ok(Self {
             decoder: allocate_decoder(),
             work,
@@ -778,6 +934,10 @@ impl<W: core::ops::DerefMut<Target = Workspace>> Ac3Packets<W> {
             anchor: None,
             sample: 0,
             channels,
+            #[cfg(feature = "ac3-profile")]
+            convert_micros: 0,
+            #[cfg(feature = "ac3-profile")]
+            convert_frames: 0,
         })
     }
     /// Number of encoded bytes retained at a cut or incomplete final frame.
@@ -816,6 +976,7 @@ impl<W: core::ops::DerefMut<Target = Workspace>> Ac3Packets<W> {
     /// Routes complete bounded DVD AC-3 units to PCM.
     /// # Errors
     /// Rejects malformed packets, codec errors, or a failed output callback.
+    #[allow(clippy::too_many_lines)]
     pub fn push(
         &mut self,
         payload: &[u8],
@@ -880,7 +1041,7 @@ impl<W: core::ops::DerefMut<Target = Workspace>> Ac3Packets<W> {
                 .decoder
                 .decode_frame(
                     &self.encoded[..self.required],
-                    &mut self.native,
+                    self.native.as_mut(),
                     &mut self.work,
                 )
                 .map_err(invalid)?;
@@ -890,20 +1051,36 @@ impl<W: core::ops::DerefMut<Target = Workspace>> Ac3Packets<W> {
             let convert = if self.output_channels == 6 {
                 surround
             } else {
-                downmix
+                #[cfg(feature = "f32-downmix")]
+                {
+                    downmix_f32
+                }
+                #[cfg(not(feature = "f32-downmix"))]
+                {
+                    downmix
+                }
             };
+            #[cfg(feature = "ac3-profile")]
+            let convert_started = Instant::now();
             convert(
                 info.format,
                 info.mix,
-                &self.native[..info.samples_written],
-                &mut self.pcm,
+                &self.native.as_mut()[..info.samples_written],
+                self.pcm.as_mut(),
             );
+            #[cfg(feature = "ac3-profile")]
+            {
+                self.convert_micros = self.convert_micros.saturating_add(
+                    u64::try_from(convert_started.elapsed().as_micros()).unwrap_or(u64::MAX),
+                );
+                self.convert_frames = self.convert_frames.saturating_add(1);
+            }
             let output = AudioOutput {
                 first_sample: self.sample,
                 sample_frames: 1536,
                 first_tick_720khz: self.timestamp(None)?,
             };
-            emit(output, &self.pcm)?;
+            emit(output, self.pcm.as_mut())?;
             self.sample = self
                 .sample
                 .checked_add(1536)
@@ -972,7 +1149,7 @@ fn surround(format: AudioFormat, mix: MixMetadata, native: &[f32], output: &mut 
 
 /// Lo/Ro with legacy BSI levels, dialogue normalization, and constant headroom.
 /// ETSI TS 102 366 V1.4.1, 4.4.2.4/5/8, 6.6 and 6.8.1. LFE is omitted.
-fn downmix(format: AudioFormat, mix: MixMetadata, native: &[f32], output: &mut [u8]) {
+fn downmix_weights(format: AudioFormat, mix: MixMetadata) -> [[f64; 6]; 2] {
     let mut weights = [[0.0_f64; 6]; 2];
     let center = match mix.center_level {
         0 => core::f64::consts::FRAC_1_SQRT_2,
@@ -1030,6 +1207,12 @@ fn downmix(format: AudioFormat, mix: MixMetadata, native: &[f32], output: &mut [
             *weight *= gain;
         }
     }
+    weights
+}
+
+#[cfg(any(not(feature = "f32-downmix"), test))]
+fn downmix(format: AudioFormat, mix: MixMetadata, native: &[f32], output: &mut [u8]) {
+    let weights = downmix_weights(format, mix);
     for (index, frame) in native.chunks_exact(format.channels()).enumerate() {
         for (side, row) in weights.iter().enumerate() {
             let sample: f64 = frame
@@ -1046,10 +1229,28 @@ fn downmix(format: AudioFormat, mix: MixMetadata, native: &[f32], output: &mut [
     }
 }
 
+#[cfg(any(feature = "f32-downmix", test))]
+#[allow(clippy::cast_possible_truncation)]
+fn downmix_f32(format: AudioFormat, mix: MixMetadata, native: &[f32], output: &mut [u8]) {
+    let weights = downmix_weights(format, mix).map(|row| row.map(|weight| weight as f32));
+    for (index, frame) in native.chunks_exact(format.channels()).enumerate() {
+        for (side, row) in weights.iter().enumerate() {
+            let sample: f32 = frame.iter().zip(row).map(|(&x, &weight)| x * weight).sum();
+            let quantized = (sample * 32768.0).round().clamp(-32768.0, 32767.0) as i16;
+            output[index * 4 + side * 2..index * 4 + side * 2 + 2]
+                .copy_from_slice(&quantized.to_le_bytes());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Audio, AudioOutput, downmix, dts_mix, dts_primary_count, surround};
+    use super::{
+        Audio, AudioOutput, DtsPacketStream, downmix, downmix_f32, dts_mix, dts_primary_count,
+        surround,
+    };
     use dvd_p4_ac3::{AudioFormat, MixMetadata};
+    use dvd_p4_dts::{DvdFrameAssembler, MAX_FRAME_LEN};
     use dvd_p4_dvd_ifo::{AudioCodec, AudioStream};
     use dvd_p4_mpeg_ps::{Event, MAX_UNIT_BYTES, ProgramStreamParser, Status};
 
@@ -1114,7 +1315,11 @@ mod tests {
             match progress.status {
                 Status::NeedInput
                 | Status::Event(
-                    Event::Pack { .. } | Event::Skipped { .. } | Event::Video { .. } | Event::End,
+                    Event::Pack { .. }
+                    | Event::Skipped { .. }
+                    | Event::Video { .. }
+                    | Event::Audio { .. }
+                    | Event::End,
                 ) => {}
                 Status::Event(Event::PrivateStream1 {
                     payload, pts_90khz, ..
@@ -1141,6 +1346,35 @@ mod tests {
         assert_eq!(audio.finish(false).unwrap(), 0);
         assert_eq!(frames, 24 * 512);
         assert!(peak > 1000);
+    }
+
+    #[test]
+    fn dts_packet_clock_uses_caller_storage_and_resets_on_seek() {
+        let frame = &include_bytes!("../../../testdata/dts/surround51.dts")[..2048];
+        let mut packet = Vec::with_capacity(4 + frame.len());
+        packet.extend_from_slice(&[0x88, 1, 0, 1]);
+        packet.extend_from_slice(frame);
+        let assembler = DvdFrameAssembler::with_storage(0, vec![0; MAX_FRAME_LEN]).unwrap();
+        let mut stream = DtsPacketStream::with_assembler(assembler);
+        for (pts, first_sample) in [(90_000, 0), (90_960, 512)] {
+            stream
+                .push_packet(&packet, Some(pts), |frame, start| {
+                    assert_eq!(frame.bytes.len(), 2048);
+                    assert_eq!(start.first_sample, first_sample);
+                    assert_eq!(start.first_tick_720khz, 720_000 + first_sample * 15);
+                    Ok(512)
+                })
+                .unwrap();
+        }
+        stream.finish().unwrap();
+        stream.reset();
+        stream
+            .push_packet(&packet, Some(180_000), |_, start| {
+                assert_eq!(start.first_sample, 0);
+                assert_eq!(start.first_tick_720khz, 1_440_000);
+                Ok(512)
+            })
+            .unwrap();
     }
 
     #[test]
@@ -1353,6 +1587,52 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn single_precision_downmix_tracks_scalar_for_every_channel_mode() {
+        for mode in 0..=7 {
+            for lfe in [false, true] {
+                let format = AudioFormat {
+                    sample_rate_hz: 48_000,
+                    audio_coding_mode: mode,
+                    lfe,
+                };
+                let mut native = Vec::with_capacity(128 * format.channels());
+                let mut state = 0x1234_5678_u32;
+                for _ in 0..128 * format.channels() {
+                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    let value = u16::try_from(state >> 16).unwrap();
+                    native.push((f32::from(value) / f32::from(u16::MAX)) * 2.2 - 1.1);
+                }
+                for center_level in 0..=2 {
+                    for surround_level in 0..=2 {
+                        let mix = MixMetadata {
+                            center_level,
+                            surround_level,
+                            dialogue_normalization: [20, 31],
+                        };
+                        let mut scalar = vec![0; 128 * 4];
+                        let mut fast = vec![0; 128 * 4];
+                        downmix(format, mix, &native, &mut scalar);
+                        downmix_f32(format, mix, &native, &mut fast);
+                        for (reference, actual) in scalar
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .zip(fast.as_chunks::<2>().0)
+                        {
+                            let reference = i16::from_le_bytes(*reference);
+                            let actual = i16::from_le_bytes(*actual);
+                            assert!(
+                                (i32::from(reference) - i32::from(actual)).abs() <= 2,
+                                "mode={mode} lfe={lfe} center={center_level} surround={surround_level} reference={reference} actual={actual}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
     #[test]
     fn lpcm_fills_only_front_channels_in_surround_output() {
         let mut audio = Audio::with_channels(
@@ -1476,5 +1756,62 @@ mod tests {
         downmix(format, mix, &[1.0, -1.0], &mut output);
         assert_eq!(i16::from_le_bytes([output[0], output[1]]), 3277);
         assert_eq!(i16::from_le_bytes([output[2], output[3]]), -3277);
+    }
+
+    #[test]
+    fn selected_mp2_pes_produces_clocked_stereo_pcm() {
+        let input = include_bytes!("../../../testdata/mp2/stereo48.mp2");
+        let frame_len = dvd_p4_mp2::FrameHeader::parse(input).unwrap().frame_len;
+        let mut audio = Audio::with_channels(
+            AudioStream {
+                codec: AudioCodec::Mp2,
+                stream_number: 3,
+                channels: 2,
+            },
+            2,
+        )
+        .unwrap();
+        let mut output = Vec::new();
+        audio
+            .push_mpeg(0xc2, &input[..frame_len], Some(90_000), |_, _| {
+                panic!("unselected MP2 stream was decoded")
+            })
+            .unwrap();
+        audio
+            .push_mpeg(0xc3, &input[..11], Some(90_000), |_, _| {
+                panic!("incomplete MP2 frame was emitted")
+            })
+            .unwrap();
+        audio
+            .push_mpeg(0xc3, &input[11..frame_len * 2], None, |start, samples| {
+                output.push((start, samples.to_vec()));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(output.len(), 2);
+        assert_eq!(output[0].0.first_sample, 0);
+        assert_eq!(output[0].0.first_tick_720khz, 720_000);
+        assert_eq!(output[1].0.first_sample, 1152);
+        assert_eq!(output[1].0.first_tick_720khz, 737_280);
+        assert!(output.iter().all(|(_, pcm)| pcm.len() == 1152 * 4));
+        assert_eq!(audio.finish(false).unwrap(), 0);
+
+        let mut surround = Audio::with_channels(
+            AudioStream {
+                codec: AudioCodec::Mp2,
+                stream_number: 3,
+                channels: 2,
+            },
+            6,
+        )
+        .unwrap();
+        surround
+            .push_mpeg(0xc3, &input[..frame_len], Some(90_000), |_, pcm| {
+                for sample in pcm.as_chunks::<12>().0 {
+                    assert_eq!(&sample[4..], &[0; 8]);
+                }
+                Ok(())
+            })
+            .unwrap();
     }
 }

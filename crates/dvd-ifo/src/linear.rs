@@ -33,6 +33,7 @@ pub enum AudioCodec {
     Lpcm,
     Ac3,
     Dts,
+    Mp2,
 }
 
 /// IFO-selected physical audio stream.
@@ -43,12 +44,14 @@ pub struct AudioStream {
     pub channels: u8,
 }
 impl AudioStream {
+    /// Returns the private substream ID, or the MPEG audio PES stream ID.
     #[must_use]
     pub const fn substream_id(self) -> u8 {
         match self.codec {
             AudioCodec::Lpcm => 0xa0 | self.stream_number,
             AudioCodec::Ac3 => 0x80 | self.stream_number,
             AudioCodec::Dts => 0x88 | self.stream_number,
+            AudioCodec::Mp2 => 0xc0 | self.stream_number,
         }
     }
 }
@@ -295,6 +298,7 @@ fn validate_streams(
         0 if channels <= 6 => AudioCodec::Ac3,
         4 if channels == 2 && format & 0xc0 == 0 => AudioCodec::Lpcm,
         6 => AudioCodec::Dts,
+        2 if channels <= 2 && format & 0xc0 == 0 => AudioCodec::Mp2,
         _ => return Err(SelectionError::StreamAttributes),
     };
     Ok(AudioStream {

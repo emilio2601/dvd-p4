@@ -5,6 +5,7 @@ pub mod audio_end;
 pub mod caption_render;
 pub mod captions;
 pub mod demux;
+pub mod mp2_audio;
 pub mod navigation;
 pub mod overlay;
 pub mod preroll;

@@ -29,6 +29,12 @@ pub enum Event<'a> {
         dts_90khz: Option<u64>,
         payload: &'a [u8],
     },
+    /// One MPEG audio PES payload, selected by its stream ID.
+    Audio {
+        stream_id: u8,
+        pts_90khz: Option<u64>,
+        payload: &'a [u8],
+    },
     /// One DVD-private PES payload; DVD substream parsing is a later boundary.
     PrivateStream1 {
         pts_90khz: Option<u64>,
@@ -525,6 +531,11 @@ enum ParsedEvent {
         dts_90khz: Option<u64>,
         payload_offset: usize,
     },
+    Audio {
+        stream_id: u8,
+        pts_90khz: Option<u64>,
+        payload_offset: usize,
+    },
     PrivateStream1 {
         pts_90khz: Option<u64>,
         dts_90khz: Option<u64>,
@@ -559,6 +570,15 @@ impl ParsedEvent {
             } => Event::PrivateStream1 {
                 pts_90khz,
                 dts_90khz,
+                payload: &bytes[payload_offset..],
+            },
+            Self::Audio {
+                stream_id,
+                pts_90khz,
+                payload_offset,
+            } => Event::Audio {
+                stream_id,
+                pts_90khz,
                 payload: &bytes[payload_offset..],
             },
             Self::Skipped { stream_id, bytes } => Event::Skipped { stream_id, bytes },
@@ -657,6 +677,11 @@ fn parse_pes(bytes: &[u8], stream_id: u8) -> Result<ParsedEvent, ParseError> {
             stream_id,
             pts_90khz: pts,
             dts_90khz: dts,
+            payload_offset,
+        }),
+        0xc0..=0xdf => Ok(ParsedEvent::Audio {
+            stream_id,
+            pts_90khz: pts,
             payload_offset,
         }),
         PRIVATE_STREAM_1 => Ok(ParsedEvent::PrivateStream1 {
@@ -768,6 +793,35 @@ mod tests {
                 bytes: padding.len(),
             })
         );
+    }
+
+    #[test]
+    fn mpeg_audio_pes_exposes_selected_stream_and_payload() {
+        let packet = [0, 0, 1, 0xc3, 0, 7, 0x80, 0, 0, 1, 2, 3, 4];
+        for split in 0..=packet.len() {
+            let mut scratch = [0; 16];
+            let mut parser = ProgramStreamParser::new(&mut scratch);
+            let first = parser.push(&packet[..split]);
+            let event = match first.status {
+                Status::Event(event) => event,
+                Status::NeedInput => {
+                    let next = parser.push(&packet[split..]);
+                    let Status::Event(event) = next.status else {
+                        panic!("expected MPEG audio PES");
+                    };
+                    event
+                }
+                Status::Error(error) => panic!("unexpected PES error: {error:?}"),
+            };
+            assert_eq!(
+                event,
+                Event::Audio {
+                    stream_id: 0xc3,
+                    pts_90khz: None,
+                    payload: &[1, 2, 3, 4],
+                }
+            );
+        }
     }
 
     #[test]

@@ -5,12 +5,17 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[features]
+ac3-profile = ["dvd-p4-ac3/profile"]
+f32-downmix = []
+
 [dependencies]
 dvd-p4-ac3 = { path = "../../crates/ac3" }
 dvd-p4-dts = { path = "../../crates/dts" }
 dvd-p4-dvd-ifo = { path = "../../crates/dvd-ifo" }
 dvd-p4-dvd-lpcm = { path = "../../crates/dvd-lpcm" }
 dvd-p4-mpeg-ps = { path = "../../crates/mpeg-ps" }
+dvd-p4-mp2 = { path = "../../crates/mp2" }
 
 dvd-p4-cea608 = { path = "../../crates/cea608" }
 dvd-p4-dvd-menu = { path = "../../crates/dvd-menu" }

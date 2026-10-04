@@ -580,6 +580,49 @@ fn dts_audio_selection_maps_the_physical_substream() {
 }
 
 #[test]
+fn mpeg_layer_two_selection_maps_the_pes_stream() {
+    use dvd_p4_dvd_ifo::{AudioCodec, LinearTitle, SelectionError};
+    let mut bytes = sequential_set();
+    bytes[516..518].copy_from_slice(&[0x40, 1]); // MPEG-1, 48 kHz, two channels.
+    word(&mut bytes, 4140, 0x8300); // Physical MPEG audio stream three.
+    let stream = LinearTitle::select(
+        sequential_title(),
+        TitleSet::parse(&bytes).unwrap(),
+        1,
+        None,
+    )
+    .unwrap()
+    .audio()
+    .unwrap();
+    assert_eq!(stream.codec, AudioCodec::Mp2);
+    assert_eq!(stream.channels, 2);
+    assert_eq!(stream.substream_id(), 0xc3);
+
+    bytes[517] = 0x41; // 44.1 kHz is outside DVD playback output.
+    assert_eq!(
+        LinearTitle::select(
+            sequential_title(),
+            TitleSet::parse(&bytes).unwrap(),
+            1,
+            None
+        )
+        .unwrap_err(),
+        SelectionError::StreamAttributes
+    );
+    bytes[516..518].copy_from_slice(&[0x60, 1]); // MPEG-2 extension is unsupported.
+    assert_eq!(
+        LinearTitle::select(
+            sequential_title(),
+            TitleSet::parse(&bytes).unwrap(),
+            1,
+            None
+        )
+        .unwrap_err(),
+        SelectionError::StreamAttributes
+    );
+}
+
+#[test]
 fn audio_track_language_requires_a_declared_lowercase_code() {
     use dvd_p4_dvd_ifo::LinearTitle;
     for (attribute, code, expected) in [

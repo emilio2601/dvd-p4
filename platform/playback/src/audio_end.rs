@@ -9,6 +9,13 @@ fn invalid(message: impl std::fmt::Display) -> io::Error {
     io::Error::other(format!("audio end lookup: {message}"))
 }
 
+/// Selected audio packet identity in a DVD program stream.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AudioPacket {
+    Private(u8),
+    Mpeg(u8),
+}
+
 fn read_exact(
     read: &mut impl FnMut(u32, &mut [u8]) -> io::Result<usize>,
     mut sector: u32,
@@ -41,7 +48,7 @@ fn check_nav(bytes: &[u8], sector: u32, cell: Cell, end: u64) -> io::Result<bool
     Ok(true)
 }
 
-/// Finds the byte immediately after the final selected private-stream PES.
+/// Finds the byte immediately after the final selected audio PES.
 /// The offset counts the selected cells in playback order, including repeats.
 /// Starts at the final IFO VOBU and walks backwards only while audio is absent.
 /// Each candidate interval must be a complete program stream fragment beginning
@@ -51,7 +58,7 @@ fn check_nav(bytes: &[u8], sector: u32, cell: Cell, end: u64) -> io::Result<bool
 #[allow(clippy::too_many_lines)]
 pub fn locate(
     cells: &[Cell],
-    substream: u8,
+    selected: AudioPacket,
     input: &mut [u8],
     parser_storage: &mut [u8],
     mut read: impl FnMut(u32, &mut [u8]) -> io::Result<usize>,
@@ -97,8 +104,15 @@ pub fn locate(
                     let progress = parser.push(&input[used..count]);
                     used += progress.consumed;
                     match progress.status {
-                        Status::Event(Event::PrivateStream1 { payload, .. })
-                            if payload.first() == Some(&substream) =>
+                        Status::Event(Event::PrivateStream1 { payload, .. }) if matches!(selected, AudioPacket::Private(id) if payload.first() == Some(&id)) =>
+                        {
+                            found = Some(
+                                base + (position - u64::from(cell.first_sector.0)) * 2048
+                                    + used as u64,
+                            );
+                        }
+                        Status::Event(Event::Audio { stream_id, .. })
+                            if selected == AudioPacket::Mpeg(stream_id) =>
                         {
                             found = Some(
                                 base + (position - u64::from(cell.first_sector.0)) * 2048
@@ -190,6 +204,13 @@ mod tests {
         ]);
         b
     }
+    fn mpeg_packet(stream: u8) -> [u8; 2048] {
+        let mut b = [0; 2048];
+        b[..16].copy_from_slice(&[
+            0, 0, 1, stream, 0, 4, 0x80, 0, 0, 0x7f, 0, 0, 1, 0xbe, 7, 0xf0,
+        ]);
+        b
+    }
     fn run(
         sectors: &[[u8; 2048]],
         cells: &[Cell],
@@ -199,7 +220,7 @@ mod tests {
         let mut reads = Vec::new();
         let found = locate(
             cells,
-            selected,
+            AudioPacket::Private(selected),
             &mut vec![0; blocks * 2048],
             &mut vec![0; MAX_UNIT_BYTES],
             |sector, dst| {
@@ -230,6 +251,22 @@ mod tests {
         }
     }
     #[test]
+    fn mpeg_audio_tail_uses_the_selected_pes_stream() {
+        let sectors = [nav(0), mpeg_packet(0xc0), nav(2), mpeg_packet(0xc3)];
+        let found = locate(
+            &[cell()],
+            AudioPacket::Mpeg(0xc3),
+            &mut [0; 4 * 2048],
+            &mut vec![0; MAX_UNIT_BYTES],
+            |sector, output| {
+                output[..2048].copy_from_slice(&sectors[sector as usize]);
+                Ok(2048)
+            },
+        )
+        .unwrap();
+        assert_eq!(found, Some(6154));
+    }
+    #[test]
     fn rejects_incomplete_pes_and_mismatched_nav() {
         let mut sectors = [nav(0), packet(0x80), nav(2), packet(0x81)];
         sectors[3][4..6].copy_from_slice(&u16::MAX.to_be_bytes());
@@ -240,7 +277,7 @@ mod tests {
         assert!(
             locate(
                 &[cell()],
-                0x80,
+                AudioPacket::Private(0x80),
                 &mut [0; 2048],
                 &mut vec![0; MAX_UNIT_BYTES],
                 |_, _| Ok(3)

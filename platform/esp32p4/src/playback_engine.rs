@@ -1590,7 +1590,7 @@ fn locate_audio_end<B: PlaybackBackend>(
     let mut failure = None;
     let found = dvd_p4_playback::audio_end::locate(
         cells,
-        audio.substream_id(),
+        dvd_p4_playback::audio_end::AudioPacket::Private(audio.substream_id()),
         input.as_mut(),
         parser.as_mut(),
         |sector, bytes| {
@@ -2662,7 +2662,10 @@ fn decode_run(
                                 }
                             }
                             PsStatus::Event(
-                                PsEvent::Pack { .. } | PsEvent::Skipped { .. } | PsEvent::End,
+                                PsEvent::Pack { .. }
+                                | PsEvent::Skipped { .. }
+                                | PsEvent::End
+                                | PsEvent::Audio { .. },
                             ) => {}
                             PsStatus::Error(error) => {
                                 return Err(SessionFailure::Stream(format!(

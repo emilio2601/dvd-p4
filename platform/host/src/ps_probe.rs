@@ -50,7 +50,7 @@ pub(crate) fn inspect(path: &Path) -> Result<(), Box<dyn Error>> {
                         first_private_pts = pts_90khz;
                     }
                 }
-                Status::Event(Event::Skipped { .. }) => skipped += 1,
+                Status::Event(Event::Skipped { .. } | Event::Audio { .. }) => skipped += 1,
                 Status::Event(Event::End) => {}
                 Status::Error(error) => return Err(parse_error(error).into()),
             }

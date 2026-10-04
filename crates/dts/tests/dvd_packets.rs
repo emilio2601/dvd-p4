@@ -23,7 +23,11 @@ fn generated_vob_points_to_each_first_dts_frame() {
         match progress.status {
             Status::NeedInput
             | Status::Event(
-                Event::Pack { .. } | Event::Skipped { .. } | Event::Video { .. } | Event::End,
+                Event::Pack { .. }
+                | Event::Skipped { .. }
+                | Event::Video { .. }
+                | Event::Audio { .. }
+                | Event::End,
             ) => {}
             Status::Event(Event::PrivateStream1 {
                 payload, pts_90khz, ..

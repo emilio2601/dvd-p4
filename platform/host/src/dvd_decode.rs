@@ -182,7 +182,7 @@ pub(crate) fn run(options: &Options) -> Result<()> {
 fn audio_tracks<'a>(route: LinearTitle<'a>, set: TitleSet<'a>, selected: u16) -> Vec<AudioTrack> {
     if let Some(audio) = route.audio() {
         println!(
-            "audio_track={} codec={:?} substream=0x{:02x} source_channels={}",
+            "audio_track={} codec={:?} packet_id=0x{:02x} source_channels={}",
             selected,
             audio.codec,
             audio.substream_id(),
@@ -670,6 +670,28 @@ impl Streams {
                             })?;
                     }
                 }
+                Status::Event(Event::Audio {
+                    stream_id,
+                    pts_90khz,
+                    payload,
+                }) => {
+                    if let Some(audio) = &mut self.audio {
+                        audio.push_mpeg(stream_id, payload, pts_90khz, |output, samples| {
+                            let time = output.first_tick_720khz;
+                            self.first_audio_tick.get_or_insert(time);
+                            self.end_audio_tick = Some(
+                                time + u64::try_from(output.sample_frames).map_err(invalid)? * 15,
+                            );
+                            if self.output.hash {
+                                self.audio_digest.update(samples);
+                            }
+                            observer.audio(output, samples)?;
+                            self.sample_frames +=
+                                u64::try_from(output.sample_frames).map_err(invalid)?;
+                            Ok(())
+                        })?;
+                    }
+                }
                 Status::Event(Event::Pack { .. } | Event::Skipped { .. } | Event::End) => {}
             }
         }
@@ -931,6 +953,37 @@ mod stream_tests {
             } else {
                 expected_video_hash = Some(digest);
             }
+        }
+    }
+
+    #[test]
+    fn selected_mp2_pes_reaches_host_audio_output() {
+        use dvd_p4_dvd_ifo::{AudioCodec, AudioStream};
+        let mut bytes = cell().0;
+        let mp2 = include_bytes!("../../../testdata/mp2/stereo48.mp2");
+        let frame_len = dvd_p4_mp2::FrameHeader::parse(mp2).unwrap().frame_len;
+        bytes.extend(pes(0xc3, 90_000, &mp2[..frame_len]));
+        bytes.extend(pes(0xc3, 92_160, &mp2[frame_len..frame_len * 2]));
+        for chunk in [1, 2048] {
+            let mut scratch = vec![0; MAX_UNIT_BYTES];
+            let mut parser = ProgramStreamParser::new(&mut scratch);
+            let mut streams = Streams::with_audio(
+                AudioStream {
+                    codec: AudioCodec::Mp2,
+                    stream_number: 3,
+                    channels: 2,
+                },
+                false,
+            )
+            .unwrap();
+            for part in bytes.chunks(chunk) {
+                streams.push(&mut parser, part).unwrap();
+            }
+            parser.finish().unwrap();
+            streams.finish().unwrap();
+            assert_eq!(streams.sample_frames, 2 * 1152);
+            assert_eq!(streams.first_audio_tick, Some(720_000));
+            assert_eq!(streams.end_audio_tick, Some(754_560));
         }
     }
 
