@@ -1,6 +1,6 @@
 //! DVD GOP user data associated with pictures before display-order delivery.
 use dvd_p4_cea608::Packet;
-use dvd_p4_mpeg2::{StartCodeUnit, StartCodeUnitAssembler};
+use dvd_p4_mpeg2::{StartCode, StartCodeUnit, StartCodeUnitAssembler};
 use std::{collections::VecDeque, io};
 pub struct Extractor {
     units: StartCodeUnitAssembler,
@@ -23,6 +23,17 @@ impl Extractor {
     /// # Errors
     /// Rejects malformed data, duplicate packets, or queue overflow.
     pub fn push(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.push_with_start_codes(bytes, |_| {})
+    }
+
+    /// Reports each elementary-stream start code while extracting captions.
+    /// # Errors
+    /// Rejects malformed data, duplicate packets, or queue overflow.
+    pub fn push_with_start_codes(
+        &mut self,
+        bytes: &[u8],
+        start_code: impl FnMut(StartCode),
+    ) -> io::Result<()> {
         if self.disabled {
             return Ok(());
         }
@@ -30,11 +41,16 @@ impl Extractor {
         let groups = &mut self.groups;
         let before = &mut self.before_picture;
         self.units
-            .push(bytes, |unit| {
-                if result.is_ok() {
-                    result = Self::unit(groups, before, unit);
-                }
-            })
+            .push_selected_with_start_codes(
+                bytes,
+                |code| code == 0xb2,
+                |unit| {
+                    if result.is_ok() {
+                        result = Self::unit(groups, before, unit);
+                    }
+                },
+                start_code,
+            )
             .map_err(|e| io::Error::other(format!("CC elementary stream {e:?}")))?;
         result
     }
@@ -214,15 +230,32 @@ impl<S: std::ops::DerefMut<Target = dvd_p4_cea608::Decoder>> Pipeline<S> {
     /// # Errors
     /// Returns the first malformed caption stream error.
     pub fn push(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.push_with_start_codes(bytes, |_| {})
+    }
+
+    /// Reports start codes to another video consumer in the same scan.
+    /// # Errors
+    /// Returns the first malformed caption stream error.
+    pub fn push_with_start_codes(
+        &mut self,
+        bytes: &[u8],
+        start_code: impl FnMut(StartCode),
+    ) -> io::Result<()> {
         if self.disabled {
             return Ok(());
         }
-        if let Err(error) = self.extractor.push(bytes) {
+        if let Err(error) = self.extractor.push_with_start_codes(bytes, start_code) {
             self.disabled = true;
             self.decoder = None;
             return Err(error);
         }
         Ok(())
+    }
+
+    /// Reports whether caption extraction stopped after an input error.
+    #[must_use]
+    pub const fn is_disabled(&self) -> bool {
+        self.disabled
     }
     /// Executes one picture's caption commands before presentation or dropping.
     /// A missing snapshot means all displayed memories are blank.
@@ -269,6 +302,64 @@ impl<S: std::ops::DerefMut<Target = dvd_p4_cea608::Decoder>> Pipeline<S> {
 #[cfg(test)]
 mod storage_tests {
     use super::*;
+    use dvd_p4_mpeg_ps::VideoPtsAssociator;
+
+    #[test]
+    fn caption_start_codes_match_independent_pts_scan_at_every_split() {
+        const VIDEO: &[u8] = &[
+            0, 0, 1, 0xb3, 0x12, 0x34, 0, 0, 1, 0xb8, 0x56, 0, 0, 1, 0x00, 0x78, 0, 0, 1, 0x01,
+            0x9a, 0, 0, 1, 0x00, 0xbc,
+        ];
+        for split in 0..=VIDEO.len() {
+            let mut captions = Extractor::default();
+            let mut shared = VideoPtsAssociator::<4>::new();
+            let mut independent = VideoPtsAssociator::<4>::new();
+            for (index, packet) in [&VIDEO[..split], &VIDEO[split..]].into_iter().enumerate() {
+                let pts = (index == 0).then_some(90_000);
+                shared.begin_packet(pts).unwrap();
+                captions
+                    .push_with_start_codes(packet, |code| {
+                        shared.observe_start_code(code.prefix_offset, code.code);
+                    })
+                    .unwrap();
+                shared.end_packet(packet).unwrap();
+                independent.push_packet(pts, packet).unwrap();
+            }
+            for picture_start in [11, 21] {
+                assert_eq!(
+                    shared.take(picture_start),
+                    independent.take(picture_start),
+                    "split at byte {split}"
+                );
+            }
+            assert_eq!(shared.elementary_offset(), VIDEO.len() as u64);
+        }
+
+        for split in 0..=16 {
+            let mut captions = Extractor::default();
+            let mut shared = VideoPtsAssociator::<4>::new();
+            let mut independent = VideoPtsAssociator::<4>::new();
+            for (packet, pts) in [
+                (&VIDEO[..split], Some(90_000)),
+                (&VIDEO[split..16], None),
+                (&VIDEO[16..], Some(180_000)),
+            ] {
+                shared.begin_packet(pts).unwrap();
+                captions
+                    .push_with_start_codes(packet, |code| {
+                        shared.observe_start_code(code.prefix_offset, code.code);
+                    })
+                    .unwrap();
+                shared.end_packet(packet).unwrap();
+                independent.push_packet(pts, packet).unwrap();
+            }
+            assert_eq!(shared.take(11), Some(90_000), "split at byte {split}");
+            assert_eq!(shared.take(21), Some(180_000), "split at byte {split}");
+            assert_eq!(independent.take(11), Some(90_000));
+            assert_eq!(independent.take(21), Some(180_000));
+        }
+    }
+
     #[test]
     fn platform_decoder_allocation_failure_is_reported_without_capture() {
         let mut pipeline = Pipeline::with_decoder(|| {

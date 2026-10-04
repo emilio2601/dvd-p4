@@ -24,6 +24,8 @@ pub struct StartCodeUnitAssembler {
     pending_prefix: Option<u64>,
     current_start_code: Option<StartCode>,
     payload: Vec<u8>,
+    payload_len: usize,
+    retain_current: bool,
     max_unit_bytes: usize,
 }
 
@@ -37,6 +39,8 @@ impl StartCodeUnitAssembler {
             pending_prefix: None,
             current_start_code: None,
             payload: Vec::new(),
+            payload_len: 0,
+            retain_current: true,
             max_unit_bytes,
         }
     }
@@ -58,7 +62,7 @@ impl StartCodeUnitAssembler {
     /// Up to two additional zero bytes can be held as a possible prefix.
     #[must_use]
     pub fn buffered_payload_len(&self) -> usize {
-        self.payload.len()
+        self.payload_len
     }
 
     /// Pushes arbitrary bytes and emits each unit closed by a following start code.
@@ -73,6 +77,47 @@ impl StartCodeUnitAssembler {
         mut emit: impl FnMut(StartCodeUnit<'_>),
     ) -> Result<(), DecodeError> {
         self.push_with_boundary(bytes, |unit, _| emit(unit))
+    }
+
+    /// Emits all units but retains payload bytes only for selected start codes.
+    /// Unit limits and stream positions are checked for every code.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same stream and payload-limit errors as [`Self::push`].
+    pub fn push_selected(
+        &mut self,
+        bytes: &[u8],
+        mut retain: impl FnMut(u8) -> bool,
+        mut emit: impl FnMut(StartCodeUnit<'_>),
+    ) -> Result<(), DecodeError> {
+        self.push_selected_with_start_codes(bytes, &mut retain, &mut emit, |_| {})
+    }
+
+    /// Emits selected units and reports each start code when its code byte
+    /// arrives, including a code split across input chunks.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same stream and payload-limit errors as [`Self::push`].
+    pub fn push_selected_with_start_codes(
+        &mut self,
+        bytes: &[u8],
+        mut retain: impl FnMut(u8) -> bool,
+        mut emit: impl FnMut(StartCodeUnit<'_>),
+        mut start_code: impl FnMut(StartCode),
+    ) -> Result<(), DecodeError> {
+        let mut remaining = bytes;
+        while !remaining.is_empty() {
+            let consumed = self.push_one_selected(
+                remaining,
+                &mut retain,
+                &mut |unit, _| emit(unit),
+                &mut start_code,
+            )?;
+            remaining = &remaining[consumed..];
+        }
+        Ok(())
     }
 
     pub(crate) fn push_with_boundary(
@@ -94,43 +139,88 @@ impl StartCodeUnitAssembler {
         bytes: &[u8],
         mut emit: impl for<'unit> FnMut(StartCodeUnit<'unit>, StartCode),
     ) -> Result<usize, DecodeError> {
+        self.push_one_selected(bytes, &mut |_| true, &mut emit, &mut |_| {})
+    }
+
+    #[allow(clippy::too_many_lines)] // The shared start-code state stays in one scan loop.
+    fn push_one_selected(
+        &mut self,
+        bytes: &[u8],
+        retain: &mut impl FnMut(u8) -> bool,
+        emit: &mut impl for<'unit> FnMut(StartCodeUnit<'unit>, StartCode),
+        observe: &mut impl FnMut(StartCode),
+    ) -> Result<usize, DecodeError> {
         if self.pending_prefix.is_none()
             && self.zero_count == 0
             && self.payload.is_empty()
             && let Some(start_code) = self.current_start_code
-            && let Some((payload_end, consumed, next_code_byte)) = find_complete_start_code(bytes)
         {
-            if payload_end > self.max_unit_bytes {
-                return Err(LimitError {
-                    position: StreamPosition::byte(
-                        self.absolute_offset
-                            .saturating_add(self.max_unit_bytes as u64),
-                    ),
-                    context: SyntaxContext::StartCodeUnit,
-                    kind: LimitKind::UnitBytes {
-                        limit: self.max_unit_bytes,
-                        attempted: self.max_unit_bytes.saturating_add(1),
-                    },
+            if let Some((payload_end, consumed, next_code_byte)) = find_complete_start_code(bytes) {
+                if self.payload_len.saturating_add(payload_end) > self.max_unit_bytes {
+                    return Err(LimitError {
+                        position: StreamPosition::byte(self.absolute_offset.saturating_add(
+                            self.max_unit_bytes.saturating_sub(self.payload_len) as u64,
+                        )),
+                        context: SyntaxContext::StartCodeUnit,
+                        kind: LimitKind::UnitBytes {
+                            limit: self.max_unit_bytes,
+                            attempted: self.max_unit_bytes.saturating_add(1),
+                        },
+                    }
+                    .into());
                 }
-                .into());
+
+                let prefix_offset = self.absolute_offset.saturating_add(payload_end as u64);
+                let next_start_code = StartCode {
+                    prefix_offset,
+                    code: next_code_byte,
+                    payload_offset: prefix_offset.saturating_add(4),
+                };
+                observe(next_start_code);
+                emit(
+                    StartCodeUnit {
+                        start_code,
+                        payload: if self.retain_current {
+                            &bytes[..payload_end]
+                        } else {
+                            &[]
+                        },
+                    },
+                    next_start_code,
+                );
+                self.absolute_offset = self.absolute_offset.saturating_add(consumed as u64);
+                self.current_start_code = Some(next_start_code);
+                self.payload_len = 0;
+                self.retain_current = retain(next_code_byte);
+                return Ok(consumed);
             }
 
-            let prefix_offset = self.absolute_offset.saturating_add(payload_end as u64);
-            let next_start_code = StartCode {
-                prefix_offset,
-                code: next_code_byte,
-                payload_offset: prefix_offset.saturating_add(4),
-            };
-            emit(
-                StartCodeUnit {
-                    start_code,
-                    payload: &bytes[..payload_end],
-                },
-                next_start_code,
-            );
-            self.absolute_offset = self.absolute_offset.saturating_add(consumed as u64);
-            self.current_start_code = Some(next_start_code);
-            return Ok(consumed);
+            // The scan found no complete code. Only a trailing zero run or
+            // an unfinished 00 00 01 prefix can cross this input boundary.
+            let mut suffix_start = bytes.len();
+            if bytes.last() == Some(&1) {
+                while suffix_start > 1 && bytes[suffix_start - 2] == 0 {
+                    suffix_start -= 1;
+                }
+                if bytes.len() - suffix_start >= 2 {
+                    let prefix_start = bytes.len() - 3;
+                    self.push_payload_bytes(&bytes[..prefix_start], self.absolute_offset)?;
+                    self.pending_prefix =
+                        Some(self.absolute_offset.saturating_add(prefix_start as u64));
+                    self.absolute_offset = self.absolute_offset.saturating_add(bytes.len() as u64);
+                    return Ok(bytes.len());
+                }
+            }
+            suffix_start = bytes.len();
+            while suffix_start > 0 && bytes[suffix_start - 1] == 0 {
+                suffix_start -= 1;
+            }
+            let held_zeros = (bytes.len() - suffix_start).min(2);
+            let confirmed_end = bytes.len() - held_zeros;
+            self.push_payload_bytes(&bytes[..confirmed_end], self.absolute_offset)?;
+            self.zero_count = u8::try_from(held_zeros).expect("held zero run is at most two");
+            self.absolute_offset = self.absolute_offset.saturating_add(bytes.len() as u64);
+            return Ok(bytes.len());
         }
 
         let mut index = 0;
@@ -158,6 +248,7 @@ impl StartCodeUnitAssembler {
                     code: byte,
                     payload_offset: offset.saturating_add(1),
                 };
+                observe(next_start_code);
                 if let Some(start_code) = self.current_start_code {
                     emit(
                         StartCodeUnit {
@@ -167,9 +258,11 @@ impl StartCodeUnitAssembler {
                         next_start_code,
                     );
                     self.payload.clear();
+                    self.payload_len = 0;
                 }
 
                 self.current_start_code = Some(next_start_code);
+                self.retain_current = retain(byte);
                 self.zero_count = 0;
                 return Ok(index);
             }
@@ -239,7 +332,7 @@ impl StartCodeUnitAssembler {
             return Ok(());
         }
 
-        let attempted = self.payload.len().saturating_add(1);
+        let attempted = self.payload_len.saturating_add(1);
         if attempted > self.max_unit_bytes {
             return Err(LimitError {
                 position: StreamPosition::byte(byte_offset),
@@ -251,7 +344,10 @@ impl StartCodeUnitAssembler {
             }
             .into());
         }
-        self.payload.push(byte);
+        self.payload_len = attempted;
+        if self.retain_current {
+            self.payload.push(byte);
+        }
         Ok(())
     }
 
@@ -260,9 +356,9 @@ impl StartCodeUnitAssembler {
             return Ok(());
         }
 
-        let attempted = self.payload.len().saturating_add(bytes.len());
+        let attempted = self.payload_len.saturating_add(bytes.len());
         if attempted > self.max_unit_bytes {
-            let accepted = self.max_unit_bytes.saturating_sub(self.payload.len());
+            let accepted = self.max_unit_bytes.saturating_sub(self.payload_len);
             return Err(LimitError {
                 position: StreamPosition::byte(byte_offset.saturating_add(accepted as u64)),
                 context: SyntaxContext::StartCodeUnit,
@@ -273,7 +369,10 @@ impl StartCodeUnitAssembler {
             }
             .into());
         }
-        self.payload.extend_from_slice(bytes);
+        self.payload_len = attempted;
+        if self.retain_current {
+            self.payload.extend_from_slice(bytes);
+        }
         Ok(())
     }
 }
@@ -397,6 +496,86 @@ mod tests {
         assert_eq!(units[1].payload, [0x10]);
         assert_eq!(units[2].start_code.code, 0xb7);
         assert!(units[2].payload.is_empty());
+    }
+
+    #[test]
+    fn selected_payload_survives_every_split_without_retaining_slices() {
+        const INPUT: &[u8] = &[
+            0, 0, 1, 1, 0xaa, 0xbb, 0, 0, 1, 0xb2, 0x43, 0x43, 0, 0, 1, 0,
+        ];
+        for split in 0..=INPUT.len() {
+            let mut assembler = StartCodeUnitAssembler::new(8);
+            let mut units = Vec::new();
+            assembler
+                .push_selected(
+                    &INPUT[..split],
+                    |code| code == 0xb2,
+                    |unit| {
+                        units.push(OwnedUnit::copy_from(unit));
+                    },
+                )
+                .unwrap();
+            assembler
+                .push_selected(
+                    &INPUT[split..],
+                    |code| code == 0xb2,
+                    |unit| {
+                        units.push(OwnedUnit::copy_from(unit));
+                    },
+                )
+                .unwrap();
+            assembler
+                .finish(|unit| units.push(OwnedUnit::copy_from(unit)))
+                .unwrap();
+            assert_eq!(units.len(), 3);
+            assert_eq!(units[0].start_code.prefix_offset, 0);
+            assert!(units[0].payload.is_empty());
+            assert_eq!(units[1].start_code.prefix_offset, 6);
+            assert_eq!(units[1].payload, [0x43, 0x43]);
+            assert!(units[2].payload.is_empty());
+        }
+    }
+
+    #[test]
+    fn long_skipped_unit_keeps_a_prefix_split_across_chunks() {
+        let mut input = Vec::new();
+        input.extend_from_slice(&[0, 0, 1, 1]);
+        input.extend(core::iter::repeat_n(0x55, 200));
+        input.extend_from_slice(&[0, 0, 0, 1, 0xb2]);
+        input.extend(core::iter::repeat_n(0x43, 32));
+        input.extend_from_slice(&[0, 0, 1, 0]);
+
+        for split in 0..=input.len() {
+            let mut assembler = StartCodeUnitAssembler::new(256);
+            let mut units = Vec::new();
+            for chunk in [&input[..split], &input[split..]] {
+                assembler
+                    .push_selected(
+                        chunk,
+                        |code| code == 0xb2,
+                        |unit| {
+                            units.push(OwnedUnit::copy_from(unit));
+                        },
+                    )
+                    .unwrap();
+            }
+            assembler
+                .finish(|unit| units.push(OwnedUnit::copy_from(unit)))
+                .unwrap();
+            assert_eq!(units.len(), 3, "split at byte {split}");
+            assert!(units[0].payload.is_empty(), "split at byte {split}");
+            assert_eq!(units[1].start_code.prefix_offset, 205);
+            assert_eq!(units[1].payload, [0x43; 32]);
+        }
+    }
+
+    #[test]
+    fn selected_payload_checks_limits_for_skipped_units() {
+        let mut assembler = StartCodeUnitAssembler::new(2);
+        let error = assembler
+            .push_selected(&[0, 0, 1, 1, 0xaa, 0xbb, 0xcc], |_| false, |_| {})
+            .unwrap_err();
+        assert!(matches!(error, DecodeError::Limit(_)));
     }
 
     #[test]

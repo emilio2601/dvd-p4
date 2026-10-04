@@ -122,6 +122,7 @@ pub enum TimestampAssociationError {
 /// The table is bounded. When it is full, the entry with the lowest picture
 /// offset is discarded: that picture was never emitted by the decoder, and
 /// its frame will fall back to inferred timing rather than aborting playback.
+#[derive(Clone)]
 pub struct VideoPtsAssociator<const CAPACITY: usize> {
     elementary_offset: u64,
     start_code_window: u32,
@@ -166,25 +167,19 @@ impl<const CAPACITY: usize> VideoPtsAssociator<CAPACITY> {
         pts_90khz: Option<u64>,
         payload: &[u8],
     ) -> Result<(), TimestampAssociationError> {
-        if let Some(pts) = pts_90khz {
-            if self.pending_pts.is_some() {
-                return Err(TimestampAssociationError::TimestampWithoutPicture);
+        self.begin_packet(pts_90khz)?;
+
+        // The first three bytes can complete a window from an earlier PES.
+        let mut window = self.start_code_window;
+        let mut window_bytes = self.window_bytes;
+        for (index, &byte) in payload[..payload.len().min(3)].iter().enumerate() {
+            window = (window << 8) | u32::from(byte);
+            window_bytes = window_bytes.saturating_add(1).min(4);
+            if window_bytes == 4 {
+                self.observe_window(window, index)?;
             }
-            self.pending_pts = Some(pts);
         }
 
-        // The first three bytes complete windows that began in an earlier
-        // packet, so they take the byte-serial path. From index 3 on, every
-        // window lies inside `payload` and only positions preceded by the
-        // `00 00 01` prefix need to be examined.
-        let serial = payload.len().min(3);
-        for (index, &byte) in payload[..serial].iter().enumerate() {
-            self.start_code_window = (self.start_code_window << 8) | u32::from(byte);
-            self.window_bytes = self.window_bytes.saturating_add(1).min(4);
-            if self.window_bytes == 4 {
-                self.observe_window(self.start_code_window, index)?;
-            }
-        }
         let mut index = 3;
         while index < payload.len() {
             match payload[index - 1] {
@@ -195,14 +190,68 @@ impl<const CAPACITY: usize> VideoPtsAssociator<CAPACITY> {
                     index += 1;
                 }
                 0x00 => index += 1,
-                // A byte that is neither zero nor one cannot belong to a prefix
-                // ending here or at either of the next two positions.
                 _ => index += 3,
             }
         }
+        self.end_packet(payload)
+    }
+
+    /// Starts one video PES when another scanner supplies its start codes.
+    /// The caller must pass every code through [`Self::observe_start_code`]
+    /// before it calls [`Self::end_packet`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if an earlier timestamp still awaits a picture.
+    pub fn begin_packet(
+        &mut self,
+        pts_90khz: Option<u64>,
+    ) -> Result<(), TimestampAssociationError> {
+        if let Some(pts) = pts_90khz {
+            if self.pending_pts.is_some() {
+                return Err(TimestampAssociationError::TimestampWithoutPicture);
+            }
+            self.pending_pts = Some(pts);
+        }
+        Ok(())
+    }
+
+    /// Associates a code at its elementary-stream prefix offset.
+    pub fn observe_start_code(&mut self, prefix_offset: u64, code: u8) {
+        match code {
+            0xb3 | 0xb8 => {
+                if self.opened_pts.is_none() {
+                    self.opened_pts = self.pending_pts.take();
+                }
+            }
+            0x00 => {
+                if let Some(pts_90khz) = self.opened_pts.take().or_else(|| self.pending_pts.take())
+                {
+                    self.record(PictureTimestamp {
+                        picture_start: prefix_offset,
+                        pts_90khz,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Finishes the packet and retains its trailing bytes for a later
+    /// standalone [`Self::push_packet`] call.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the elementary stream offset overflows.
+    pub fn end_packet(&mut self, payload: &[u8]) -> Result<(), TimestampAssociationError> {
         if let Some(tail) = payload.last_chunk::<4>() {
             self.start_code_window = u32::from_be_bytes(*tail);
             self.window_bytes = 4;
+        } else {
+            for &byte in payload {
+                self.start_code_window = (self.start_code_window << 8) | u32::from(byte);
+                self.window_bytes = self.window_bytes.saturating_add(1).min(4);
+            }
         }
         self.elementary_offset = self
             .elementary_offset
@@ -221,30 +270,19 @@ impl<const CAPACITY: usize> VideoPtsAssociator<CAPACITY> {
         window: u32,
         index: usize,
     ) -> Result<(), TimestampAssociationError> {
-        match window {
-            0x0000_01b3 | 0x0000_01b8 => {
-                if self.opened_pts.is_none() {
-                    self.opened_pts = self.pending_pts.take();
-                }
+        if window & 0xffff_ff00 == 0x0000_0100 {
+            let code = window.to_be_bytes()[3];
+            if matches!(code, 0x00 | 0xb3 | 0xb8) {
+                let prefix_offset = self
+                    .elementary_offset
+                    .checked_add(
+                        u64::try_from(index)
+                            .map_err(|_| TimestampAssociationError::OffsetOverflow)?,
+                    )
+                    .and_then(|end| end.checked_sub(3))
+                    .ok_or(TimestampAssociationError::OffsetOverflow)?;
+                self.observe_start_code(prefix_offset, code);
             }
-            0x0000_0100 => {
-                if let Some(pts_90khz) = self.opened_pts.take().or_else(|| self.pending_pts.take())
-                {
-                    let picture_start = self
-                        .elementary_offset
-                        .checked_add(
-                            u64::try_from(index)
-                                .map_err(|_| TimestampAssociationError::OffsetOverflow)?,
-                        )
-                        .and_then(|end| end.checked_sub(3))
-                        .ok_or(TimestampAssociationError::OffsetOverflow)?;
-                    self.record(PictureTimestamp {
-                        picture_start,
-                        pts_90khz,
-                    });
-                }
-            }
-            _ => {}
         }
         Ok(())
     }
