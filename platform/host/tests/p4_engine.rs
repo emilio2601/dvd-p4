@@ -2,6 +2,98 @@
 //! The test uses no board, USB connection, display, or audio device.
 #![allow(unexpected_cfgs)]
 
+extern crate self as esp_idf_svc;
+
+mod sys {
+    pub const SOC_EXTRAM_LOW: u32 = 0;
+    pub const SOC_EXTRAM_HIGH: u32 = 0;
+}
+
+mod async_log {
+    pub fn dropped() -> u32 {
+        0
+    }
+    pub fn peak_pending() -> u32 {
+        0
+    }
+}
+
+mod memory {
+    pub fn sample(_: &str) {}
+    pub fn minimums() -> (usize, usize) {
+        (0, 0)
+    }
+}
+
+mod frame_headroom {
+    use dvd_p4_mpeg2::{DecodeProfileStage, DecodeProfiler};
+
+    #[derive(Default)]
+    pub struct FrameHeadroomProfiler;
+
+    #[allow(clippy::unused_self)]
+    impl FrameHeadroomProfiler {
+        pub fn decode_call_started(&mut self) {}
+        pub fn decode_call_ended(&mut self) {}
+        pub fn drain(&mut self) -> Summary {
+            Summary::default()
+        }
+    }
+
+    impl DecodeProfiler for FrameHeadroomProfiler {
+        fn begin(&mut self, _: DecodeProfileStage) {}
+        fn end(&mut self, _: DecodeProfileStage) {}
+    }
+
+    #[derive(Default)]
+    pub struct Summary {
+        pub frames: u32,
+        pub total_step_us: u64,
+        pub total_work_us: u64,
+        pub span_over: [u32; 3],
+        pub work_over: [u32; 3],
+        pub span_max_excess_us: [u32; 3],
+        pub work_max_excess_us: [u32; 3],
+        pub min_span_head_us: i32,
+        pub min_span_head_cycles: i32,
+        pub min_work_head_us: i32,
+        pub worst_work_source: u64,
+    }
+}
+
+mod parallel_slices {
+    use crate::psram::PsramBuffer;
+    use dvd_p4_frame_pool::PooledFrame;
+    use dvd_p4_mpeg2::{
+        FrameLayout, ParallelSliceError, ParallelSliceJob, ParallelSliceResult, ParallelSliceWorker,
+    };
+
+    pub struct ReusableSliceWorker;
+    impl ReusableSliceWorker {
+        pub fn try_new() -> Result<Self, &'static str> {
+            Err("host uses serial slice decoding")
+        }
+    }
+    impl ParallelSliceWorker<PooledFrame<PsramBuffer>> for ReusableSliceWorker {
+        fn submit(
+            &mut self,
+            _: ParallelSliceJob<PooledFrame<PsramBuffer>>,
+            _: &[u8],
+        ) -> Result<(), ParallelSliceError> {
+            Err(ParallelSliceError::Unavailable)
+        }
+        fn finish(
+            &mut self,
+            _: &mut [u8],
+            _: FrameLayout,
+            _: u16,
+        ) -> Result<ParallelSliceResult, ParallelSliceError> {
+            Err(ParallelSliceError::Unavailable)
+        }
+        fn reset(&mut self) {}
+    }
+}
+
 mod idct_pie {
     pub use dvd_p4_mpeg2::ScalarQ15InverseDct as PieQ15InverseDct;
 }

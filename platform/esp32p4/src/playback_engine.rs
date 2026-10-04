@@ -6,7 +6,10 @@ use playback_dts::LinkDtsState;
 use crate::{
     idct_pie::PieQ15InverseDct,
     motion_pie::PieMotionCompensation,
-    psram::{Ac3Workspace, PsramBuffer, PsramCaptionScreens, PsramFrameFactory},
+    psram::{
+        Ac3Workspace, PsramArray, PsramBuffer, PsramCaptionScreens, PsramF32Buffer,
+        PsramFrameFactory,
+    },
     quant_pie::PieInverseQuantization,
 };
 use dvd_p4_dvd_ifo::{
@@ -19,6 +22,10 @@ use dvd_p4_frame_pool::{FramePool, PooledFrame};
 use dvd_p4_mmc::{
     DataDirection, DvdMmcDevice, MmcCompletion, MmcDeviceError, MmcRequest, MmcTransport, commands,
 };
+use dvd_p4_mp2::{
+    Decoder as Mp2Decoder, MAX_FRAME_LEN as MP2_MAX_FRAME_LEN,
+    SAMPLES_PER_FRAME as MP2_SAMPLES_PER_FRAME, Workspace as Mp2Workspace,
+};
 use dvd_p4_mpeg_ps::{
     Event as PsEvent, MAX_UNIT_BYTES, ProgramStreamParser, Status as PsStatus, VideoPtsAssociator,
 };
@@ -27,6 +34,7 @@ use dvd_p4_mpeg2::{
     FrameStore, InverseDctKernel, InverseQuantizationKernel, MotionCompensationKernel,
     Mpeg2Decoder, VideoEvent, VideoFormat,
 };
+use dvd_p4_playback::mp2_audio::Mp2PacketStream;
 use dvd_p4_playback::{audio::Ac3Packets, navigation::Domain, video_format, vob_route};
 use dvd_p4_player_core::control::PlaybackControl;
 use dvd_p4_player_core::presentation::{
@@ -34,8 +42,9 @@ use dvd_p4_player_core::presentation::{
 };
 use dvd_p4_player_core::{PresentationError, VideoTimeline};
 use dvd_p4_udf::{UdfError, UdfFile, UdfReader};
-#[cfg(feature = "playback-profile")]
-use std::sync::atomic::{AtomicU32, Ordering};
+#[cfg(any(feature = "playback-profile", feature = "playback-timing"))]
+use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     collections::VecDeque,
     fmt, io,
@@ -47,10 +56,15 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[cfg(not(feature = "playback-profile"))]
-type PlaybackProfiler = dvd_p4_mpeg2::NoopDecodeProfiler;
+#[cfg(all(
+    not(feature = "playback-profile"),
+    not(feature = "playback-frame-budget")
+))]
+type PlaybackProfiler = crate::frame_headroom::FrameHeadroomProfiler;
 #[cfg(feature = "playback-profile")]
 type PlaybackProfiler = crate::cycles::PlaybackProfiler;
+#[cfg(all(not(feature = "playback-profile"), feature = "playback-frame-budget"))]
+type PlaybackProfiler = crate::frame_budget::FrameBudgetProfiler;
 
 #[cfg(feature = "playback-profile")]
 pub(super) static VIDEO_COMMAND_WAIT_MICROS: AtomicU32 = AtomicU32::new(0);
@@ -66,6 +80,28 @@ pub(super) static AUDIO_TRANSMIT_MICROS: AtomicU32 = AtomicU32::new(0);
 pub(super) static VIDEO_CREDIT_WAIT_MICROS: AtomicU32 = AtomicU32::new(0);
 #[cfg(feature = "playback-profile")]
 pub(super) static AUDIO_CREDIT_WAIT_MICROS: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "playback-profile")]
+static MMC_READ_TOTAL_MICROS: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "playback-profile")]
+static MMC_BEGIN_MICROS: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "playback-profile")]
+static MMC_FINISH_MICROS: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "playback-profile")]
+static MMC_READ_CALLS: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "playback-profile")]
+static MMC_READ_BYTES: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "playback-profile")]
+static MMC_READ_MAX_MICROS: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "playback-profile")]
+static MMC_READ_OVER_50MS: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "playback-profile")]
+static BATCH_HANDOFF_MICROS: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "playback-profile")]
+static BATCH_HANDOFF_CALLS: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "playback-profile")]
+static BATCH_HANDOFF_FULL: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "playback-profile")]
+static MMC_INPUT_WAIT_READS: AtomicU32 = AtomicU32::new(0);
 
 // Link tasks can move between cores. Measure waits with a monotonic clock,
 // and accumulate microseconds so a long stall cannot wrap a cycle counter.
@@ -77,8 +113,40 @@ pub(super) fn record_profile_elapsed(counter: &AtomicU32, started: Instant) {
     });
 }
 
-#[cfg(feature = "playback-profile")]
+#[cfg(any(feature = "playback-profile", feature = "playback-timing"))]
 static AC3_DECODE_MICROS: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "playback-timing")]
+static MPEG_DECODE_MICROS: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "playback-timing")]
+static DEMUX_MICROS: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "playback-timing")]
+static VIDEO_PREP_MICROS: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "playback-timing")]
+static CAPTION_PUSH_MICROS: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "playback-timing")]
+static PTS_PUSH_MICROS: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "playback-timing")]
+static FRAME_EMIT_MICROS: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "playback-timing")]
+static CAPTION_PICTURE_MICROS: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "playback-timing")]
+static SUBTITLE_PICTURE_MICROS: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "playback-timing")]
+static SUBTITLE_UPDATE_MICROS: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "playback-timing")]
+static SUBTITLE_VISIBLE_MICROS: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "playback-timing")]
+static SUBTITLE_CHECK_MICROS: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "playback-timing")]
+static SUBTITLE_RENDER_MICROS: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "playback-timing")]
+static SUBTITLE_RENDER_COUNT: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "playback-timing")]
+static SUBTITLE_WAIT_MICROS: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "playback-timing")]
+static SUBTITLE_DRAW_MICROS: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "playback-timing")]
+static SUBTITLE_FORCED_MICROS: AtomicU32 = AtomicU32::new(0);
 
 #[cfg(feature = "playback-profile")]
 static INPUT_WAIT_MICROS: AtomicU32 = AtomicU32::new(0);
@@ -126,7 +194,7 @@ const LINK_THREAD_STACK: usize = 2 * 1024 * 1024;
 // link task is scheduled onto the other core, giving true overlap. Both stay
 // low enough to yield to system and USB service tasks.
 pub(super) const DECODE_TASK_PRIORITY: u32 = 2;
-const LINK_TASK_PRIORITY: u32 = 1;
+pub(super) const LINK_TASK_PRIORITY: u32 = 1;
 // The decoder yields while a pooled frame buffer is in flight to the transmit
 // task; it sleeps only as a rare fallback because the 100 Hz tick rounds a
 // sub-tick sleep up to 10 ms.
@@ -200,12 +268,38 @@ pub(super) trait OutputBackend {
         storage: &[u8],
         captions: Option<&[dvd_p4_cea608::Screen; 4]>,
         overlay: &[u8],
+        overlay_generation: Option<u64>,
     ) -> Result<(), BackendError>;
+    fn queue_video(
+        &mut self,
+        metadata: VideoFrame,
+        frame: FrameToSend,
+    ) -> Result<(), BackendError> {
+        self.send_video(
+            metadata,
+            frame.layout,
+            frame.pooled.as_ref(),
+            frame.captions.as_deref(),
+            frame
+                .overlay
+                .as_deref()
+                .map_or(&[], |pixels| pixels.as_ref()),
+            frame.overlay_generation,
+        )
+    }
     fn audio_capacity(&self) -> u32;
+    fn audio_buffered_frames(&self) -> Option<u32> {
+        None
+    }
     fn video_capacity(&self) -> u32;
+    fn video_writer_idle(&self) -> bool {
+        true
+    }
+    fn poll_video_writer(&mut self) -> Result<bool, BackendError> {
+        Ok(self.video_writer_idle())
+    }
     fn audio_packet_frames(&self) -> usize;
     fn finish(&mut self) -> Result<(), BackendError>;
-    fn stall_millis(&self) -> u32;
 }
 
 /// Input and control port. Display and audio sinks do not own player state.
@@ -251,9 +345,14 @@ impl<T: DriveBackend + OutputBackend + ControlBackend + Send + 'static> Playback
 /// can process commands while waiting for drive data or output capacity.
 pub(super) trait SessionAdapter {
     fn audio_capacity(&self) -> u32;
+    fn audio_buffered_frames(&self) -> Option<u32> {
+        None
+    }
     fn video_capacity(&self) -> u32;
+    fn video_writer_idle(&self) -> bool {
+        true
+    }
     fn audio_packet_frames(&self) -> usize;
-    fn stall_millis(&self) -> u32;
     fn bind<'a>(
         &'a mut self,
         control: &'a mut PlaybackControl,
@@ -358,25 +457,46 @@ impl<B: SessionAdapter> OutputBackend for PlaybackSession<B> {
         storage: &[u8],
         captions: Option<&[dvd_p4_cea608::Screen; 4]>,
         overlay: &[u8],
+        overlay_generation: Option<u64>,
+    ) -> Result<(), BackendError> {
+        self.backend.bind(&mut self.control).send_video(
+            frame,
+            layout,
+            storage,
+            captions,
+            overlay,
+            overlay_generation,
+        )
+    }
+    fn queue_video(
+        &mut self,
+        metadata: VideoFrame,
+        frame: FrameToSend,
     ) -> Result<(), BackendError> {
         self.backend
             .bind(&mut self.control)
-            .send_video(frame, layout, storage, captions, overlay)
+            .queue_video(metadata, frame)
     }
     fn audio_capacity(&self) -> u32 {
         self.backend.audio_capacity()
     }
+    fn audio_buffered_frames(&self) -> Option<u32> {
+        self.backend.audio_buffered_frames()
+    }
     fn video_capacity(&self) -> u32 {
         self.backend.video_capacity()
+    }
+    fn video_writer_idle(&self) -> bool {
+        self.backend.video_writer_idle()
+    }
+    fn poll_video_writer(&mut self) -> Result<bool, BackendError> {
+        self.backend.bind(&mut self.control).poll_video_writer()
     }
     fn audio_packet_frames(&self) -> usize {
         self.backend.audio_packet_frames()
     }
     fn finish(&mut self) -> Result<(), BackendError> {
         self.backend.bind(&mut self.control).finish()
-    }
-    fn stall_millis(&self) -> u32 {
-        self.backend.stall_millis()
     }
 }
 
@@ -580,8 +700,22 @@ fn run_navigation_session<B: SessionAdapter + Send + 'static>(
         total.vob_files = total.vob_files.max(report.vob_files);
         total.frames = total.frames.saturating_add(report.frames);
         total.dropped_frames = total.dropped_frames.saturating_add(report.dropped_frames);
+        total.decoded_frames = total.decoded_frames.saturating_add(report.decoded_frames);
         total.private_packets = total.private_packets.saturating_add(report.private_packets);
         total.audio_frames = total.audio_frames.saturating_add(report.audio_frames);
+        total.video_credit_wait_ms = total
+            .video_credit_wait_ms
+            .saturating_add(report.video_credit_wait_ms);
+        if let Some(minimum) = report.audio_queue_min {
+            total.audio_queue_min = Some(
+                total
+                    .audio_queue_min
+                    .map_or(minimum, |old| old.min(minimum)),
+            );
+        }
+        total.audio_queue_below_reserve = total
+            .audio_queue_below_reserve
+            .saturating_add(report.audio_queue_below_reserve);
         let next = if let Some(command) = report.forced_action {
             log::info!("playback_proxy forced_menu_action={command:02x?}");
             navigator.activate(command)
@@ -645,9 +779,13 @@ pub(super) struct VideoPlaybackReport {
     pub(super) vob_files: u8,
     pub(super) seek_anchor: Option<u32>,
     pub(super) frames: u64,
+    pub(super) decoded_frames: u64,
     pub(super) dropped_frames: u64,
     pub(super) private_packets: u64,
     pub(super) audio_frames: u64,
+    pub(super) video_credit_wait_ms: u64,
+    pub(super) audio_queue_min: Option<u32>,
+    pub(super) audio_queue_below_reserve: u64,
     forced_action: Option<[u8; 8]>,
     menu_button_count: u8,
     menu_buttons: Option<[[u8; 8]; 36]>,
@@ -657,15 +795,16 @@ type CaptionPipeline = dvd_p4_playback::captions::Pipeline<crate::psram::PsramCa
 
 /// Decoded frame handed from the decode task to the link transmitter, keyed by
 /// its presentation timestamp so the link task can stamp the current epoch.
-struct FrameToSend {
-    overlay: Option<Arc<PsramBuffer>>,
-    captions: Option<PsramCaptionScreens>,
-    pts_90khz: u64,
-    duration_90khz: u32,
-    layout: FrameLayout,
-    picture_flags: u16,
-    data_len: u32,
-    pooled: PooledFrame<PsramBuffer>,
+pub(super) struct FrameToSend {
+    pub(super) overlay: Option<Arc<PsramBuffer>>,
+    pub(super) overlay_generation: Option<u64>,
+    pub(super) captions: Option<PsramCaptionScreens>,
+    pub(super) pts_90khz: u64,
+    pub(super) duration_90khz: u32,
+    pub(super) layout: FrameLayout,
+    pub(super) picture_flags: u16,
+    pub(super) data_len: u32,
+    pub(super) pooled: PooledFrame<PsramBuffer>,
 }
 
 /// Canonical stereo S16LE produced from one DVD LPCM PES payload.
@@ -720,6 +859,12 @@ enum LinkCommand {
     NewFormat(VideoFormat),
     /// Transmit decoded LPCM under receiver credit, then recycle its buffer.
     Audio(AudioToSend),
+    Ac3Packet {
+        payload: Vec<u8>,
+        pts_90khz: Option<u64>,
+        channels: u8,
+    },
+    Ac3Reset,
     DtsPacket {
         payload: Vec<u8>,
         pts_90khz: Option<u64>,
@@ -756,6 +901,7 @@ struct SubtitleState {
     pipeline: Option<dvd_p4_playback::overlay::SubtitlePipeline>,
     codes: Option<PsramBuffer>,
     current: Option<Arc<PsramBuffer>>,
+    generation: u64,
     live: Vec<Weak<PsramBuffer>>,
     forced_action: Option<[u8; 8]>,
     menu_button_count: u8,
@@ -838,14 +984,28 @@ impl SubtitleState {
         pts: u64,
         size: (u16, u16),
     ) -> Result<(Option<Arc<PsramBuffer>>, bool), SessionFailure> {
+        #[cfg(feature = "playback-timing")]
+        let phase_started = Instant::now();
         self.advance(pts)?;
+        #[cfg(feature = "playback-timing")]
+        SUBTITLE_UPDATE_MICROS.fetch_add(
+            u32::try_from(phase_started.elapsed().as_micros()).unwrap_or(u32::MAX),
+            Ordering::Relaxed,
+        );
         let Some(pipeline) = &mut self.pipeline else {
             return Ok((None, false));
         };
-        if !pipeline
+        #[cfg(feature = "playback-timing")]
+        let phase_started = Instant::now();
+        let visible = pipeline
             .visible(pts)
-            .map_err(|e| format!("subtitle state: {e}"))?
-        {
+            .map_err(|e| format!("subtitle state: {e}"))?;
+        #[cfg(feature = "playback-timing")]
+        SUBTITLE_VISIBLE_MICROS.fetch_add(
+            u32::try_from(phase_started.elapsed().as_micros()).unwrap_or(u32::MAX),
+            Ordering::Relaxed,
+        );
+        if !visible {
             self.current = None;
             return Ok((None, false));
         }
@@ -858,17 +1018,30 @@ impl SubtitleState {
             .route
             .ok_or_else(|| "missing subtitle route".to_owned())?
             .palette;
-        if self.current.is_none()
+        #[cfg(feature = "playback-timing")]
+        let phase_started = Instant::now();
+        let needs_render = self.current.is_none()
             || pipeline
                 .needs_render(pts, size, &palette, false, enabled)
-                .map_err(|e| format!("subtitle cache: {e}"))?
-        {
+                .map_err(|e| format!("subtitle cache: {e}"))?;
+        #[cfg(feature = "playback-timing")]
+        SUBTITLE_CHECK_MICROS.fetch_add(
+            u32::try_from(phase_started.elapsed().as_micros()).unwrap_or(u32::MAX),
+            Ordering::Relaxed,
+        );
+        if needs_render {
+            #[cfg(feature = "playback-timing")]
+            let phase_started = Instant::now();
+            #[cfg(feature = "playback-timing")]
+            SUBTITLE_RENDER_COUNT.fetch_add(1, Ordering::Relaxed);
             if self.codes.is_none() {
                 self.codes = Some(
                     PsramBuffer::try_allocate(720 * 576)
                         .map_err(|e| format!("subtitle scratch: {e}"))?,
                 );
             }
+            #[cfg(feature = "playback-timing")]
+            let wait_started = Instant::now();
             loop {
                 self.live.retain(|buffer| buffer.strong_count() != 0);
                 if self.live.len() < 4 {
@@ -878,9 +1051,16 @@ impl SubtitleState {
                 // command receiver drops those references and also ends this wait.
                 thread::sleep(Duration::from_millis(1));
             }
+            #[cfg(feature = "playback-timing")]
+            SUBTITLE_WAIT_MICROS.fetch_add(
+                u32::try_from(wait_started.elapsed().as_micros()).unwrap_or(u32::MAX),
+                Ordering::Relaxed,
+            );
             let mut pixels =
                 PsramBuffer::try_allocate(usize::from(size.0) * usize::from(size.1) * 4)
                     .map_err(|e| format!("subtitle canvas: {e}"))?;
+            #[cfg(feature = "playback-timing")]
+            let draw_started = Instant::now();
             pipeline
                 .render_into(
                     pts,
@@ -895,13 +1075,31 @@ impl SubtitleState {
                         .as_mut(),
                 )
                 .map_err(|e| SessionFailure::Stream(format!("subtitle render: {e}")))?;
+            #[cfg(feature = "playback-timing")]
+            SUBTITLE_DRAW_MICROS.fetch_add(
+                u32::try_from(draw_started.elapsed().as_micros()).unwrap_or(u32::MAX),
+                Ordering::Relaxed,
+            );
             let pixels = Arc::new(pixels);
             self.live.push(Arc::downgrade(&pixels));
+            self.generation = self.generation.wrapping_add(1);
             self.current = Some(pixels);
+            #[cfg(feature = "playback-timing")]
+            SUBTITLE_RENDER_MICROS.fetch_add(
+                u32::try_from(phase_started.elapsed().as_micros()).unwrap_or(u32::MAX),
+                Ordering::Relaxed,
+            );
         }
+        #[cfg(feature = "playback-timing")]
+        let phase_started = Instant::now();
         let forced = pipeline
             .forced(pts)
             .map_err(|e| format!("subtitle forced state: {e}"))?;
+        #[cfg(feature = "playback-timing")]
+        SUBTITLE_FORCED_MICROS.fetch_add(
+            u32::try_from(phase_started.elapsed().as_micros()).unwrap_or(u32::MAX),
+            Ordering::Relaxed,
+        );
         Ok((
             self.current.clone(),
             forced || pipeline.highlight_active(pts),
@@ -943,14 +1141,14 @@ struct LinkReport {
     dts_synthesis_us: u64,
     dts_mix_us: u64,
     video_credit_wait_ms: u64,
+    audio_queue_min_total: Option<u32>,
+    audio_queue_below_reserve_total: u64,
 }
-
-/// A single video-credit wait this long is reported.
-const VIDEO_CREDIT_WAIT_REPORT: Duration = Duration::from_secs(1);
 
 /// Decode-task tallies folded into the combined report.
 #[derive(Clone, Copy, Debug, Default)]
 struct DecodeReport {
+    decoded_frames: u64,
     private_packets: u64,
     forced_action: Option<[u8; 8]>,
     menu_button_count: u8,
@@ -962,7 +1160,174 @@ struct DecodeReport {
 struct AvState {
     epoch: u32,
     end_sample: u64,
+    ac3: Option<LinkAc3State>,
     dts: Option<LinkDtsState>,
+}
+
+struct LinkAc3State {
+    decoder: Option<Box<Ac3Packets<Ac3Workspace, PsramF32Buffer, PsramBuffer>>>,
+    free: Vec<PsramBuffer>,
+    pending: Vec<AudioToSend>,
+    allocated: usize,
+    resume_tick: Option<u64>,
+    first_kept_sample: Option<u64>,
+    end_seen: bool,
+}
+
+impl LinkAc3State {
+    fn new(resume_tick: Option<u64>) -> Self {
+        Self {
+            decoder: None,
+            free: Vec::new(),
+            pending: Vec::with_capacity(AUDIO_PACKET_BUFFER_COUNT),
+            allocated: 0,
+            resume_tick,
+            first_kept_sample: None,
+            end_seen: false,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.decoder = None;
+        self.first_kept_sample = None;
+        self.end_seen = false;
+        for audio in self.pending.drain(..) {
+            self.free.push(audio.buffer);
+        }
+    }
+
+    fn push<B: PlaybackBackend>(
+        &mut self,
+        transport: &mut B,
+        payload: &[u8],
+        pts_90khz: Option<u64>,
+        channels: u8,
+        av: &mut AvState,
+        report: &mut LinkReport,
+    ) -> Result<(), SessionFailure> {
+        if self.decoder.is_none() {
+            self.decoder = Some(allocate_ac3(channels)?);
+        }
+        let decoder = self.decoder.as_mut().expect("AC-3 decoder initialized");
+        let free = &mut self.free;
+        let pending = &mut self.pending;
+        let allocated = &mut self.allocated;
+        let first_kept_sample = &mut self.first_kept_sample;
+        let resume_tick = self.resume_tick;
+        let mut delivery_error = None;
+        #[cfg(feature = "playback-profile")]
+        let decode_started = Instant::now();
+        #[cfg(feature = "playback-profile")]
+        let mut delivery_time = Duration::ZERO;
+        let result = decoder.push(payload, pts_90khz, &mut |metadata, samples| {
+            #[cfg(feature = "playback-profile")]
+            let delivery_started = Instant::now();
+            let delivery = (|| {
+                let mut buffer = if let Some(buffer) = free.pop() {
+                    buffer
+                } else if *allocated < AUDIO_PACKET_BUFFER_COUNT {
+                    let buffer = PsramBuffer::try_allocate(1536 * BYTES_PER_SAMPLE_FRAME).map_err(
+                        |error| SessionFailure::Media(format!("AC-3 packet buffer: {error}")),
+                    )?;
+                    *allocated += 1;
+                    buffer
+                } else {
+                    return Err(SessionFailure::Media(
+                        "AC-3 data preceded video format beyond the bounded packet pool".into(),
+                    ));
+                };
+                if samples.len() > buffer.as_mut().len() {
+                    return Err(SessionFailure::Media(
+                        "AC-3 PCM exceeds packet storage".into(),
+                    ));
+                }
+                buffer.as_mut()[..samples.len()].copy_from_slice(samples);
+                let mut audio = AudioToSend {
+                    buffer,
+                    offset: 0,
+                    len: samples.len(),
+                    first_sample: metadata.first_sample,
+                    first_timestamp_720khz: metadata.first_tick_720khz,
+                };
+                if !trim_audio(&mut audio, resume_tick, first_kept_sample)? {
+                    free.push(audio.buffer);
+                    return Ok(());
+                }
+                if av.epoch == 0 {
+                    pending.push(audio);
+                } else {
+                    let frames = send_lpcm_audio(transport, &audio)?;
+                    av.end_sample = audio
+                        .first_sample
+                        .checked_add(frames)
+                        .ok_or(BackendError::InvalidState("final audio sample overflow"))?;
+                    report.audio_frames = report.audio_frames.saturating_add(frames);
+                    free.push(audio.buffer);
+                }
+                Ok(())
+            })();
+            #[cfg(feature = "playback-profile")]
+            {
+                delivery_time += delivery_started.elapsed();
+            }
+            if let Err(error) = delivery {
+                delivery_error = Some(error);
+                return Err(io::Error::other("AC-3 output cancelled"));
+            }
+            Ok(())
+        });
+        #[cfg(feature = "playback-profile")]
+        {
+            let micros = u32::try_from(
+                decode_started
+                    .elapsed()
+                    .saturating_sub(delivery_time)
+                    .as_micros(),
+            )
+            .unwrap_or(u32::MAX);
+            let _ = AC3_DECODE_MICROS.try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                Some(current.saturating_add(micros))
+            });
+        }
+        if let Some(error) = delivery_error {
+            return Err(error);
+        }
+        result.map_err(|error| SessionFailure::Stream(format!("DVD AC-3: {error}")))
+    }
+
+    fn flush_pending<B: PlaybackBackend>(
+        &mut self,
+        transport: &mut B,
+        av: &mut AvState,
+        report: &mut LinkReport,
+    ) -> Result<(), SessionFailure> {
+        for audio in self.pending.drain(..) {
+            let frames = send_lpcm_audio(transport, &audio)?;
+            av.end_sample = audio
+                .first_sample
+                .checked_add(frames)
+                .ok_or(BackendError::InvalidState("final audio sample overflow"))?;
+            report.audio_frames = report.audio_frames.saturating_add(frames);
+            self.free.push(audio.buffer);
+        }
+        if self.end_seen {
+            finish_link_audio(transport, av)?;
+            self.end_seen = false;
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<(), SessionFailure> {
+        let decoder = self
+            .decoder
+            .as_ref()
+            .ok_or_else(|| SessionFailure::Media("no selected AC-3 stream".into()))?;
+        if decoder.pending_bytes() != 0 {
+            return Err(SessionFailure::Media("incomplete final AC-3 frame".into()));
+        }
+        self.end_seen = true;
+        Ok(())
+    }
 }
 
 /// Bounded owner/recycler for LPCM packet output storage on the decode task.
@@ -1018,17 +1383,56 @@ impl<'a> AudioBufferPool<'a> {
 
 // Keep construction temporaries out of the hot decode call chain.
 #[inline(never)]
-fn allocate_ac3(channels: u8) -> Result<Box<Ac3Packets<Ac3Workspace>>, SessionFailure> {
+fn allocate_ac3(
+    channels: u8,
+) -> Result<Box<Ac3Packets<Ac3Workspace, PsramF32Buffer, PsramBuffer>>, SessionFailure> {
     let work = Ac3Workspace::try_allocate().map_err(|e| format!("AC-3 workspace: {e}"))?;
-    let packets =
-        Ac3Packets::with_workspace(channels, 2, work).map_err(|e| format!("AC-3 buffers: {e}"))?;
+    let native =
+        PsramF32Buffer::try_allocate(9216).map_err(|e| format!("AC-3 native samples: {e}"))?;
+    let pcm =
+        PsramBuffer::try_allocate(1536 * 2 * 2).map_err(|e| format!("AC-3 PCM samples: {e}"))?;
+    let packets = Ac3Packets::with_storage(channels, 2, work, native, pcm)
+        .map_err(|e| format!("AC-3 buffers: {e}"))?;
     Ok(Box::new(packets))
 }
 
-/// Selected LPCM decoder plus packets awaiting the first video configuration.
+/// Selected MP2 decoder and caller-owned PSRAM work buffers.
+struct Mp2DecodeState {
+    packets: Mp2PacketStream<PsramBuffer>,
+    decoder: PsramArray<Mp2Decoder>,
+    work: PsramArray<Mp2Workspace>,
+    native: PsramF32Buffer,
+}
+
+impl Mp2DecodeState {
+    #[inline(never)]
+    fn new(channels: u8) -> Result<Self, SessionFailure> {
+        let encoded = PsramBuffer::try_allocate(MP2_MAX_FRAME_LEN)
+            .map_err(|error| SessionFailure::Media(format!("MP2 frame buffer: {error}")))?;
+        let mut decoder = PsramArray::try_allocate(1)
+            .map_err(|error| SessionFailure::Media(format!("MP2 decoder: {error}")))?;
+        decoder
+            .push(Mp2Decoder::new())
+            .map_err(|_| SessionFailure::Media("MP2 decoder slot".into()))?;
+        let mut work = PsramArray::try_allocate(1)
+            .map_err(|error| SessionFailure::Media(format!("MP2 workspace: {error}")))?;
+        work.push(Mp2Workspace::default())
+            .map_err(|_| SessionFailure::Media("MP2 workspace slot".into()))?;
+        Ok(Self {
+            packets: Mp2PacketStream::with_storage(channels, encoded)
+                .map_err(|error| SessionFailure::Selection(format!("MP2 stream: {error}")))?,
+            decoder,
+            work,
+            native: PsramF32Buffer::try_allocate(MP2_SAMPLES_PER_FRAME * 2)
+                .map_err(|error| SessionFailure::Media(format!("MP2 PCM: {error}")))?,
+        })
+    }
+}
+
+/// Selected LPCM or MP2 decoder plus packets awaiting the first video configuration.
 struct LpcmDecodeState<'a> {
     decoder: Option<LpcmDecoder>,
-    ac3: Option<Box<Ac3Packets<Ac3Workspace>>>,
+    mp2: Option<Mp2DecodeState>,
 
     buffers: AudioBufferPool<'a>,
     pending: Vec<AudioToSend>,
@@ -1045,7 +1449,7 @@ impl<'a> LpcmDecodeState<'a> {
     fn new(returned: &'a Receiver<PsramBuffer>, resume_tick: Option<u64>) -> Self {
         Self {
             decoder: None,
-            ac3: None,
+            mp2: None,
 
             buffers: AudioBufferPool::new(returned),
             pending: Vec::with_capacity(AUDIO_PACKET_BUFFER_COUNT),
@@ -1063,7 +1467,7 @@ impl<'a> LpcmDecodeState<'a> {
     /// configuration that never came, returning its buffers to the pool.
     fn discard(&mut self) {
         self.decoder = None;
-        self.ac3 = None;
+        self.mp2 = None;
         self.first_kept_sample = None;
         self.end_seen = false;
         self.end_sent = false;
@@ -1082,8 +1486,26 @@ impl<'a> LpcmDecodeState<'a> {
         let Some(selected) = self.selected else {
             return Ok(());
         };
+        if selected.codec == AudioCodec::Mp2 {
+            return Ok(());
+        }
         if selected.codec == AudioCodec::Ac3 {
-            return self.push_ac3(payload, pts_90khz, video_configured, command_tx);
+            if payload.first().copied() != Some(0x80 + selected.stream_number) {
+                return Ok(());
+            }
+            let mut encoded = Vec::new();
+            encoded.try_reserve_exact(payload.len()).map_err(|error| {
+                SessionFailure::Media(format!("AC-3 handoff allocation: {error}"))
+            })?;
+            encoded.extend_from_slice(payload);
+            return send_command(
+                command_tx,
+                LinkCommand::Ac3Packet {
+                    payload: encoded,
+                    pts_90khz,
+                    channels: selected.channels,
+                },
+            );
         }
         if selected.codec == AudioCodec::Dts {
             if payload.first().copied() != Some(0x88 + selected.stream_number) {
@@ -1203,87 +1625,86 @@ impl<'a> LpcmDecodeState<'a> {
         }
     }
 
-    #[inline(never)]
-    fn push_ac3(
+    #[allow(clippy::cast_possible_truncation)]
+    fn push_mpeg(
         &mut self,
+        stream_id: u8,
         payload: &[u8],
-        pts: Option<u64>,
-        configured: bool,
-        commands: &SyncSender<LinkCommand>,
+        pts_90khz: Option<u64>,
+        video_configured: bool,
+        command_tx: &SyncSender<LinkCommand>,
     ) -> Result<(), SessionFailure> {
-        let Some(selected) = self.selected else {
+        let Some(selected) = self.selected.filter(|selected| {
+            selected.codec == AudioCodec::Mp2 && selected.substream_id() == stream_id
+        }) else {
             return Ok(());
         };
-        if payload.first().copied() != Some(0x80 + selected.stream_number) {
-            return Ok(());
+        if self.mp2.is_none() {
+            self.mp2 = Some(Mp2DecodeState::new(selected.channels)?);
+            log::info!(
+                "playback_proxy mp2_selected stream=0x{stream_id:02x} channels={}",
+                selected.channels
+            );
         }
-        if self.ac3.is_none() {
-            self.ac3 = Some(allocate_ac3(selected.channels)?);
-        }
+        let Mp2DecodeState {
+            packets,
+            decoder,
+            work,
+            native,
+        } = self.mp2.as_mut().expect("MP2 initialized");
         let buffers = &mut self.buffers;
         let pending = &mut self.pending;
-        let resume_tick = self.resume_tick;
         let first_kept_sample = &mut self.first_kept_sample;
+        let resume_tick = self.resume_tick;
         let mut delivery_error = None;
-        #[cfg(feature = "playback-profile")]
-        let decode_started = Instant::now();
-        #[cfg(feature = "playback-profile")]
-        let mut delivery_time = Duration::ZERO;
-        let result = self.ac3.as_mut().expect("AC-3 initialized").push(
-            payload,
-            pts,
-            &mut |metadata, samples| {
-                #[cfg(feature = "playback-profile")]
-                let delivery_started = Instant::now();
-                let delivery = (|| {
-                    let mut buffer = buffers.take(configured)?;
-                    if samples.len() > buffer.as_mut().len() {
-                        return Err(SessionFailure::Media(
-                            "AC-3 PCM exceeds packet storage".into(),
-                        ));
-                    }
-                    buffer.as_mut()[..samples.len()].copy_from_slice(samples);
-                    let mut audio = AudioToSend {
-                        buffer,
-                        offset: 0,
-                        len: samples.len(),
-                        first_sample: metadata.first_sample,
-                        first_timestamp_720khz: metadata.first_tick_720khz,
-                    };
-                    if !trim_audio(&mut audio, resume_tick, first_kept_sample)? {
-                        buffers.put(audio.buffer);
-                        return Ok(());
-                    }
-                    if configured {
-                        send_command(commands, LinkCommand::Audio(audio))
-                    } else {
-                        pending.push(audio);
-                        Ok(())
-                    }
-                })();
-                #[cfg(feature = "playback-profile")]
+        let result = packets.push_packet(payload, pts_90khz, |frame, start| {
+            let info = decoder.as_mut()[0]
+                .decode_frame(frame, native.as_mut(), &mut work.as_mut()[0])
+                .map_err(|error| io::Error::other(format!("MP2 decode: {error:?}")))?;
+            let Some(start) = start else {
+                return Ok(());
+            };
+            let delivery = (|| {
+                let mut buffer = buffers.take(video_configured)?;
+                for (index, samples) in native.as_mut()[..info.samples_written]
+                    .chunks_exact(usize::from(selected.channels))
+                    .enumerate()
                 {
-                    delivery_time += delivery_started.elapsed();
+                    for side in 0..2 {
+                        let value = *samples.get(side).unwrap_or(&samples[0]);
+                        let value = (value * 32768.0).round().clamp(-32768.0, 32767.0) as i16;
+                        let offset = index * BYTES_PER_SAMPLE_FRAME + side * 2;
+                        buffer.as_mut()[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+                    }
                 }
-                if let Err(error) = delivery {
-                    delivery_error = Some(error);
-                    return Err(io::Error::other("AC-3 output cancelled"));
+                let mut audio = AudioToSend {
+                    buffer,
+                    offset: 0,
+                    len: MP2_SAMPLES_PER_FRAME * BYTES_PER_SAMPLE_FRAME,
+                    first_sample: start.first_sample,
+                    first_timestamp_720khz: start.first_tick_720khz,
+                };
+                if !trim_audio(&mut audio, resume_tick, first_kept_sample)? {
+                    buffers.put(audio.buffer);
+                } else if video_configured {
+                    send_command(command_tx, LinkCommand::Audio(audio))?;
+                } else {
+                    pending.push(audio);
                 }
                 Ok(())
-            },
-        );
-        #[cfg(feature = "playback-profile")]
-        {
-            let elapsed = decode_started.elapsed().saturating_sub(delivery_time);
-            let micros = u32::try_from(elapsed.as_micros()).unwrap_or(u32::MAX);
-            let _ = AC3_DECODE_MICROS.try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-                Some(current.saturating_add(micros))
-            });
-        }
+            })();
+            match delivery {
+                Ok(()) => Ok(()),
+                Err(error) => {
+                    delivery_error = Some(error);
+                    Err(io::Error::other("MP2 output cancelled"))
+                }
+            }
+        });
         if let Some(error) = delivery_error {
             return Err(error);
         }
-        result.map_err(|e| SessionFailure::Stream(format!("DVD AC-3: {e}")))
+        result.map_err(|error| SessionFailure::Stream(format!("DVD MP2: {error}")))
     }
 
     fn finish_output(
@@ -1318,19 +1739,18 @@ impl<'a> LpcmDecodeState<'a> {
         let Some(selected) = self.selected else {
             return Ok(());
         };
-        if selected.codec == AudioCodec::Ac3 {
-            let decoder = self
-                .ac3
-                .as_ref()
-                .ok_or_else(|| SessionFailure::Media("no selected AC-3 stream".into()))?;
-            if decoder.pending_bytes() != 0 {
-                return Err(SessionFailure::Media("incomplete final AC-3 frame".into()));
-            }
+        if matches!(selected.codec, AudioCodec::Ac3 | AudioCodec::Dts) {
             return Ok(());
         }
-
-        if selected.codec == AudioCodec::Dts {
-            return Ok(());
+        if selected.codec == AudioCodec::Mp2 {
+            return self
+                .mp2
+                .as_ref()
+                .ok_or_else(|| SessionFailure::Media("no selected MP2 stream".into()))?
+                .packets
+                .finish(false)
+                .map(|_| ())
+                .map_err(|error| SessionFailure::Stream(format!("DVD MP2 end: {error}")));
         }
 
         let decoder = self.decoder.as_ref().ok_or_else(|| {
@@ -1461,10 +1881,14 @@ fn run_pipeline_route<B: SessionAdapter + Send + 'static>(
     let seek_at_start = true;
     let (start_tx, start_rx) = mpsc::sync_channel::<DecodeStart>(1);
     let (sector_tx, sector_rx) = mpsc::sync_channel::<SectorBatch>(SECTOR_CHANNEL_DEPTH);
+    let decoder_waiting = Arc::new(AtomicBool::new(false));
+    let link_decoder_waiting = Arc::clone(&decoder_waiting);
     let (return_tx, return_rx) = mpsc::channel::<PsramBuffer>();
     let (audio_return_tx, audio_return_rx) = mpsc::channel::<PsramBuffer>();
     let (command_tx, command_rx) = mpsc::sync_channel::<LinkCommand>(COMMAND_CHANNEL_DEPTH);
 
+    #[cfg(target_os = "espidf")]
+    crate::memory::sample("before_link_spawn");
     let link_handle = thread::Builder::new()
         .stack_size(LINK_THREAD_STACK)
         .spawn(move || {
@@ -1481,6 +1905,7 @@ fn run_pipeline_route<B: SessionAdapter + Send + 'static>(
                 &mut seek_cache,
                 &mut metadata,
                 resolved,
+                &link_decoder_waiting,
             );
             if result.is_err()
                 && !matches!(
@@ -1493,18 +1918,40 @@ fn run_pipeline_route<B: SessionAdapter + Send + 'static>(
             }
             transport.seek_cache = seek_cache;
             transport.metadata = metadata;
+            #[cfg(target_os = "espidf")]
+            {
+                crate::memory::sample("link_exit");
+                log::info!(
+                    "playback_proxy link_stack_free_min={}",
+                    crate::memory::task_stack_free_min_bytes()
+                );
+            }
             (transport, result)
-        })
-        .expect("spawn link thread");
+        });
+    let link_handle = link_handle.unwrap_or_else(|error| {
+            #[cfg(target_os = "espidf")]
+            {
+                let snapshot = crate::memory::snapshot();
+                eprintln!(
+                    "link_spawn_failed error={error} internal_free={} internal_largest={} psram_free={} psram_largest={}",
+                    snapshot.internal_free,
+                    snapshot.internal_largest,
+                    snapshot.psram_free,
+                    snapshot.psram_largest
+                );
+            }
+        panic!("spawn link thread: {error}");
+    });
 
     let decode_result = match start_rx.recv() {
-        Ok(resume_tick) => decode_run(
+        Ok(resume_tick) => decode_run_with_signal(
             &sector_rx,
             &command_tx,
             &return_tx,
             &audio_return_rx,
             seek_at_start,
             resume_tick,
+            &decoder_waiting,
         ),
         Err(_) => Err(SessionFailure::Selection(
             "route setup did not complete".into(),
@@ -1515,6 +1962,14 @@ fn run_pipeline_route<B: SessionAdapter + Send + 'static>(
     drop(sector_rx);
 
     let (transport, link_result) = link_handle.join().expect("link thread panicked");
+    #[cfg(target_os = "espidf")]
+    {
+        crate::memory::sample("after_link_join");
+        log::info!(
+            "playback_proxy decode_stack_free_min={}",
+            crate::memory::task_stack_free_min_bytes()
+        );
+    }
     let result = match (link_result, decode_result) {
         (Err(error), _) => Err(error),
         (Ok(_), Err(error)) => Err(error),
@@ -1522,9 +1977,13 @@ fn run_pipeline_route<B: SessionAdapter + Send + 'static>(
             vob_files: link.vob_files,
             seek_anchor: link.seek_anchor,
             frames: link.frames,
+            decoded_frames: decode.decoded_frames,
             dropped_frames: link.dropped_frames,
             private_packets: decode.private_packets,
             audio_frames: link.audio_frames,
+            video_credit_wait_ms: link.video_credit_wait_ms,
+            audio_queue_min: link.audio_queue_min_total,
+            audio_queue_below_reserve: link.audio_queue_below_reserve_total,
             forced_action: decode.forced_action,
             menu_button_count: decode.menu_button_count,
             menu_buttons: decode.menu_buttons,
@@ -1590,7 +2049,11 @@ fn locate_audio_end<B: PlaybackBackend>(
     let mut failure = None;
     let found = dvd_p4_playback::audio_end::locate(
         cells,
-        dvd_p4_playback::audio_end::AudioPacket::Private(audio.substream_id()),
+        if audio.codec == AudioCodec::Mp2 {
+            dvd_p4_playback::audio_end::AudioPacket::Mpeg(audio.substream_id())
+        } else {
+            dvd_p4_playback::audio_end::AudioPacket::Private(audio.substream_id())
+        },
         input.as_mut(),
         parser.as_mut(),
         |sector, bytes| {
@@ -1642,6 +2105,7 @@ fn link_run<B: PlaybackBackend>(
     seek_cache: &mut playback_seek::Cache,
     metadata: &mut playback_metadata::Cache,
     resolved: Option<ResolvedRoute>,
+    decoder_waiting: &AtomicBool,
 ) -> Result<LinkReport, SessionFailure> {
     set_task_priority(LINK_TASK_PRIORITY);
     let mut free = Vec::with_capacity(SECTOR_BUFFER_COUNT);
@@ -1874,6 +2338,9 @@ fn link_run<B: PlaybackBackend>(
         reader.start_at(sector)?;
     }
     let mut av = AvState::default();
+    if selected_audio.is_some_and(|audio| audio.codec == AudioCodec::Ac3) {
+        av.ac3 = Some(LinkAc3State::new(resume_tick));
+    }
     if let Some(audio) = selected_audio.filter(|audio| audio.codec == AudioCodec::Dts) {
         av.dts = Some(LinkDtsState::new(
             audio.stream_number,
@@ -1883,6 +2350,8 @@ fn link_run<B: PlaybackBackend>(
     }
     let mut sector_tx = Some(sector_tx);
     let mut pending: Option<SectorBatch> = None;
+    #[cfg(feature = "playback-profile")]
+    let mut pending_since: Option<Instant> = None;
     let mut pending_command: Option<LinkCommand> = None;
     let mut deferred_commands = VecDeque::with_capacity(COMMAND_CHANNEL_DEPTH);
 
@@ -1896,29 +2365,41 @@ fn link_run<B: PlaybackBackend>(
         &mut free,
         &mut sector_tx,
         &mut pending,
+        #[cfg(feature = "playback-profile")]
+        &mut pending_since,
         command_rx,
         &mut pending_command,
         &mut av,
         &mut report,
         audio_return_tx,
+        decoder_waiting,
+        true,
+        None,
     )?;
     loop {
         udf.device_mut().transport_mut().check_selection()?;
         while let Ok(buffer) = return_rx.try_recv() {
             free.push(buffer);
         }
-        if deferred_commands.is_empty() {
+        if (deferred_commands.is_empty() && pending_command.is_none())
+            || decoder_waiting.load(Ordering::Acquire)
+        {
             top_up_reads(
                 &mut udf,
                 &mut reader,
                 &mut free,
                 &mut sector_tx,
                 &mut pending,
+                #[cfg(feature = "playback-profile")]
+                &mut pending_since,
                 command_rx,
                 &mut pending_command,
                 &mut av,
                 &mut report,
                 audio_return_tx,
+                decoder_waiting,
+                deferred_commands.is_empty(),
+                Some(1),
             )?;
         }
         match next_link_command(command_rx, pending_command.take(), &mut deferred_commands) {
@@ -1944,9 +2425,8 @@ fn link_run<B: PlaybackBackend>(
     Ok(report)
 }
 
-/// Waits for a video presentation credit without trapping later audio behind
-/// the pending frame. Host clock/credit telemetry wakes the loop at least once
-/// per clock interval, at which point newly decoded audio is drained first.
+/// Waits for video credit and writer completion while draining decoded audio
+/// ahead of the pending frame.
 #[allow(clippy::too_many_arguments)]
 fn send_frame_without_starving_audio<B: PlaybackBackend>(
     transport: &mut B,
@@ -1957,8 +2437,14 @@ fn send_frame_without_starving_audio<B: PlaybackBackend>(
     report: &mut LinkReport,
     audio_return_tx: &Sender<PsramBuffer>,
 ) -> Result<(), SessionFailure> {
-    let wait_started = Instant::now();
-    while transport.video_capacity() == 0 {
+    let mut credit_waited = Duration::ZERO;
+    loop {
+        let credit_ready = transport.video_capacity() != 0;
+        let writer_ready = transport.poll_video_writer()?;
+        if credit_ready && writer_ready {
+            break;
+        }
+        let iteration_started = Instant::now();
         while deferred.len() < COMMAND_CHANNEL_DEPTH {
             let Ok(command) = command_rx.try_recv() else {
                 break;
@@ -1967,32 +2453,26 @@ fn send_frame_without_starving_audio<B: PlaybackBackend>(
         }
         let barrier = deferred
             .iter()
-            .position(|command| matches!(command, LinkCommand::NewFormat(_)))
+            .position(link_order_barrier)
             .unwrap_or(deferred.len());
-        if let Some(index) = deferred.iter().take(barrier).position(|command| {
-            matches!(
-                command,
-                LinkCommand::Audio(_)
-                    | LinkCommand::AudioEnd
-                    | LinkCommand::DtsPacket { .. }
-                    | LinkCommand::DtsReset
-            )
-        }) {
+        if let Some(index) = deferred.iter().take(barrier).position(audio_link_command) {
             let audio = deferred
                 .remove(index)
                 .expect("selected deferred audio exists");
             handle_command(transport, audio, av, report, audio_return_tx)?;
+        } else if credit_ready {
+            // The writer can finish without another host control frame.
+            thread::sleep(Duration::from_millis(1));
         } else {
             transport.receive_async()?;
         }
-    }
-    let waited = wait_started.elapsed();
-    if waited >= VIDEO_CREDIT_WAIT_REPORT {
-        log::warn!("playback_proxy video_credit_wait_ms={}", waited.as_millis());
+        if !credit_ready {
+            credit_waited += iteration_started.elapsed();
+        }
     }
     report.video_credit_wait_ms = report
         .video_credit_wait_ms
-        .saturating_add(u64::try_from(waited.as_millis()).unwrap_or(u64::MAX));
+        .saturating_add(u64::try_from(credit_waited.as_millis()).unwrap_or(u64::MAX));
     handle_command(
         transport,
         LinkCommand::Frame(frame),
@@ -2027,7 +2507,7 @@ fn next_link_command(
 
     let barrier = deferred
         .iter()
-        .position(|command| matches!(command, LinkCommand::NewFormat(_)))
+        .position(link_order_barrier)
         .unwrap_or(deferred.len());
     let selected = if barrier == 0 {
         0
@@ -2035,18 +2515,27 @@ fn next_link_command(
         deferred
             .iter()
             .take(barrier)
-            .position(|command| {
-                matches!(
-                    command,
-                    LinkCommand::Audio(_)
-                        | LinkCommand::AudioEnd
-                        | LinkCommand::DtsPacket { .. }
-                        | LinkCommand::DtsReset
-                )
-            })
+            .position(audio_link_command)
             .unwrap_or(0)
     };
     deferred.remove(selected)
+}
+
+fn link_order_barrier(command: &LinkCommand) -> bool {
+    matches!(
+        command,
+        LinkCommand::NewFormat(_) | LinkCommand::Ac3Reset | LinkCommand::DtsReset
+    )
+}
+
+fn audio_link_command(command: &LinkCommand) -> bool {
+    matches!(
+        command,
+        LinkCommand::Audio(_)
+            | LinkCommand::AudioEnd
+            | LinkCommand::Ac3Packet { .. }
+            | LinkCommand::DtsPacket { .. }
+    )
 }
 
 /// Reads VOB batches into the sector channel until it is full, no free buffer
@@ -2059,19 +2548,36 @@ fn top_up_reads<B: PlaybackBackend>(
     free: &mut Vec<PsramBuffer>,
     sector_tx: &mut Option<SyncSender<SectorBatch>>,
     pending: &mut Option<SectorBatch>,
+    #[cfg(feature = "playback-profile")] pending_since: &mut Option<Instant>,
     command_rx: &Receiver<LinkCommand>,
     pending_command: &mut Option<LinkCommand>,
     av: &mut AvState,
     report: &mut LinkReport,
     audio_return_tx: &Sender<PsramBuffer>,
+    decoder_waiting: &AtomicBool,
+    serve_commands: bool,
+    max_handoffs: Option<usize>,
 ) -> Result<(), SessionFailure> {
+    let mut handoffs = 0;
     loop {
         udf.device_mut().transport_mut().check_selection()?;
         if let Some(batch) = pending.take() {
             match sector_tx.as_ref() {
                 Some(sender) => match sender.try_send(batch) {
-                    Ok(()) => {}
+                    Ok(()) => {
+                        #[cfg(feature = "playback-profile")]
+                        if let Some(started) = pending_since.take() {
+                            record_profile_elapsed(&BATCH_HANDOFF_MICROS, started);
+                            BATCH_HANDOFF_CALLS.fetch_add(1, Ordering::Relaxed);
+                        }
+                        handoffs += 1;
+                        if max_handoffs.is_some_and(|limit| handoffs >= limit) {
+                            return Ok(());
+                        }
+                    }
                     Err(TrySendError::Full(batch)) => {
+                        #[cfg(feature = "playback-profile")]
+                        BATCH_HANDOFF_FULL.fetch_add(1, Ordering::Relaxed);
                         *pending = Some(batch);
                         return Ok(());
                     }
@@ -2117,7 +2623,13 @@ fn top_up_reads<B: PlaybackBackend>(
                     av,
                     report,
                     audio_return_tx,
+                    decoder_waiting,
+                    serve_commands,
                 )?);
+                #[cfg(feature = "playback-profile")]
+                {
+                    *pending_since = Some(Instant::now());
+                }
             }
             None => {
                 free.push(buffer);
@@ -2159,7 +2671,11 @@ fn read_batch<B: PlaybackBackend>(
     av: &mut AvState,
     report: &mut LinkReport,
     audio_return_tx: &Sender<PsramBuffer>,
+    decoder_waiting: &AtomicBool,
+    serve_commands: bool,
 ) -> Result<SectorBatch, SessionFailure> {
+    #[cfg(feature = "playback-profile")]
+    let read_started = Instant::now();
     let read = &mut buffer.as_mut()[..blocks as usize * 2_048];
     let lba = vob
         .first_lba
@@ -2175,18 +2691,31 @@ fn read_batch<B: PlaybackBackend>(
         30_000,
     );
     let transport: &mut B = udf.device_mut().transport_mut();
+    #[cfg(feature = "playback-profile")]
+    let begin_started = Instant::now();
     let id = transport.begin_mmc(request, read).map_err(|error| {
         device_failure(
             &format!("VTS_01_{}.VOB read at block {block}", vob_index + 1),
             MmcDeviceError::Transport(error),
         )
     })?;
+    #[cfg(feature = "playback-profile")]
+    record_profile_elapsed(&MMC_BEGIN_MICROS, begin_started);
 
-    if pending_command.is_none() {
+    #[cfg(feature = "playback-profile")]
+    if decoder_waiting.load(Ordering::Acquire) {
+        MMC_INPUT_WAIT_READS.fetch_add(1, Ordering::Relaxed);
+    }
+    if serve_commands && pending_command.is_none() {
         // LPCM PES packets normally precede each video command in stream
         // order. Drain those short writes and one full picture while the host
         // drive worker services this request, then collect the response.
         for _ in 0..COMMAND_CHANNEL_DEPTH {
+            // Deliver completed input before a long video write when the
+            // decoder has exhausted its sector queue.
+            if decoder_waiting.load(Ordering::Acquire) {
+                break;
+            }
             let Ok(command) = command_rx.try_recv() else {
                 break;
             };
@@ -2201,13 +2730,24 @@ fn read_batch<B: PlaybackBackend>(
             }
         }
     }
-
+    #[cfg(feature = "playback-profile")]
+    let finish_started = Instant::now();
     let completion = transport.finish_mmc(id, request, read).map_err(|error| {
         device_failure(
             &format!("VTS_01_{}.VOB read at block {block}", vob_index + 1),
             MmcDeviceError::Transport(error),
         )
     })?;
+    #[cfg(feature = "playback-profile")]
+    record_profile_elapsed(&MMC_FINISH_MICROS, finish_started);
+    #[cfg(feature = "playback-profile")]
+    {
+        let elapsed = u32::try_from(read_started.elapsed().as_micros()).unwrap_or(u32::MAX);
+        MMC_READ_MAX_MICROS.fetch_max(elapsed, Ordering::Relaxed);
+        if elapsed >= 50_000 {
+            MMC_READ_OVER_50MS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
     let failure = if completion.is_good() {
         (completion.residual != 0).then_some(MmcDeviceError::<BackendError>::ShortTransfer {
             expected: transfer_len,
@@ -2235,6 +2775,12 @@ fn read_batch<B: PlaybackBackend>(
     let len = usize::try_from(vob.information_length.saturating_sub(file_offset))
         .unwrap_or(usize::MAX)
         .min(read.len());
+    #[cfg(feature = "playback-profile")]
+    {
+        record_profile_elapsed(&MMC_READ_TOTAL_MICROS, read_started);
+        MMC_READ_CALLS.fetch_add(1, Ordering::Relaxed);
+        MMC_READ_BYTES.fetch_add(u32::try_from(len).unwrap_or(u32::MAX), Ordering::Relaxed);
+    }
     Ok(SectorBatch {
         source_offset,
         navigation,
@@ -2248,14 +2794,14 @@ fn read_batch<B: PlaybackBackend>(
 
 fn command_can_run_without_input<B: PlaybackBackend>(transport: &B, command: &LinkCommand) -> bool {
     match command {
-        LinkCommand::NewFormat(_)
-        | LinkCommand::InputConsumed
-        | LinkCommand::AudioEnd
+        LinkCommand::NewFormat(_) | LinkCommand::InputConsumed | LinkCommand::AudioEnd => true,
+        LinkCommand::Ac3Packet { .. }
+        | LinkCommand::Ac3Reset
         | LinkCommand::DtsPacket { .. }
         | LinkCommand::DtsReset => true,
         LinkCommand::Audio(audio) => u32::try_from(audio.len / BYTES_PER_SAMPLE_FRAME)
             .is_ok_and(|frames| transport.audio_capacity() >= frames),
-        LinkCommand::Frame(_) => transport.video_capacity() != 0,
+        LinkCommand::Frame(_) => transport.video_capacity() != 0 && transport.video_writer_idle(),
     }
 }
 
@@ -2287,13 +2833,19 @@ fn handle_command<B: PlaybackBackend>(
     match command {
         LinkCommand::InputConsumed => {}
         LinkCommand::AudioEnd => {
+            if let Some(ac3) = av.ac3.as_mut() {
+                ac3.finish()?;
+            }
             if let Some(dts) = av.dts.as_mut() {
                 dts.finish()?;
-                if av.epoch == 0 {
-                    return Ok(());
-                }
+            }
+            if av.epoch == 0 && (av.ac3.is_some() || av.dts.is_some()) {
+                return Ok(());
             }
             finish_link_audio(transport, av)?;
+            if let Some(ac3) = av.ac3.as_mut() {
+                ac3.end_seen = false;
+            }
             if let Some(dts) = av.dts.as_mut() {
                 dts.clear_end();
             }
@@ -2322,11 +2874,6 @@ fn handle_command<B: PlaybackBackend>(
                 .map_err(|_| BackendError::InvalidState("invalid playback epoch"))?;
             let token = transport.control_mut().take_acknowledgement();
             transport.report_selection(token, true)?;
-            if let Some(mut dts) = av.dts.take() {
-                let result = dts.flush_pending(transport, av, report);
-                av.dts = Some(dts);
-                result?;
-            }
             log::info!(
                 "playback_proxy video_config epoch={epoch} width={} height={} fps={}/{} audio={}",
                 format.layout.visible_width,
@@ -2339,6 +2886,34 @@ fn handle_command<B: PlaybackBackend>(
                     "none"
                 }
             );
+            if let Some(mut ac3) = av.ac3.take() {
+                let result = ac3.flush_pending(transport, av, report);
+                av.ac3 = Some(ac3);
+                result?;
+            }
+            if let Some(mut dts) = av.dts.take() {
+                let result = dts.flush_pending(transport, av, report);
+                av.dts = Some(dts);
+                result?;
+            }
+        }
+        LinkCommand::Ac3Packet {
+            payload,
+            pts_90khz,
+            channels,
+        } => {
+            let mut ac3 = av
+                .ac3
+                .take()
+                .ok_or_else(|| SessionFailure::Media("AC-3 packet without AC-3 route".into()))?;
+            let result = ac3.push(transport, &payload, pts_90khz, channels, av, report);
+            av.ac3 = Some(ac3);
+            result?;
+        }
+        LinkCommand::Ac3Reset => {
+            if let Some(ac3) = av.ac3.as_mut() {
+                ac3.reset();
+            }
         }
         LinkCommand::DtsPacket { payload, pts_90khz } => {
             let mut dts = av
@@ -2368,6 +2943,60 @@ fn handle_command<B: PlaybackBackend>(
             let _ = audio_return_tx.send(audio.buffer);
         }
         LinkCommand::Frame(frame) => {
+            // Give disc reads and PCM delivery time on the shared link task.
+            // Decoding still advances, so the next picture stays current.
+            let processed = report.frames.saturating_add(report.dropped_frames);
+            if processed != 0 && processed.is_multiple_of(300) {
+                #[cfg(target_os = "espidf")]
+                crate::memory::sample("link_300");
+                #[cfg(target_os = "espidf")]
+                let stack_free = crate::memory::task_stack_free_min_bytes();
+                #[cfg(not(target_os = "espidf"))]
+                let stack_free = 0;
+                log::info!(
+                    "playback_proxy link frames={} skipped={} audio_frames={} dts_core_frames={} dts_decode_us={} dts_header_us={} dts_parse_us={} dts_dequant_us={} dts_recon_us={} dts_synth_us={} dts_mix_us={} queue_now={} queue_min={} below_reserve={} writer_wait_us={} credit_wait_ms={} stack_free_min={} uart_dropped={} uart_peak={}",
+                    report.frames,
+                    report.dropped_frames,
+                    report.audio_frames,
+                    report.dts_core_frames,
+                    report.dts_decode_us,
+                    report.dts_header_us,
+                    report.dts_parse_us,
+                    report.dts_dequantize_us,
+                    report.dts_reconstruction_us,
+                    report.dts_synthesis_us,
+                    report.dts_mix_us,
+                    transport.audio_buffered_frames().unwrap_or(0),
+                    report.audio_queue_min_total.unwrap_or(0),
+                    report.audio_queue_below_reserve_total,
+                    crate::playback_proxy::take_video_sender_wait_us(),
+                    report.video_credit_wait_ms,
+                    stack_free,
+                    crate::async_log::dropped(),
+                    crate::async_log::peak_pending()
+                );
+            }
+            // AC-3 decode and USB writes can keep CPU 1 busy for longer than
+            // its idle-task watchdog interval. Give IDLE1 one tick per second.
+            if processed.is_multiple_of(30) {
+                thread::sleep(Duration::from_millis(1));
+            }
+            if let Some(queued) = transport.audio_buffered_frames() {
+                report.audio_queue_min_total = Some(
+                    report
+                        .audio_queue_min_total
+                        .map_or(queued, |old| old.min(queued)),
+                );
+                report.audio_queue_below_reserve_total += u64::from(queued < 24_000);
+            }
+            let stride = video_send_stride(
+                transport.control().has_audio(),
+                transport.audio_buffered_frames(),
+            );
+            if !processed.is_multiple_of(stride) {
+                report.dropped_frames = report.dropped_frames.saturating_add(1);
+                return Ok(());
+            }
             let metadata = VideoFrame {
                 epoch: av.epoch,
                 pts_90khz: frame.pts_90khz,
@@ -2377,36 +3006,26 @@ fn handle_command<B: PlaybackBackend>(
             };
             #[cfg(feature = "playback-profile")]
             let started = std::time::Instant::now();
-            transport.send_video(
-                metadata,
-                frame.layout,
-                frame.pooled.as_ref(),
-                frame.captions.as_deref(),
-                frame
-                    .overlay
-                    .as_deref()
-                    .map_or(&[], |pixels| pixels.as_ref()),
-            )?;
+            transport.queue_video(metadata, frame)?;
             #[cfg(feature = "playback-profile")]
             record_profile_elapsed(&VIDEO_TRANSMIT_MICROS, started);
             report.frames = report.frames.saturating_add(1);
-            let processed_frames = report.frames.saturating_add(report.dropped_frames);
-            if processed_frames.is_multiple_of(300) {
-                log::info!(
-                    "playback_proxy progress frames={} dropped_frames={} audio_frames={} dts_frames={} dts_decode_us={} \
-                     credit_wait_ms={} usb_stall_ms={}",
-                    report.frames,
-                    report.dropped_frames,
-                    report.audio_frames,
-                    report.dts_core_frames,
-                    report.dts_decode_us,
-                    report.video_credit_wait_ms,
-                    transport.stall_millis()
-                );
-            }
         }
     }
     Ok(())
+}
+
+/// Video pictures per transmitted picture at each audio queue level.
+fn video_send_stride(has_audio: bool, queued_frames: Option<u32>) -> u64 {
+    if !has_audio {
+        return 1;
+    }
+    match queued_frames {
+        None | Some(0..6_000) => 4,
+        Some(6_000..12_000) => 3,
+        Some(12_000..24_000) => 2,
+        Some(24_000..) => 1,
+    }
 }
 
 /// Decode task: parses the read-ahead sector batches, decodes MPEG-2 into
@@ -2459,6 +3078,7 @@ where
     *current_format = None;
     *selected_video_stream = None;
     lpcm.discard();
+    send_command(command_tx, LinkCommand::Ac3Reset)?;
     send_command(command_tx, LinkCommand::DtsReset)?;
     Ok(())
 }
@@ -2470,6 +3090,7 @@ fn sequence_header_offset(payload: &[u8]) -> Option<usize> {
         .position(|window| window == [0x00, 0x00, 0x01, 0xb3])
 }
 
+#[cfg(test)]
 fn decode_run(
     sector_rx: &Receiver<SectorBatch>,
     command_tx: &SyncSender<LinkCommand>,
@@ -2477,6 +3098,26 @@ fn decode_run(
     audio_return_rx: &Receiver<PsramBuffer>,
     seek_at_start: bool,
     start: DecodeStart,
+) -> Result<DecodeReport, SessionFailure> {
+    decode_run_with_signal(
+        sector_rx,
+        command_tx,
+        return_tx,
+        audio_return_rx,
+        seek_at_start,
+        start,
+        &AtomicBool::new(false),
+    )
+}
+
+fn decode_run_with_signal(
+    sector_rx: &Receiver<SectorBatch>,
+    command_tx: &SyncSender<LinkCommand>,
+    return_tx: &Sender<PsramBuffer>,
+    audio_return_rx: &Receiver<PsramBuffer>,
+    seek_at_start: bool,
+    start: DecodeStart,
+    decoder_waiting: &AtomicBool,
 ) -> Result<DecodeReport, SessionFailure> {
     let resume_tick = start.tick;
     let audio_end = start.audio_end;
@@ -2489,8 +3130,17 @@ fn decode_run(
         PieInverseQuantization::default(),
         PieMotionCompensation,
     );
-    let mut ps_storage = vec![0; MAX_UNIT_BYTES];
-    let mut parser = ProgramStreamParser::new(&mut ps_storage);
+    match crate::parallel_slices::ReusableSliceWorker::try_new() {
+        Ok(worker) => {
+            decoder.set_parallel_slice_worker(Box::new(worker));
+            log::info!("playback_proxy parallel_slice_worker=ready");
+        }
+        Err(error) => log::warn!("playback_proxy parallel_slice_worker=unavailable {error}"),
+    }
+    let mut ps_storage = PsramBuffer::try_allocate(MAX_UNIT_BYTES).map_err(|error| {
+        SessionFailure::Media(format!("program stream parser storage: {error}"))
+    })?;
+    let mut parser = ProgramStreamParser::new(ps_storage.as_mut());
     let mut timestamps = VideoPtsAssociator::<PTS_ASSOCIATION_CAPACITY>::new();
     let mut timeline = VideoTimeline::new();
     let mut current_format = None;
@@ -2501,6 +3151,8 @@ fn decode_run(
         CaptionPipeline::with_decoder(crate::psram::PsramCaptionDecoder::try_allocate);
     let mut subtitles = start.subtitles;
     let mut decoded_frames = 0_u64;
+    #[cfg(feature = "playback-timing")]
+    let mut timing_window = Instant::now();
     let mut faults = VecDeque::<Instant>::new();
     // Video bytes before the next sequence header are dropped after a seek
     // or a resync: the decoder must start on a sequence, not mid-GOP.
@@ -2510,7 +3162,9 @@ fn decode_run(
     loop {
         #[cfg(feature = "playback-profile")]
         let input_started = Instant::now();
+        decoder_waiting.store(true, Ordering::Release);
         let batch = sector_rx.recv();
+        decoder_waiting.store(false, Ordering::Release);
         #[cfg(feature = "playback-profile")]
         record_profile_elapsed(&INPUT_WAIT_MICROS, input_started);
         let Ok(batch) = batch else {
@@ -2547,7 +3201,14 @@ fn decode_run(
                     let significant = bytes.len();
                     let mut offset = 0_usize;
                     while offset < significant {
+                        #[cfg(feature = "playback-timing")]
+                        let demux_started = Instant::now();
                         let progress = parser.push(&bytes[offset..significant]);
+                        #[cfg(feature = "playback-timing")]
+                        DEMUX_MICROS.fetch_add(
+                            u32::try_from(demux_started.elapsed().as_micros()).unwrap_or(u32::MAX),
+                            Ordering::Relaxed,
+                        );
                         offset += progress.consumed;
                         match progress.status {
                             PsStatus::NeedInput => break,
@@ -2575,28 +3236,96 @@ fn decode_run(
                                     skipped_video_bytes = 0;
                                     payload = &payload[offset..];
                                 }
-                                if let Err(error) = captions.push(payload) {
-                                    log::warn!("caption extraction disabled: {error}");
-                                }
-                                timestamps
-                                    .push_packet(pts_90khz, payload)
-                                    .map_err(|error| {
+                                #[cfg(feature = "playback-timing")]
+                                let prep_started = Instant::now();
+                                let association = if captions.is_disabled() {
+                                    timestamps.push_packet(pts_90khz, payload)
+                                } else {
+                                    // The caption assembler already finds every video
+                                    // start code. Reuse those positions for PTS binding.
+                                    // A caption-only error falls back to the independent
+                                    // PTS scan for this packet and later packets.
+                                    let saved = timestamps.clone();
+                                    timestamps.begin_packet(pts_90khz).map_err(|error| {
                                         SessionFailure::Stream(format!(
                                             "video PTS association failed: {error:?}"
                                         ))
                                     })?;
+                                    if let Err(error) =
+                                        captions.push_with_start_codes(payload, |code| {
+                                            timestamps
+                                                .observe_start_code(code.prefix_offset, code.code);
+                                        })
+                                    {
+                                        log::warn!("caption extraction disabled: {error}");
+                                        timestamps = saved;
+                                        timestamps.push_packet(pts_90khz, payload)
+                                    } else {
+                                        timestamps.end_packet(payload)
+                                    }
+                                };
+                                #[cfg(feature = "playback-timing")]
+                                {
+                                    CAPTION_PUSH_MICROS.fetch_add(
+                                        u32::try_from(prep_started.elapsed().as_micros())
+                                            .unwrap_or(u32::MAX),
+                                        Ordering::Relaxed,
+                                    );
+                                }
+                                #[cfg(feature = "playback-timing")]
+                                let pts_started = Instant::now();
+                                association.map_err(|error| {
+                                    SessionFailure::Stream(format!(
+                                        "video PTS association failed: {error:?}"
+                                    ))
+                                })?;
+                                #[cfg(feature = "playback-timing")]
+                                {
+                                    PTS_PUSH_MICROS.fetch_add(
+                                        u32::try_from(pts_started.elapsed().as_micros())
+                                            .unwrap_or(u32::MAX),
+                                        Ordering::Relaxed,
+                                    );
+                                }
+                                #[cfg(feature = "playback-timing")]
+                                VIDEO_PREP_MICROS.fetch_add(
+                                    u32::try_from(prep_started.elapsed().as_micros())
+                                        .unwrap_or(u32::MAX),
+                                    Ordering::Relaxed,
+                                );
                                 let mut remaining = payload;
                                 let mut waits = 0;
                                 loop {
-                                    let decoded = decoder.step(remaining).map_err(|error| {
+                                    #[cfg(feature = "playback-timing")]
+                                    let decode_started = Instant::now();
+                                    #[cfg(all(
+                                        not(feature = "playback-profile"),
+                                        not(feature = "playback-frame-budget")
+                                    ))]
+                                    decoder.profiler_mut().decode_call_started();
+                                    let decoded = decoder.step(remaining);
+                                    #[cfg(all(
+                                        not(feature = "playback-profile"),
+                                        not(feature = "playback-frame-budget")
+                                    ))]
+                                    decoder.profiler_mut().decode_call_ended();
+                                    let decoded = decoded.map_err(|error| {
                                         SessionFailure::Stream(format!(
                                             "video decode failed: {error:?}"
                                         ))
                                     })?;
+                                    #[cfg(feature = "playback-timing")]
+                                    MPEG_DECODE_MICROS.fetch_add(
+                                        u32::try_from(decode_started.elapsed().as_micros())
+                                            .unwrap_or(u32::MAX),
+                                        Ordering::Relaxed,
+                                    );
                                     remaining = &remaining[decoded.consumed..];
                                     match decoded.status {
                                         DecodeStatus::Event(event) => {
                                             let is_frame = matches!(&event, VideoEvent::Frame(_));
+                                            #[cfg(feature = "playback-timing")]
+                                            let emit_started = Instant::now();
                                             emit_frame(
                                                 event,
                                                 command_tx,
@@ -2608,14 +3337,76 @@ fn decode_run(
                                                 &mut subtitles,
                                                 resume_tick,
                                             )?;
+                                            #[cfg(feature = "playback-timing")]
+                                            FRAME_EMIT_MICROS.fetch_add(
+                                                u32::try_from(emit_started.elapsed().as_micros())
+                                                    .unwrap_or(u32::MAX),
+                                                Ordering::Relaxed,
+                                            );
                                             if is_frame {
                                                 decoded_frames = decoded_frames.saturating_add(1);
                                                 if decoded_frames.is_multiple_of(300) {
+                                                    let (unit_address, unit_capacity) = decoder
+                                                        .unit_storage_address_and_capacity()
+                                                        .unwrap_or((0, 0));
+                                                    let unit_external = unit_address
+                                                        >= esp_idf_svc::sys::SOC_EXTRAM_LOW
+                                                            as usize
+                                                        && unit_address
+                                                            < esp_idf_svc::sys::SOC_EXTRAM_HIGH
+                                                                as usize;
+                                                    #[cfg(all(
+                                                        not(feature = "playback-profile"),
+                                                        not(feature = "playback-frame-budget")
+                                                    ))]
+                                                    {
+                                                        let headroom =
+                                                            decoder.profiler_mut().drain();
+                                                        log::info!(
+                                                            "playback_proxy decode frames={} packets={} coded={} step_total_us={} work_total_us={} over_i={} over_p={} over_b={} max_excess_i_us={} max_excess_p_us={} max_excess_b_us={} min_head_us={} min_head_cycles={} work_over_i={} work_over_p={} work_over_b={} max_work_excess_i_us={} max_work_excess_p_us={} max_work_excess_b_us={} min_work_head_us={} work_src={} unit_addr={:#x} unit_cap={} unit_external={}",
+                                                            decoded_frames,
+                                                            report.private_packets,
+                                                            headroom.frames,
+                                                            headroom.total_step_us,
+                                                            headroom.total_work_us,
+                                                            headroom.span_over[0],
+                                                            headroom.span_over[1],
+                                                            headroom.span_over[2],
+                                                            headroom.span_max_excess_us[0],
+                                                            headroom.span_max_excess_us[1],
+                                                            headroom.span_max_excess_us[2],
+                                                            headroom.min_span_head_us,
+                                                            headroom.min_span_head_cycles,
+                                                            headroom.work_over[0],
+                                                            headroom.work_over[1],
+                                                            headroom.work_over[2],
+                                                            headroom.work_max_excess_us[0],
+                                                            headroom.work_max_excess_us[1],
+                                                            headroom.work_max_excess_us[2],
+                                                            headroom.min_work_head_us,
+                                                            headroom.worst_work_source,
+                                                            unit_address,
+                                                            unit_capacity,
+                                                            unit_external,
+                                                        );
+                                                    }
+                                                    #[cfg(any(
+                                                        feature = "playback-profile",
+                                                        feature = "playback-frame-budget"
+                                                    ))]
                                                     log::info!(
-                                                        "playback_proxy decode_progress frames={} private_packets={}",
+                                                        "playback_proxy decode frames={} packets={} unit_addr={:#x} unit_cap={} unit_external={}",
                                                         decoded_frames,
-                                                        report.private_packets
+                                                        report.private_packets,
+                                                        unit_address,
+                                                        unit_capacity,
+                                                        unit_external,
                                                     );
+                                                }
+                                                // Let the input task refill PCM after each
+                                                // 30-frame decode interval.
+                                                if decoded_frames.is_multiple_of(30) {
+                                                    thread::yield_now();
                                                 }
                                                 #[cfg(feature = "playback-profile")]
                                                 if decoded_frames.is_multiple_of(30) {
@@ -2623,6 +3414,63 @@ fn decode_run(
                                                         decoder.profiler(),
                                                         decoded_frames,
                                                     );
+                                                }
+                                                #[cfg(feature = "playback-timing")]
+                                                if decoded_frames.is_multiple_of(30) {
+                                                    log::info!(
+                                                        "playback_timing frames={} wall_us={} mpeg_us={} ac3_us={} demux_us={} prep_us={} caption_push_us={} pts_push_us={} emit_us={} caption_us={} subtitle_us={} sub_update_us={} sub_visible_us={} sub_check_us={} sub_render_us={} sub_forced_us={} sub_renders={} sub_wait_us={} sub_draw_us={}",
+                                                        decoded_frames,
+                                                        timing_window.elapsed().as_micros() / 30,
+                                                        MPEG_DECODE_MICROS
+                                                            .swap(0, Ordering::Relaxed)
+                                                            / 30,
+                                                        AC3_DECODE_MICROS
+                                                            .swap(0, Ordering::Relaxed)
+                                                            / 30,
+                                                        DEMUX_MICROS.swap(0, Ordering::Relaxed)
+                                                            / 30,
+                                                        VIDEO_PREP_MICROS
+                                                            .swap(0, Ordering::Relaxed)
+                                                            / 30,
+                                                        CAPTION_PUSH_MICROS
+                                                            .swap(0, Ordering::Relaxed)
+                                                            / 30,
+                                                        PTS_PUSH_MICROS.swap(0, Ordering::Relaxed)
+                                                            / 30,
+                                                        FRAME_EMIT_MICROS
+                                                            .swap(0, Ordering::Relaxed)
+                                                            / 30,
+                                                        CAPTION_PICTURE_MICROS
+                                                            .swap(0, Ordering::Relaxed)
+                                                            / 30,
+                                                        SUBTITLE_PICTURE_MICROS
+                                                            .swap(0, Ordering::Relaxed)
+                                                            / 30,
+                                                        SUBTITLE_UPDATE_MICROS
+                                                            .swap(0, Ordering::Relaxed)
+                                                            / 30,
+                                                        SUBTITLE_VISIBLE_MICROS
+                                                            .swap(0, Ordering::Relaxed)
+                                                            / 30,
+                                                        SUBTITLE_CHECK_MICROS
+                                                            .swap(0, Ordering::Relaxed)
+                                                            / 30,
+                                                        SUBTITLE_RENDER_MICROS
+                                                            .swap(0, Ordering::Relaxed)
+                                                            / 30,
+                                                        SUBTITLE_FORCED_MICROS
+                                                            .swap(0, Ordering::Relaxed)
+                                                            / 30,
+                                                        SUBTITLE_RENDER_COUNT
+                                                            .swap(0, Ordering::Relaxed),
+                                                        SUBTITLE_WAIT_MICROS
+                                                            .swap(0, Ordering::Relaxed)
+                                                            / 30,
+                                                        SUBTITLE_DRAW_MICROS
+                                                            .swap(0, Ordering::Relaxed)
+                                                            / 30,
+                                                    );
+                                                    timing_window = Instant::now();
                                                 }
                                             }
                                             waits = 0;
@@ -2661,11 +3509,31 @@ fn decode_run(
                                     lpcm.finish_output(current_format.is_some(), command_tx)?;
                                 }
                             }
+                            PsStatus::Event(PsEvent::Audio {
+                                stream_id,
+                                pts_90khz,
+                                payload,
+                            }) => {
+                                lpcm.push_mpeg(
+                                    stream_id,
+                                    payload,
+                                    pts_90khz,
+                                    current_format.is_some(),
+                                    command_tx,
+                                )?;
+                                let sector_bytes = if batch.navigation.is_some() {
+                                    index as u64 * 2048
+                                } else {
+                                    0
+                                };
+                                if audio_end
+                                    == Some(batch.source_offset + sector_bytes + offset as u64)
+                                {
+                                    lpcm.finish_output(current_format.is_some(), command_tx)?;
+                                }
+                            }
                             PsStatus::Event(
-                                PsEvent::Pack { .. }
-                                | PsEvent::Skipped { .. }
-                                | PsEvent::End
-                                | PsEvent::Audio { .. },
+                                PsEvent::Pack { .. } | PsEvent::Skipped { .. } | PsEvent::End,
                             ) => {}
                             PsStatus::Error(error) => {
                                 return Err(SessionFailure::Stream(format!(
@@ -2713,11 +3581,12 @@ fn decode_run(
     lpcm.finish()?;
     let mut waits = 0;
     loop {
-        match decoder
+        let status = decoder
             .finish_step()
-            .map_err(|error| format!("video finish failed: {error:?}"))?
-        {
+            .map_err(|error| format!("video finish failed: {error:?}"))?;
+        match status {
             FinishProgress::Event(event) => {
+                let is_frame = matches!(&event, VideoEvent::Frame(_));
                 emit_frame(
                     event,
                     command_tx,
@@ -2729,12 +3598,15 @@ fn decode_run(
                     &mut subtitles,
                     resume_tick,
                 )?;
+                decoded_frames += u64::from(is_frame);
                 waits = 0;
             }
             FinishProgress::NeedFrame(layout) => wait_for_frame(&mut waits, layout)?,
             FinishProgress::Finished => break,
         }
     }
+    #[cfg(feature = "playback-frame-budget")]
+    decoder.profiler_mut().finish();
     if current_format.is_none() && !lpcm.pending.is_empty() {
         return Err(SessionFailure::Media(
             "DVD LPCM data was decoded but no video format was found".into(),
@@ -2744,6 +3616,7 @@ fn decode_run(
         send_command(command_tx, LinkCommand::AudioEnd)?;
     }
     report.forced_action = subtitles.forced_action;
+    report.decoded_frames = decoded_frames;
     report.menu_button_count = subtitles.menu_button_count;
     report.menu_buttons = subtitles.menu_buttons;
     Ok(report)
@@ -2821,6 +3694,8 @@ fn emit_frame(
                     }
                     Err(error) => return Err(format!("video timeline failed: {error:?}").into()),
                 };
+            #[cfg(feature = "playback-timing")]
+            let caption_started = Instant::now();
             let snapshot = match captions.picture_with(
                 frame.syntax.first_picture().header.position.byte_offset,
                 frame.syntax.first_picture().header.temporal_reference,
@@ -2833,16 +3708,29 @@ fn emit_frame(
                     None
                 }
             };
+            #[cfg(feature = "playback-timing")]
+            CAPTION_PICTURE_MICROS.fetch_add(
+                u32::try_from(caption_started.elapsed().as_micros()).unwrap_or(u32::MAX),
+                Ordering::Relaxed,
+            );
             if !dvd_p4_playback::preroll::present_video(timestamp.pts_90khz, resume_tick) {
                 subtitles.advance(timestamp.pts_90khz)?;
                 return Ok(());
             }
             let data_len = visible_frame_bytes(frame.layout)
                 .map_err(|error| format!("video layout failed: {error}"))?;
+            #[cfg(feature = "playback-timing")]
+            let subtitle_started = Instant::now();
             let (overlay, forced) = subtitles.picture(
                 timestamp.pts_90khz,
                 (frame.layout.visible_width, frame.layout.visible_height),
             )?;
+            #[cfg(feature = "playback-timing")]
+            SUBTITLE_PICTURE_MICROS.fetch_add(
+                u32::try_from(subtitle_started.elapsed().as_micros()).unwrap_or(u32::MAX),
+                Ordering::Relaxed,
+            );
+            let overlay_generation = overlay.as_ref().map(|_| subtitles.generation);
             let mut picture_flags = picture_flags(&frame);
             if overlay.is_some() {
                 picture_flags |= VideoFrame::HAS_DVD_OVERLAY;
@@ -2854,6 +3742,7 @@ fn emit_frame(
                 command_tx,
                 LinkCommand::Frame(FrameToSend {
                     overlay,
+                    overlay_generation,
                     captions: snapshot,
                     pts_90khz: timestamp.pts_90khz,
                     duration_90khz: timestamp.duration_90khz,
@@ -2875,12 +3764,13 @@ fn send_command(
 ) -> Result<(), SessionFailure> {
     #[cfg(feature = "playback-profile")]
     let wait_counter = match &command {
-        LinkCommand::Audio(_) | LinkCommand::DtsPacket { .. } => Some(&AUDIO_COMMAND_WAIT_MICROS),
+        LinkCommand::Audio(_) => Some(&AUDIO_COMMAND_WAIT_MICROS),
+        LinkCommand::Ac3Packet { .. } | LinkCommand::DtsPacket { .. } => {
+            Some(&AUDIO_COMMAND_WAIT_MICROS)
+        }
         LinkCommand::Frame(_) => Some(&VIDEO_COMMAND_WAIT_MICROS),
-        LinkCommand::NewFormat(_)
-        | LinkCommand::InputConsumed
-        | LinkCommand::AudioEnd
-        | LinkCommand::DtsReset => None,
+        LinkCommand::NewFormat(_) | LinkCommand::InputConsumed | LinkCommand::AudioEnd => None,
+        LinkCommand::Ac3Reset | LinkCommand::DtsReset => None,
     };
     #[cfg(feature = "playback-profile")]
     let started = std::time::Instant::now();
@@ -3036,16 +3926,33 @@ fn log_decode_profile(profiler: &PlaybackProfiler, frames: u64) {
     let ac3_decode = AC3_DECODE_MICROS.swap(0, Ordering::Relaxed);
     let input_wait = INPUT_WAIT_MICROS.swap(0, Ordering::Relaxed);
     let audio_buffer_wait = AUDIO_BUFFER_WAIT_MICROS.swap(0, Ordering::Relaxed);
-    log::info!(
+    log::debug!(
         "playback_profile decode_wait_us input={} audio_buffer={}",
         input_wait / WINDOW_FRAMES,
         audio_buffer_wait / WINDOW_FRAMES
     );
-    log::info!(
+    log::debug!(
         "playback_profile ac3_decode_us_per_video_frame={}",
         ac3_decode / WINDOW_FRAMES
     );
     let density = profiler.drain_non_intra_density();
+    let inter_residual = profiler.drain_inter_residual_density();
+    let (source_first, source_last, source_frames) = profiler.drain_source_range();
+    let (predicted_intra_macroblocks, predicted_inter_macroblocks) =
+        profiler.drain_predicted_macroblock_counts();
+    let (
+        slice_units,
+        slice_bytes,
+        slice_max_bytes,
+        slices_over_2k,
+        slices_over_4k,
+        slice_first_address,
+        slice_last_address,
+        slices_external,
+        slices_internal,
+    ) = profiler.drain_slice_lengths();
+    let (even_slices, odd_slices, even_cycles, odd_cycles, peak_side_cycles, peak_imbalance_cycles) =
+        profiler.drain_slice_balance();
     let video_wait = VIDEO_COMMAND_WAIT_MICROS.swap(0, Ordering::Relaxed);
     let audio_wait = AUDIO_COMMAND_WAIT_MICROS.swap(0, Ordering::Relaxed);
     let frame_wait = FRAME_BUFFER_WAIT_MICROS.swap(0, Ordering::Relaxed);
@@ -3056,6 +3963,95 @@ fn log_decode_profile(profiler: &PlaybackProfiler, frames: u64) {
     let micros_per_frame =
         |index: usize| counters[index].cycles / CYCLES_PER_MICROSECOND / WINDOW_FRAMES;
     log::info!(
+        "playback_profile_slice_balance end={} even_slices={} odd_slices={} even_us_per_picture={} odd_us_per_picture={} peak_side_us={} peak_imbalance_us={}",
+        frames,
+        even_slices,
+        odd_slices,
+        even_cycles / u64::from(CYCLES_PER_MICROSECOND) / u64::from(WINDOW_FRAMES),
+        odd_cycles / u64::from(CYCLES_PER_MICROSECOND) / u64::from(WINDOW_FRAMES),
+        peak_side_cycles / u64::from(CYCLES_PER_MICROSECOND),
+        peak_imbalance_cycles / u64::from(CYCLES_PER_MICROSECOND),
+    );
+    log::info!(
+        "playback_profile_core end={} input_us={} ac3_us={} intra_us={} pred_us={} coeff_us={} idct_us={} motion_us={} unit_us={} header_us={} matrix_us={} video_cmd_us={} frame_wait_us={} mmc_us={} mmc_max_us={} mmc_calls={} mmc_bytes={} batch_us={} batch_full={} video_tx_us={} audio_tx_us={} src_first={} src_last={} src_frames={} blocks={} dense9={}",
+        frames,
+        input_wait / WINDOW_FRAMES,
+        ac3_decode / WINDOW_FRAMES,
+        micros_per_frame(0),
+        micros_per_frame(5),
+        micros_per_frame(10),
+        micros_per_frame(11),
+        micros_per_frame(14),
+        micros_per_frame(24),
+        micros_per_frame(25),
+        micros_per_frame(26),
+        video_wait / WINDOW_FRAMES,
+        frame_wait / WINDOW_FRAMES,
+        MMC_READ_TOTAL_MICROS.swap(0, Ordering::Relaxed) / WINDOW_FRAMES,
+        MMC_READ_MAX_MICROS.swap(0, Ordering::Relaxed),
+        MMC_READ_CALLS.swap(0, Ordering::Relaxed),
+        MMC_READ_BYTES.swap(0, Ordering::Relaxed),
+        BATCH_HANDOFF_MICROS.swap(0, Ordering::Relaxed) / WINDOW_FRAMES,
+        BATCH_HANDOFF_FULL.swap(0, Ordering::Relaxed),
+        video_transmit / WINDOW_FRAMES,
+        audio_transmit / WINDOW_FRAMES,
+        source_first,
+        source_last,
+        source_frames,
+        density.iter().sum::<u32>(),
+        density[9..].iter().sum::<u32>(),
+    );
+    log::debug!(
+        "playback_profile_detail end={} residual_us={} block_loop_us={} coded_dispatch_us={} uncoded_dispatch_us={} rebase_us={} inverse_quant_us={} reconstruction_us={} prediction_plan_us={} prediction_kernel_us={} residual_add_us={} mb_mode_us={} motion_vector_us={} coded_pattern_us={} slice_end_us={} address_increment_us={} intra_coeff_us={} intra_idct_us={} intra_place_us={} pred_intra_mb={} pred_inter_mb={}",
+        frames,
+        micros_per_frame(9),
+        micros_per_frame(22),
+        micros_per_frame(20),
+        micros_per_frame(21),
+        micros_per_frame(19),
+        micros_per_frame(23),
+        micros_per_frame(12),
+        micros_per_frame(13),
+        micros_per_frame(14),
+        micros_per_frame(15),
+        micros_per_frame(6),
+        micros_per_frame(8),
+        micros_per_frame(7),
+        micros_per_frame(16),
+        micros_per_frame(17),
+        micros_per_frame(1),
+        micros_per_frame(3),
+        micros_per_frame(4),
+        predicted_intra_macroblocks,
+        predicted_inter_macroblocks,
+    );
+    log::info!(
+        "playback_profile_slices end={} units={} bytes={} max={} over_2k={} over_4k={} first_ptr={:#x} last_ptr={:#x} external={} internal={}",
+        frames,
+        slice_units,
+        slice_bytes,
+        slice_max_bytes,
+        slices_over_2k,
+        slices_over_4k,
+        slice_first_address,
+        slice_last_address,
+        slices_external,
+        slices_internal,
+    );
+    log::debug!(
+        "playback_profile_intra end={} coeff_us={} clear_us={} dc_vlc_us={} dc_diff_us={} ac_vlc_us={} ac_payload_us={} place_us={} ac_calls={} place_calls={}",
+        frames,
+        micros_per_frame(1),
+        micros_per_frame(27),
+        micros_per_frame(28),
+        micros_per_frame(29),
+        micros_per_frame(30),
+        micros_per_frame(31),
+        micros_per_frame(32),
+        counters[30].calls,
+        counters[32].calls,
+    );
+    log::debug!(
         "playback_profile frames={} intra_slice_us={} predicted_slice_us={} intra_calls={} predicted_calls={}",
         frames,
         micros_per_frame(0),
@@ -3063,20 +4059,46 @@ fn log_decode_profile(profiler: &PlaybackProfiler, frames: u64) {
         counters[0].calls,
         counters[5].calls
     );
-    log::info!(
+    log::debug!(
         "playback_profile backpressure_us video_command={} audio_command={} frame_buffer={}",
         video_wait / WINDOW_FRAMES,
         audio_wait / WINDOW_FRAMES,
         frame_wait / WINDOW_FRAMES,
     );
-    log::info!(
+    log::debug!(
         "playback_profile link_us video_transmit={} video_credit={} audio_transmit={} audio_credit={}",
         video_transmit / WINDOW_FRAMES,
         video_credit_wait / WINDOW_FRAMES,
         audio_transmit / WINDOW_FRAMES,
         audio_credit_wait / WINDOW_FRAMES,
     );
-    log::info!(
+    log::debug!(
+        "playback_profile mmc_us total={} begin={} finish={} calls={} bytes={} max={} over_50ms={}",
+        MMC_READ_TOTAL_MICROS.swap(0, Ordering::Relaxed) / WINDOW_FRAMES,
+        MMC_BEGIN_MICROS.swap(0, Ordering::Relaxed) / WINDOW_FRAMES,
+        MMC_FINISH_MICROS.swap(0, Ordering::Relaxed) / WINDOW_FRAMES,
+        MMC_READ_CALLS.swap(0, Ordering::Relaxed),
+        MMC_READ_BYTES.swap(0, Ordering::Relaxed),
+        MMC_READ_MAX_MICROS.swap(0, Ordering::Relaxed),
+        MMC_READ_OVER_50MS.swap(0, Ordering::Relaxed)
+    );
+    log::debug!(
+        "playback_profile batch_us handoff={} calls={} full={} reads_while_waiting={}",
+        BATCH_HANDOFF_MICROS.swap(0, Ordering::Relaxed) / WINDOW_FRAMES,
+        BATCH_HANDOFF_CALLS.swap(0, Ordering::Relaxed),
+        BATCH_HANDOFF_FULL.swap(0, Ordering::Relaxed),
+        MMC_INPUT_WAIT_READS.swap(0, Ordering::Relaxed),
+    );
+    let (write_us, wait_us, calls, short, bytes) = crate::usb_cdc::UsbCdc::take_write_profile();
+    log::debug!(
+        "playback_profile usb_write_us total={} wait={} calls={} short={} bytes={}",
+        write_us / WINDOW_FRAMES,
+        wait_us / WINDOW_FRAMES,
+        calls,
+        short,
+        bytes
+    );
+    log::debug!(
         "playback_profile residual_us={} residual_coeff_us={} residual_idct_us={} reconstruction_us={} prediction_plan_us={} prediction_kernel_us={} residual_add_us={}",
         micros_per_frame(9),
         micros_per_frame(10),
@@ -3086,7 +4108,16 @@ fn log_decode_profile(profiler: &PlaybackProfiler, frames: u64) {
         micros_per_frame(14),
         micros_per_frame(15)
     );
-    log::info!(
+    log::debug!(
+        "playback_profile residual_detail_us init={} rebase={} coded_dispatch={} uncoded_dispatch={} block_loop={} inverse_quant={}",
+        micros_per_frame(18),
+        micros_per_frame(19),
+        micros_per_frame(20),
+        micros_per_frame(21),
+        micros_per_frame(22),
+        micros_per_frame(23)
+    );
+    log::debug!(
         "playback_profile mb_mode_us={} motion_vector_us={} coded_pattern_us={} slice_end_us={} address_increment_us={} intra_coeff_us={} intra_iq_us={} intra_idct_us={} intra_place_us={}",
         micros_per_frame(6),
         micros_per_frame(8),
@@ -3098,7 +4129,7 @@ fn log_decode_profile(profiler: &PlaybackProfiler, frames: u64) {
         micros_per_frame(3),
         micros_per_frame(4)
     );
-    log::info!(
+    log::debug!(
         "playback_profile non_intra_blocks={} density_1={} density_2={} density_3_4={} density_5_8={} density_9_plus={}",
         density.iter().sum::<u32>(),
         density[1],
@@ -3106,6 +4137,15 @@ fn log_decode_profile(profiler: &PlaybackProfiler, frames: u64) {
         density[3..=4].iter().sum::<u32>(),
         density[5..=8].iter().sum::<u32>(),
         density[9..].iter().sum::<u32>()
+    );
+    log::debug!(
+        "playback_profile inter_residual frame_none={} frame_partial={} frame_all={} field_none={} field_partial={} field_all={}",
+        inter_residual[0][0],
+        inter_residual[0][1..6].iter().sum::<u32>(),
+        inter_residual[0][6],
+        inter_residual[1][0],
+        inter_residual[1][1..6].iter().sum::<u32>(),
+        inter_residual[1][6]
     );
 }
 

@@ -216,7 +216,8 @@ where
                         first_private_pts = pts_90khz;
                     }
                 }
-                PsStatus::Event(PsEvent::Skipped { .. } | PsEvent::End) => {}
+                PsStatus::Event(PsEvent::Skipped { .. } | PsEvent::Audio { .. } | PsEvent::End) => {
+                }
                 PsStatus::Error(error) => {
                     log::warn!("mmc_proxy program_stream_failed error={error:?}");
                     return Err(ProbeFailure::Media);

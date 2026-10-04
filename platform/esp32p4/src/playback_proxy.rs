@@ -1,13 +1,14 @@
 //! USB companion adapter for the P4 playback engine.
 use crate::playback_engine::BackendError as RemoteError;
+use crate::psram::PsramBuffer;
 use crate::{playback_engine::*, usb_cdc::UsbCdc};
 use dvd_p4_companion_protocol::PayloadCodec;
 use dvd_p4_companion_protocol::{
-    AudioConfig, Capabilities, ChapterSelection, Clock, Credit, CreditStream, ERROR_PREFIX_LEN,
-    EndReason, EndStream, ErrorCode, FLAG_END, FrameHeader, FrameKind, HEADER_LEN,
-    MAX_FRAME_PAYLOAD, MAX_MMC_DATA_BYTES, MAX_MMC_TRANSFER, MmcWireError, ProtocolError,
-    SelectionResult, VideoConfig, VideoFrame, WireMmcRequest, decode_error, decode_mmc_completion,
-    decode_mmc_data, encode_audio_data, encode_error, encode_mmc_data,
+    AUDIO_DATA_PREFIX_LEN, AudioConfig, Capabilities, ChapterSelection, Clock, Credit,
+    CreditStream, ERROR_PREFIX_LEN, EndReason, EndStream, ErrorCode, FLAG_END, FrameHeader,
+    FrameKind, HEADER_LEN, MAX_FRAME_PAYLOAD, MAX_MMC_DATA_BYTES, MAX_MMC_TRANSFER, MmcWireError,
+    ProtocolError, SelectionResult, VideoConfig, VideoFrame, WireMmcRequest, decode_error,
+    decode_mmc_completion, encode_audio_data, encode_error, encode_mmc_data,
 };
 use dvd_p4_mmc::{DataDirection, MmcCompletion, MmcRequest, MmcTransport};
 use dvd_p4_mpeg2::FrameLayout;
@@ -17,10 +18,22 @@ use dvd_p4_player_core::presentation::{
     SubtitleSelection, SubtitleSelectionResult,
 };
 use std::{
-    io::{Read, Write},
+    io::{self, Read, Write},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+        mpsc::{self, Receiver, SyncSender},
+    },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
+
+static AUDIO_UNDERRUNS: AtomicU32 = AtomicU32::new(0);
+static VIDEO_SENDER_WAIT_US: AtomicU32 = AtomicU32::new(0);
+
+pub(crate) fn take_video_sender_wait_us() -> u32 {
+    VIDEO_SENDER_WAIT_US.swap(0, Ordering::Relaxed)
+}
 /// Installs the unified link and runs the pipelined A/V integration
 /// path through its MMC and A/V substreams.
 ///
@@ -35,6 +48,7 @@ use std::{
 /// overlap. (Measured: the link runs on core 1 about 94% of the time.)
 pub(crate) fn run() -> ! {
     set_task_priority(DECODE_TASK_PRIORITY);
+    AUDIO_UNDERRUNS.store(0, Ordering::Relaxed);
     let link = UsbCdc::install().expect("install USB-OTG TinyUSB playback link");
     let report = loop {
         log::info!("playback_proxy waiting_for_host interface=usb-otg-tinyusb-cdc");
@@ -48,29 +62,49 @@ pub(crate) fn run() -> ! {
             }
         }
         let mut transport = RemoteMmcTransport::new(link);
+        crate::memory::sample("session_start");
         let outcome = match transport.handshake() {
-            Ok((control, first_play)) => {
-                run_session(PlaybackSession::new(transport, control).with_first_play(first_play))
-            }
+            Ok((control, first_play)) => match transport.enable_video_sender() {
+                Ok(()) => run_session(
+                    PlaybackSession::new(transport, control).with_first_play(first_play),
+                ),
+                Err(error) => Err(SessionFailure::Link(error)),
+            },
             Err(error) => Err(SessionFailure::Link(error)),
         };
         match outcome {
             Ok(report) => break report,
             Err(error) => {
                 log::warn!("playback_proxy session_lost error={error}");
+                log::info!(
+                    "uart_log dropped={} peak_pending={}",
+                    crate::async_log::dropped(),
+                    crate::async_log::peak_pending()
+                );
                 report_failure(link, &error);
                 link.discard_output();
                 link.wait_session_end();
             }
         }
     };
+    let (internal_free_min, internal_largest_min) = crate::memory::minimums();
     log::info!(
-        "playback_proxy AV_COMPLETE vob_files={} frames={} dropped_frames={} private_packets={} audio_frames={} status=complete",
+        "playback_proxy AV_COMPLETE vob_files={} decoded_frames={} frames={} dropped_frames={} private_packets={} audio_frames={} audio_underruns={} credit_wait_ms={} usb_stall_ms={} audio_queue_min={} audio_queue_below_reserve={} internal_free_min={} internal_largest_min={} uart_dropped={} uart_peak={} status=complete",
         report.vob_files,
+        report.decoded_frames,
         report.frames,
         report.dropped_frames,
         report.private_packets,
-        report.audio_frames
+        report.audio_frames,
+        AUDIO_UNDERRUNS.load(Ordering::Relaxed),
+        report.video_credit_wait_ms,
+        UsbCdc::stall_millis(),
+        report.audio_queue_min.unwrap_or(0),
+        report.audio_queue_below_reserve,
+        internal_free_min,
+        internal_largest_min,
+        crate::async_log::dropped(),
+        crate::async_log::peak_pending(),
     );
     loop {
         thread::sleep(Duration::from_secs(60));
@@ -91,6 +125,7 @@ impl From<MmcWireError> for RemoteError {
 
 struct RemoteMmcTransport<L> {
     link: L,
+    video_sender: Option<VideoSender>,
     next_mmc_id: u32,
     next_audio_id: u32,
     next_video_id: u32,
@@ -101,13 +136,304 @@ struct RemoteMmcTransport<L> {
     video_epoch: Option<u32>,
     last_control_id: u32,
     first_play: bool,
+    overlay_reuse: bool,
+    overlay_generation: Option<u64>,
+    overlay_rectangle: Option<dvd_p4_companion_protocol::overlay::OverlayRect>,
+    overlay_reference_id: u32,
+    overlay_refresh: Arc<AtomicBool>,
     menu_button: Option<u8>,
 }
 
+struct VideoSendJob {
+    metadata: VideoFrame,
+    frame: FrameToSend,
+}
+
+enum TxJob {
+    Video(VideoSendJob),
+    MmcRequest { id: u32, request: MmcRequest },
+    Audio { id: u32, payload: PsramBuffer },
+}
+
+struct PumpingLink<'a> {
+    link: UsbCdc,
+    jobs: &'a Receiver<TxJob>,
+    mmc_completed: &'a SyncSender<Result<(), RemoteError>>,
+    audio_completed: &'a SyncSender<Result<(), RemoteError>>,
+}
+
+impl Read for PumpingLink<'_> {
+    fn read(&mut self, _destination: &mut [u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::other(
+            "video writer cannot read the CDC link",
+        ))
+    }
+}
+
+impl Write for PumpingLink<'_> {
+    fn write(&mut self, source: &[u8]) -> std::io::Result<usize> {
+        self.link.write(source)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.link.flush()?;
+        match self.jobs.try_recv() {
+            Ok(TxJob::MmcRequest { id, request }) => {
+                let result = write_mmc_request(&mut self.link, id, request);
+                self.mmc_completed
+                    .send(result)
+                    .map_err(|_| std::io::Error::other("MMC requester stopped"))?;
+            }
+            Ok(TxJob::Audio { id, payload }) => {
+                let result = write_audio_frame(&mut self.link, id, payload.as_ref());
+                self.audio_completed
+                    .send(result)
+                    .map_err(|_| std::io::Error::other("audio sender stopped"))?;
+            }
+            Ok(TxJob::Video(_)) => {
+                return Err(std::io::Error::other("overlapping video write"));
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => {}
+        }
+        Ok(())
+    }
+}
+
+fn write_mmc_request(
+    link: &mut impl Write,
+    id: u32,
+    request: MmcRequest,
+) -> Result<(), RemoteError> {
+    let payload = WireMmcRequest { lun: 0, request }.encode();
+    write_frame(
+        link,
+        FrameHeader {
+            kind: FrameKind::MmcRequest,
+            flags: FLAG_END,
+            id,
+            payload_len: u32::try_from(payload.len())
+                .map_err(|_| RemoteError::InvalidState("request payload overflow"))?,
+        },
+        &payload,
+    )
+}
+
+fn write_audio_frame(link: &mut impl Write, id: u32, payload: &[u8]) -> Result<(), RemoteError> {
+    write_frame(
+        link,
+        FrameHeader {
+            kind: FrameKind::AudioData,
+            flags: FLAG_END,
+            id,
+            payload_len: u32::try_from(payload.len())
+                .map_err(|_| RemoteError::InvalidState("audio payload overflow"))?,
+        },
+        payload,
+    )
+}
+
+/// One writer lives for a host session. The zero-depth job channel allows
+/// one picture in flight without adding a video queue or copying its pixels.
+struct VideoSender {
+    jobs: Option<SyncSender<TxJob>>,
+    completed: Receiver<Result<(), RemoteError>>,
+    mmc_completed: Receiver<Result<(), RemoteError>>,
+    audio_completed: Receiver<Result<(), RemoteError>>,
+    worker: Option<thread::JoinHandle<()>>,
+    pending: bool,
+    audio_pending: bool,
+}
+
+impl VideoSender {
+    fn spawn(
+        link: UsbCdc,
+        overlay_reuse: bool,
+        overlay_refresh: Arc<AtomicBool>,
+    ) -> Result<Self, RemoteError> {
+        let (jobs, pending_jobs) = mpsc::sync_channel::<TxJob>(0);
+        let (completed_tx, completed) = mpsc::sync_channel(1);
+        let (mmc_completed_tx, mmc_completed) = mpsc::sync_channel(1);
+        let (audio_completed_tx, audio_completed) = mpsc::sync_channel(1);
+        let worker = thread::Builder::new()
+            .name("p4-video-writer".into())
+            .stack_size(16 * 1024)
+            .spawn(move || {
+                set_task_priority(LINK_TASK_PRIORITY);
+                let pumping_link = PumpingLink {
+                    link,
+                    jobs: &pending_jobs,
+                    mmc_completed: &mmc_completed_tx,
+                    audio_completed: &audio_completed_tx,
+                };
+                let mut remote = RemoteMmcTransport::new(pumping_link);
+                remote.overlay_reuse = overlay_reuse;
+                remote.overlay_refresh = overlay_refresh;
+                let mut control = PlaybackControl::new(ChapterSelection::BEGINNING);
+                while let Ok(job) = pending_jobs.recv() {
+                    let job = match job {
+                        TxJob::Video(job) => job,
+                        TxJob::MmcRequest { id, request } => {
+                            let result = write_mmc_request(&mut remote.link.link, id, request);
+                            if mmc_completed_tx.send(result).is_err() {
+                                break;
+                            }
+                            continue;
+                        }
+                        TxJob::Audio { id, payload } => {
+                            let result =
+                                write_audio_frame(&mut remote.link.link, id, payload.as_ref());
+                            if audio_completed_tx.send(result).is_err() {
+                                break;
+                            }
+                            continue;
+                        }
+                    };
+                    if remote.video_epoch != Some(job.metadata.epoch) {
+                        remote.video_epoch = Some(job.metadata.epoch);
+                        remote.next_video_id = 1;
+                        remote.overlay_generation = None;
+                        remote.overlay_rectangle = None;
+                        remote.overlay_reference_id = 0;
+                    }
+                    remote.video_credit = 1;
+                    let frame = job.frame;
+                    let result = RemotePorts {
+                        remote: &mut remote,
+                        control: &mut control,
+                    }
+                    .send_video(
+                        job.metadata,
+                        frame.layout,
+                        frame.pooled.as_ref(),
+                        frame.captions.as_deref(),
+                        frame
+                            .overlay
+                            .as_deref()
+                            .map_or(&[], |pixels| pixels.as_ref()),
+                        frame.overlay_generation,
+                    );
+                    if completed_tx.send(result).is_err() {
+                        break;
+                    }
+                }
+            })
+            .map_err(RemoteError::Io)?;
+        Ok(Self {
+            jobs: Some(jobs),
+            completed,
+            mmc_completed,
+            audio_completed,
+            worker: Some(worker),
+            pending: false,
+            audio_pending: false,
+        })
+    }
+
+    fn wait(&mut self) -> Result<(), RemoteError> {
+        if self.pending {
+            let result = self
+                .completed
+                .recv()
+                .map_err(|_| RemoteError::InvalidState("video writer stopped"))?;
+            self.pending = false;
+            result?;
+        }
+        self.wait_audio()?;
+        Ok(())
+    }
+
+    fn wait_audio(&mut self) -> Result<(), RemoteError> {
+        if self.audio_pending {
+            let result = self
+                .audio_completed
+                .recv()
+                .map_err(|_| RemoteError::InvalidState("audio writer stopped"))?;
+            self.audio_pending = false;
+            result?;
+        }
+        Ok(())
+    }
+
+    fn poll(&mut self) -> Result<bool, RemoteError> {
+        if self.pending {
+            match self.completed.try_recv() {
+                Ok(result) => {
+                    self.pending = false;
+                    result?;
+                }
+                Err(mpsc::TryRecvError::Empty) => return Ok(false),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    return Err(RemoteError::InvalidState("video writer stopped"));
+                }
+            }
+        }
+        if self.audio_pending {
+            match self.audio_completed.try_recv() {
+                Ok(result) => {
+                    self.audio_pending = false;
+                    result?;
+                }
+                Err(mpsc::TryRecvError::Empty) => return Ok(false),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    return Err(RemoteError::InvalidState("audio writer stopped"));
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    fn submit(&mut self, job: VideoSendJob) -> Result<(), RemoteError> {
+        self.wait()?;
+        self.jobs
+            .as_ref()
+            .ok_or(RemoteError::InvalidState("video writer closed"))?
+            .send(TxJob::Video(job))
+            .map_err(|_| RemoteError::InvalidState("video writer stopped"))?;
+        self.pending = true;
+        Ok(())
+    }
+
+    fn send_mmc_request(&mut self, id: u32, request: MmcRequest) -> Result<(), RemoteError> {
+        self.wait_audio()?;
+        self.jobs
+            .as_ref()
+            .ok_or(RemoteError::InvalidState("video writer closed"))?
+            .send(TxJob::MmcRequest { id, request })
+            .map_err(|_| RemoteError::InvalidState("video writer stopped"))?;
+        self.mmc_completed
+            .recv()
+            .map_err(|_| RemoteError::InvalidState("video writer stopped"))??;
+        Ok(())
+    }
+
+    fn send_audio_frame(&mut self, id: u32, payload: PsramBuffer) -> Result<(), RemoteError> {
+        self.wait_audio()?;
+        self.jobs
+            .as_ref()
+            .ok_or(RemoteError::InvalidState("video writer closed"))?
+            .send(TxJob::Audio { id, payload })
+            .map_err(|_| RemoteError::InvalidState("video writer stopped"))?;
+        self.audio_pending = true;
+        Ok(())
+    }
+}
+
+impl Drop for VideoSender {
+    fn drop(&mut self) {
+        let _ = self.wait();
+        self.jobs.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
 impl<L: Read + Write> RemoteMmcTransport<L> {
-    const fn new(link: L) -> Self {
+    fn new(link: L) -> Self {
         Self {
             link,
+            video_sender: None,
             next_mmc_id: 1,
             next_audio_id: 1,
             next_video_id: 1,
@@ -118,6 +444,11 @@ impl<L: Read + Write> RemoteMmcTransport<L> {
             video_epoch: None,
             last_control_id: 0,
             first_play: false,
+            overlay_reuse: false,
+            overlay_generation: None,
+            overlay_rectangle: None,
+            overlay_reference_id: 0,
+            overlay_refresh: Arc::new(AtomicBool::new(false)),
             menu_button: None,
         }
     }
@@ -134,7 +465,8 @@ impl<L: Read + Write> RemoteMmcTransport<L> {
             },
             &Capabilities {
                 features: Capabilities::M3.features
-                    | dvd_p4_companion_protocol::features::FIRST_PLAY,
+                    | dvd_p4_companion_protocol::features::FIRST_PLAY
+                    | dvd_p4_companion_protocol::features::OVERLAY_REUSE,
                 ..Capabilities::M3
             }
             .encode(),
@@ -161,7 +493,20 @@ impl<L: Read + Write> RemoteMmcTransport<L> {
             .map_err(|_| RemoteError::InvalidState("invalid initial audio track"))?;
         self.first_play =
             capabilities.features & dvd_p4_companion_protocol::features::FIRST_PLAY != 0;
+        self.overlay_reuse =
+            capabilities.features & dvd_p4_companion_protocol::features::OVERLAY_REUSE != 0;
         Ok((control, self.first_play))
+    }
+}
+
+impl RemoteMmcTransport<UsbCdc> {
+    fn enable_video_sender(&mut self) -> Result<(), RemoteError> {
+        self.video_sender = Some(VideoSender::spawn(
+            self.link,
+            self.overlay_reuse,
+            Arc::clone(&self.overlay_refresh),
+        )?);
+        Ok(())
     }
 }
 
@@ -194,17 +539,37 @@ impl<L: Read + Write> SessionAdapter for RemoteMmcTransport<L> {
     fn audio_capacity(&self) -> u32 {
         self.audio_credit
     }
+    fn audio_buffered_frames(&self) -> Option<u32> {
+        self.last_clock.map(|clock| clock.queued_frames)
+    }
     fn video_capacity(&self) -> u32 {
         self.video_credit
+    }
+    fn video_writer_idle(&self) -> bool {
+        self.video_sender
+            .as_ref()
+            .is_none_or(|sender| !sender.pending && !sender.audio_pending)
     }
     fn audio_packet_frames(&self) -> usize {
         (MAX_FRAME_PAYLOAD as usize - dvd_p4_companion_protocol::AUDIO_DATA_PREFIX_LEN) / 4
     }
-    fn stall_millis(&self) -> u32 {
-        UsbCdc::stall_millis()
-    }
 }
 impl<L: Read + Write> RemotePorts<'_, L> {
+    fn wait_video_sender(&mut self) -> Result<(), RemoteError> {
+        if let Some(sender) = self.video_sender.as_mut() {
+            if sender.pending || sender.audio_pending {
+                let started = Instant::now();
+                let result = sender.wait();
+                let micros = u32::try_from(started.elapsed().as_micros()).unwrap_or(u32::MAX);
+                VIDEO_SENDER_WAIT_US.fetch_add(micros, Ordering::Relaxed);
+                result?;
+            } else {
+                sender.wait()?;
+            }
+        }
+        Ok(())
+    }
+
     fn allocate_mmc_id(&mut self) -> u32 {
         allocate_id(&mut self.next_mmc_id)
     }
@@ -217,18 +582,14 @@ impl<L: Read + Write> RemotePorts<'_, L> {
             return Err(RemoteError::InvalidState("invalid local MMC request"));
         }
         let id = self.allocate_mmc_id();
-        let payload = WireMmcRequest { lun: 0, request }.encode();
-        write_frame(
-            &mut self.link,
-            FrameHeader {
-                kind: FrameKind::MmcRequest,
-                flags: FLAG_END,
-                id,
-                payload_len: u32::try_from(payload.len())
-                    .map_err(|_| RemoteError::InvalidState("request payload overflow"))?,
-            },
-            &payload,
-        )?;
+        if request.direction == DataDirection::FromDrive
+            && let Some(sender) = self.video_sender.as_mut()
+        {
+            sender.send_mmc_request(id, request)?;
+            return Ok(id);
+        }
+        self.wait_video_sender()?;
+        write_mmc_request(&mut self.link, id, request)?;
         if request.direction == DataDirection::ToDrive {
             send_data(&mut self.link, id, data)?;
         }
@@ -244,9 +605,41 @@ impl<L: Read + Write> RemotePorts<'_, L> {
         let mut received = 0_usize;
         let mut saw_data_end = false;
         loop {
-            let frame = read_frame(&mut self.link).inspect_err(|_| {
+            let header = read_frame_header(&mut self.link).inspect_err(|_| {
                 log::warn!("playback_proxy mmc_receive_failed id={id} received={received} request={request:?}");
             })?;
+            if header.kind == FrameKind::MmcData && request.direction == DataDirection::FromDrive {
+                if header.id != id {
+                    return Err(RemoteError::InvalidState("response identifier mismatch"));
+                }
+                if saw_data_end {
+                    return Err(RemoteError::InvalidState("MMC data arrived after END"));
+                }
+                let payload_len = usize::try_from(header.payload_len)
+                    .map_err(|_| RemoteError::InvalidState("MMC data length overflow"))?;
+                let chunk_len = payload_len
+                    .checked_sub(4)
+                    .ok_or(RemoteError::InvalidState("invalid MMC data chunk length"))?;
+                if chunk_len == 0
+                    || chunk_len > MAX_MMC_DATA_BYTES
+                    || chunk_len > data.len().saturating_sub(received)
+                {
+                    return Err(RemoteError::InvalidState("invalid MMC data chunk length"));
+                }
+                let mut prefix = [0_u8; 4];
+                self.link.read_exact(&mut prefix)?;
+                if usize::try_from(u32::from_le_bytes(prefix)).ok() != Some(received) {
+                    return Err(RemoteError::InvalidState(
+                        "MMC data offset is not contiguous",
+                    ));
+                }
+                let next = received + chunk_len;
+                self.link.read_exact(&mut data[received..next])?;
+                received = next;
+                saw_data_end = header.flags == FLAG_END;
+                continue;
+            }
+            let frame = read_frame_payload(&mut self.link, header)?;
             if self.accept_async(&frame)? {
                 continue;
             }
@@ -257,24 +650,6 @@ impl<L: Read + Write> RemotePorts<'_, L> {
                 return Err(RemoteError::InvalidState("response identifier mismatch"));
             }
             match frame.header.kind {
-                FrameKind::MmcData if request.direction == DataDirection::FromDrive => {
-                    if saw_data_end {
-                        return Err(RemoteError::InvalidState("MMC data arrived after END"));
-                    }
-                    let chunk = decode_mmc_data(&frame.payload)?;
-                    if usize::try_from(chunk.offset).ok() != Some(received) {
-                        return Err(RemoteError::InvalidState(
-                            "MMC data offset is not contiguous",
-                        ));
-                    }
-                    if chunk.data.is_empty() || chunk.data.len() > data.len() - received {
-                        return Err(RemoteError::InvalidState("invalid MMC data chunk length"));
-                    }
-                    let next = received + chunk.data.len();
-                    data[received..next].copy_from_slice(chunk.data);
-                    received = next;
-                    saw_data_end = frame.header.flags == FLAG_END;
-                }
                 FrameKind::MmcComplete => {
                     if frame.header.flags != FLAG_END {
                         return Err(RemoteError::InvalidState("MMC completion must set END"));
@@ -307,6 +682,7 @@ impl<L: Read + Write> RemotePorts<'_, L> {
     }
 
     fn configure_audio(&mut self, config: AudioConfig) -> Result<(), RemoteError> {
+        self.wait_video_sender()?;
         if self.audio_epoch.is_some_and(|epoch| config.epoch <= epoch) {
             return Err(RemoteError::InvalidState("audio epoch did not advance"));
         }
@@ -346,32 +722,35 @@ impl<L: Read + Write> RemotePorts<'_, L> {
         self.wait_for_credit(CreditStream::Audio, frames)?;
         #[cfg(feature = "playback-profile")]
         record_profile_elapsed(&AUDIO_CREDIT_WAIT_MICROS, credit_started);
-        let mut payload = vec![0; MAX_FRAME_PAYLOAD as usize];
-        let length = encode_audio_data(
+        let length = AUDIO_DATA_PREFIX_LEN
+            .checked_add(samples_le.len())
+            .ok_or(RemoteError::InvalidState("audio payload length overflow"))?;
+        if length > MAX_FRAME_PAYLOAD as usize {
+            return Err(RemoteError::InvalidState("audio packet is too large"));
+        }
+        let mut payload = PsramBuffer::try_allocate(length)
+            .map_err(|error| RemoteError::Io(io::Error::other(error)))?;
+        let encoded = encode_audio_data(
             epoch,
             pts_90khz,
             first_sample,
             frames,
             samples_le,
-            &mut payload,
+            payload.as_mut(),
         )?;
+        debug_assert_eq!(encoded, length);
         let id = allocate_id(&mut self.next_audio_id);
-        write_frame(
-            &mut self.link,
-            FrameHeader {
-                kind: FrameKind::AudioData,
-                flags: FLAG_END,
-                id,
-                payload_len: u32::try_from(length)
-                    .map_err(|_| RemoteError::InvalidState("audio payload overflow"))?,
-            },
-            &payload[..length],
-        )?;
+        if let Some(sender) = self.video_sender.as_mut() {
+            sender.send_audio_frame(id, payload)?;
+        } else {
+            write_audio_frame(&mut self.link, id, payload.as_ref())?;
+        }
         self.audio_credit -= frames;
         Ok(())
     }
 
     fn configure_video(&mut self, config: VideoConfig) -> Result<(), RemoteError> {
+        self.wait_video_sender()?;
         if self.video_epoch.is_some_and(|epoch| config.epoch <= epoch) {
             return Err(RemoteError::InvalidState("video epoch did not advance"));
         }
@@ -388,6 +767,9 @@ impl<L: Read + Write> RemotePorts<'_, L> {
         self.video_epoch = Some(config.epoch);
         self.video_credit = 0;
         self.next_video_id = 1;
+        self.overlay_generation = None;
+        self.overlay_rectangle = None;
+        self.overlay_reference_id = 0;
         Ok(())
     }
 
@@ -398,7 +780,9 @@ impl<L: Read + Write> RemotePorts<'_, L> {
         storage: &[u8],
         captions: Option<&[dvd_p4_cea608::Screen; 4]>,
         overlay: &[u8],
+        overlay_generation: Option<u64>,
     ) -> Result<(), RemoteError> {
+        self.wait_video_sender()?;
         if self.video_epoch != Some(metadata.epoch) {
             return Err(RemoteError::InvalidState("video frame epoch mismatch"));
         }
@@ -432,68 +816,161 @@ impl<L: Read + Write> RemotePorts<'_, L> {
         #[cfg(feature = "playback-profile")]
         record_profile_elapsed(&VIDEO_CREDIT_WAIT_MICROS, credit_started);
         let id = allocate_id(&mut self.next_video_id);
+        let force_full_overlay = self.overlay_refresh.swap(false, Ordering::AcqRel);
+        let reuse_overlay = rectangle.is_some_and(|rectangle| {
+            self.overlay_reuse
+                && !force_full_overlay
+                && self.overlay_rectangle == Some(rectangle)
+                && self.overlay_reference_id.checked_add(1) == Some(id)
+                && overlay_generation.is_some()
+                && self.overlay_generation == overlay_generation
+                && !id.wrapping_sub(1).is_multiple_of(30)
+        });
+        #[cfg(feature = "playback-profile")]
+        let frame_started = std::time::Instant::now();
         let prefix_len = VideoFrame::LEN + rectangle.map_or(0, |_| OverlayRect::LEN);
         let length = prefix_len
             + captions.map_or(0, |_| dvd_p4_companion_protocol::captions::SNAPSHOT_BYTES);
-        // Keep the four-screen snapshot out of the small internal heap.
-        // Pixel transmission also needs a full protocol-frame scratch buffer.
-        let mut payload = crate::psram::PsramBuffer::try_allocate(length)
-            .map_err(|_| RemoteError::InvalidState("caption payload allocation"))?;
-        payload.as_mut()[..VideoFrame::LEN].copy_from_slice(&metadata.encode());
-        if let Some(rectangle) = rectangle {
-            payload.as_mut()[VideoFrame::LEN..prefix_len].copy_from_slice(&rectangle.encode());
-        }
-        if let Some(screens) = captions {
-            dvd_p4_companion_protocol::captions::encode(
-                screens,
-                &mut payload.as_mut()[prefix_len..],
+        if rectangle.is_none() && captions.is_none() {
+            write_frame(
+                &mut self.link,
+                FrameHeader {
+                    kind: FrameKind::VideoFrame,
+                    flags: 0,
+                    id,
+                    payload_len: VideoFrame::LEN as u32,
+                },
+                &metadata.encode(),
+            )?;
+        } else {
+            // Keep the four-screen snapshot out of the small internal heap.
+            // Pixel transmission also needs a full protocol-frame scratch buffer.
+            let mut payload = crate::psram::PsramBuffer::try_allocate(length)
+                .map_err(|_| RemoteError::InvalidState("caption payload allocation"))?;
+            payload.as_mut()[..VideoFrame::LEN].copy_from_slice(&metadata.encode());
+            if let Some(rectangle) = rectangle {
+                payload.as_mut()[VideoFrame::LEN..prefix_len].copy_from_slice(&rectangle.encode());
+            }
+            if let Some(screens) = captions {
+                dvd_p4_companion_protocol::captions::encode(
+                    screens,
+                    &mut payload.as_mut()[prefix_len..],
+                )?;
+            }
+            write_frame(
+                &mut self.link,
+                FrameHeader {
+                    kind: FrameKind::VideoFrame,
+                    flags: 0,
+                    id,
+                    payload_len: length as u32,
+                },
+                payload.as_ref(),
             )?;
         }
-        write_frame(
-            &mut self.link,
-            FrameHeader {
-                kind: FrameKind::VideoFrame,
-                flags: 0,
-                id,
-                payload_len: length as u32,
-            },
-            payload.as_ref(),
-        )?;
-        drop(payload);
-        send_visible_frame(&mut self.link, id, layout, storage, expected)?;
+        #[cfg(feature = "playback-profile")]
+        let metadata_us = frame_started.elapsed().as_micros();
+        let remote = &mut *self.remote;
+        send_visible_frame(&mut remote.link, id, layout, storage, expected)?;
+        #[cfg(feature = "playback-profile")]
+        let pixel_us = frame_started.elapsed().as_micros() - metadata_us;
+        #[cfg(feature = "playback-profile")]
+        if id.is_multiple_of(30) {
+            log::debug!(
+                "playback_profile video_phases metadata_us={} pixel_us={}",
+                metadata_us,
+                pixel_us,
+            );
+        }
+        #[cfg(feature = "playback-profile")]
+        let overlay_bytes = rectangle.map_or(0, |rect| rect.byte_len());
+        #[cfg(feature = "playback-profile")]
+        let overlay_started = std::time::Instant::now();
         if let Some(rectangle) = rectangle {
-            let row_bytes = usize::from(rectangle.width) * 4;
-            let stride = usize::from(layout.visible_width) * 4;
-            let total = rectangle.byte_len();
-            let mut payload = vec![0; MAX_MMC_DATA_BYTES + 4];
-            let mut offset = 0;
-            while offset < total {
-                let count = (total - offset).min(MAX_MMC_DATA_BYTES);
-                payload[..4].copy_from_slice(&(offset as u32).to_le_bytes());
-                let mut copied = 0;
-                while copied < count {
-                    let position = offset + copied;
-                    let column = position % row_bytes;
-                    let length = (row_bytes - column).min(count - copied);
-                    let source = (usize::from(rectangle.y) + position / row_bytes) * stride
-                        + usize::from(rectangle.x) * 4
-                        + column;
-                    payload[4 + copied..4 + copied + length]
-                        .copy_from_slice(&overlay[source..source + length]);
-                    copied += length;
-                }
+            if reuse_overlay {
                 write_frame(
-                    &mut self.link,
+                    &mut remote.link,
                     FrameHeader {
-                        kind: FrameKind::OverlayData,
-                        flags: if offset + count == total { FLAG_END } else { 0 },
+                        kind: FrameKind::OverlayReuse,
+                        flags: FLAG_END,
                         id,
-                        payload_len: (count + 4) as u32,
+                        payload_len: 4,
                     },
-                    &payload[..count + 4],
+                    &remote.overlay_reference_id.to_le_bytes(),
                 )?;
-                offset += count;
+                remote.overlay_reference_id = id;
+                remote.overlay_generation = overlay_generation;
+                #[cfg(feature = "playback-profile")]
+                if id <= 40 || id.is_multiple_of(30) {
+                    log::debug!(
+                        "playback_profile overlay_reuse bytes={}",
+                        rectangle.byte_len()
+                    );
+                }
+            } else {
+                let row_bytes = usize::from(rectangle.width) * 4;
+                let stride = usize::from(layout.visible_width) * 4;
+                let total = rectangle.byte_len();
+                let mut payload = vec![0; MAX_MMC_DATA_BYTES + 4];
+                #[cfg(feature = "playback-profile")]
+                let mut overlay_wire = 0_usize;
+                let mut offset = 0;
+                while offset < total {
+                    let count = (total - offset).min(MAX_MMC_DATA_BYTES);
+                    payload[..4].copy_from_slice(&(offset as u32).to_le_bytes());
+                    let mut copied = 0;
+                    while copied < count {
+                        let position = offset + copied;
+                        let column = position % row_bytes;
+                        let length = (row_bytes - column).min(count - copied);
+                        let source = (usize::from(rectangle.y) + position / row_bytes) * stride
+                            + usize::from(rectangle.x) * 4
+                            + column;
+                        payload[4 + copied..4 + copied + length]
+                            .copy_from_slice(&overlay[source..source + length]);
+                        copied += length;
+                    }
+                    write_frame(
+                        &mut remote.link,
+                        FrameHeader {
+                            kind: FrameKind::OverlayData,
+                            flags: if offset + count == total { FLAG_END } else { 0 },
+                            id,
+                            payload_len: (count + 4) as u32,
+                        },
+                        &payload[..count + 4],
+                    )?;
+                    #[cfg(feature = "playback-profile")]
+                    {
+                        overlay_wire += count + 4;
+                    }
+                    offset += count;
+                }
+                #[cfg(feature = "playback-profile")]
+                if id <= 40 || id.is_multiple_of(30) {
+                    log::debug!(
+                        "playback_profile overlay_wire raw={} wire={}",
+                        total,
+                        overlay_wire
+                    );
+                }
+                remote.overlay_rectangle = Some(rectangle);
+                remote.overlay_reference_id = id;
+                remote.overlay_generation = overlay_generation;
             }
+        } else {
+            remote.overlay_rectangle = None;
+            remote.overlay_reference_id = 0;
+            remote.overlay_generation = None;
+        }
+        #[cfg(feature = "playback-profile")]
+        if id <= 40 || id.is_multiple_of(30) {
+            log::debug!(
+                "playback_profile video_overlay bytes={} overlay_us={} total_us={}",
+                overlay_bytes,
+                overlay_started.elapsed().as_micros(),
+                frame_started.elapsed().as_micros()
+            );
         }
         self.video_credit -= 1;
         Ok(())
@@ -527,6 +1004,7 @@ impl<L: Read + Write> RemotePorts<'_, L> {
     }
 
     fn finish(&mut self) -> Result<(), RemoteError> {
+        self.wait_video_sender()?;
         while self.control.paused() {
             self.receive_async()?;
         }
@@ -549,6 +1027,7 @@ impl<L: Read + Write> RemotePorts<'_, L> {
     }
 
     fn report_selection(&mut self, id: u32, applied: bool) -> Result<(), RemoteError> {
+        self.wait_video_sender()?;
         let result = self
             .control
             .result(applied)
@@ -566,6 +1045,7 @@ impl<L: Read + Write> RemotePorts<'_, L> {
     }
 
     fn report_audio(&mut self, token: u32, applied: bool) -> Result<(), RemoteError> {
+        self.wait_video_sender()?;
         let result = self
             .control
             .audio_result(applied)
@@ -583,6 +1063,7 @@ impl<L: Read + Write> RemotePorts<'_, L> {
     }
 
     fn report_subtitle(&mut self, token: u32, applied: bool) -> Result<(), RemoteError> {
+        self.wait_video_sender()?;
         let result = self
             .control
             .subtitle_result(applied)
@@ -600,6 +1081,7 @@ impl<L: Read + Write> RemotePorts<'_, L> {
     }
 
     fn report_pause(&mut self, token: u32) -> Result<(), RemoteError> {
+        self.wait_video_sender()?;
         let payload = PauseState {
             epoch: self
                 .video_epoch
@@ -620,6 +1102,7 @@ impl<L: Read + Write> RemotePorts<'_, L> {
     }
 
     fn report_overlay(&mut self, token: u32) -> Result<(), RemoteError> {
+        self.wait_video_sender()?;
         let state = OverlayState {
             epoch: self
                 .control
@@ -798,6 +1281,18 @@ impl<L: Read + Write> RemotePorts<'_, L> {
                 }
                 Ok(true)
             }
+            FrameKind::OverlayRefresh if frame.header.flags == FLAG_END && frame.header.id == 0 => {
+                if !self.overlay_reuse || frame.payload.len() != 4 {
+                    return Err(RemoteError::InvalidState("invalid overlay refresh request"));
+                }
+                let epoch =
+                    u32::from_le_bytes(frame.payload.as_slice().try_into().expect("four bytes"));
+                if !is_current_epoch(self.video_epoch, epoch, "overlay refresh epoch mismatch")? {
+                    return Ok(true);
+                }
+                self.overlay_refresh.store(true, Ordering::Release);
+                Ok(true)
+            }
             FrameKind::VideoClock if frame.header.flags == FLAG_END && frame.header.id == 0 => {
                 let clock = dvd_p4_companion_protocol::PresentationClock::decode(&frame.payload)?;
                 if !is_current_epoch(self.video_epoch, clock.epoch, "video clock epoch mismatch")? {
@@ -813,16 +1308,11 @@ impl<L: Read + Write> RemotePorts<'_, L> {
                 if !is_current_epoch(self.audio_epoch, clock.epoch, "clock epoch mismatch")? {
                     return Ok(true);
                 }
-                if self.last_clock.is_none_or(|previous| {
-                    let interval = u64::from(clock.sample_rate).saturating_mul(5);
-                    previous.rendered_frames / interval != clock.rendered_frames / interval
-                }) {
-                    log::info!(
-                        "playback_proxy audio_clock rendered_frames={} queued_frames={} underruns={}",
-                        clock.rendered_frames,
-                        clock.queued_frames,
-                        clock.underruns
-                    );
+                let old_underruns = AUDIO_UNDERRUNS.fetch_max(clock.underruns, Ordering::Relaxed);
+                if clock.underruns > old_underruns
+                    && (old_underruns == 0 || clock.underruns / 100 > old_underruns / 100)
+                {
+                    log::warn!("playback_proxy audio_underruns={}", clock.underruns);
                 }
                 self.control
                     .observe_output_clock(clock)
@@ -1032,11 +1522,24 @@ struct IncomingFrame {
 }
 
 fn read_frame(link: &mut impl Read) -> Result<IncomingFrame, RemoteError> {
+    let header = read_frame_header(link)?;
+    read_frame_payload(link, header)
+}
+
+fn read_frame_header(link: &mut impl Read) -> Result<FrameHeader, RemoteError> {
     let mut header_bytes = [0; HEADER_LEN];
     link.read_exact(&mut header_bytes)?;
-    let header = FrameHeader::decode(&header_bytes).inspect_err(|error| {
-        log::warn!("playback_proxy bad_header error={error:?} bytes={header_bytes:02x?}");
-    })?;
+    FrameHeader::decode(&header_bytes)
+        .inspect_err(|error| {
+            log::warn!("playback_proxy bad_header error={error:?} bytes={header_bytes:02x?}");
+        })
+        .map_err(Into::into)
+}
+
+fn read_frame_payload(
+    link: &mut impl Read,
+    header: FrameHeader,
+) -> Result<IncomingFrame, RemoteError> {
     let payload_len = usize::try_from(header.payload_len)
         .map_err(|_| RemoteError::InvalidState("payload length does not fit target"))?;
     let mut payload = vec![0; payload_len];
@@ -1171,6 +1674,7 @@ impl<L: Read + Write> OutputBackend for RemotePorts<'_, L> {
         &mut self,
         end: dvd_p4_player_core::presentation::AudioEnd,
     ) -> Result<(), RemoteError> {
+        self.wait_video_sender()?;
         write_frame(
             &mut self.link,
             FrameHeader {
@@ -1183,6 +1687,7 @@ impl<L: Read + Write> OutputBackend for RemotePorts<'_, L> {
         )
     }
     fn configure_silent(&mut self, epoch: u32) -> Result<(), RemoteError> {
+        self.wait_video_sender()?;
         if self.audio_epoch.is_some_and(|previous| epoch <= previous) {
             return Err(RemoteError::InvalidState("audio epoch did not advance"));
         }
@@ -1219,23 +1724,68 @@ impl<L: Read + Write> OutputBackend for RemotePorts<'_, L> {
         storage: &[u8],
         captions: Option<&[dvd_p4_cea608::Screen; 4]>,
         overlay: &[u8],
+        overlay_generation: Option<u64>,
     ) -> Result<(), RemoteError> {
-        Self::send_video(self, frame, layout, storage, captions, overlay)
+        Self::send_video(
+            self,
+            frame,
+            layout,
+            storage,
+            captions,
+            overlay,
+            overlay_generation,
+        )
+    }
+    fn queue_video(&mut self, metadata: VideoFrame, frame: FrameToSend) -> Result<(), RemoteError> {
+        if self.video_sender.is_none() {
+            return Self::send_video(
+                self,
+                metadata,
+                frame.layout,
+                frame.pooled.as_ref(),
+                frame.captions.as_deref(),
+                frame
+                    .overlay
+                    .as_deref()
+                    .map_or(&[], |pixels| pixels.as_ref()),
+                frame.overlay_generation,
+            );
+        }
+        self.wait_video_sender()?;
+        if self.video_epoch != Some(metadata.epoch) {
+            return Err(RemoteError::InvalidState("video frame epoch mismatch"));
+        }
+        self.wait_for_credit(CreditStream::Video, 1)?;
+        self.video_credit -= 1;
+        self.video_sender
+            .as_mut()
+            .expect("checked video sender")
+            .submit(VideoSendJob { metadata, frame })
     }
     fn audio_capacity(&self) -> u32 {
         self.audio_credit
     }
+    fn audio_buffered_frames(&self) -> Option<u32> {
+        self.last_clock.map(|clock| clock.queued_frames)
+    }
     fn video_capacity(&self) -> u32 {
         self.video_credit
+    }
+    fn video_writer_idle(&self) -> bool {
+        self.video_sender
+            .as_ref()
+            .is_none_or(|sender| !sender.pending && !sender.audio_pending)
+    }
+    fn poll_video_writer(&mut self) -> Result<bool, RemoteError> {
+        self.video_sender
+            .as_mut()
+            .map_or(Ok(true), VideoSender::poll)
     }
     fn audio_packet_frames(&self) -> usize {
         (MAX_FRAME_PAYLOAD as usize - dvd_p4_companion_protocol::AUDIO_DATA_PREFIX_LEN) / 4
     }
     fn finish(&mut self) -> Result<(), RemoteError> {
         Self::finish(self)
-    }
-    fn stall_millis(&self) -> u32 {
-        UsbCdc::stall_millis()
     }
 }
 
@@ -1257,6 +1807,7 @@ impl<L: Read + Write> ControlBackend for RemotePorts<'_, L> {
         self.menu_button.take()
     }
     fn menu_waiting(&mut self, count: u8, preferred: u8) -> Result<(), RemoteError> {
+        self.wait_video_sender()?;
         write_frame(
             &mut self.link,
             FrameHeader {

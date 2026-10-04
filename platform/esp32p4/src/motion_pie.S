@@ -222,7 +222,8 @@
     interpolate_bidir_fixed a1, a4, \forward_phase, \width
     esp.orq q7, q4, q4
     interpolate_bidir_fixed a2, a5, \backward_phase, \width
-    rounded_average q4, q7, q4
+    li s1, 1
+    rounded_average_qacc q4, q7, q4
     store_pixels_fixed q4, a0, \width
 
     add a0, a0, a3
@@ -472,3 +473,44 @@ dvd_p4_pie_add_residual_block:
     esp.movx.w.cfg t3
     ret
     .size dvd_p4_pie_add_residual_block, .-dvd_p4_pie_add_residual_block
+
+    /* Copy a non-overlapping byte range whose length is a multiple of 128.
+       PIE load/store form: Espressif, "Explore the PIE capabilities on the
+       ESP32-P4" (2024-12), "Memory Copy Acceleration".
+       https://developer.espressif.com/blog/2024/12/pie-introduction/ */
+    .global dvd_p4_pie_copy_bytes
+    .type dvd_p4_pie_copy_bytes, @function
+dvd_p4_pie_copy_bytes:
+    beqz a2, .Lcopy_done
+    addi sp, sp, -16
+    sw s11, 0(sp)
+    esp.movx.r.cfg s11
+    /* Use the motion kernel's PIE mode for the aligned vector transfers. */
+    andi t4, s11, -241
+    ori t4, t4, 3
+    esp.movx.w.cfg t4
+.Lcopy_loop:
+    esp.vld.128.ip q0, a1, 16
+    esp.vld.128.ip q1, a1, 16
+    esp.vld.128.ip q2, a1, 16
+    esp.vld.128.ip q3, a1, 16
+    esp.vld.128.ip q4, a1, 16
+    esp.vld.128.ip q5, a1, 16
+    esp.vld.128.ip q6, a1, 16
+    esp.vld.128.ip q7, a1, 16
+    esp.vst.128.ip q0, a0, 16
+    esp.vst.128.ip q1, a0, 16
+    esp.vst.128.ip q2, a0, 16
+    esp.vst.128.ip q3, a0, 16
+    esp.vst.128.ip q4, a0, 16
+    esp.vst.128.ip q5, a0, 16
+    esp.vst.128.ip q6, a0, 16
+    esp.vst.128.ip q7, a0, 16
+    addi a2, a2, -128
+    bnez a2, .Lcopy_loop
+    esp.movx.w.cfg s11
+    lw s11, 0(sp)
+    addi sp, sp, 16
+.Lcopy_done:
+    ret
+    .size dvd_p4_pie_copy_bytes, .-dvd_p4_pie_copy_bytes

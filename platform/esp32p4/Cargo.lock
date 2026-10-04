@@ -440,6 +440,7 @@ dependencies = [
  "dvd-p4-frame-pool",
  "dvd-p4-media-io",
  "dvd-p4-mmc",
+ "dvd-p4-mp2",
  "dvd-p4-mpeg-ps",
  "dvd-p4-mpeg2",
  "dvd-p4-playback",
@@ -448,6 +449,7 @@ dependencies = [
  "embuild",
  "esp-idf-svc",
  "log",
+ "sha2",
 ]
 
 [[package]]
@@ -467,6 +469,10 @@ version = "0.1.0"
 dependencies = [
  "dvd-p4-media-io",
 ]
+
+[[package]]
+name = "dvd-p4-mp2"
+version = "0.1.0"
 
 [[package]]
 name = "dvd-p4-mpeg-ps"
@@ -489,8 +495,10 @@ dependencies = [
  "dvd-p4-dvd-ifo",
  "dvd-p4-dvd-lpcm",
  "dvd-p4-dvd-menu",
+ "dvd-p4-mp2",
  "dvd-p4-mpeg-ps",
  "dvd-p4-mpeg2",
+ "dvd-p4-player-core",
 ]
 
 [[package]]

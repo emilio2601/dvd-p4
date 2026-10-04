@@ -8,16 +8,32 @@ use std::io::{self, Read};
 #[cfg(not(any(feature = "mmc-proxy", feature = "playback-proxy")))]
 use dvd_p4_mpeg2::DecodeLimits;
 
-#[cfg(any(feature = "usb-test", feature = "playback-profile"))]
+#[cfg(feature = "playback-proxy")]
+mod async_log;
+#[cfg(any(
+    feature = "usb-test",
+    feature = "playback-profile",
+    feature = "playback-proxy"
+))]
 mod cycles;
+#[cfg(feature = "playback-frame-budget")]
+mod frame_budget;
+#[cfg(all(
+    feature = "playback-proxy",
+    not(feature = "playback-profile"),
+    not(feature = "playback-frame-budget")
+))]
+mod frame_headroom;
 #[cfg(not(feature = "mmc-proxy"))]
 mod idct_pie;
-#[cfg(not(any(feature = "mmc-proxy", feature = "playback-proxy")))]
+#[cfg(not(feature = "mmc-proxy"))]
 mod memory;
 #[cfg(any(feature = "mmc-proxy", feature = "playback-proxy"))]
 mod mmc_proxy;
 #[cfg(not(feature = "mmc-proxy"))]
 mod motion_pie;
+#[cfg(feature = "playback-proxy")]
+mod parallel_slices;
 #[cfg(feature = "playback-proxy")]
 mod playback_engine;
 #[cfg(feature = "playback-proxy")]
@@ -39,9 +55,21 @@ compile_error!("usb-test and mmc-proxy select incompatible USB protocols");
 compile_error!("usb-test and playback-proxy select incompatible USB protocols");
 #[cfg(all(feature = "mmc-proxy", feature = "playback-proxy"))]
 compile_error!("mmc-proxy and playback-proxy select incompatible USB protocols");
+#[cfg(all(feature = "playback-profile", feature = "playback-frame-budget"))]
+compile_error!("playback-profile and playback-frame-budget are separate timing modes");
 
 fn main() {
     esp_idf_svc::sys::link_patches();
+    #[cfg(feature = "playback-proxy")]
+    {
+        #[cfg(target_os = "espidf")]
+        memory::install_failure_probe();
+        let before = memory::snapshot();
+        async_log::initialize();
+        memory::record("before_uart_logger", before);
+        memory::sample("after_uart_logger");
+    }
+    #[cfg(not(feature = "playback-proxy"))]
     esp_idf_svc::log::EspLogger::initialize_default();
 
     #[cfg(not(any(feature = "mmc-proxy", feature = "playback-proxy")))]

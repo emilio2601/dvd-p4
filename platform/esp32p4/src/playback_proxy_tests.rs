@@ -29,6 +29,81 @@ fn ready() -> (RemoteMmcTransport<MemoryLink>, PlaybackControl) {
     peer.video_epoch = Some(1);
     (peer, control)
 }
+
+#[test]
+fn video_chunks_preserve_pixels_for_contiguous_and_padded_layouts() {
+    use dvd_p4_mpeg2::{
+        AspectRatio, DecodeLimits, FrameRate, IntraQuantizerMatrix, NonIntraQuantizerMatrix,
+        SequenceParameters, StreamPosition,
+    };
+    for width in [128, 120] {
+        let layout = FrameLayout::for_sequence(
+            SequenceParameters {
+                position: StreamPosition::byte(0),
+                width,
+                height: 128,
+                bit_rate_value: 1,
+                vbv_buffer_size_value: 1,
+                intra_quantizer_matrix: IntraQuantizerMatrix::DEFAULT,
+                non_intra_quantizer_matrix: NonIntraQuantizerMatrix::DEFAULT,
+                aspect_ratio: AspectRatio::Ratio4By3,
+                progressive_sequence: true,
+                frame_rate: FrameRate::Fps25,
+                frame_rate_extension_n: 0,
+                frame_rate_extension_d: 0,
+                low_delay: false,
+            },
+            DecodeLimits::default(),
+        )
+        .unwrap();
+        let storage = (0..layout.allocation_len())
+            .map(|index| index as u8)
+            .collect::<Vec<_>>();
+        let total = visible_frame_bytes(layout).unwrap();
+        let mut expected = Vec::new();
+        for (offset, stride, row_width, height) in [
+            (0, layout.y_stride, width as usize, 128),
+            (
+                layout.cb_offset,
+                layout.chroma_stride,
+                width as usize / 2,
+                64,
+            ),
+            (
+                layout.cr_offset,
+                layout.chroma_stride,
+                width as usize / 2,
+                64,
+            ),
+        ] {
+            for row in 0..height {
+                let start = offset + row * stride;
+                expected.extend_from_slice(&storage[start..start + row_width]);
+            }
+        }
+        let mut wire = MemoryLink::default();
+        send_visible_frame(&mut wire, 7, layout, &storage, total).unwrap();
+        let mut input = Cursor::new(wire.output);
+        let mut pixels = Vec::new();
+        while pixels.len() < total as usize {
+            let frame = read_frame(&mut input).unwrap();
+            assert_eq!(frame.header.id, 7);
+            assert_eq!(frame.header.kind, FrameKind::VideoData);
+            assert!(frame.payload.len() <= MAX_FRAME_PAYLOAD as usize);
+            assert_eq!(frame.payload[..4], (pixels.len() as u32).to_le_bytes());
+            pixels.extend_from_slice(&frame.payload[4..]);
+            assert_eq!(
+                frame.header.flags == FLAG_END,
+                pixels.len() == total as usize
+            );
+            if pixels.len() == MAX_MMC_DATA_BYTES {
+                assert_eq!(frame.payload.len(), MAX_FRAME_PAYLOAD as usize);
+            }
+        }
+        assert_eq!(input.position() as usize, input.get_ref().len());
+        assert_eq!(pixels, expected);
+    }
+}
 fn pause_request(id: u8, epoch: u8, paused: u8) -> Vec<u8> {
     vec![
         b'D', b'4', b'A', b'V', 0x52, 0, 1, 0, id, 0, 0, 0, 8, 0, 0, 0, epoch, 0, 0, 0, paused, 0,
@@ -202,6 +277,7 @@ fn video_metadata_transports_caption_snapshot_with_the_same_frame_id() {
         &vec![128; layout.allocation_len()],
         Some(&screens),
         &[255; 16 * 16 * 4],
+        None,
     )
     .unwrap();
     let mut wire = Cursor::new(std::mem::take(&mut peer.link.output));
@@ -232,6 +308,7 @@ fn video_metadata_transports_caption_snapshot_with_the_same_frame_id() {
         &vec![128; layout.allocation_len()],
         None,
         &sparse,
+        None,
     )
     .unwrap();
     let mut wire = Cursor::new(std::mem::take(&mut peer.link.output));
@@ -246,6 +323,66 @@ fn video_metadata_transports_caption_snapshot_with_the_same_frame_id() {
     assert_eq!(&overlay.payload[4..], &(1..=24).collect::<Vec<u8>>());
     assert_eq!(wire.position() as usize, wire.get_ref().len());
 
+    peer.overlay_reuse = true;
+    peer.overlay_generation = Some(7);
+    peer.video_credit = 1;
+    peer.send_video(
+        metadata,
+        layout,
+        &vec![128; layout.allocation_len()],
+        None,
+        &sparse,
+        Some(7),
+    )
+    .unwrap();
+    let mut wire = Cursor::new(std::mem::take(&mut peer.link.output));
+    assert_eq!(
+        read_frame(&mut wire).unwrap().header.kind,
+        FrameKind::VideoFrame
+    );
+    assert_eq!(
+        read_frame(&mut wire).unwrap().header.kind,
+        FrameKind::VideoData
+    );
+    assert_eq!(
+        read_frame(&mut wire).unwrap().header.kind,
+        FrameKind::OverlayReuse
+    );
+
+    let refresh = IncomingFrame {
+        header: FrameHeader {
+            kind: FrameKind::OverlayRefresh,
+            flags: FLAG_END,
+            id: 0,
+            payload_len: 4,
+        },
+        payload: 1_u32.to_le_bytes().to_vec(),
+    };
+    assert!(peer.accept_async(&refresh).unwrap());
+    peer.video_credit = 1;
+    peer.send_video(
+        metadata,
+        layout,
+        &vec![128; layout.allocation_len()],
+        None,
+        &sparse,
+        Some(7),
+    )
+    .unwrap();
+    let mut wire = Cursor::new(std::mem::take(&mut peer.link.output));
+    assert_eq!(
+        read_frame(&mut wire).unwrap().header.kind,
+        FrameKind::VideoFrame
+    );
+    assert_eq!(
+        read_frame(&mut wire).unwrap().header.kind,
+        FrameKind::VideoData
+    );
+    assert_eq!(
+        read_frame(&mut wire).unwrap().header.kind,
+        FrameKind::OverlayData
+    );
+
     peer.video_credit = 1;
     peer.send_video(
         metadata,
@@ -253,6 +390,7 @@ fn video_metadata_transports_caption_snapshot_with_the_same_frame_id() {
         &vec![128; layout.allocation_len()],
         None,
         &[0; 16 * 16 * 4],
+        None,
     )
     .unwrap();
     let mut wire = Cursor::new(std::mem::take(&mut peer.link.output));

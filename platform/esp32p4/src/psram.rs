@@ -3,7 +3,6 @@
 use std::{error::Error, ffi::c_void, fmt, ptr::NonNull, slice};
 
 use dvd_p4_frame_pool::FrameBufferFactory;
-#[cfg(feature = "playback-proxy")]
 use esp_idf_svc::sys::heap_caps_aligned_calloc;
 use esp_idf_svc::sys::{MALLOC_CAP_8BIT, MALLOC_CAP_SPIRAM, heap_caps_calloc, heap_caps_free};
 
@@ -41,13 +40,12 @@ unsafe impl Send for PsramBuffer {}
 unsafe impl Sync for PsramBuffer {}
 
 impl PsramBuffer {
-    #[cfg(feature = "playback-proxy")]
     pub(crate) fn try_allocate_aligned(
         len: usize,
         alignment: usize,
     ) -> Result<Self, PsramAllocationError> {
         // SAFETY: callers supply a Rust type alignment (a power of two).
-        // ESP-IDF v5.5.3 heap_caps_aligned_calloc returns zeroed storage with
+        // ESP-IDF heap_caps_aligned_calloc returns zeroed storage with
         // that alignment. heap_caps_free accepts this allocation.
         let pointer = unsafe {
             heap_caps_aligned_calloc(alignment, 1, len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
@@ -132,7 +130,7 @@ impl FrameBufferFactory for PsramFrameFactory {
     type Error = PsramAllocationError;
 
     fn try_allocate(&mut self, len: usize) -> Result<Self::Buffer, Self::Error> {
-        PsramBuffer::try_allocate(len)
+        PsramBuffer::try_allocate_aligned(len, 16)
     }
 }
 

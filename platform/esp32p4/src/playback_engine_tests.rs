@@ -1,5 +1,17 @@
 use super::*;
 
+#[test]
+fn video_send_stride_gives_low_audio_queues_link_time() {
+    assert_eq!(video_send_stride(false, None), 1);
+    assert_eq!(video_send_stride(true, None), 4);
+    assert_eq!(video_send_stride(true, Some(5_999)), 4);
+    assert_eq!(video_send_stride(true, Some(6_000)), 3);
+    assert_eq!(video_send_stride(true, Some(11_999)), 3);
+    assert_eq!(video_send_stride(true, Some(12_000)), 2);
+    assert_eq!(video_send_stride(true, Some(23_999)), 2);
+    assert_eq!(video_send_stride(true, Some(24_000)), 1);
+}
+
 // Independently packed PES header from ISO/IEC 13818-1:2000, 2.4.3.6.
 // The manual MPEG-2 fixture and expected pixel values are recorded in
 // testdata/manifests/intra-16x16-gray.txt. No production encoder is used.
@@ -93,6 +105,8 @@ fn silent_p4_decode_finishes_without_pcm_and_ignores_unselected_audio() {
                     LinkCommand::NewFormat(_)
                     | LinkCommand::InputConsumed
                     | LinkCommand::AudioEnd
+                    | LinkCommand::Ac3Packet { .. }
+                    | LinkCommand::Ac3Reset
                     | LinkCommand::DtsPacket { .. }
                     | LinkCommand::DtsReset => {}
                 }
@@ -236,7 +250,7 @@ fn decode_pipeline_exits_when_output_is_cancelled() {
 }
 
 #[test]
-fn p4_engine_decodes_selected_ac3_and_ignores_lpcm() {
+fn p4_engine_routes_selected_ac3_and_ignores_lpcm() {
     // 768-byte AC-3 frame from the project's encoded silence fixture.
     // Source and binary-oracle records: testdata/ac3/manifest.json.
     let mut ps = gray_program_stream();
@@ -281,26 +295,115 @@ fn p4_engine_decodes_selected_ac3_and_ignores_lpcm() {
         )
         .unwrap();
         drop(commands);
-        let mut audio_packets = 0;
+        let mut ac3_packets = 0;
         for event in output {
-            if let LinkCommand::Audio(audio) = event {
-                audio_packets += 1;
-                assert_eq!(audio.first_sample, 0);
+            if let LinkCommand::Ac3Packet {
+                payload,
+                pts_90khz,
+                channels,
+            } = event
+            {
+                ac3_packets += 1;
+                assert_eq!(channels, 2);
+                assert_eq!(pts_90khz, Some(0));
+                assert_eq!(&payload[..4], &[0x82, 1, 0, 1]);
                 assert_eq!(
-                    audio.first_timestamp_720khz,
-                    if target.is_some() { 3015 } else { 0 }
+                    &payload[4..],
+                    &include_bytes!("../../../testdata/ac3/silence.ac3")[..768]
                 );
-                assert_eq!(audio.len, if target.is_some() { 5340 } else { 6144 });
-                for bytes in audio.buffer.as_ref()[audio.offset..audio.offset + audio.len]
-                    .as_chunks::<2>()
-                    .0
-                {
-                    assert!(i16::from_le_bytes(*bytes).abs() <= 1);
-                }
             }
         }
-        assert_eq!(audio_packets, 1);
+        assert_eq!(ac3_packets, 1);
     }
+}
+
+#[test]
+fn p4_mp2_route_decodes_selected_pes_to_stereo_pcm() {
+    let input = include_bytes!("../../../testdata/mp2/mono48.mp2");
+    let frame_len = dvd_p4_mp2::FrameHeader::parse(input).unwrap().frame_len;
+    let (commands, output) = mpsc::sync_channel(4);
+    let (_recycle, returned) = mpsc::channel();
+    let mut state = LpcmDecodeState::new(&returned, None);
+    state.selected = Some(AudioStream {
+        codec: AudioCodec::Mp2,
+        stream_number: 3,
+        channels: 1,
+    });
+    state
+        .push_mpeg(0xc2, &input[..frame_len], Some(90_000), true, &commands)
+        .unwrap();
+    assert!(output.try_recv().is_err());
+    state
+        .push_mpeg(0xc3, &input[..7], Some(90_000), true, &commands)
+        .unwrap();
+    state
+        .push_mpeg(0xc3, &input[7..frame_len], None, true, &commands)
+        .unwrap();
+    let LinkCommand::Audio(audio) = output.try_recv().unwrap() else {
+        panic!("expected MP2 PCM")
+    };
+    assert_eq!(audio.first_sample, 0);
+    assert_eq!(audio.first_timestamp_720khz, 720_000);
+    assert_eq!(audio.len, MP2_SAMPLES_PER_FRAME * BYTES_PER_SAMPLE_FRAME);
+    for frame in audio.buffer.as_ref()[..audio.len].as_chunks::<4>().0 {
+        assert_eq!(&frame[..2], &frame[2..]);
+    }
+    state.finish().unwrap();
+}
+
+#[test]
+fn p4_program_stream_routes_mp2_pes_to_audio_command() {
+    let input = include_bytes!("../../../testdata/mp2/stereo48.mp2");
+    let frame_len = dvd_p4_mp2::FrameHeader::parse(input).unwrap().frame_len;
+    let mut ps = gray_program_stream();
+    let length = u16::try_from(frame_len + 8).unwrap().to_be_bytes();
+    ps.extend([
+        0, 0, 1, 0xc3, length[0], length[1], 0x80, 0x80, 5, 0x21, 0, 1, 0, 1,
+    ]);
+    ps.extend_from_slice(&input[..frame_len]);
+    let (sectors, batches) = mpsc::sync_channel(1);
+    let (commands, output) = mpsc::sync_channel(64);
+    let (recycle, _returned) = mpsc::channel();
+    let (_audio_recycle, audio_returned) = mpsc::channel();
+    let mut buffer = PsramBuffer::try_allocate(ps.len()).unwrap();
+    buffer.as_mut().copy_from_slice(&ps);
+    sectors
+        .send(SectorBatch {
+            source_offset: 0,
+            navigation: None,
+            subtitles: SubtitleRoute::default(),
+            audio: Some(AudioStream {
+                codec: AudioCodec::Mp2,
+                stream_number: 3,
+                channels: 2,
+            }),
+            buffer,
+            len: ps.len(),
+            gap: false,
+        })
+        .unwrap();
+    drop(sectors);
+    decode_run(
+        &batches,
+        &commands,
+        &recycle,
+        &audio_returned,
+        true,
+        None.into(),
+    )
+    .unwrap();
+    drop(commands);
+    let audio: Vec<_> = output
+        .into_iter()
+        .filter_map(|command| match command {
+            LinkCommand::Audio(audio) => Some(audio),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(audio.len(), 1);
+    assert_eq!(audio[0].first_sample, 0);
+    assert_eq!(audio[0].first_timestamp_720khz, 0);
+    assert_eq!(audio[0].len, MP2_SAMPLES_PER_FRAME * BYTES_PER_SAMPLE_FRAME);
 }
 
 #[test]
@@ -690,6 +793,8 @@ fn pre_roll_trims_lpcm_and_rebases_output_samples() {
                 LinkCommand::InputConsumed => input_consumed = true,
                 LinkCommand::NewFormat(_)
                 | LinkCommand::AudioEnd
+                | LinkCommand::Ac3Packet { .. }
+                | LinkCommand::Ac3Reset
                 | LinkCommand::DtsPacket { .. }
                 | LinkCommand::DtsReset => {}
             }
@@ -779,9 +884,6 @@ impl SessionAdapter for IsoBackend {
     }
     fn audio_packet_frames(&self) -> usize {
         1024
-    }
-    fn stall_millis(&self) -> u32 {
-        0
     }
 }
 
@@ -932,6 +1034,7 @@ impl OutputBackend for IsoPorts<'_> {
         storage: &[u8],
         captions: Option<&[dvd_p4_cea608::Screen; 4]>,
         overlay: &[u8],
+        _overlay_generation: Option<u64>,
     ) -> Result<(), BackendError> {
         let mut output = self.output.lock().unwrap();
         assert!(output.configured);
@@ -1039,9 +1142,6 @@ impl OutputBackend for IsoPorts<'_> {
         assert!(self.pending.is_none());
         self.output.lock().unwrap().finished = true;
         Ok(())
-    }
-    fn stall_millis(&self) -> u32 {
-        0
     }
 }
 
