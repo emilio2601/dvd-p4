@@ -1,84 +1,62 @@
 # Architecture
 
-Platform crates own files, devices, allocation, tasks, clocks, and rendering.
-Portable format, codec, and player crates do not depend on a platform. The
-host can inspect an ISO and play an ISO or optical drive locally. In proxy
-playback the ESP32-P4 owns DVD interpretation and decoding; the host supplies
-drive I/O and A/V sinks.
-A drive backend (`MmcTransport`) is independent of the output backend. The
-standalone P4 path will use DSI and I2S; those sinks are not implemented.
+Portable format, codec, and player crates use `no_std`; platform crates own
+I/O, allocation, tasks, clocks, and rendering. The host plays an ISO or
+optical drive locally. In proxy playback the ESP32-P4 reads DVD structures
+and decodes media while the host supplies drive I/O and A/V sinks.
+`MmcTransport` separates drive access from output. P4 output currently uses
+the host sinks.
 
-`player-core` owns presentation types, audio-master timing, device contracts,
-and bounded control state. `companion-protocol` encodes them on the USB link.
-`playback` owns common DVD route checks, video output format decisions,
-subpicture packet routing, DTS packet timing, and the local seek planner.
-The host and P4 supply file reads, buffers, decoder storage, and output tasks.
-The P4 uses PIE kernels through the portable MPEG-2 kernel traits. The host
-uses scalar kernels. Both use the same MPEG-2 decoder.
-The P4 engine owns route loading, decoder lifecycle, and cancellation. Its
-`DriveBackend`, `ControlBackend`, and `OutputBackend` keep USB framing out of
-DVD control. A chapter or track restart joins the old decoder and publishes a
-new epoch after output configuration succeeds. Queued PCM is not played PCM;
-the audio device’s consumed-sample clock controls video presentation. See
-`docs/COMPANION.md`.
-
-## Portable and platform boundaries
-
-`ac3`, `mp2`, `cea608`, `companion-protocol`, `dvd-menu`, `dvd-ifo`, `dvd-lpcm`,
-`media-io`, `mmc`, `mpeg-ps`, `mpeg2`, `player-core`, and `udf` compile without
-`std`. `mpeg2` uses `alloc` for bounded data. `frame-pool` and platform crates
-use `std`; ESP32-P4 runs `std` on ESP-IDF. Scalar codec kernels are the
-reference. Platform SIMD/PIE code receives checked blocks or prediction plans;
-unsafe and architecture code stay outside portable crates.
-
-| Crate or platform | Owns |
+| Component | Owns |
 | --- | --- |
-| `mpeg2` | MPEG-2 video elementary-stream syntax and reconstruction |
-| `ac3`, `mp2`, `dvd-lpcm` | bounded audio decoding; see `docs/AUDIO_FORMATS.md` |
-| `udf`, `mpeg-ps` | UDF descriptors, PS/PES routing, PTS-to-picture binding; see `docs/DVD_NAVIGATION.md` |
-| `dvd-ifo`, `dvd-menu`, `cea608` | IFO routes, menu/NAV/SPU commands, caption memories; see `docs/DVD_NAVIGATION.md` |
-| `media-io`, `mmc` | block traits, CDB construction, probe and checked sector reads |
-| `player-core` | presentation, output contracts, control, epochs, credits, clocks |
-| `companion-protocol` | MMC and A/V wire codecs |
+| `mpeg2` | video elementary-stream syntax, scalar reconstruction, frame events |
+| `ac3`, `mp2`, `dvd-lpcm`, `dts` | bounded audio decoding; [format rules](AUDIO_FORMATS.md) |
+| `udf`, `mpeg-ps` | filesystem descriptors, PS/PES routing, picture PTS; [disc rules](DVD_NAVIGATION.md) |
+| `dvd-ifo`, `dvd-menu`, `cea608` | routes, VM/NAV/SPU commands, caption memories |
+| `media-io`, `mmc` | block traits, CDB construction, checked sector reads |
+| `player-core` | presentation types, audio-master timing, control, epochs, credits |
+| `playback` | common route checks, output format, subpicture/DTS routing, seek planner |
+| `companion-protocol` | MMC and A/V wire codecs; [protocol](COMPANION.md) |
 | `frame-pool` | cloneable, generation-checked PSRAM frame leases |
-| `linux-scsi` | SG v3 and BSG v4 adapters with UAPI ioctls isolated |
+| `linux-scsi` | SG v3 and BSG v4 adapters with isolated UAPI ioctls |
 
-The decoder requests a writable frame with `FrameStore::try_allocate`, then
-freezes it into an immutable cloneable handle. Each `step` consumes an exact
-input prefix and yields at most one event, `NeedInput`, or `NeedFrame`. Pool
-exhaustion consumes no further input until a lease exists. The decoder keeps
-at most two I/P anchors and one writable candidate. B pictures are never
-references. Three slots cover decoder-owned work; queued pictures need more.
-Storage is recycled after the decoder and presenter release it. Incomplete
-input is streaming state. Syntax errors include an absolute byte/bit position.
-Valid syntax outside the subset returns `DecodeError::Unsupported` without
-pixels. The ESP build disables the `visible-hash` SHA-256 feature.
+`mpeg2` uses `alloc` for bounded data. `frame-pool` and platforms use `std`.
+Scalar kernels are the reference. P4 selects PIE kernels through codec
+traits; unsafe and architecture code stay in platform crates. The P4 engine
+owns routes, decoder lifecycle, and cancellation. `DriveBackend`,
+`ControlBackend`, and `OutputBackend` separate control from USB framing.
+A restart joins the old decoder and publishes an epoch after output setup.
+The device's consumed-sample clock controls presentation.
+
+The video decoder obtains a writable frame with
+`FrameStore::try_allocate`, then freezes an immutable handle. Each `step`
+consumes an exact prefix and returns one event, `NeedInput`, or `NeedFrame`.
+`NeedFrame` waits for storage. The decoder holds at most two I/P anchors
+and one candidate; output queues need further slots. Syntax errors name
+an absolute byte and bit. Syntax outside the subset returns
+`DecodeError::Unsupported`. ESP omits the `visible-hash` SHA-256 feature.
 
 ## MPEG-2 subset
 
 | Area | Accepted |
 | --- | --- |
-| Stream | MPEG-2 Main Profile at Main Level, 4:2:0 elementary stream |
-| Size | progressive or interlaced, at most 720x576 |
-| Picture | I/P/B frames and legal I/I, I/P, P/P, B/B field pairs |
-| DCT and quantizer | frame/field DCT; default or downloaded intra/non-intra matrices; linear or nonlinear scale |
-| VLC and scan | default/alternate intra VLC; zigzag/alternate scan; intra DC precision 0–3 |
+| Stream | MPEG-2 Main Profile at Main Level, 4:2:0, at most 720x576 |
+| Picture | progressive/interlaced I/P/B frames; I/I, I/P, P/P, B/B field pairs |
+| DCT and scale | frame/field DCT, default or downloaded matrices, linear/nonlinear scale |
+| Codes | default/alternate intra VLC and scan; intra DC precision 0–3 |
 | Motion | forward/backward/bidirectional frame/field, 16x8 field, dual-prime, skips, syntax-only concealment vectors |
-| Timing/output | legal field-order/repeat-first-field cadence; immutable planar 8-bit YUV420 frames |
+| Output | legal field-order/repeat-first-field cadence, immutable planar 8-bit YUV420 |
 
-GOP headers and user data are permitted. Sequence-display,
-picture-display, copyright, and quant-matrix extensions are consumed and
-reported. Camera-parameters and ITU-T extensions are bounded and skipped.
-Reject MPEG-1 sequences, scalable profiles/extensions, reserved extension
-IDs, 4:2:2, 4:4:4, oversized pictures, and damaged-stream concealment or
-resynchronization. H.262 clause 8.1 MPEG-1 decoding is outside this subset.
-For 4:2:0, a set `load_chroma_*_quantiser_matrix` flag is a syntax error.
+GOP headers and user data are accepted. Sequence-display, picture-display,
+copyright, and quant-matrix extensions are reported; bounded camera and
+ITU-T extensions are skipped. The subset rejects MPEG-1, scalable
+profiles, reserved extension IDs, 4:2:2, 4:4:4, oversized pictures, and
+damaged-stream concealment. A 4:2:0 stream with
+`load_chroma_*_quantiser_matrix` is malformed. H.262 clause 8.1 MPEG-1
+decoding is outside the subset.
 
-A P picture needs the latest anchor before allocation. A B picture uses the
-past/future pair, or the past anchor alone for a backward-only or intra
-leading picture. B output is immediate; I/P output is delayed per H.262
-6.1.1.11. Failure does not rotate anchors. An intra matrix download needs
-DC weight 8 and nonzero weights. Downloads convert zigzag to raster and
-persist until replaced or reset by a sequence header. A non-intra download
-also applies to coded P residuals. Decoder equations and clause maps are in
-`docs/MPEG2.md`.
+A P picture uses the latest anchor. B uses the past/future pair; a leading
+backward-only or intra B can use past alone. B output is immediate; I/P
+output follows H.262 6.1.1.11. A matrix download persists until replacement
+or sequence reset; intra DC weight is 8 and all weights are nonzero.
+See [MPEG-2 decoder](MPEG2.md) for equations and clauses.
