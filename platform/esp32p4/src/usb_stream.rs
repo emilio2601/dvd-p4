@@ -22,6 +22,8 @@ const RX_BUFFER_BYTES: u32 = 10_000;
 const IO_TIMEOUT_TICKS: u32 = 100;
 const PAYLOAD_IDLE_POLLS: u8 = 10;
 const MAX_BENCHMARK_BYTES: usize = 1024 * 1024;
+const TX_BENCHMARK_BYTES: usize = 64 * 1024 * 1024;
+const TX_PATTERN: u8 = 0xa5;
 const FNV1A64_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV1A64_PRIME: u64 = 0x0000_0100_0000_01b3;
 
@@ -50,6 +52,7 @@ pub fn run_server() -> ! {
             }
             Ok(Command::Stream(request)) => handle_stream(&mut usb, request),
             Ok(Command::Benchmark(request)) => handle_benchmark(&mut usb, request),
+            Ok(Command::TransmitBenchmark) => handle_transmit_benchmark(&mut usb),
             Ok(Command::SelfTest(version)) => handle_self_test(&mut usb, version),
             Err(error) => {
                 log::warn!("usb stream protocol error: {error}");
@@ -80,6 +83,7 @@ enum Command {
     Ping(u8),
     Stream(StreamRequest),
     Benchmark(BenchmarkRequest),
+    TransmitBenchmark,
     SelfTest(u8),
 }
 
@@ -149,6 +153,13 @@ fn parse_command(line: &str) -> Result<Command, String> {
                 expected_fnv1a64,
             }))
         }
+        Some("DVDP4-TX/1") => {
+            if words.next().is_some() {
+                Err("transmit_benchmark_has_extra_fields".into())
+            } else {
+                Ok(Command::TransmitBenchmark)
+            }
+        }
         Some("DVDP4-SELFTEST/1") => {
             if words.next().is_some() {
                 Err("selftest_has_extra_fields".into())
@@ -157,6 +168,36 @@ fn parse_command(line: &str) -> Result<Command, String> {
             }
         }
         _ => Err("unknown_command_or_protocol_version".into()),
+    }
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn handle_transmit_benchmark(usb: &mut UsbTransport) {
+    let ready = format!("DVDP4-TX-READY/1 bytes={TX_BENCHMARK_BYTES}\n");
+    if let Err(error) = usb.write_all(ready.as_bytes()) {
+        log::warn!("USB transmit benchmark ready response failed: {error}");
+        return;
+    }
+    let payload = [TX_PATTERN; dvd_p4_companion_protocol::MAX_FRAME_PAYLOAD as usize];
+    let started = Instant::now();
+    let result = usb.write_repeated(&payload, TX_BENCHMARK_BYTES);
+    let elapsed = started.elapsed();
+    let response = match result {
+        Ok(()) => {
+            let mib_per_second =
+                TX_BENCHMARK_BYTES as f64 / elapsed.as_secs_f64() / (1024.0 * 1024.0);
+            format!(
+                "DVDP4-TX-OK/1 bytes={TX_BENCHMARK_BYTES} elapsed_us={} mib_s={mib_per_second:.3}\n",
+                elapsed.as_micros()
+            )
+        }
+        Err(error) => format!(
+            "DVDP4-ERR/1 transmit_benchmark={}\n",
+            protocol_text(&error.to_string())
+        ),
+    };
+    if let Err(error) = usb.write_all(response.as_bytes()) {
+        log::warn!("USB transmit benchmark final response failed: {error}");
     }
 }
 
@@ -430,6 +471,8 @@ unsafe extern "C" {
     fn dvd_p4_tinyusb_read(buffer: *mut u8, capacity: usize, received: *mut usize) -> i32;
     fn dvd_p4_tinyusb_write(buffer: *const u8, length: usize) -> usize;
     fn dvd_p4_tinyusb_flush(timeout_ticks: u32) -> i32;
+    fn dvd_p4_tinyusb_kick();
+    fn dvd_p4_tinyusb_wait_writable(timeout_us: u32) -> i32;
     fn dvd_p4_tinyusb_connected() -> bool;
 }
 
@@ -562,6 +605,44 @@ impl UsbTransport {
                 continue;
             }
             bytes = &bytes[count..];
+        }
+        Self::flush()
+    }
+
+    fn write_repeated(&mut self, pattern: &[u8], mut remaining: usize) -> io::Result<()> {
+        while remaining != 0 {
+            let mut bytes = &pattern[..remaining.min(pattern.len())];
+            while !bytes.is_empty() {
+                // SAFETY: `bytes` is readable for its reported length. TinyUSB
+                // copies accepted bytes into its owned TX FIFO.
+                let count = unsafe { dvd_p4_tinyusb_write(bytes.as_ptr(), bytes.len()) };
+                if count > bytes.len() {
+                    return Err(io::Error::other("invalid USB write count"));
+                }
+                if count == 0 {
+                    if !unsafe { dvd_p4_tinyusb_connected() } {
+                        return Err(io::Error::new(
+                            io::ErrorKind::NotConnected,
+                            "USB host disconnected",
+                        ));
+                    }
+                    // SAFETY: The interface remains installed. This waits for
+                    // space in its TX FIFO for a bounded interval.
+                    let result = unsafe { dvd_p4_tinyusb_wait_writable(100_000) };
+                    if result != ESP_OK {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            format!("USB write stalled with ESP-IDF error {result}"),
+                        ));
+                    }
+                    continue;
+                }
+                bytes = &bytes[count..];
+                remaining -= count;
+            }
+            // SAFETY: The installed interface owns the TX FIFO. This starts
+            // transfer of queued bytes without waiting for the FIFO to drain.
+            unsafe { dvd_p4_tinyusb_kick() };
         }
         Self::flush()
     }

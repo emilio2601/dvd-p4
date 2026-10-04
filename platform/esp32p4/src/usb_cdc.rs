@@ -20,9 +20,20 @@ const WRITE_WAIT_SLICE_US: u32 = 100_000;
 const WRITE_STALL_REPORT: Duration = Duration::from_secs(1);
 /// Milliseconds spent waiting for TX FIFO space over the process lifetime.
 static STALL_MILLIS: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "playback-profile")]
+static WRITE_MICROS: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "playback-profile")]
+static WRITE_WAIT_MICROS: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "playback-profile")]
+static WRITE_CALLS: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "playback-profile")]
+static SHORT_WRITES: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "playback-profile")]
+static WRITE_BYTES: AtomicU32 = AtomicU32::new(0);
 unsafe extern "C" {
     fn dvd_p4_tinyusb_install() -> i32;
     fn dvd_p4_tinyusb_read(buffer: *mut u8, capacity: usize, received: *mut usize) -> i32;
+    fn dvd_p4_tinyusb_wait_readable(timeout_ticks: u32) -> i32;
     fn dvd_p4_tinyusb_write(buffer: *const u8, length: usize) -> usize;
     fn dvd_p4_tinyusb_kick();
     fn dvd_p4_tinyusb_wait_writable(timeout_us: u32) -> i32;
@@ -36,8 +47,9 @@ unsafe extern "C" {
 /// Installed CDC interface exposed as a blocking ordered byte stream.
 ///
 /// Zero-sized handle to the single installed CDC interface, so it is `Copy`:
-/// the playback pipeline keeps the handle after moving it into the transport,
-/// and never performs link I/O through two handles at once.
+/// the playback pipeline keeps one handle for receive work and gives one to
+/// the writer task. The tasks can read and write at the same time. One task
+/// owns all writes, so protocol frames do not overlap on the wire.
 #[derive(Clone, Copy)]
 pub(crate) struct UsbCdc;
 
@@ -59,6 +71,17 @@ impl UsbCdc {
     #[cfg(feature = "playback-proxy")]
     pub(crate) fn stall_millis() -> u32 {
         STALL_MILLIS.load(Ordering::Relaxed)
+    }
+
+    #[cfg(feature = "playback-profile")]
+    pub(crate) fn take_write_profile() -> (u32, u32, u32, u32, u32) {
+        (
+            WRITE_MICROS.swap(0, Ordering::Relaxed),
+            WRITE_WAIT_MICROS.swap(0, Ordering::Relaxed),
+            WRITE_CALLS.swap(0, Ordering::Relaxed),
+            SHORT_WRITES.swap(0, Ordering::Relaxed),
+            WRITE_BYTES.swap(0, Ordering::Relaxed),
+        )
     }
 
     pub(crate) fn wait_connected(&self) {
@@ -160,34 +183,8 @@ impl UsbCdc {
             }
         }
     }
-}
 
-impl Read for UsbCdc {
-    fn read(&mut self, destination: &mut [u8]) -> io::Result<usize> {
-        if destination.is_empty() {
-            return Ok(0);
-        }
-        loop {
-            let count = Self::read_once(destination)?;
-            if count != 0 {
-                return Ok(count);
-            }
-            if !Self::connected() {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotConnected,
-                    "USB host disconnected",
-                ));
-            }
-            thread::sleep(Duration::from_millis(1));
-        }
-    }
-}
-
-impl Write for UsbCdc {
-    fn write(&mut self, source: &[u8]) -> io::Result<usize> {
-        if source.is_empty() {
-            return Ok(0);
-        }
+    fn write_once(source: &[u8]) -> io::Result<usize> {
         let started = Instant::now();
         let deadline = started + WRITE_STALL_LIMIT;
         let mut waited = false;
@@ -199,6 +196,20 @@ impl Write for UsbCdc {
                 return Err(io::Error::other("invalid USB write count"));
             }
             if count != 0 {
+                #[cfg(feature = "playback-profile")]
+                {
+                    let micros = u32::try_from(started.elapsed().as_micros()).unwrap_or(u32::MAX);
+                    WRITE_MICROS.fetch_add(micros, Ordering::Relaxed);
+                    WRITE_CALLS.fetch_add(1, Ordering::Relaxed);
+                    WRITE_BYTES
+                        .fetch_add(u32::try_from(count).unwrap_or(u32::MAX), Ordering::Relaxed);
+                    if count < source.len() {
+                        SHORT_WRITES.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if waited {
+                        WRITE_WAIT_MICROS.fetch_add(micros, Ordering::Relaxed);
+                    }
+                }
                 if waited {
                     let stalled = started.elapsed();
                     STALL_MILLIS.fetch_add(
@@ -220,6 +231,41 @@ impl Write for UsbCdc {
             }
             Self::wait_writable_within(deadline)?;
         }
+    }
+}
+
+impl Read for UsbCdc {
+    fn read(&mut self, destination: &mut [u8]) -> io::Result<usize> {
+        if destination.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            let count = Self::read_once(destination)?;
+            if count != 0 {
+                return Ok(count);
+            }
+            if !Self::connected() {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "USB host disconnected",
+                ));
+            }
+            // The receive callback wakes this task as soon as TinyUSB has
+            // copied a USB OUT packet into its existing FIFO. One tick is a
+            // bounded fallback for a missed wake-up or DTR change.
+            // SAFETY: The shim owns a binary semaphore for the installed
+            // CDC interface. This call does not access destination storage.
+            let _ = unsafe { dvd_p4_tinyusb_wait_readable(1) };
+        }
+    }
+}
+
+impl Write for UsbCdc {
+    fn write(&mut self, source: &[u8]) -> io::Result<usize> {
+        if source.is_empty() {
+            return Ok(0);
+        }
+        Self::write_once(source)
     }
 
     /// Starts transfer of queued bytes without waiting for completion; short

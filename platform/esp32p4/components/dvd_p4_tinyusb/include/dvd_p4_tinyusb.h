@@ -10,6 +10,7 @@ extern "C" {
 
 int dvd_p4_tinyusb_install(void);
 int dvd_p4_tinyusb_read(uint8_t *buffer, size_t capacity, size_t *received);
+int dvd_p4_tinyusb_wait_readable(uint32_t timeout_ticks);
 size_t dvd_p4_tinyusb_write(const uint8_t *buffer, size_t length);
 int dvd_p4_tinyusb_flush(uint32_t timeout_ticks);
 void dvd_p4_tinyusb_kick(void);
