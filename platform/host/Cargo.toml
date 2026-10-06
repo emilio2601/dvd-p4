@@ -29,6 +29,7 @@ serial2 = "0.2.38"
 sha2 = { version = "0.11.0", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+alsa = "0.11.0"
 dvd-p4-linux-scsi = { path = "../linux-scsi" }
 
 [target.'cfg(target_os = "macos")'.dependencies]

@@ -138,15 +138,24 @@ leave an incomplete tail. Playback downmix follows ETSI V1.4.1 4.4.2.4,
 gain, rounded S16LE, no LFE or compression. A DVD track needs 48 kHz and
 at most six channels.
 
-Local six-channel order is FL, FR, FC, LFE, SL, SR. It uses an exact 48 kHz
-device format and speaker map; otherwise playback uses stereo. macOS reads
-CoreAudio's preferred layout. Other platforms use
-`--speaker-map FL,FR,FC,LFE,SL,SR`; `--stereo` forces downmix. CPAL 0.18.2
-reports count, format, and rate, but lacks speaker positions
-([API](https://docs.rs/cpal/0.18.2/cpal/struct.SupportedStreamConfig.html),
-accessed 2026-09-18). macOS mapping uses SDK 15.5
+Local six-channel order is FL, FR, FC, LFE, SL, SR. Output requires
+48 kHz, a compatible device format, and a known speaker map; stereo is
+the fallback. P4 sends stereo PCM. macOS reads CoreAudio's preferred layout through SDK 15.5
 `kAudioDevicePropertyPreferredChannelLayout` and
-`kAudioFormatProperty_ChannelLayoutForTag/Bitmap`. P4 sends stereo PCM.
+`kAudioFormatProperty_ChannelLayoutForTag/Bitmap`. Linux reads the default
+PipeWire sink's `audio.position` through `wpctl` when ALSA default PCM uses
+PipeWire. The sink must have exactly six known speakers.
+
+`--speaker-map FL,FR,FC,LFE,SL,SR` supplies a known device order;
+`--stereo` selects downmix. An audio service can expose six mixing channels
+on a physical stereo device, so the user must know the speaker order.
+CPAL 0.18.2 reports count, format, and rate
+([API](https://docs.rs/cpal/0.18.2/cpal/struct.SupportedStreamConfig.html),
+accessed 2026-09-18). WirePlumber documents
+`wpctl inspect @DEFAULT_AUDIO_SINK@` and `audio.position`
+([wpctl](https://pipewire.pages.freedesktop.org/wireplumber/man/wpctl.html),
+[ALSA device properties](https://pipewire.pages.freedesktop.org/wireplumber/daemon/configuration/alsa.html),
+accessed 2026-10-05).
 
 ```sh
 cargo run --release -p dvd-p4-host --bin decode-ac3 -- input.ac3 output.f32

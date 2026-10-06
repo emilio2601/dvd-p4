@@ -22,6 +22,8 @@ use dvd_p4_player_core::presentation::{
 
 mod layout;
 pub use layout::{OutputPreference, SurroundMap};
+#[cfg(target_os = "linux")]
+mod linux_layout;
 #[cfg(target_os = "macos")]
 mod macos_layout;
 
@@ -422,7 +424,11 @@ fn detected_map(device: &cpal::Device) -> Option<SurroundMap> {
     {
         macos_layout::device_map(device)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        linux_layout::device_map(device)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = device;
         None

@@ -545,6 +545,7 @@ name = "dvd-p4-host"
 version = "0.1.0"
 dependencies = [
  "ab_glyph",
+ "alsa",
  "cpal",
  "dvd-p4-ac3",
  "dvd-p4-cea608",
