@@ -1,4 +1,6 @@
 //! Scalar f32 synthesis from ISO/IEC 11172-3:1993, 2.4.3.3.5, Figure A.2.
+#[cfg(feature = "profile")]
+use crate::decoder::{DecodeProfile, record_phase};
 use crate::numeric::{MATRIX, WINDOW};
 
 // Keep the scalar matrix as the reference for the reduced-work kernel.
@@ -78,13 +80,21 @@ pub(crate) fn synthesize(
     history: &mut [f32; 1024],
     output: &mut [f32; 32],
     #[cfg(feature = "ring-history")] head: &mut usize,
+    #[cfg(feature = "profile")] clock: Option<fn() -> u32>,
+    #[cfg(feature = "profile")] profile: &mut DecodeProfile,
 ) {
+    #[cfg(feature = "profile")]
+    let started = clock.map(|clock| clock());
     #[cfg(feature = "ring-history")]
     {
         *head = (*head + 15) & 15;
     }
     #[cfg(not(feature = "ring-history"))]
     history.copy_within(..960, 64);
+    #[cfg(feature = "profile")]
+    record_phase(clock, started, &mut profile.history);
+    #[cfg(feature = "profile")]
+    let started = clock.map(|clock| clock());
     #[cfg(feature = "ring-history")]
     let matrix_output = &mut history[*head * 64..*head * 64 + 64];
     #[cfg(not(feature = "ring-history"))]
@@ -93,11 +103,17 @@ pub(crate) fn synthesize(
     matrix_fast(input, matrix_output);
     #[cfg(not(feature = "fast-synthesis"))]
     matrix_scalar(input, matrix_output);
+    #[cfg(feature = "profile")]
+    record_phase(clock, started, &mut profile.matrix);
     // Fuse construction of U, multiplication by D, and the 16-term sum.
+    #[cfg(feature = "profile")]
+    let started = clock.map(|clock| clock());
     #[cfg(feature = "ring-history")]
     window_ring(history, *head, output);
     #[cfg(not(feature = "ring-history"))]
     window_shift(history, output);
+    #[cfg(feature = "profile")]
+    record_phase(clock, started, &mut profile.window);
 }
 
 #[cfg(all(test, feature = "fast-synthesis"))]

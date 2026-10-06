@@ -28,6 +28,28 @@ pub struct Decoder {
     #[cfg(feature = "ring-history")]
     history_head: [usize; MAX_CHANNELS],
     format: Option<(u32, usize)>,
+    #[cfg(feature = "profile")]
+    profile_clock: Option<fn() -> u32>,
+    #[cfg(feature = "profile")]
+    profile: DecodeProfile,
+}
+
+/// Cycle counts for MPEG-1 Layer II decoder stages.
+#[cfg(feature = "profile")]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DecodeProfile {
+    pub unpack: u64,
+    pub history: u64,
+    pub matrix: u64,
+    pub window: u64,
+    pub frames: u64,
+}
+
+#[cfg(feature = "profile")]
+pub(crate) fn record_phase(clock: Option<fn() -> u32>, started: Option<u32>, total: &mut u64) {
+    if let (Some(clock), Some(started)) = (clock, started) {
+        *total = total.saturating_add(u64::from(clock().wrapping_sub(started)));
+    }
 }
 
 impl Default for Decoder {
@@ -44,7 +66,29 @@ impl Decoder {
             #[cfg(feature = "ring-history")]
             history_head: [0; MAX_CHANNELS],
             format: None,
+            #[cfg(feature = "profile")]
+            profile_clock: None,
+            #[cfg(feature = "profile")]
+            profile: DecodeProfile {
+                unpack: 0,
+                history: 0,
+                matrix: 0,
+                window: 0,
+                frames: 0,
+            },
         }
+    }
+
+    /// Set a cycle clock for diagnostic stage timing.
+    #[cfg(feature = "profile")]
+    pub fn set_profile_clock(&mut self, clock: fn() -> u32) {
+        self.profile_clock = Some(clock);
+    }
+
+    /// Return and clear the diagnostic cycle counts.
+    #[cfg(feature = "profile")]
+    pub fn take_profile(&mut self) -> DecodeProfile {
+        core::mem::take(&mut self.profile)
     }
 
     /// Clear the filter history after a seek or format change.
@@ -53,6 +97,10 @@ impl Decoder {
         #[cfg(feature = "ring-history")]
         self.history_head.fill(0);
         self.format = None;
+        #[cfg(feature = "profile")]
+        {
+            self.profile = DecodeProfile::default();
+        }
     }
 
     /// Validate and decode the first complete frame into interleaved PCM.
@@ -83,7 +131,13 @@ impl Decoder {
                 available: output.len(),
             });
         }
+        #[cfg(feature = "profile")]
+        let clock = self.profile_clock;
+        #[cfg(feature = "profile")]
+        let started = clock.map(|clock| clock());
         unpack(frame, work)?;
+        #[cfg(feature = "profile")]
+        record_phase(clock, started, &mut self.profile.unpack);
         // All fallible work is complete. Commit synthesis and output together.
         for (slot, bands) in work.subbands.iter().enumerate() {
             for (channel, input) in bands.iter().enumerate().take(channels) {
@@ -94,6 +148,10 @@ impl Decoder {
                     &mut pcm,
                     #[cfg(feature = "ring-history")]
                     &mut self.history_head[channel],
+                    #[cfg(feature = "profile")]
+                    clock,
+                    #[cfg(feature = "profile")]
+                    &mut self.profile,
                 );
                 for (sample, value) in pcm.into_iter().enumerate() {
                     output[(slot * 32 + sample) * channels + channel] = value;
@@ -101,6 +159,10 @@ impl Decoder {
             }
         }
         self.format = Some(format);
+        #[cfg(feature = "profile")]
+        {
+            self.profile.frames += 1;
+        }
         Ok(DecodedFrame {
             header,
             bytes_consumed: header.frame_len,

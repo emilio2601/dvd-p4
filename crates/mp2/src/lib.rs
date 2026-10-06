@@ -16,6 +16,8 @@ mod synthesis;
 mod numeric {
     include!(concat!(env!("OUT_DIR"), "/numeric.rs"));
 }
+#[cfg(feature = "profile")]
+pub use decoder::DecodeProfile;
 pub use decoder::{DecodeError, DecodedFrame, Decoder, Workspace};
 
 /// Fixed PCM sample-frame count of a Layer II frame.

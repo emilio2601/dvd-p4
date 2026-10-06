@@ -115,6 +115,27 @@ pub(super) fn record_profile_elapsed(counter: &AtomicU32, started: Instant) {
 
 #[cfg(any(feature = "playback-profile", feature = "playback-timing"))]
 static AC3_DECODE_MICROS: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "playback-profile")]
+static MP2_UNPACK_CYCLES: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "playback-profile")]
+static MP2_HISTORY_CYCLES: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "playback-profile")]
+static MP2_MATRIX_CYCLES: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "playback-profile")]
+static MP2_WINDOW_CYCLES: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "playback-profile")]
+static MP2_BUFFER_CYCLES: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "playback-profile")]
+static MP2_PCM_CYCLES: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "playback-profile")]
+static MP2_PUSH_CYCLES: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "playback-profile")]
+static MP2_PROFILE_FRAMES: AtomicU32 = AtomicU32::new(0);
+
+#[cfg(feature = "playback-profile")]
+fn record_mp2_cycles(counter: &AtomicU32, cycles: u64) {
+    counter.fetch_add(u32::try_from(cycles).unwrap_or(u32::MAX), Ordering::Relaxed);
+}
 #[cfg(feature = "playback-timing")]
 static MPEG_DECODE_MICROS: AtomicU32 = AtomicU32::new(0);
 #[cfg(feature = "playback-timing")]
@@ -1723,6 +1744,8 @@ impl Mp2DecodeState {
         decoder
             .push(Mp2Decoder::new())
             .map_err(|_| SessionFailure::Media("MP2 decoder slot".into()))?;
+        #[cfg(feature = "playback-profile")]
+        decoder.as_mut()[0].set_profile_clock(crate::cycles::cycle_count);
         let mut work = PsramArray::try_allocate(1)
             .map_err(|error| SessionFailure::Media(format!("MP2 workspace: {error}")))?;
         work.push(Mp2Workspace::default())
@@ -2007,15 +2030,39 @@ impl<'a> LpcmDecodeState<'a> {
         let first_kept_sample = &mut self.first_kept_sample;
         let resume_tick = self.resume_tick;
         let mut delivery_error = None;
+        #[cfg(feature = "playback-profile")]
+        let push_started = crate::cycles::cycle_count();
         let result = packets.push_packet(payload, pts_90khz, |frame, start| {
             let info = decoder.as_mut()[0]
                 .decode_frame(frame, native.as_mut(), &mut work.as_mut()[0])
                 .map_err(|error| io::Error::other(format!("MP2 decode: {error:?}")))?;
+            #[cfg(feature = "playback-profile")]
+            {
+                let profile = decoder.as_mut()[0].take_profile();
+                record_mp2_cycles(&MP2_UNPACK_CYCLES, profile.unpack);
+                record_mp2_cycles(&MP2_HISTORY_CYCLES, profile.history);
+                record_mp2_cycles(&MP2_MATRIX_CYCLES, profile.matrix);
+                record_mp2_cycles(&MP2_WINDOW_CYCLES, profile.window);
+                MP2_PROFILE_FRAMES.fetch_add(
+                    u32::try_from(profile.frames).unwrap_or(u32::MAX),
+                    Ordering::Relaxed,
+                );
+            }
             let Some(start) = start else {
                 return Ok(());
             };
             let delivery = (|| {
-                let mut buffer = buffers.take(video_configured)?;
+                #[cfg(feature = "playback-profile")]
+                let buffer_started = crate::cycles::cycle_count();
+                let buffer = buffers.take(video_configured);
+                #[cfg(feature = "playback-profile")]
+                MP2_BUFFER_CYCLES.fetch_add(
+                    crate::cycles::elapsed_since(buffer_started),
+                    Ordering::Relaxed,
+                );
+                let mut buffer = buffer?;
+                #[cfg(feature = "playback-profile")]
+                let pcm_started = crate::cycles::cycle_count();
                 for (index, samples) in native.as_mut()[..info.samples_written]
                     .chunks_exact(usize::from(selected.channels))
                     .enumerate()
@@ -2027,6 +2074,9 @@ impl<'a> LpcmDecodeState<'a> {
                         buffer.as_mut()[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
                     }
                 }
+                #[cfg(feature = "playback-profile")]
+                MP2_PCM_CYCLES
+                    .fetch_add(crate::cycles::elapsed_since(pcm_started), Ordering::Relaxed);
                 let mut audio = AudioToSend {
                     buffer,
                     offset: 0,
@@ -2053,6 +2103,11 @@ impl<'a> LpcmDecodeState<'a> {
                 }
             }
         });
+        #[cfg(feature = "playback-profile")]
+        MP2_PUSH_CYCLES.fetch_add(
+            crate::cycles::elapsed_since(push_started),
+            Ordering::Relaxed,
+        );
         if let Some(error) = delivery_error {
             return Err(error);
         }
@@ -4495,6 +4550,14 @@ fn log_decode_profile(profiler: &PlaybackProfiler, frames: u64) {
     const CYCLES_PER_MICROSECOND: u32 = 400;
     let counters = profiler.drain();
     let ac3_decode = AC3_DECODE_MICROS.swap(0, Ordering::Relaxed);
+    let mp2_frames = MP2_PROFILE_FRAMES.swap(0, Ordering::Relaxed);
+    let mp2_unpack = MP2_UNPACK_CYCLES.swap(0, Ordering::Relaxed);
+    let mp2_history = MP2_HISTORY_CYCLES.swap(0, Ordering::Relaxed);
+    let mp2_matrix = MP2_MATRIX_CYCLES.swap(0, Ordering::Relaxed);
+    let mp2_window = MP2_WINDOW_CYCLES.swap(0, Ordering::Relaxed);
+    let mp2_buffer = MP2_BUFFER_CYCLES.swap(0, Ordering::Relaxed);
+    let mp2_pcm = MP2_PCM_CYCLES.swap(0, Ordering::Relaxed);
+    let mp2_push = MP2_PUSH_CYCLES.swap(0, Ordering::Relaxed);
     let input_wait = INPUT_WAIT_MICROS.swap(0, Ordering::Relaxed);
     let audio_buffer_wait = AUDIO_BUFFER_WAIT_MICROS.swap(0, Ordering::Relaxed);
     log::debug!(
@@ -4506,6 +4569,20 @@ fn log_decode_profile(profiler: &PlaybackProfiler, frames: u64) {
         "playback_profile ac3_decode_us_per_video_frame={}",
         ac3_decode / WINDOW_FRAMES
     );
+    if mp2_frames != 0 {
+        log::info!(
+            "playback_profile_mp2 end={} frames={} unpack_us={} history_us={} matrix_us={} window_us={} buffer_us={} pcm_us={} push_us={}",
+            frames,
+            mp2_frames,
+            mp2_unpack / CYCLES_PER_MICROSECOND,
+            mp2_history / CYCLES_PER_MICROSECOND,
+            mp2_matrix / CYCLES_PER_MICROSECOND,
+            mp2_window / CYCLES_PER_MICROSECOND,
+            mp2_buffer / CYCLES_PER_MICROSECOND,
+            mp2_pcm / CYCLES_PER_MICROSECOND,
+            mp2_push / CYCLES_PER_MICROSECOND,
+        );
+    }
     let density = profiler.drain_non_intra_density();
     let inter_residual = profiler.drain_inter_residual_density();
     let (source_first, source_last, source_frames) = profiler.drain_source_range();

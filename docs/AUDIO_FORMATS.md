@@ -209,7 +209,7 @@ symmetry (ISO/IEC 11172-3:1993, 2.4.3.3.5, Figure A.2). Tests compare finite
 subband inputs against the 64-row scalar reference and check fixture PCM.
 `ring-history` indexes 16 history blocks instead of copying 960 values
 per slot. Tests compare PCM and logical history with the shift kernel across
-ring wraps.
+ring wraps. `playback-profile` logs MP2 stage times every 30 video frames.
 
 DVD IFO uses the [DVD-Book exception](PROVENANCE.md) and Book edition
 listed under LPCM. Coding mode 2 comes from Courtier-Dutton,

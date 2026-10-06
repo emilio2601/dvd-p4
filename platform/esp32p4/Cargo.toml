@@ -20,7 +20,7 @@ default = []
 usb-test = []
 mmc-proxy = []
 playback-proxy = []
-playback-profile = ["playback-proxy"]
+playback-profile = ["playback-proxy", "dvd-p4-mp2/profile"]
 playback-timing = ["playback-proxy"]
 playback-frame-budget = ["playback-proxy"]
 
