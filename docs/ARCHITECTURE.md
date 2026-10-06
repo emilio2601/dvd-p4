@@ -1,11 +1,9 @@
 # Architecture
 
-Portable format, codec, and player crates use `no_std`; platform crates own
+Portable format, codec, and player crates use `no_std`; platforms own
 I/O, allocation, tasks, clocks, and rendering. The host plays an ISO or
-optical drive locally. In proxy playback the ESP32-P4 reads DVD structures
-and decodes media while the host supplies drive I/O and A/V sinks.
-`MmcTransport` separates drive access from output. P4 output currently uses
-the host sinks.
+optical drive. Proxy playback uses P4 decoding with host drive I/O and
+A/V sinks. `MmcTransport` separates drive access from output.
 
 | Component | Owns |
 | --- | --- |
@@ -20,21 +18,19 @@ the host sinks.
 | `frame-pool` | cloneable, generation-checked PSRAM frame leases |
 | `linux-scsi` | SG v3 and BSG v4 adapters with isolated UAPI ioctls |
 
-`mpeg2` uses `alloc` for bounded data. `frame-pool` and platforms use `std`.
-Scalar kernels are the reference. P4 selects PIE kernels through codec
-traits; unsafe and architecture code stay in platform crates. The P4 engine
-owns routes, decoder lifecycle, and cancellation. `DriveBackend`,
-`ControlBackend`, and `OutputBackend` separate control from USB framing.
-A restart joins the old decoder and publishes an epoch after output setup.
-The device's consumed-sample clock controls presentation.
+`mpeg2` uses bounded `alloc`; `frame-pool` and platforms use `std`.
+Scalar kernels are the reference. P4 selects PIE through codec traits;
+platforms own unsafe and architecture code. The P4 engine owns routes,
+decode lifecycle, and cancellation. `DriveBackend`, `ControlBackend`, and
+`OutputBackend` separate control from USB framing. Restart joins old decode,
+sets up output, then publishes the epoch. Consumed samples time presentation.
 
-The video decoder obtains a writable frame with
-`FrameStore::try_allocate`, then freezes an immutable handle. Each `step`
-consumes an exact prefix and returns one event, `NeedInput`, or `NeedFrame`.
-`NeedFrame` waits for storage. The decoder holds at most two I/P anchors
-and one candidate; output queues need further slots. Syntax errors name
-an absolute byte and bit. Syntax outside the subset returns
-`DecodeError::Unsupported`. ESP omits the `visible-hash` SHA-256 feature.
+`FrameStore::try_allocate` supplies a writable frame; `freeze` makes its
+handle immutable. `step` consumes an exact prefix and returns one event,
+`NeedInput`, or `NeedFrame` for storage. The decoder holds at most two I/P
+anchors and one candidate; queues need further slots. Errors name absolute
+byte/bit positions; unsupported syntax returns `DecodeError::Unsupported`.
+`visible-hash` enables SHA-256 on host builds.
 
 ## MPEG-2 subset
 
@@ -49,14 +45,7 @@ an absolute byte and bit. Syntax outside the subset returns
 
 GOP headers and user data are accepted. Sequence-display, picture-display,
 copyright, and quant-matrix extensions are reported; bounded camera and
-ITU-T extensions are skipped. The subset rejects MPEG-1, scalable
+ITU-T extensions are skipped. The parser rejects MPEG-1 (H.262 8.1), scalable
 profiles, reserved extension IDs, 4:2:2, 4:4:4, oversized pictures, and
-damaged-stream concealment. A 4:2:0 stream with
-`load_chroma_*_quantiser_matrix` is malformed. H.262 clause 8.1 MPEG-1
-decoding is outside the subset.
-
-A P picture uses the latest anchor. B uses the past/future pair; a leading
-backward-only or intra B can use past alone. B output is immediate; I/P
-output follows H.262 6.1.1.11. A matrix download persists until replacement
-or sequence reset; intra DC weight is 8 and all weights are nonzero.
-See [MPEG-2 decoder](MPEG2.md) for equations and clauses.
+4:2:0 `load_chroma_*_quantiser_matrix`. Corrupt syntax returns an error.
+See [MPEG-2 decoder](MPEG2.md).

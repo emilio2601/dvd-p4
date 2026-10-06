@@ -5,14 +5,10 @@ The supported syntax is in [architecture](ARCHITECTURE.md).
 
 ## Normative basis
 
-**ITU-T Recommendation H.262 (02/2000), second edition**, *Information
-technology - Generic coding of moving pictures and associated audio
-information: Video*, identical to ISO/IEC 13818-2:2000.
-
-- Publisher record: <https://www.itu.int/rec/T-REC-H.262-200002-S/en>
-
-Annexes A and B are normative; Annex E is informative. Clause 8 takes
-precedence. Clause 3.24 defines a coded picture.
+Source: [ITU-T H.262 (02/2000), second edition](https://www.itu.int/rec/T-REC-H.262-200002-S/en),
+*Generic coding of moving pictures and associated audio information: Video*,
+identical to ISO/IEC 13818-2:2000. Annexes A/B are normative, E informative.
+Clause 8 takes precedence; 3.24 defines a coded picture.
 
 | Area | H.262 (02/2000) basis |
 | --- | --- |
@@ -28,37 +24,33 @@ NIST FIPS 180-4.
 
 ## Streaming and transaction boundary
 
-The decoder consumes arbitrary byte chunks and reports the exact consumed
-prefix. Each `step` returns at most one `VideoEvent`, `NeedInput`, or
-`NeedFrame`. On a frame shortage it consumes no input until allocation
-succeeds. `finish_step` drains final events one at a time, then reports
-completion.
+The decoder accepts arbitrary chunks and reports the consumed prefix.
+`step` returns one `VideoEvent`, `NeedInput`, or `NeedFrame`; frame shortage
+holds input until allocation succeeds. `finish_step` drains one event per
+call, then reports completion.
 
-A slice ends at the next 23 zero bits. `next_start_code()` requires zero
-alignment bits and permits extra zero bytes. Each slice covers one contiguous
-raster interval from the next uncovered macroblock. Table 8-5 requires
-complete macroblocks. The decoder validates a draft before commit. A picture
-ends at the next non-slice start code or clean EOF after complete syntax and
-coverage; that EOF acts as sequence end. Earlier EOF is an error.
+A slice ends at 23 zero bits. `next_start_code()` requires zero alignment
+bits and permits extra zero bytes. Slices cover contiguous raster intervals
+from the next uncovered macroblock; Table 8-5 requires complete coverage.
+Decode validates drafts before commit. A picture ends at a non-slice start
+code or clean EOF after complete syntax/coverage. Clean EOF ends the
+sequence; early EOF fails.
 
 ## Quantization and coefficients
 
-A transmitted quantizer matrix contains exactly 64 nonzero bytes in default
-zigzag order, and the first intra value must be eight. A sequence header resets
-both matrices. A picture-level update persists until replaced or reset.
-Separate chroma downloads are malformed for 4:2:0 streams.
+Quantizer matrices hold 64 nonzero bytes in default zigzag order; first
+intra weight is eight. Sequence headers reset both matrices; picture updates
+persist until replacement/reset. Separate 4:2:0 chroma downloads fail.
 
-The picture coding extension selects the linear or Table 7-6 nonlinear mapping
-for each nonzero five-bit `quantiser_scale_code`. `intra_dc_precision` alone
-controls intra DC reconstruction. Slice entry resets the three DC predictors to
-`2^(7 + intra_dc_precision)`. Non-intra blocks use the `dct_coeff_first` rule,
-then `dct_coeff_next`. Inverse quantization truncates toward zero, saturates to
-`[-2048, 2047]`, and applies coefficient-63 mismatch control. Non-intra AC
-reconstruction is `(2*q + sign(q)) * weight * scale / 32`.
-For the default non-intra matrix, every weight is 16. The P4 path uses
-`(2*q + sign(q)) * scale / 2` with the same signed truncation. A nonzero
-run-level symbol supplies `q`; escape level zero is invalid. This follows
-H.262 (02/2000), clauses 6.3.11 and 7.4.2.3, and Table 7-6.
+The picture extension selects linear or Table 7-6 nonlinear scale for each
+nonzero five-bit `quantiser_scale_code`. `intra_dc_precision` controls intra
+DC; slice entry resets three predictors to `2^(7 + intra_dc_precision)`.
+Non-intra blocks use `dct_coeff_first`, then `dct_coeff_next`.
+Inverse quantization truncates toward zero, saturates to `[-2048, 2047]`,
+and applies coefficient-63 mismatch control. Non-intra AC is
+`(2*q + sign(q)) * weight * scale / 32`; default weight 16 lets P4 use
+`(2*q + sign(q)) * scale / 2` with identical truncation. Run-level supplies
+nonzero `q`; escape zero fails (H.262 6.3.11, 7.4.2.3, Table 7-6).
 
 ## Inverse DCT
 
@@ -66,45 +58,43 @@ For `N=8`, basis `B[x][u] = C(u)*cos((2*x+1)*u*pi/16)`, where
 `C(0)=1/sqrt(2)` and other `C(u)=1`. The result is one quarter of the sum
 of `F[v][u]*B[x][u]*B[y][v]` over `u,v`.
 
-The scalar reference rounds basis entries to signed Q22. It uses one Q22
-factor horizontally and both factors vertically, with no intermediate
-rounding. Divide the signed Q44 accumulator by `4*2^44`, round halves away
-from zero, then clamp to `[-256,255]`. A basis row sums to at most
-22,161,411 in absolute value. Coefficients in `[-2048,2047]` bound the
-accumulator by `1,005,830,425,622,366,208`, leaving rounding room in `i64`.
-Symmetry `B[7-x][u]=(-1)^u*B[x][u]` forms mirrored `even±odd` outputs
-without changing accumulator order. Platform `InverseDctKernel` policies
-must match all 64 scalar samples; P4 PIE lives in its platform crate.
+Scalar basis entries use signed Q22: one factor horizontally, both
+vertically, rounded after accumulation. Divide signed Q44 by `4*2^44`,
+round halves away from zero, clamp to `[-256,255]`. Absolute row sum is at
+most 22,161,411; `[-2048,2047]` coefficients bound the accumulator at
+`1,005,830,425,622,366,208`, with `i64` rounding room.
+`B[7-x][u]=(-1)^u*B[x][u]` gives mirrored `even±odd` outputs in the same
+accumulator order. `InverseDctKernel` must match all 64 scalar samples;
+P4 PIE stays in the platform crate.
 
-The opt-in Q15 kernel shifts the horizontal pass by 14 to signed Q1 `i16`
-and the vertical pass by 18, rounds halves away from zero, then clamps to
-`[-256,255]`. Row sum 173,136 bounds the horizontal pass at 354,582,528
-before shifting and 21,642 after it. The vertical bound is 3,747,009,312;
-SIMD uses 64-bit lanes. Tests compare 1,024 dense blocks with peak error at
-most one. See the [P4 kernel](../platform/esp32p4/README.md).
+Opt-in Q15 shifts horizontally by 14 to signed Q1 `i16`, vertically by 18;
+rounds halves away from zero; clamps to `[-256,255]`. Row sum 173,136 bounds
+the horizontal pass at 354,582,528 before shift, 21,642 after. Vertical bound:
+3,747,009,312; SIMD uses 64-bit lanes. Tests compare 1,024 dense blocks with
+peak error at most one. See [P4 kernels](../platform/esp32p4/README.md).
 
 ## Intra placement
 
-A 4:2:0 macroblock has four luma blocks in 2-by-2 order, then Cb and Cr.
+4:2:0 macroblocks hold four luma blocks in 2-by-2 order, then Cb/Cr.
 At row `r`, column `c`, luma starts at `(16c,16r)`, `(16c+8,16r)`,
-`(16c,16r+8)`, `(16c+8,16r+8)`; chroma at `(8c,8r)`. Intra output
-saturates to `[0,255]` from zero prediction. Frame DCT writes contiguous
-rows. Field DCT sends luma blocks 0–1 to one line parity and 2–3 to the
-other at double stride; chroma remains frame-organized.
+`(16c,16r+8)`, `(16c+8,16r+8)`; chroma at `(8c,8r)`. Intra starts with
+zero prediction and saturates to `[0,255]`. Frame DCT uses contiguous rows;
+field DCT writes luma 0–1/2–3 to opposite parities at double stride,
+with frame-organized chroma.
 
 ## Motion and predicted pictures
 
-A nonzero `motion_code` carries sign and, when `f_code > 1`, a residual.
-For `r_size = f_code - 1` and `f = 1 << r_size`, differential magnitude is
-`(abs(motion_code)-1)*f + motion_residual + 1`; add it to PMV and wrap once
-into `[-16*f,16*f-1]`. Frame vectors update both PMV slots; field vectors
-update one, with floor division for vertical prediction.
+Nonzero `motion_code` carries sign and a residual when `f_code > 1`.
+With `r_size = f_code - 1`, `f = 1 << r_size`, differential magnitude is
+`(abs(motion_code)-1)*f + motion_residual + 1`. Add to PMV; wrap once into
+`[-16*f,16*f-1]`. Frame vectors update both PMV slots; field vectors update
+one, with floor division for vertical prediction.
 
-Vectors use half-luma units. Odd signed coordinates use floor division.
+Vectors use half-luma units and floor division for odd signed coordinates.
 Two-tap averages round with `+1`, diagonal four-tap with `+2`. Chroma
-components divide luma vectors by two toward zero. Bidirectional prediction
-combines interpolated sources as `(forward + backward + 1) >> 1`, adds the
-residual, and saturates to eight bits.
+vectors divide luma by two toward zero. Bidirectional output combines
+interpolated sources as `(forward + backward + 1) >> 1`, adds residual,
+and saturates to eight bits.
 
 P modes follow Table B.3; an absent forward vector uses zero prediction and
 resets PMVs. B modes follow Table B.4; a skip follows coded inter, inherits
@@ -121,12 +111,11 @@ Table 8-7 B-picture/height limits, checked in presentation order.
 
 ## Field pictures
 
-Adjacent opposite-parity fields form one `VideoEvent::Frame` after one
-freeze. Pairs are I/I and I/P (I frame), P/P (P frame), or B/B (B frame).
-A frame picture, GOP, sequence boundary, format change, or EOF between
-fields fails; a complete pair may end at clean EOF. Low-delay big pictures
-may have different `temporal_reference` values, so adjacency, parity, and
-type determine pairing. Clause C.7 VBV value `K` is outside the subset.
+Adjacent opposite-parity fields freeze once into `VideoEvent::Frame`:
+I/I or I/P (I), P/P (P), B/B (B). A frame, GOP, sequence boundary, format
+change, or EOF between fields fails; complete pairs permit clean EOF.
+Low-delay big pictures may differ in `temporal_reference`; pairing uses
+adjacency, parity, and type. The parser rejects Clause C.7 VBV value `K`.
 
 Field syntax sets `progressive_sequence`, `top_field_first`,
 `frame_pred_frame_dct`, `repeat_first_field`, `progressive_frame`, and
@@ -135,11 +124,11 @@ can set its own `f_code`, intra DC precision, concealment, scale type, VLC
 format, scan, VBV delay, and temporal reference (H.262 6.3.10).
 `CodedFrameSyntax::Fields` keeps both picture records, parity, and pair kind.
 
-`FrameAssembler` holds one writable frame and first-field metadata. Each
-field writes its parity rows. A valid second field completes coverage and
-freezes once. A failed pair drops the frame and keeps anchors and cadence.
-The second P field can predict from the first through fixed-size scratch.
-The decoder owns at most two complete I/P anchors and one candidate.
+`FrameAssembler` holds one writable frame and first-field metadata.
+Fields write their parity rows; a valid second field completes coverage
+and freezes once. Failure drops the frame and keeps anchors/cadence.
+Second P fields predict from the first through fixed-size scratch.
+The decoder holds two complete I/P anchors and one candidate at most.
 
 | Field | Permitted prediction source |
 | --- | --- |
@@ -149,65 +138,55 @@ The decoder owns at most two complete I/P anchors and one candidate.
 | Second P of I/P | current first I field only (7.6.3.5) |
 | B | two most recent complete I/P frames |
 
-For a second P field, the first field supplies opposite parity and the older
-anchor supplies same parity. `motion_vertical_field_select` chooses the
-source for field and 16x8 vectors. A selected missing source fails. I/P
-requires explicit forward vectors for inter macroblocks and forbids
-dual-prime, same-parity selection, and skips. B uses complete anchors.
+Second P fields use first-field opposite parity or older-anchor same
+parity. `motion_vertical_field_select` selects field/16x8 sources; missing
+sources fail. I/P inter macroblocks require explicit forward vectors and
+reject dual-prime, same-parity selection, and skips. B uses complete anchors.
 
-For interlaced video, 6.3.3 gives `mb_width = ceil(width/16)`,
-`field_mb_height = ceil(height/32)`, and `frame_mb_height =
-2*ceil(height/32)`. Each field covers `mb_width*field_mb_height` blocks in
-alternating rows. Table 6-18 `field_motion_type` values are `01` field,
-`10` 16x8, `11` dual-prime P forward, and `00` reserved. Dual-prime requires
-no intervening B picture. In field pictures, Table 7-12 uses multiplier one:
-round each encoded component divided by two to nearest half away from zero,
-add `dmvector` (Table B.11: 0, +1, −1), then add vertical `e = −1` for top
-or `+1` for bottom destination. Same-parity prediction uses the older
-anchor. Opposite parity uses current first field for a second P, otherwise
-the older anchor. Average both predictions before residual addition; both
-forward PMV slots inherit the encoded vector. The decoder accepts M1–M4.
-Invalid I/P or B dual-prime and missing older same-parity source fail at
-`field_motion_type`. A B after a dual-prime P anchor fails at its coding type.
+Interlaced geometry (6.3.3): `mb_width = ceil(width/16)`,
+`field_mb_height = ceil(height/32)`, `frame_mb_height = 2*ceil(height/32)`.
+Each field covers `mb_width*field_mb_height` blocks in alternating rows.
+Table 6-18 `field_motion_type`: `01` field, `10` 16x8, `11` dual-prime P
+forward, `00` reserved. Dual-prime uses adjacent I/P anchors in coding order. Field Table 7-12 uses multiplier one: divide each component by
+two, round nearest with halves away from zero, add `dmvector` (Table B.11:
+0, +1, −1), then vertical `e = −1` for top or `+1` for bottom destination.
+Same parity uses the older anchor; opposite parity uses the first field
+for second P, otherwise the older anchor. Average predictions before
+residual; both forward PMV slots inherit the encoded vector. M1–M4 are
+accepted. I/P or B dual-prime and missing older same-parity source fail at
+`field_motion_type`; B after a dual-prime P fails at its coding type.
 
-Concealment motion on an intra macroblock carries an implicit field-based
-forward vector and marker. It updates both forward PMV slots and leaves
-prediction empty (7.6.3.9). A pair spans two field periods and retains
-its first coded parity across edit or cell boundaries (7.12). Complete
-frames reorder under 7.1 and 6.1.1.11. Reference checks precede `freeze`
-and anchor rotation.
+Intra concealment motion carries an implicit field-based forward vector
+and marker; it updates both forward PMV slots with zero prediction
+(7.6.3.9). Pairs span two field periods and keep first coded parity across
+edit/cell boundaries (7.12). Complete frames reorder under 7.1/6.1.1.11.
+References are checked before `freeze` and anchor rotation.
 
 ## Output and ownership
 
-`FormatChanged` publishes layout, aspect, chroma, exact frame rate, and
-display metadata. `Frame` owns immutable pixels, coded syntax, diagnostics,
-and duration. `StreamEnded` identifies sequence end or clean EOF position.
+`FormatChanged` gives layout, aspect, chroma, exact frame rate, display
+metadata. `Frame` owns immutable pixels, syntax, diagnostics, duration.
+`StreamEnded` gives sequence end or clean EOF position.
 
-The decoder keeps `past` and `future` I/P anchors. B emits immediately.
-The next I/P emits old `future`, rotates it to `past`, and installs the new
-anchor: `I0 P3 B1 B2` emits `I0 B1 B2 P3`. Closed or broken leading GOP
-intervals mask the older source. A fresh open GOP skips leading B after I
-until the next I/P, while checking headers and slice starts. This follows
-H.262 (02/2000) 6.2.2.4 and 6.3.8.
-`FrameStore` separates a writable lease from an immutable handle. `freeze`
-consumes the lease. Two anchors and one candidate are the decoder maximum;
-queued output needs platform slots.
+P uses the latest I/P anchor; B uses `past`/`future` and emits immediately.
+A leading backward-only or intra B can use past alone. The next I/P emits
+old `future`, rotates it to `past`, and installs its anchor:
+`I0 P3 B1 B2` emits `I0 B1 B2 P3`. Closed/broken leading GOPs mask the older
+source. Fresh open GOPs skip leading B after I until the next I/P while
+checking headers/slice starts (H.262 6.2.2.4, 6.3.8).
+`FrameStore` provides writable leases; `freeze` consumes a lease into an
+immutable handle. Platform slots hold queued output.
 
 ## Validation and diagnostics
 
-Critical checks include slice-start DC reset, first macroblock address from
-the slice increment, MPEG-2 escape semantics, signed truncation in inverse
-quantization, coefficient-63 mismatch adjustment, and visible-only hashes.
-The parser reports the first corrupt or unsupported symbol; it performs no
-damaged-stream concealment. Bit positions from the first bit of the header
-start code are `temporal_reference` 32–41, `picture_coding_type` 42–44,
-`picture_structure` 54–55, `top_field_first` 56,
-`frame_pred_frame_dct` 57, `repeat_first_field` 62,
-`chroma_420_type` 63, and `progressive_frame` 64. Motion-type and field
-selector positions are recorded during parsing.
+The slice increment gives its first macroblock address. Errors identify
+the first corrupt or unsupported symbol. Header-start bit positions: `temporal_reference` 32–41,
+`picture_coding_type` 42–44, `picture_structure` 54–55, `top_field_first` 56,
+`frame_pred_frame_dct` 57, `repeat_first_field` 62, `chroma_420_type` 63,
+`progressive_frame` 64. Parsing records motion-type/field-selector positions.
 
-An independent Annex A IDCT reference covers 4,096 DC/coefficient-63
-blocks, sparse/dense inputs, rounding, and saturation. IEEE 1180-1990
-conformance uses its full procedure. Literal field fixtures cover pairs,
-parity, cadence, reference loss, motion, concealment, truncation, coverage,
-allocation/freeze count, and anchor bounds. Chunk and fuzz plans must agree.
+Independent Annex A IDCT checks 4,096 DC/coefficient-63 blocks,
+sparse/dense inputs, rounding, saturation. IEEE 1180-1990 tests use the full
+procedure. Literal field fixtures check pairs, parity, cadence, reference
+loss, motion, concealment, truncation, coverage, allocation/freeze count,
+and anchor bounds. Chunk/fuzz plans must agree.
