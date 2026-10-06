@@ -17,6 +17,7 @@ cargo build --release --locked -p dvd-p4-host
 | --- | --- | --- |
 | ISO | Host | `./target/release/dvd-p4-host play iso:/path/to/disc.iso` |
 | Optical drive | Host | `./target/release/dvd-p4-host play` |
+| Optical drive | Host decode check | `./target/release/dvd-p4-host play /dev/sr0 --null --title 1 --chapter 1` |
 | ISO | ESP32-P4 | `./target/release/dvd-p4-host play iso:/path/to/disc.iso --p4 LINK` |
 | Optical drive | ESP32-P4 | `./target/release/dvd-p4-host play --p4 LINK` |
 
@@ -30,6 +31,13 @@ that it is an optical drive. For several candidates, use
 
 `play` follows first-play commands. `--title N --chapter N` selects direct
 entry; `--first-play` selects disc startup; `--audio N` selects audio.
+`--null` replaces audio/video devices with checks of video, audio, NAV,
+captions, and selected subpictures. It runs at decode speed and reports
+counts. Select a title/chapter for title content; use automatic output
+settings and a complete route.
+`--null-seconds N` limits video duration to 1–28800 seconds and reports
+30-second decode headroom: playback time left after decoding and disc reads.
+Use `--p4`, `--end-chapter`, and speaker options with device playback.
 
 ## Controls
 

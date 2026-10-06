@@ -47,18 +47,24 @@ cargo run --release -p dvd-p4-host -- m2v decode input.m2v decoded.yuv
 cargo run --release -p dvd-p4-host -- m2v compare input.m2v reference.yuv
 cargo run --release -p dvd-p4-host -- m2v benchmark input.m2v 5
 cargo run --release -p dvd-p4-host -- decode-dvd disc.iso --title 1 --chapter 9 --end-chapter 10
+cargo run --release -p dvd-p4-host -- play disc.iso --null --title 1 --chapter 9 --audio 1
+cargo run --release -p dvd-p4-host -- play disc.iso --null --title 1 --chapter 1 --null-seconds 600
 cargo run --release -p dvd-p4-host -- probe audio
 cargo run --release -p dvd-p4-host -- probe video
 cargo run --release -p dvd-p4-host -- probe link LINK
 cargo run --release -p dvd-p4-host -- probe drive DRIVE
 ```
 
-On macOS, `diskutil list` finds the whole disk path, such as `/dev/disk4`.
-IOKit claims and unmounts it; close DVD Player and finish any burn first.
+On macOS, `diskutil list` finds whole disk paths such as `/dev/disk4`.
+IOKit claims/unmounts the drive; close DVD Player and finish burns first.
 See `platform/macos-scsi/README.md`. `decode-dvd` prints chapter hashes and
-timestamps. `m2v decode` writes visible YUV420 in presentation order;
-`m2v inspect` gives dimensions and rate. Make `reference.yuv` with a
-separate decoder and record its command. Benchmarking has one warm-up.
+PTS. `play --null` checks one route and reports decode counts at CPU speed.
+`--null-seconds N` limits video duration to 1–28800 seconds and reports
+30-second headroom intervals. Headroom includes decoding and disc reads
+after navigation setup; total elapsed time includes setup. Physical playback
+checks device timing. `m2v decode` writes visible YUV420 in presentation
+order; `m2v inspect` gives size/rate. Generate `reference.yuv` with a separate
+decoder and record its command. Benchmarking has one warm-up.
 
 From `fuzz/`, the separate host-only libFuzzer workspace:
 
@@ -102,7 +108,8 @@ for iso in work/lpcm-dvds-example/*/*.iso; do
 done
 ```
 
-Use `dvd-p4-host play iso:ISO --p4 usb --title 1 --chapter 1`
+Use `dvd-p4-host play ISO --null --title 1 --chapter 1` for a local
+decode check. Use `dvd-p4-host play iso:ISO --p4 usb --title 1 --chapter 1`
 on the connected host for a P4 check. The 20-bit sample-pair packing follows
 [US 6,112,170](https://patents.justia.com/patent/6112170), Figure 1C.
 
