@@ -43,8 +43,61 @@ pub fn video_config(epoch: u32, format: VideoFormat) -> Result<VideoConfig, &'st
 
 /// Maps the MPEG-2 picture flags to the shared presentation flags.
 pub fn picture_flags<B>(frame: &DecodedFrame<B>) -> u16 {
-    let flags = frame.syntax.first_picture().coding.flags;
-    (u16::from(flags.top_field_first()) * VideoFrame::TOP_FIELD_FIRST)
-        | (u16::from(flags.repeat_first_field()) * VideoFrame::REPEAT_FIRST_FIELD)
-        | (u16::from(flags.progressive_frame()) * VideoFrame::PROGRESSIVE_FRAME)
+    cadence_flags(frame.presentation.cadence)
+}
+
+fn cadence_flags(cadence: dvd_p4_mpeg2::PresentationCadence) -> u16 {
+    use dvd_p4_mpeg2::{FieldParity, PresentationCadence};
+    match cadence {
+        PresentationCadence::InterlacedFields {
+            first,
+            count,
+            progressive_frame,
+        } => {
+            (u16::from(first == FieldParity::Top) * VideoFrame::TOP_FIELD_FIRST)
+                | (u16::from(count == 3) * VideoFrame::REPEAT_FIRST_FIELD)
+                | (u16::from(progressive_frame) * VideoFrame::PROGRESSIVE_FRAME)
+        }
+        PresentationCadence::ProgressiveFrames { .. } => VideoFrame::PROGRESSIVE_FRAME,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dvd_p4_mpeg2::{FieldParity, PresentationCadence};
+
+    #[test]
+    fn output_flags_use_presentation_parity_and_repetition() {
+        assert_eq!(
+            cadence_flags(PresentationCadence::InterlacedFields {
+                first: FieldParity::Top,
+                count: 2,
+                progressive_frame: false
+            }),
+            VideoFrame::TOP_FIELD_FIRST
+        );
+        assert_eq!(
+            cadence_flags(PresentationCadence::InterlacedFields {
+                first: FieldParity::Bottom,
+                count: 2,
+                progressive_frame: false
+            }),
+            0
+        );
+        assert_eq!(
+            cadence_flags(PresentationCadence::InterlacedFields {
+                first: FieldParity::Top,
+                count: 3,
+                progressive_frame: true
+            }),
+            VideoFrame::TOP_FIELD_FIRST
+                | VideoFrame::REPEAT_FIRST_FIELD
+                | VideoFrame::PROGRESSIVE_FRAME
+        );
+        assert_eq!(
+            cadence_flags(PresentationCadence::ProgressiveFrames { count: 3 }),
+            VideoFrame::PROGRESSIVE_FRAME
+        );
+    }
 }

@@ -1,4 +1,4 @@
-//! Linux default output speaker map from ALSA and WirePlumber.
+//! Linux default output speaker map from ALSA and `WirePlumber`.
 
 use super::SurroundMap;
 use alsa::device_name::HintIter;
@@ -22,7 +22,7 @@ pub(super) fn device_map(device: &cpal::Device) -> Option<SurroundMap> {
 }
 
 fn default_alsa_pcm_is_pipewire() -> bool {
-    HintIter::new_str(None, "pcm").ok().is_some_and(|hints| {
+    HintIter::new_str(None, "pcm").is_ok_and(|hints| {
         hints.into_iter().any(|hint| {
             hint.name.as_deref() == Some("default")
                 && hint.desc.as_deref().is_some_and(|description| {

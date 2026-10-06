@@ -23,7 +23,7 @@ use dvd_p4_dvd_menu::vm::Action;
 use dvd_p4_host::{
     HostDecodedFrame,
     audio::{AudioSink, AudioSinkError, CpalAudioSink},
-    video::{GliumVideoSink, VideoSink},
+    video::GliumVideoSink,
     write_visible_frame,
 };
 use dvd_p4_mpeg2::VideoFormat;
@@ -157,6 +157,7 @@ struct Picture {
     captions: Box<[dvd_p4_cea608::Screen; 4]>,
     config: VideoConfig,
     frame: VideoFrame,
+    cadence: dvd_p4_mpeg2::PresentationCadence,
     pixels: Vec<u8>,
     chapter: u16,
 }
@@ -354,6 +355,7 @@ impl Observer for Output<'_> {
             captions: dvd_p4_playback::captions::snapshot(&self.captions)?,
             config,
             frame: metadata,
+            cadence: frame.presentation.cadence,
             pixels,
             chapter,
         }))
@@ -557,6 +559,7 @@ struct Player {
     menu_time_origin: Instant,
     cursor: (f64, f64),
     framebuffer: (u32, u32),
+    output_pixel_aspect: (u32, u32),
     buffers: Buffers,
     receiver: mpsc::Receiver<Envelope>,
     control: Arc<Control>,
@@ -857,6 +860,9 @@ impl Player {
         });
         self.selected_audio = target.audio_track;
         self.buffers.reset(epoch);
+        if let Some(renderer) = &mut self.renderer {
+            renderer.flush_cadence();
+        }
         self.audio.set_paused(self.paused_at.is_some())?;
         self.timeline = AudioTimeline::new(self.audio.config(epoch));
         self.position_tick = resume_tick;
@@ -984,7 +990,7 @@ impl Player {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn pump(&mut self) -> Result<()> {
+    fn pump(&mut self, window: &glium::winit::window::Window) -> Result<()> {
         if self
             .notice_until
             .is_some_and(|until| Instant::now() >= until)
@@ -1021,7 +1027,7 @@ impl Player {
                 self.position_tick = Some(picture.frame.pts_90khz.saturating_mul(8));
                 self.last_end_pts =
                     picture.frame.pts_90khz + u64::from(picture.frame.duration_90khz);
-                self.present(&picture)?;
+                self.present(&picture, window)?;
                 self.overlays.update(picture.frame.pts_90khz, 1);
                 self.redraw_menu()?;
             }
@@ -1076,9 +1082,12 @@ impl Player {
             if !self.anchored {
                 return Ok(());
             }
-            self.timeline
-                .observe_clock(clock)
-                .map_err(|e| invalid(format!("{e:?}")))?
+            self.timeline.observe_clock(clock).map_err(|e| {
+                invalid(format!(
+                    "{e:?}: clock={clock:?} timeline={:?}",
+                    self.timeline
+                ))
+            })?
         };
         self.position_tick = Some(presentation.pts_90khz.saturating_mul(8));
         if !silent && self.buffers.ended && clock.queued_frames == 0 {
@@ -1089,6 +1098,9 @@ impl Player {
             presentation.pts_90khz = pts.saturating_add(extra);
         }
         while let Some(front) = self.buffers.video.front() {
+            if let Some(renderer) = &mut self.renderer {
+                renderer.advance(presentation.pts_90khz)?;
+            }
             let decision = PresentationPolicy::default()
                 .decide(self.buffers.epoch, front.frame.pts_90khz, presentation)
                 .map_err(|e| invalid(format!("{e:?}")))?;
@@ -1105,7 +1117,10 @@ impl Player {
                 self.dropped += 1;
                 continue;
             }
-            self.present(&picture)?;
+            self.present(&picture, window)?;
+        }
+        if let Some(renderer) = &mut self.renderer {
+            renderer.advance(presentation.pts_90khz)?;
         }
         if self.buffers.ended
             && clock.queued_frames == 0
@@ -1145,7 +1160,7 @@ impl Player {
         Ok(())
     }
 
-    fn present(&mut self, picture: &Picture) -> Result<()> {
+    fn present(&mut self, picture: &Picture, window: &glium::winit::window::Window) -> Result<()> {
         if self.cc_screens != picture.captions {
             self.cc_screens.clone_from(&picture.captions);
             self.overlays.invalidate();
@@ -1157,15 +1172,15 @@ impl Player {
                 self.renderer = Some(GliumVideoSink::new(
                     self.display.take().ok_or("display unavailable")?,
                     picture.config,
+                    self.output_pixel_aspect,
                 )?);
             }
             self.config = Some(picture.config);
             self.overlays.invalidate();
         }
-        self.renderer
-            .as_mut()
-            .ok_or("renderer unavailable")?
-            .present(picture.frame, &picture.pixels)?;
+        let renderer = self.renderer.as_mut().ok_or("renderer unavailable")?;
+        self.output_pixel_aspect = renderer.refresh_output(window)?;
+        renderer.present_cadenced(picture.frame, &picture.pixels, picture.cadence)?;
         self.chapter = picture.chapter;
         self.has_picture = true;
         self.presented += 1;
@@ -1247,10 +1262,8 @@ fn run_mode(options: &Options, menus: bool) -> Result<()> {
         ),
     );
     let event_loop = EventLoop::builder().build()?;
-    let (window, display) = glium::backend::glutin::SimpleWindowBuilder::new()
-        .with_title("dvd-p4 · Loading ISO…")
-        .with_inner_size(960, 720)
-        .build(&event_loop);
+    let (window, display, output_pixel_aspect) =
+        dvd_p4_host::video::create_window(&event_loop, "dvd-p4 · Loading ISO…", (960, 720))?;
     let mut initial = display.draw();
     initial.clear_color(0.0, 0.0, 0.0, 1.0);
     initial.finish()?;
@@ -1299,6 +1312,7 @@ fn run_mode(options: &Options, menus: bool) -> Result<()> {
         menu_time_origin: Instant::now(),
         cursor: (-1.0, -1.0),
         framebuffer: window.inner_size().into(),
+        output_pixel_aspect,
         buffers: Buffers::new(1),
         receiver,
         control: Arc::clone(&control),
@@ -1446,7 +1460,10 @@ fn run_mode(options: &Options, menus: bool) -> Result<()> {
                     }
                 }
                 Event::AboutToWait => {
-                    player.pump()?;
+                    if let Some(renderer) = &mut player.renderer {
+                        player.output_pixel_aspect = renderer.refresh_output(&window)?;
+                    }
+                    player.pump(&window)?;
                     if player.navigation.as_ref().is_some_and(|n| n.stopped) {
                         player.control.stop();
                         player.audio.reset();

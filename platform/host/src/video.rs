@@ -1,5 +1,12 @@
 //! Cross-platform Wayland/EGL-first YUV420 video presentation.
 
+mod cadence;
+pub mod output;
+mod probe_fields;
+mod render;
+mod window;
+pub use window::create_window;
+
 pub use crate::caption_text::paint_captions;
 use dvd_p4_companion_protocol::NavAction;
 use dvd_p4_playback::captions::CaptionScreens;
@@ -23,10 +30,12 @@ use dvd_p4_player_core::presentation::{
 use glium::{
     Display, DrawParameters, Program, Surface, VertexBuffer, implement_vertex,
     index::{NoIndices, PrimitiveType},
-    program,
     texture::{ClientFormat, MipmapsOption, RawImage2d, Texture2d, UncompressedFloatFormat},
     uniform,
-    uniforms::{MagnifySamplerFilter, MinifySamplerFilter, Sampler, SamplerWrapFunction},
+    uniforms::{
+        AsUniformValue, MagnifySamplerFilter, MinifySamplerFilter, SamplerBehavior,
+        SamplerWrapFunction, UniformValue,
+    },
 };
 
 use dvd_p4_player_core::output::VideoTiming;
@@ -68,17 +77,216 @@ type WindowDisplay = Display<glium::glutin::surface::WindowSurface>;
 pub struct GliumVideoSink {
     display: WindowDisplay,
     config: VideoConfig,
+    output_pixel_aspect: (u32, u32),
     vertices: VertexBuffer<Vertex>,
     indices: NoIndices,
     program: Program,
-    y: Texture2d,
-    cb: Texture2d,
-    cr: Texture2d,
+    blit_program: Program,
+    raster: Option<Texture2d>,
+    raster_dimensions: (u32, u32),
+    probe_dimensions: Option<(u32, u32)>,
+    output_info: output::OutputInfo,
+    last_output_poll: std::time::Instant,
+    cadence: Option<cadence::CadenceState>,
+    sampler_objects: bool,
+    y: PlaneTexture,
+    cb: PlaneTexture,
+    cr: PlaneTexture,
     dvd_overlay: Texture2d,
     overlay: Option<crate::overlay::Overlay>,
 }
 
 impl GliumVideoSink {
+    /// Reads active output timing at most once per second.
+    /// # Errors
+    /// Returns a graphics error if a mode change requires a redraw.
+    pub fn refresh_output(
+        &mut self,
+        window: &glium::winit::window::Window,
+    ) -> Result<(u32, u32), VideoSinkError> {
+        if self.last_output_poll.elapsed() < Duration::from_secs(1) {
+            return Ok(self.output_pixel_aspect);
+        }
+        self.last_output_poll = std::time::Instant::now();
+        let info = output::current(window);
+        if info != self.output_info {
+            eprintln!(
+                "video active output={:?} connector={:?} raster={:?} scan={:?} frame_hz={:?} field_hz={:?} native_fullscreen={} field_phase=unverified",
+                info.name,
+                info.composite,
+                info.raster,
+                info.scan,
+                info.frame_rate,
+                info.field_rate,
+                info.native_fullscreen
+            );
+            self.output_pixel_aspect = if info.composite.is_some_and(|x| x.0) {
+                info.raster
+                    .and_then(window::composite_pixel_aspect)
+                    .unwrap_or(self.output_pixel_aspect)
+            } else {
+                (1, 1)
+            };
+            self.output_info = info;
+            self.raster = None;
+            if self.cadence.is_some() {
+                self.ensure_raster()?;
+                self.redraw()?;
+            }
+        }
+        Ok(self.output_pixel_aspect)
+    }
+
+    fn field_output(&self) -> bool {
+        self.output_info.scan == output::ScanMode::Interlaced && self.output_info.native_fullscreen
+    }
+
+    fn viewport(&self, dimensions: (u32, u32)) -> [f32; 4] {
+        render::viewport(
+            self.config,
+            dimensions,
+            self.output_pixel_aspect,
+            self.field_output(),
+        )
+    }
+
+    /// Maps a window pointer through the same viewport as the raster and overlays.
+    #[must_use]
+    pub fn source_point(&self, position: (f64, f64)) -> Option<(f64, f64)> {
+        let viewport = dvd_p4_player_core::geometry::Viewport::fit_with_pixel_aspect(
+            (self.config.width, self.config.height),
+            (
+                self.config.display_aspect_num,
+                self.config.display_aspect_den,
+            ),
+            self.display.get_framebuffer_dimensions(),
+            self.output_pixel_aspect,
+        )?;
+        let viewport = if self.field_output() {
+            viewport.field_aligned()
+        } else {
+            viewport
+        };
+        viewport.source_point(position.0, position.1)
+    }
+
+    fn ensure_raster(&mut self) -> Result<(), VideoSinkError> {
+        let dimensions = self
+            .probe_dimensions
+            .unwrap_or_else(|| self.display.get_framebuffer_dimensions());
+        if self.raster.is_some() && self.raster_dimensions == dimensions {
+            return Ok(());
+        }
+        if dimensions.0 == 0 || dimensions.1 == 0 {
+            return Err(VideoSinkError::InvalidConfiguration);
+        }
+        self.raster = Some(
+            Texture2d::with_mipmaps(
+                &self.display,
+                RawImage2d {
+                    data: Cow::Owned(vec![
+                        0_u8;
+                        dimensions.0 as usize * dimensions.1 as usize * 4
+                    ]),
+                    width: dimensions.0,
+                    height: dimensions.1,
+                    format: ClientFormat::U8U8U8U8,
+                },
+                MipmapsOption::NoMipmap,
+            )
+            .map_err(backend)?,
+        );
+        self.raster_dimensions = dimensions;
+        if let Some(raster) = &self.raster {
+            raster.as_surface().clear_color(0.0, 0.0, 0.0, 1.0);
+        }
+        // A new target has no retained opposite field. Populate both slots.
+        self.render_unit(true)
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    fn render_unit(&self, initialize: bool) -> Result<(), VideoSinkError> {
+        let Some(state) = self.cadence else {
+            return Ok(());
+        };
+        let Some(raster) = &self.raster else {
+            return Ok(());
+        };
+        let dimensions = self.raster_dimensions;
+        let fields = self.field_output();
+        let parity = state.parity();
+        let viewport = self.viewport(dimensions);
+        let draw = |source_parity: f32, destination_parity: f32| -> Result<(), VideoSinkError> {
+            let uniforms = uniform! {
+                y_plane: plane_sampler(&self.y.texture, self.sampler_objects),
+                cb_plane: plane_sampler(&self.cb.texture, self.sampler_objects),
+                cr_plane: plane_sampler(&self.cr.texture, self.sampler_objects),
+                source_size: [f32::from(self.config.width), f32::from(self.config.height)],
+                output_size: [dimensions.0 as f32, dimensions.1 as f32],
+                viewport: viewport,
+                source_parity: source_parity,
+                destination_parity: destination_parity,
+                field_samples: state.interlaced_samples(),
+            };
+            raster
+                .as_surface()
+                .draw(
+                    &self.vertices,
+                    self.indices,
+                    &self.program,
+                    &uniforms,
+                    &DrawParameters::default(),
+                )
+                .map_err(backend)
+        };
+        if fields && initialize && parity.is_some() {
+            draw(0.0, 0.0)?;
+            draw(1.0, 1.0)
+        } else {
+            draw(
+                f32::from(parity.unwrap_or(0)),
+                if fields {
+                    parity.map_or(-1.0, f32::from)
+                } else {
+                    -1.0
+                },
+            )
+        }
+    }
+
+    /// Presents due retained fields against the same media clock as pictures.
+    /// # Errors
+    /// Returns a graphics error.
+    pub fn advance(&mut self, pts_90khz: u64) -> Result<(), VideoSinkError> {
+        self.ensure_raster()?;
+        let mut changed = false;
+        while let Some(mut state) = self.cadence {
+            if state.next().is_none_or(|next| next > pts_90khz) {
+                break;
+            }
+            state.unit += 1;
+            self.cadence = Some(state);
+            self.render_unit(false)?;
+            changed = true;
+        }
+        if changed {
+            self.redraw()?;
+        }
+        Ok(())
+    }
+
+    /// Returns the next field or repeated-frame deadline in media ticks.
+    #[must_use]
+    pub fn next_unit_pts(&self) -> Option<u64> {
+        self.cadence.and_then(cadence::CadenceState::next)
+    }
+
+    /// Drops cadence and retained fields at a discontinuity.
+    pub fn flush_cadence(&mut self) {
+        self.cadence = None;
+        self.raster = None;
+    }
+
     /// Allocates fixed-size single-channel textures and the BT.601 conversion
     /// pipeline for one video epoch.
     ///
@@ -86,8 +294,15 @@ impl GliumVideoSink {
     ///
     /// Returns an error for a noncanonical configuration or if OpenGL resource
     /// creation fails.
-    pub fn new(display: WindowDisplay, config: VideoConfig) -> Result<Self, VideoSinkError> {
+    pub fn new(
+        display: WindowDisplay,
+        config: VideoConfig,
+        output_pixel_aspect: (u32, u32),
+    ) -> Result<Self, VideoSinkError> {
         validate_config(config)?;
+        if output_pixel_aspect.0 == 0 || output_pixel_aspect.1 == 0 {
+            return Err(VideoSinkError::InvalidConfiguration);
+        }
         let vertices = VertexBuffer::new(
             &display,
             &[
@@ -111,7 +326,7 @@ impl GliumVideoSink {
         )
         .map_err(backend)?;
         let indices = NoIndices(PrimitiveType::TriangleStrip);
-        let program = yuv_program(&display)?;
+        let (program, blit_program) = render::programs(&display)?;
         let y = plane_texture(&display, u32::from(config.width), u32::from(config.height))?;
         let cb = plane_texture(
             &display,
@@ -128,13 +343,26 @@ impl GliumVideoSink {
             config,
             &vec![0; usize::from(config.width) * usize::from(config.height) * 4],
         )?;
+        let sampler_objects = display.get_opengl_version() >= &glium::Version(glium::Api::Gl, 3, 3)
+            || display.get_opengl_version() >= &glium::Version(glium::Api::GlEs, 3, 0);
         Ok(Self {
             dvd_overlay,
             display,
             config,
+            output_pixel_aspect,
             vertices,
             indices,
             program,
+            blit_program,
+            raster: None,
+            raster_dimensions: (0, 0),
+            probe_dimensions: None,
+            output_info: output::OutputInfo::default(),
+            last_output_poll: std::time::Instant::now()
+                .checked_sub(Duration::from_secs(1))
+                .unwrap_or_else(std::time::Instant::now),
+            cadence: None,
+            sampler_objects,
             y,
             cb,
             cr,
@@ -178,6 +406,8 @@ impl GliumVideoSink {
             &vec![0; usize::from(config.width) * usize::from(config.height) * 4],
         )?;
         self.config = config;
+        self.cadence = None;
+        self.raster = None;
         Ok(())
     }
 }
@@ -194,6 +424,31 @@ impl VideoSink for GliumVideoSink {
     }
 
     fn present(&mut self, frame: VideoFrame, pixels: &[u8]) -> Result<(), Self::Error> {
+        self.present_cadenced(frame, pixels, cadence::wire_cadence(frame))
+    }
+}
+
+impl GliumVideoSink {
+    /// Uploads one reconstructed picture and retains its complete output cadence.
+    /// # Errors
+    /// Returns an error for invalid cadence, frame metadata, or graphics work.
+    pub fn present_cadenced(
+        &mut self,
+        frame: VideoFrame,
+        pixels: &[u8],
+        cadence: dvd_p4_mpeg2::PresentationCadence,
+    ) -> Result<(), VideoSinkError> {
+        let state = cadence::CadenceState {
+            frame,
+            cadence,
+            unit: 0,
+        };
+        if state.count() == 0
+            || state.count() > 3
+            || frame.duration_90khz < u32::from(state.count())
+        {
+            return Err(VideoSinkError::InvalidConfiguration);
+        }
         if frame.epoch != self.config.epoch {
             return Err(VideoSinkError::StaleEpoch {
                 expected: self.config.epoch,
@@ -212,24 +467,39 @@ impl VideoSink for GliumVideoSink {
         }
         let planes = plane_ranges(self.config, pixels.len())?;
         write_plane(
-            &self.y,
+            &mut self.y,
             &pixels[planes.y],
             u32::from(self.config.width),
             u32::from(self.config.height),
         );
         write_plane(
-            &self.cb,
+            &mut self.cb,
             &pixels[planes.cb],
             u32::from(self.config.width / 2),
             u32::from(self.config.height / 2),
         );
         write_plane(
-            &self.cr,
+            &mut self.cr,
             &pixels[planes.cr],
             u32::from(self.config.width / 2),
             u32::from(self.config.height / 2),
         );
 
+        if self.cadence.is_none() {
+            eprintln!(
+                "video source cadence={cadence:?} output_scan={:?} render_fields={} field_phase=unverified",
+                self.output_info.scan,
+                self.field_output()
+            );
+        }
+        self.cadence = Some(state);
+        self.ensure_raster()?;
+        // Initialize both field slots after a flush or resize. Later pictures
+        // update only their first field and retain the other slot.
+        if self.raster_dimensions == (0, 0) {
+            return Err(VideoSinkError::InvalidConfiguration);
+        }
+        self.render_unit(false)?;
         self.redraw()
     }
 }
@@ -239,15 +509,19 @@ impl GliumVideoSink {
     ///
     /// # Errors
     /// Returns a graphics backend error.
+    #[allow(clippy::cast_precision_loss)]
     pub fn redraw(&self) -> Result<(), VideoSinkError> {
         let dimensions = self.display.get_framebuffer_dimensions();
-        let scale = aspect_scale(self.config, dimensions);
+        let Some(raster) = &self.raster else {
+            return self.clear();
+        };
+        let viewport = self.viewport(dimensions);
         let uniforms = uniform! {
-            y_plane: plane_sampler(&self.y),
-            cb_plane: plane_sampler(&self.cb),
-            cr_plane: plane_sampler(&self.cr),
-            dvd_overlay: plane_sampler(&self.dvd_overlay),
-            display_scale: scale,
+            raster: plane_sampler(raster, self.sampler_objects),
+            dvd_overlay: plane_sampler(&self.dvd_overlay, self.sampler_objects),
+            output_size: [dimensions.0 as f32, dimensions.1 as f32],
+            source_size: [f32::from(self.config.width), f32::from(self.config.height)],
+            viewport: viewport,
         };
         let mut target = self.display.draw();
         target.clear_color(0.0, 0.0, 0.0, 1.0);
@@ -255,7 +529,7 @@ impl GliumVideoSink {
             .draw(
                 &self.vertices,
                 self.indices,
-                &self.program,
+                &self.blit_program,
                 &uniforms,
                 &DrawParameters::default(),
             )
@@ -316,10 +590,8 @@ pub fn run_video_probe(duration: Duration) -> Result<(), VideoSinkError> {
     let event_loop = EventLoop::builder()
         .build()
         .map_err(|error| VideoSinkError::Backend(error.to_string()))?;
-    let (window, display) = glium::backend::glutin::SimpleWindowBuilder::new()
-        .with_title("dvd-p4 video probe")
-        .with_inner_size(800, 600)
-        .build(&event_loop);
+    let (window, display, output_pixel_aspect) =
+        create_window(&event_loop, "dvd-p4 video probe", (800, 600))?;
     let config = probe_config();
     let frame = VideoFrame {
         epoch: config.epoch,
@@ -331,9 +603,11 @@ pub fn run_video_probe(duration: Duration) -> Result<(), VideoSinkError> {
         picture_flags: VideoFrame::PROGRESSIVE_FRAME,
     };
     let pixels = probe_frame(config)?;
-    let mut sink = GliumVideoSink::new(display, config)?;
+    let mut sink = GliumVideoSink::new(display, config, output_pixel_aspect)?;
     let deadline = std::time::Instant::now() + duration;
     let mut presented = false;
+    let failure = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let loop_failure = std::rc::Rc::clone(&failure);
 
     #[allow(deprecated)]
     event_loop
@@ -344,8 +618,13 @@ pub fn run_video_probe(duration: Duration) -> Result<(), VideoSinkError> {
                     WindowEvent::CloseRequested => target.exit(),
                     WindowEvent::Resized(size) => sink.resize((size.width, size.height)),
                     WindowEvent::RedrawRequested if !presented => {
-                        if let Err(error) = sink.present(frame, &pixels) {
+                        if let Err(error) = sink
+                            .refresh_output(&window)
+                            .and_then(|_| probe_fields::verify(&mut sink, frame))
+                            .and_then(|()| sink.present(frame, &pixels))
+                        {
                             eprintln!("video probe presentation failed: {error}");
+                            *loop_failure.borrow_mut() = Some(error);
                             target.exit();
                         }
                         presented = true;
@@ -357,7 +636,9 @@ pub fn run_video_probe(duration: Duration) -> Result<(), VideoSinkError> {
                 _ => {}
             }
         })
-        .map_err(|error| VideoSinkError::Backend(error.to_string()))
+        .map_err(|error| VideoSinkError::Backend(error.to_string()))?;
+    let error = failure.borrow_mut().take();
+    error.map_or(Ok(()), Err)
 }
 
 /// Bounded command sent from the link/session worker to the main-thread video
@@ -465,13 +746,21 @@ fn proxy_pointer_input(
     position: (f64, f64),
     config: VideoConfig,
     framebuffer: (u32, u32),
+    output_pixel_aspect: (u32, u32),
+    field_output: bool,
     activate: bool,
 ) -> Option<ProxyControl> {
-    let viewport = dvd_p4_player_core::geometry::Viewport::fit(
+    let viewport = dvd_p4_player_core::geometry::Viewport::fit_with_pixel_aspect(
         (config.width, config.height),
         (config.display_aspect_num, config.display_aspect_den),
         framebuffer,
+        output_pixel_aspect,
     )?;
+    let viewport = if field_output {
+        viewport.field_aligned()
+    } else {
+        viewport
+    };
     let (x, y) = viewport.source_point(position.0, position.1)?;
     Some(ProxyControl::Nav(NavAction::Point {
         x: x.floor() as u16,
@@ -501,10 +790,7 @@ pub fn run_video_session(
     let event_loop = EventLoop::builder()
         .build()
         .map_err(|error| VideoSinkError::Backend(error.to_string()))?;
-    let (window, display) = glium::backend::glutin::SimpleWindowBuilder::new()
-        .with_title("dvd-p4")
-        .with_inner_size(960, 720)
-        .build(&event_loop);
+    let (window, display, output_pixel_aspect) = create_window(&event_loop, "dvd-p4", (960, 720))?;
     let mut display = Some(display);
     let mut sink: Option<GliumVideoSink> = None;
     let mut queued = VecDeque::new();
@@ -526,6 +812,7 @@ pub fn run_video_session(
     let mut subtitles_enabled = true;
     let mut last_caption_pts = 0;
     let mut presentation_gate = None;
+    let mut active_timing: Option<(VideoFrame, Arc<dyn VideoTiming>, u64, i128)> = None;
 
     #[allow(deprecated)]
     event_loop
@@ -560,6 +847,8 @@ pub fn run_video_session(
                             (position.x, position.y),
                             renderer.config,
                             (window.inner_size().width, window.inner_size().height),
+                            renderer.output_pixel_aspect,
+                            renderer.field_output(),
                             false,
                         )
                     {
@@ -577,6 +866,8 @@ pub fn run_video_session(
                             position,
                             renderer.config,
                             (window.inner_size().width, window.inner_size().height),
+                            renderer.output_pixel_aspect,
+                            renderer.field_output(),
                             true,
                         )
                         && (!pending_controls.is_empty() || controls.try_send(command).is_err())
@@ -611,6 +902,23 @@ pub fn run_video_session(
                     }
                 }
                 Event::AboutToWait => {
+                    if let Some(renderer) = &mut sink {
+                        if let Err(error) = renderer.refresh_output(&window) {
+                            send_feedback(&feedback, VideoFeedback::Failed(error.to_string()));
+                            target.exit(); return;
+                        }
+                        if let Some((frame, clock, pause_offset, target_ns)) = &active_timing
+                            && !clock.is_paused()
+                        {
+                            let shifted = *target_ns + i128::from(clock.pause_offset_ns().saturating_sub(*pause_offset));
+                            let elapsed = (i128::from(clock.monotonic_now_ns()) - shifted).max(0);
+                            let pts = frame.pts_90khz.saturating_add(u64::try_from(elapsed * 90_000 / 1_000_000_000).unwrap_or(u64::MAX));
+                            if let Err(error) = renderer.advance(pts) {
+                                send_feedback(&feedback, VideoFeedback::Failed(error.to_string()));
+                                target.exit(); return;
+                            }
+                        }
+                    }
                     while let Some(command) = pending_controls.front().copied() {
                         if controls.try_send(command).is_err() {
                             break;
@@ -629,6 +937,8 @@ pub fn run_video_session(
                         match command {
                             VideoCommand::Flush(epoch) => {
                                 queued.clear();
+                                active_timing = None;
+                                if let Some(renderer) = &mut sink { renderer.flush_cadence(); }
                                 headroom.clear();
                                 pending_menu_overlay = None;
                                 send_feedback(&feedback, VideoFeedback::Flushed(epoch));
@@ -685,6 +995,7 @@ pub fn run_video_session(
                                 }
                             }
                             VideoCommand::Configure(config) => {
+                                active_timing = None;
                                 display_window_start = std::time::Instant::now();
                                 display_window_presented = 0;
                                 display_window_dropped = 0;
@@ -699,7 +1010,12 @@ pub fn run_video_session(
                                 let result = if let Some(renderer) = &mut sink {
                                     renderer.reconfigure(config)
                                 } else if let Some(initial_display) = display.take() {
-                                    GliumVideoSink::new(initial_display, config).map(|renderer| {
+                                    GliumVideoSink::new(
+                                        initial_display,
+                                        config,
+                                        output_pixel_aspect,
+                                    )
+                                    .map(|renderer| {
                                         sink = Some(renderer);
                                     })
                                 } else {
@@ -859,6 +1175,7 @@ pub fn run_video_session(
                         }
                         let started = std::time::Instant::now();
                         let outcome = result.and_then(|renderer| {
+                            renderer.refresh_output(&window)?;
                             let forced =
                                 scheduled.frame.picture_flags & VideoFrame::FORCED_DVD_OVERLAY != 0;
                             let changed = last_overlay_forced != forced
@@ -890,6 +1207,7 @@ pub fn run_video_session(
                         }
                         match outcome {
                             Ok(()) => {
+                                active_timing = Some((scheduled.frame, Arc::clone(&scheduled.clock), scheduled.pause_offset_ns, scheduled.target_ns));
                                 if timed {
                                     headroom.render_done.record(
                                         signed_headroom_us(
@@ -951,7 +1269,22 @@ pub fn run_video_session(
                             return;
                         }
                     }
-                    if ending && queued.is_empty() {
+                    let mut pending_unit = false;
+                    if let (Some(renderer), Some((frame, clock, pause_offset, target_ns))) = (&sink, &active_timing)
+                        && let Some(pts) = renderer.next_unit_pts()
+                    {
+                        pending_unit = true;
+                        if !clock.is_paused() {
+                            let deadline = *target_ns + i128::from(clock.pause_offset_ns().saturating_sub(*pause_offset))
+                                + i128::from(pts.saturating_sub(frame.pts_90khz)) * 1_000_000_000 / 90_000;
+                            let remaining = clock.remaining_until(u64::try_from(deadline.max(0)).unwrap_or(u64::MAX));
+                            let wake = std::time::Instant::now() + remaining;
+                            if !matches!(target.control_flow(), ControlFlow::WaitUntil(old) if old <= wake) {
+                                target.set_control_flow(ControlFlow::WaitUntil(wake));
+                            }
+                        }
+                    }
+                    if ending && queued.is_empty() && !pending_unit {
                         send_feedback(&feedback, VideoFeedback::Drained);
                         target.exit();
                     }
@@ -1121,7 +1454,12 @@ fn validate_config(config: VideoConfig) -> Result<(), VideoSinkError> {
     }
 }
 
-/// Allocates a mutable single-channel plane texture with an initial upload.
+struct PlaneTexture {
+    texture: Texture2d,
+    rgba_upload: Option<Vec<u8>>,
+}
+
+/// Allocates a mutable plane texture with an initial upload.
 ///
 /// The texture is created through the immediate-data path rather than
 /// `empty_with_format`: at least one GLES 3.2 driver accepts
@@ -1131,9 +1469,9 @@ fn plane_texture(
     display: &WindowDisplay,
     width: u32,
     height: u32,
-) -> Result<Texture2d, VideoSinkError> {
+) -> Result<PlaneTexture, VideoSinkError> {
     let zero = vec![0_u8; width as usize * height as usize];
-    Texture2d::with_format(
+    let single_channel = Texture2d::with_format(
         display,
         RawImage2d {
             data: Cow::Owned(zero),
@@ -1143,12 +1481,46 @@ fn plane_texture(
         },
         UncompressedFloatFormat::U8,
         MipmapsOption::NoMipmap,
-    )
-    .map_err(backend)
+    );
+    match single_channel {
+        Ok(texture) => Ok(PlaneTexture {
+            texture,
+            rgba_upload: None,
+        }),
+        Err(glium::texture::TextureCreationError::FormatNotSupported) => {
+            // GLES 2.0 can lack R8. The shaders read only the red channel.
+            // Keep one upload buffer per plane and reuse it for each frame.
+            let rgba_upload = vec![0_u8; width as usize * height as usize * 4];
+            let texture = Texture2d::with_mipmaps(
+                display,
+                RawImage2d {
+                    data: Cow::Borrowed(&rgba_upload),
+                    width,
+                    height,
+                    format: ClientFormat::U8U8U8U8,
+                },
+                MipmapsOption::NoMipmap,
+            )
+            .map_err(backend)?;
+            Ok(PlaneTexture {
+                texture,
+                rgba_upload: Some(rgba_upload),
+            })
+        }
+        Err(error) => Err(backend(error)),
+    }
 }
 
-fn write_plane(texture: &Texture2d, bytes: &[u8], width: u32, height: u32) {
-    texture.write(
+fn write_plane(plane: &mut PlaneTexture, bytes: &[u8], width: u32, height: u32) {
+    let (bytes, format) = if let Some(rgba) = plane.rgba_upload.as_mut() {
+        for (pixel, value) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(bytes) {
+            pixel[0] = *value;
+        }
+        (rgba.as_slice(), ClientFormat::U8U8U8U8)
+    } else {
+        (bytes, ClientFormat::U8)
+    };
+    plane.texture.write(
         glium::Rect {
             left: 0,
             bottom: 0,
@@ -1159,7 +1531,7 @@ fn write_plane(texture: &Texture2d, bytes: &[u8], width: u32, height: u32) {
             data: Cow::Borrowed(bytes),
             width,
             height,
-            format: ClientFormat::U8,
+            format,
         },
     );
 }
@@ -1184,85 +1556,31 @@ fn rgba_texture(
     .map_err(backend)
 }
 
-fn plane_sampler(texture: &Texture2d) -> Sampler<'_, Texture2d> {
-    texture
-        .sampled()
-        .wrap_function(SamplerWrapFunction::Clamp)
-        .minify_filter(MinifySamplerFilter::Linear)
-        .magnify_filter(MagnifySamplerFilter::Linear)
+struct PlaneSampler<'a> {
+    texture: &'a Texture2d,
+    behavior: Option<SamplerBehavior>,
 }
 
-fn yuv_program(display: &WindowDisplay) -> Result<Program, VideoSinkError> {
-    const VERTEX_140: &str = r"
-        #version 140
-        in vec2 position;
-        in vec2 tex_coord;
-        out vec2 v_tex_coord;
-        uniform vec2 display_scale;
-        void main() {
-            v_tex_coord = tex_coord;
-            gl_Position = vec4(position * display_scale, 0.0, 1.0);
-        }
-    ";
-    const FRAGMENT_140: &str = r"
-        #version 140
-        in vec2 v_tex_coord;
-        out vec4 color;
-        uniform sampler2D y_plane;
-        uniform sampler2D cb_plane;
-        uniform sampler2D cr_plane;
-        uniform sampler2D dvd_overlay;
-        void main() {
-            float y = 1.164383 * (texture(y_plane, v_tex_coord).r - 0.062745);
-            float cb = texture(cb_plane, v_tex_coord).r - 0.5;
-            float cr = texture(cr_plane, v_tex_coord).r - 0.5;
-            vec3 rgb = vec3(
-                y + 1.596027 * cr,
-                y - 0.391762 * cb - 0.812968 * cr,
-                y + 2.017232 * cb
-            );
-            vec4 overlay = texture(dvd_overlay, v_tex_coord);
-            color = vec4(mix(clamp(rgb, 0.0, 1.0), overlay.rgb, overlay.a), 1.0);
-        }
-    ";
-    const VERTEX_ES_100: &str = r"
-        #version 100
-        attribute vec2 position;
-        attribute vec2 tex_coord;
-        varying vec2 v_tex_coord;
-        uniform vec2 display_scale;
-        void main() {
-            v_tex_coord = tex_coord;
-            gl_Position = vec4(position * display_scale, 0.0, 1.0);
-        }
-    ";
-    const FRAGMENT_ES_100: &str = r"
-        #version 100
-        precision mediump float;
-        varying vec2 v_tex_coord;
-        uniform sampler2D y_plane;
-        uniform sampler2D cb_plane;
-        uniform sampler2D cr_plane;
-        uniform sampler2D dvd_overlay;
-        void main() {
-            float y = 1.164383 * (texture2D(y_plane, v_tex_coord).r - 0.062745);
-            float cb = texture2D(cb_plane, v_tex_coord).r - 0.5;
-            float cr = texture2D(cr_plane, v_tex_coord).r - 0.5;
-            vec3 rgb = vec3(
-                y + 1.596027 * cr,
-                y - 0.391762 * cb - 0.812968 * cr,
-                y + 2.017232 * cb
-            );
-            vec4 overlay = texture2D(dvd_overlay, v_tex_coord);
-            gl_FragColor = vec4(mix(clamp(rgb, 0.0, 1.0), overlay.rgb, overlay.a), 1.0);
-        }
-    ";
+impl AsUniformValue for PlaneSampler<'_> {
+    fn as_uniform_value(&self) -> UniformValue<'_> {
+        UniformValue::Texture2d(self.texture, self.behavior)
+    }
+}
 
-    program!(display,
-        140 => { vertex: VERTEX_140, fragment: FRAGMENT_140 },
-        100 es => { vertex: VERTEX_ES_100, fragment: FRAGMENT_ES_100 },
-    )
-    .map_err(backend)
+fn plane_sampler(texture: &Texture2d, sampler_objects: bool) -> PlaneSampler<'_> {
+    PlaneSampler {
+        texture,
+        behavior: sampler_objects.then_some(SamplerBehavior {
+            wrap_function: (
+                SamplerWrapFunction::Clamp,
+                SamplerWrapFunction::Clamp,
+                SamplerWrapFunction::Clamp,
+            ),
+            minify_filter: MinifySamplerFilter::Linear,
+            magnify_filter: MagnifySamplerFilter::Linear,
+            ..SamplerBehavior::default()
+        }),
+    }
 }
 
 struct PlaneRanges {
@@ -1292,12 +1610,18 @@ fn plane_ranges(config: VideoConfig, actual: usize) -> Result<PlaneRanges, Video
     })
 }
 
+#[cfg(test)]
 #[allow(clippy::cast_possible_truncation)] // Scale is bounded to 0..=1.
-fn aspect_scale(config: VideoConfig, framebuffer: (u32, u32)) -> [f32; 2] {
-    dvd_p4_player_core::geometry::Viewport::fit(
+fn aspect_scale(
+    config: VideoConfig,
+    framebuffer: (u32, u32),
+    output_pixel_aspect: (u32, u32),
+) -> [f32; 2] {
+    dvd_p4_player_core::geometry::Viewport::fit_with_pixel_aspect(
         (config.width, config.height),
         (config.display_aspect_num, config.display_aspect_den),
         framebuffer,
+        output_pixel_aspect,
     )
     .map_or([0.0, 0.0], |v| {
         [
@@ -1447,7 +1771,7 @@ mod tests {
             display_aspect_den: 9,
         };
         assert_eq!(
-            proxy_pointer_input((400.0, 300.0), config, (800, 600), true),
+            proxy_pointer_input((400.0, 300.0), config, (800, 600), (1, 1), false, true),
             Some(ProxyControl::Nav(NavAction::Point {
                 x: 360,
                 y: 240,
@@ -1455,7 +1779,7 @@ mod tests {
             }))
         );
         assert_eq!(
-            proxy_pointer_input((400.0, 50.0), config, (800, 600), false),
+            proxy_pointer_input((400.0, 50.0), config, (800, 600), (1, 1), false, false),
             None
         );
     }
@@ -1494,9 +1818,30 @@ mod tests {
     #[test]
     fn display_aspect_preserves_letterbox_and_pillarbox() {
         let config = probe_config();
-        assert_scale(aspect_scale(config, (800, 600)), [1.0, 1.0]);
-        assert_scale(aspect_scale(config, (1_600, 900)), [0.75, 1.0]);
-        assert_scale(aspect_scale(config, (600, 800)), [1.0, 0.5625]);
+        assert_scale(aspect_scale(config, (800, 600), (1, 1)), [1.0, 1.0]);
+        assert_scale(aspect_scale(config, (1_600, 900), (1, 1)), [0.75, 1.0]);
+        assert_scale(aspect_scale(config, (600, 800), (1, 1)), [1.0, 0.5625]);
+    }
+
+    #[test]
+    fn composite_rendering_and_pointer_mapping_agree() {
+        let mut config = probe_config();
+        assert_scale(aspect_scale(config, (720, 480), (8, 9)), [1.0, 1.0]);
+        config.display_aspect_num = 16;
+        config.display_aspect_den = 9;
+        assert_scale(aspect_scale(config, (720, 480), (8, 9)), [1.0, 0.75]);
+        assert_eq!(
+            proxy_pointer_input((360.0, 60.0), config, (720, 480), (8, 9), true, true),
+            Some(ProxyControl::Nav(NavAction::Point {
+                x: 360,
+                y: 0,
+                activate: true
+            })),
+        );
+        assert_eq!(
+            proxy_pointer_input((360.0, 59.0), config, (720, 480), (8, 9), true, true),
+            None,
+        );
     }
 
     #[test]

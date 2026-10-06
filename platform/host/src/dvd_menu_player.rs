@@ -44,6 +44,9 @@ impl Player {
             resume_tick,
         });
         self.buffers.reset(epoch);
+        if let Some(renderer) = &mut self.renderer {
+            renderer.flush_cadence();
+        }
         self.audio.set_paused(self.paused_at.is_some())?;
         self.timeline = AudioTimeline::new(self.audio.config(epoch));
         self.title = route.position.title;
@@ -317,17 +320,11 @@ impl Player {
         if self.navigation.is_none() || self.menu_timing.action_pending() {
             return Ok(());
         }
-        let Some(config) = self.config else {
-            return Ok(());
-        };
-        let Some(viewport) = dvd_p4_player_core::geometry::Viewport::fit(
-            (config.width, config.height),
-            (config.display_aspect_num, config.display_aspect_den),
-            self.framebuffer,
-        ) else {
-            return Ok(());
-        };
-        let Some((x, y)) = viewport.source_point(self.cursor.0, self.cursor.1) else {
+        let Some((x, y)) = self
+            .renderer
+            .as_ref()
+            .and_then(|renderer| renderer.source_point(self.cursor))
+        else {
             return Ok(());
         };
         self.select_button(MenuInput::Point { x, y, activate })?;
