@@ -114,6 +114,9 @@ Ignored engine tests accept `DVDP4_AC3_ISO` (5.1 on track 2) and
 `python3 tools/ac3/generate-dvd.py` and
 `python3 tools/dts/generate-dvd.py --output work/dts-51-dvd --channels 6`.
 
+A physical MP2 DVD check on 2026-10-05 reached 6,600 coded pictures on P4;
+the host reported zero audio silence or stalls.
+
 A six-second video route with 0.25 seconds of audio exercises the open
 credit-backpressure failure:
 

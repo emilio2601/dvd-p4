@@ -204,6 +204,13 @@ stereo S16LE. Mono duplicates left/right; local six-channel output uses
 front left/right. Missing frames, format/PTS mismatch, or incomplete final
 frames fail; host chapter cuts permit partial tails. Mode 3 is rejected.
 
+P4 enables `fast-synthesis`: 32 matrix rows produce all 64 through cosine
+symmetry (ISO/IEC 11172-3:1993, 2.4.3.3.5, Figure A.2). Tests compare finite
+subband inputs against the 64-row scalar reference and check fixture PCM.
+`ring-history` indexes 16 history blocks instead of copying 960 values
+per slot. Tests compare PCM and logical history with the shift kernel across
+ring wraps.
+
 DVD IFO uses the [DVD-Book exception](PROVENANCE.md) and Book edition
 listed under LPCM. Coding mode 2 comes from Courtier-Dutton,
 [IFO headers](https://dvd.sourceforge.net/dvdinfo/ifo.html)

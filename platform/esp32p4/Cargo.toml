@@ -49,7 +49,7 @@ dvd-p4-frame-pool = { path = "../../crates/frame-pool" }
 dvd-p4-media-io = { path = "../../crates/media-io" }
 dvd-p4-mmc = { path = "../../crates/mmc" }
 dvd-p4-mpeg-ps = { path = "../../crates/mpeg-ps" }
-dvd-p4-mp2 = { path = "../../crates/mp2" }
+dvd-p4-mp2 = { path = "../../crates/mp2", features = ["fast-synthesis", "ring-history"] }
 dvd-p4-mpeg2 = { path = "../../crates/mpeg2", default-features = false }
 dvd-p4-player-core = { path = "../../crates/player-core" }
 dvd-p4-udf = { path = "../../crates/udf" }
