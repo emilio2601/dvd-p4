@@ -11,9 +11,9 @@ use std::{
 
 use dvd_p4_companion_protocol::{
     AudioConfig, AudioData, Capabilities, ChapterSelection, Clock, Credit, CreditStream, EndStream,
-    ErrorCode, FLAG_END, Frame, FrameHeader, FrameKind, HEADER_LEN, MAGIC, MmcWireError,
-    ProtocolError, SelectionResult, VideoConfig, VideoFrame, WireMmcRequest, decode_audio_data,
-    decode_error, decode_mmc_data,
+    ErrorCode, FLAG_END, Frame, FrameHeader, FrameKind, HEADER_LEN, MAGIC, MenuState, MmcWireError,
+    NavAction, NavInput, ProtocolError, SelectionResult, VideoConfig, VideoFrame, WireMmcRequest,
+    decode_audio_data, decode_error, decode_mmc_data,
 };
 use dvd_p4_mmc::DataDirection;
 use dvd_p4_player_core::presentation::{
@@ -28,6 +28,7 @@ use dvd_p4_player_core::{
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ProxyControl {
     Direct(PlayerCommand),
+    Nav(NavAction),
     TogglePause,
     SeekBySeconds(i64),
     ChapterBy(i8),
@@ -232,9 +233,11 @@ pub enum SessionAction<'a> {
         data: Vec<u8>,
     },
     /// The P4 is holding an indefinite menu still for user input.
-    MenuWaiting {
-        count: u8,
-        preferred: u8,
+    MenuState(MenuState),
+    MenuOverlay {
+        epoch: u32,
+        pixels: Vec<u8>,
+        forced: bool,
     },
     /// Configure or replace the audio sink for an epoch.
     AudioConfig(AudioConfig),
@@ -335,6 +338,14 @@ struct PendingVideo {
 }
 
 #[derive(Debug)]
+struct PendingMenuOverlay {
+    epoch: u32,
+    rectangle: OverlayRect,
+    forced: bool,
+    pixels: Vec<u8>,
+}
+
+#[derive(Debug)]
 enum MmcState {
     Receiving {
         id: u32,
@@ -365,7 +376,9 @@ pub struct PlaybackSession {
     subtitle_selection: Option<SubtitleSelectionResult>,
     pending_seek: Option<(u32, u32)>,
     audio_selection: Option<AudioSelectionResult>,
-    menu_waiting: bool,
+    menu_state: Option<MenuState>,
+    pending_menu_overlay: Option<PendingMenuOverlay>,
+    discard_menu_overlay: bool,
     overlay_reuse: bool,
     next_control_id: u32,
 }
@@ -404,7 +417,9 @@ impl PlaybackSession {
             subtitle_selection: None,
             pending_seek: None,
             audio_selection: None,
-            menu_waiting: false,
+            menu_state: None,
+            pending_menu_overlay: None,
+            discard_menu_overlay: false,
             overlay_reuse: false,
             next_control_id: 1,
         }
@@ -432,6 +447,11 @@ impl PlaybackSession {
         if self.phase == Phase::AwaitHello {
             return self.accept_hello(frame);
         }
+        if self.pending_menu_overlay.is_some() && frame.header.kind != FrameKind::MenuOverlay {
+            return Err(PlaybackProtocolError::InvalidState(
+                "menu overlay chunk interrupted",
+            ));
+        }
 
         match frame.header.kind {
             FrameKind::Hello | FrameKind::Capabilities => Err(PlaybackProtocolError::InvalidState(
@@ -443,12 +463,13 @@ impl PlaybackSession {
             | FrameKind::Seek
             | FrameKind::SetOverlayState
             | FrameKind::SelectSubtitle
-            | FrameKind::ActivateMenuButton
+            | FrameKind::NavInput
             | FrameKind::OverlayRefresh => Err(PlaybackProtocolError::InvalidState(
                 "host received control command",
             )),
             FrameKind::SelectionResult => self.accept_selection(frame),
-            FrameKind::MenuWaiting => self.accept_menu_waiting(frame),
+            FrameKind::MenuState => self.accept_menu_state(frame),
+            FrameKind::MenuOverlay => self.accept_menu_overlay(frame),
             FrameKind::SeekResult => self.accept_seek(frame),
             FrameKind::SubtitleSelectionResult => self.accept_subtitle_selection(frame),
             FrameKind::PauseState => self.accept_pause(frame),
@@ -475,17 +496,29 @@ impl PlaybackSession {
         }
     }
 
-    /// Registers a menu activation. Button zero selects the authored default.
+    /// Registers one semantic navigator input.
     /// # Errors
     /// Rejects an unavailable menu session, invalid button, or exhausted ID.
-    pub fn request_menu_button(&mut self, button: u8) -> Result<u32, PlaybackProtocolError> {
-        if self.host_capabilities.features & dvd_p4_companion_protocol::features::FIRST_PLAY == 0
-            || self.selection.is_none()
+    pub fn request_nav_input(
+        &mut self,
+        action: NavAction,
+    ) -> Result<(u32, NavInput), PlaybackProtocolError> {
+        let valid = match action {
+            NavAction::Select(button) => (1..=36).contains(&button),
+            NavAction::Point { x, y, .. } => self
+                .video
+                .as_ref()
+                .is_some_and(|video| x < video.config.width && y < video.config.height),
+            _ => true,
+        };
+        if self.host_capabilities.features & dvd_p4_companion_protocol::features::MENU_INPUT == 0
+            || self.video.is_none()
             || self.phase != Phase::Active
-            || button > 36
+            || !valid
+            || (action != NavAction::RootMenu && !self.menu_state.is_some_and(|state| state.menu))
         {
             return Err(PlaybackProtocolError::InvalidState(
-                "menu button is not ready",
+                "navigation input is not ready",
             ));
         }
         let id = self.next_control_id;
@@ -494,26 +527,160 @@ impl PlaybackSession {
             .ok_or(PlaybackProtocolError::InvalidState(
                 "menu request ID overflow",
             ))?;
-        self.menu_waiting = false;
-        Ok(id)
+        let input = NavInput {
+            epoch: self
+                .video_epoch()
+                .ok_or(PlaybackProtocolError::InvalidState("video epoch absent"))?,
+            action,
+        };
+        Ok((id, input))
     }
 
-    fn accept_menu_waiting(
+    fn accept_menu_state(
         &mut self,
         frame: Frame<'_>,
     ) -> Result<SessionAction<'static>, PlaybackProtocolError> {
-        require_fixed(&frame, FrameKind::MenuWaiting, 2)?;
-        let [count, preferred] = *<&[u8; 2]>::try_from(frame.payload)
-            .map_err(|_| PlaybackProtocolError::InvalidState("menu state length"))?;
-        if self.host_capabilities.features & dvd_p4_companion_protocol::features::FIRST_PLAY == 0
-            || self.selection.is_none()
-            || count > 36
-            || preferred > count
+        require_fixed(&frame, FrameKind::MenuState, MenuState::LEN)?;
+        let state = MenuState::decode(frame.payload)?;
+        if self.host_capabilities.features & dvd_p4_companion_protocol::features::MENU_INPUT == 0
+            || self.video_epoch() != Some(state.epoch)
         {
-            return Err(PlaybackProtocolError::InvalidState("invalid menu still"));
+            return Err(PlaybackProtocolError::InvalidState("invalid menu state"));
         }
-        self.menu_waiting = true;
-        Ok(SessionAction::MenuWaiting { count, preferred })
+        self.menu_state = Some(state);
+        Ok(SessionAction::MenuState(state))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn accept_menu_overlay(
+        &mut self,
+        frame: Frame<'_>,
+    ) -> Result<SessionAction<'static>, PlaybackProtocolError> {
+        let bytes = frame.payload;
+        if self.discard_menu_overlay {
+            if frame.header.flags == FLAG_END {
+                self.discard_menu_overlay = false;
+            }
+            return Ok(SessionAction::None);
+        }
+        if self.host_capabilities.features & dvd_p4_companion_protocol::features::MENU_INPUT == 0
+            || bytes.len() < 20
+            || frame.header.id != 0
+            || bytes[17..20] != [0; 3]
+            || bytes[16] > 1
+        {
+            return Err(PlaybackProtocolError::InvalidState("menu overlay header"));
+        }
+        let epoch = u32::from_le_bytes(bytes[..4].try_into().expect("four bytes"));
+        if !self
+            .menu_state
+            .is_some_and(|state| state.menu && state.epoch == epoch)
+        {
+            return Err(PlaybackProtocolError::InvalidState(
+                "menu overlay outside menu",
+            ));
+        }
+        let video = self
+            .video
+            .as_ref()
+            .ok_or(PlaybackProtocolError::InvalidState(
+                "menu overlay before video",
+            ))?;
+        if video.config.epoch != epoch || video.pending.is_some() {
+            return Err(PlaybackProtocolError::InvalidState(
+                "menu overlay epoch or picture",
+            ));
+        }
+        let rectangle = if bytes[4..12] == [0; 8] {
+            None
+        } else {
+            let rectangle = OverlayRect::decode(&bytes[4..12])?;
+            if !rectangle.fits(video.config.width, video.config.height) {
+                return Err(PlaybackProtocolError::InvalidState(
+                    "menu overlay rectangle",
+                ));
+            }
+            Some(rectangle)
+        };
+        let offset = u32::from_le_bytes(bytes[12..16].try_into().expect("four bytes")) as usize;
+        let forced = bytes[16] != 0;
+        if rectangle.is_none() {
+            if offset != 0
+                || bytes.len() != 20
+                || frame.header.flags != FLAG_END
+                || self.pending_menu_overlay.is_some()
+                || forced
+            {
+                return Err(PlaybackProtocolError::InvalidState("empty menu overlay"));
+            }
+            return Ok(SessionAction::MenuOverlay {
+                epoch,
+                pixels: Vec::new(),
+                forced: false,
+            });
+        }
+        let rectangle = rectangle.expect("nonempty rectangle");
+        if offset == 0 {
+            if self.pending_menu_overlay.is_some() {
+                return Err(PlaybackProtocolError::InvalidState(
+                    "menu overlay already pending",
+                ));
+            }
+            let mut pixels = Vec::new();
+            pixels
+                .try_reserve_exact(rectangle.byte_len())
+                .map_err(|_| PlaybackProtocolError::Allocation)?;
+            self.pending_menu_overlay = Some(PendingMenuOverlay {
+                epoch,
+                rectangle,
+                forced,
+                pixels,
+            });
+        }
+        let pending =
+            self.pending_menu_overlay
+                .as_mut()
+                .ok_or(PlaybackProtocolError::InvalidState(
+                    "menu overlay continuation",
+                ))?;
+        let data = &bytes[20..];
+        if pending.epoch != epoch
+            || pending.rectangle != rectangle
+            || pending.forced != forced
+            || offset != pending.pixels.len()
+            || data.is_empty()
+            || data.len() > rectangle.byte_len().saturating_sub(offset)
+        {
+            return Err(PlaybackProtocolError::InvalidState("menu overlay chunk"));
+        }
+        let complete = offset + data.len() == rectangle.byte_len();
+        if complete != (frame.header.flags == FLAG_END) {
+            return Err(PlaybackProtocolError::InvalidState("menu overlay END"));
+        }
+        pending.pixels.extend_from_slice(data);
+        if !complete {
+            return Ok(SessionAction::None);
+        }
+        let pending = self.pending_menu_overlay.take().expect("complete overlay");
+        let stride = usize::from(video.config.width) * 4;
+        let mut canvas = Vec::new();
+        canvas
+            .try_reserve_exact(stride * usize::from(video.config.height))
+            .map_err(|_| PlaybackProtocolError::Allocation)?;
+        canvas.resize(stride * usize::from(video.config.height), 0);
+        for (row, pixels) in pending
+            .pixels
+            .chunks_exact(usize::from(rectangle.width) * 4)
+            .enumerate()
+        {
+            let at = (usize::from(rectangle.y) + row) * stride + usize::from(rectangle.x) * 4;
+            canvas[at..at + pixels.len()].copy_from_slice(pixels);
+        }
+        Ok(SessionAction::MenuOverlay {
+            epoch,
+            pixels: canvas,
+            forced,
+        })
     }
 
     /// Registers one chapter command after the initial route is ready.
@@ -1010,6 +1177,9 @@ impl PlaybackSession {
     /// abandoned picture never advanced `last_id`, so the next `VideoFrame`
     /// identifier is still strictly greater and will be accepted.
     pub fn recover_after_drop(&mut self) -> Option<Credit> {
+        if self.pending_menu_overlay.take().is_some() {
+            self.discard_menu_overlay = true;
+        }
         if matches!(self.mmc, Some(MmcState::Receiving { .. })) {
             self.mmc = None;
         }
@@ -1081,7 +1251,7 @@ impl PlaybackSession {
     #[must_use]
     pub fn expects_peer_frames(&self) -> bool {
         self.phase != Phase::Ended
-            && !self.menu_waiting
+            && !self.menu_state.is_some_and(|state| state.waiting)
             && !matches!(self.mmc, Some(MmcState::Executing { .. }))
     }
 
@@ -1310,7 +1480,9 @@ impl PlaybackSession {
             overlay_refresh_pending: false,
             discarded_id: None,
         });
-        self.menu_waiting = false;
+        self.menu_state = None;
+        self.pending_menu_overlay = None;
+        self.discard_menu_overlay = false;
         Ok(SessionAction::VideoConfig(config))
     }
 
@@ -1637,6 +1809,11 @@ impl PlaybackSession {
                 "end stream while MMC request is live",
             ));
         }
+        if self.pending_menu_overlay.is_some() {
+            return Err(PlaybackProtocolError::InvalidState(
+                "end stream during menu overlay",
+            ));
+        }
         if self
             .video
             .as_ref()
@@ -1746,7 +1923,7 @@ mod runtime {
     use dvd_p4_player_core::{PresentationPolicy, VideoDecision};
 
     use super::{
-        Capabilities, Credit, DataDirection, Error, ErrorCode, FLAG_END, FrameKind,
+        Capabilities, Credit, DataDirection, Error, ErrorCode, FLAG_END, FrameKind, NavAction,
         PlaybackProtocolError, PlaybackSession, PlayerCommand, PresentationClock,
         PresentationError, ProtocolError, ProxyControl, SessionAction, fmt,
     };
@@ -2056,6 +2233,7 @@ mod runtime {
                 | dvd_p4_companion_protocol::features::OVERLAY_REUSE
                 | if first_play {
                     dvd_p4_companion_protocol::features::FIRST_PLAY
+                        | dvd_p4_companion_protocol::features::MENU_INPUT
                 } else {
                     0
                 },
@@ -2161,6 +2339,23 @@ mod runtime {
                 && session.audio_selection.is_some()
                 && let Ok(input) = controls.try_recv()
             {
+                let input = if let ProxyControl::Nav(action) = input {
+                    if session.menu_state.is_some_and(|state| state.menu)
+                        || action == NavAction::RootMenu
+                    {
+                        if let Ok((id, nav)) = session.request_nav_input(action) {
+                            send_payload(writer, FrameKind::NavInput, FLAG_END, id, &nav.encode())?;
+                        }
+                        continue;
+                    }
+                    match action {
+                        NavAction::Left => ProxyControl::ChapterBy(-1),
+                        NavAction::Right => ProxyControl::ChapterBy(1),
+                        _ => continue,
+                    }
+                } else {
+                    input
+                };
                 let command = resolve_proxy_control(
                     input,
                     &mut session,
@@ -2170,17 +2365,6 @@ mod runtime {
                 )?;
                 if let Some(command) = command {
                     match command {
-                        PlayerCommand::MenuButton(button) => {
-                            let id = session.request_menu_button(button)?;
-                            send_payload(
-                                writer,
-                                FrameKind::ActivateMenuButton,
-                                FLAG_END,
-                                id,
-                                &[button],
-                            )?;
-                            eprintln!("menu button request id={id} button={button}");
-                        }
                         PlayerCommand::Chapter(selection) => {
                             let id = session.request_chapter(selection)?;
                             send_payload(
@@ -2499,9 +2683,23 @@ mod runtime {
         }
         match action {
             SessionAction::None => {}
-            SessionAction::MenuWaiting { count, preferred } => eprintln!(
-                "menu waiting: {count} buttons, default {preferred}; press Enter or type button N"
+            SessionAction::MenuState(state) => eprintln!(
+                "menu state: {} buttons, selected {}, waiting={}",
+                state.count, state.selected, state.waiting
             ),
+            SessionAction::MenuOverlay {
+                epoch,
+                pixels,
+                forced,
+            } => {
+                video_commands
+                    .send(VideoCommand::MenuOverlay {
+                        epoch,
+                        pixels,
+                        forced,
+                    })
+                    .map_err(|_| PlaybackRunError::WorkerStopped)?;
+            }
             SessionAction::Seek { id, position } => eprintln!(
                 "seek result id={id} epoch={} tick_720khz={}",
                 position.epoch, position.tick_720khz
@@ -2547,11 +2745,10 @@ mod runtime {
                 result.chapters
             ),
             SessionAction::Hello(capabilities) => {
-                if session.host_capabilities().features
-                    & dvd_p4_companion_protocol::features::FIRST_PLAY
-                    != 0
-                    && capabilities.features & dvd_p4_companion_protocol::features::FIRST_PLAY == 0
-                {
+                let navigation_features = dvd_p4_companion_protocol::features::FIRST_PLAY
+                    | dvd_p4_companion_protocol::features::MENU_INPUT;
+                let required = session.host_capabilities().features & navigation_features;
+                if capabilities.features & required != required {
                     return Err(PlaybackProtocolError::UnsupportedCapabilities.into());
                 }
                 send_payload(
@@ -2876,10 +3073,7 @@ mod runtime {
         };
 
         let command = match input {
-            ProxyControl::Direct(PlayerCommand::MenuButton(button)) => session
-                .selection
-                .is_some_and(|selection| selection.chapters == 0)
-                .then_some(PlayerCommand::MenuButton(button)),
+            ProxyControl::Nav(_) => None,
             ProxyControl::Direct(command) => Some(command),
             ProxyControl::TogglePause => {
                 Some(PlayerCommand::Pause(!output_is_paused(audio, silent)))
@@ -5275,19 +5469,111 @@ mod tests {
     }
 
     #[test]
-    fn menu_waiting_suspends_silence_watchdog_until_button_request() {
+    fn menu_state_suspends_silence_watchdog_until_input() {
         let mut session = chapter_session();
-        session.host_capabilities.features |= dvd_p4_companion_protocol::features::FIRST_PLAY;
+        session.host_capabilities.features |= dvd_p4_companion_protocol::features::MENU_INPUT;
+        let state = MenuState {
+            epoch: session.video_epoch().unwrap(),
+            menu: true,
+            waiting: true,
+            count: 2,
+            selected: 1,
+        };
         assert_eq!(
-            session.accept(frame(FrameKind::MenuWaiting, FLAG_END, 0, &[2, 1])),
-            Ok(SessionAction::MenuWaiting {
-                count: 2,
-                preferred: 1,
-            })
+            session.accept(frame(FrameKind::MenuState, FLAG_END, 0, &state.encode())),
+            Ok(SessionAction::MenuState(state))
         );
         assert!(!session.expects_peer_frames());
-        assert_eq!(session.request_menu_button(0), Ok(1));
+        assert_eq!(
+            session
+                .request_nav_input(NavAction::Activate)
+                .map(|(id, _)| id),
+            Ok(1)
+        );
+        assert!(!session.expects_peer_frames());
+        let active = MenuState {
+            waiting: false,
+            ..state
+        };
+        session
+            .accept(frame(FrameKind::MenuState, FLAG_END, 0, &active.encode()))
+            .unwrap();
         assert!(session.expects_peer_frames());
+    }
+
+    #[test]
+    fn menu_overlay_chunks_redraw_the_last_picture_and_reject_bad_offsets() {
+        let mut session = configured_video_session(3);
+        session.host_capabilities.features |= dvd_p4_companion_protocol::features::MENU_INPUT;
+        let state = MenuState {
+            epoch: 3,
+            menu: true,
+            waiting: false,
+            count: 1,
+            selected: 1,
+        };
+        session
+            .accept(frame(FrameKind::MenuState, FLAG_END, 0, &state.encode()))
+            .unwrap();
+        let mut chunk = [0_u8; 24];
+        chunk[..4].copy_from_slice(&3_u32.to_le_bytes());
+        chunk[4..12].copy_from_slice(
+            &OverlayRect {
+                x: 1,
+                y: 0,
+                width: 1,
+                height: 2,
+            }
+            .encode(),
+        );
+        chunk[16] = 1;
+        chunk[20..].copy_from_slice(&[1, 2, 3, 255]);
+        assert_eq!(
+            session.accept(frame(FrameKind::MenuOverlay, 0, 0, &chunk)),
+            Ok(SessionAction::None)
+        );
+        chunk[12..16].copy_from_slice(&5_u32.to_le_bytes());
+        assert!(
+            session
+                .accept(frame(FrameKind::MenuOverlay, FLAG_END, 0, &chunk))
+                .is_err()
+        );
+        assert_eq!(session.recover_after_drop(), None);
+        chunk[12..16].copy_from_slice(&4_u32.to_le_bytes());
+        assert_eq!(
+            session.accept(frame(FrameKind::MenuOverlay, FLAG_END, 0, &chunk)),
+            Ok(SessionAction::None)
+        );
+
+        let mut session = configured_video_session(3);
+        session.host_capabilities.features |= dvd_p4_companion_protocol::features::MENU_INPUT;
+        session
+            .accept(frame(FrameKind::MenuState, FLAG_END, 0, &state.encode()))
+            .unwrap();
+        chunk[12..16].copy_from_slice(&0_u32.to_le_bytes());
+        assert_eq!(
+            session.accept(frame(FrameKind::MenuOverlay, 0, 0, &chunk)),
+            Ok(SessionAction::None)
+        );
+        chunk[12..16].copy_from_slice(&4_u32.to_le_bytes());
+        chunk[20..].copy_from_slice(&[4, 5, 6, 255]);
+        let mut expected = vec![0; 16];
+        expected[4..8].copy_from_slice(&[1, 2, 3, 255]);
+        expected[12..16].copy_from_slice(&[4, 5, 6, 255]);
+        assert_eq!(
+            session.accept(frame(FrameKind::MenuOverlay, FLAG_END, 0, &chunk)),
+            Ok(SessionAction::MenuOverlay {
+                epoch: 3,
+                pixels: expected,
+                forced: true
+            })
+        );
+        chunk[..4].copy_from_slice(&2_u32.to_le_bytes());
+        assert!(
+            session
+                .accept(frame(FrameKind::MenuOverlay, FLAG_END, 0, &chunk))
+                .is_err()
+        );
     }
 
     #[test]

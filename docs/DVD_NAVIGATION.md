@@ -76,44 +76,43 @@ packet formats.
 `play iso:IMAGE.iso` and `play DRIVE` follow first-play; `--first-play`
 requests it explicitly. `--title`, `--chapter`, and `--end-chapter` select
 direct entry. [Microsoft DVD Basics](https://learn.microsoft.com/en-us/windows/win32/directshow/dvd-basics)
-(accessed 2026-09-29) describes menu/title domains. Host controls are
-arrows, pointer, Enter, M root-menu call with title resume, and Escape. A
-menu call with no title-set menu keeps playback. The navigator runs
-first-play, buttons, stream selection, and menu/title returns. VM types 0–3
-include NOP, Goto,
-Break, Exit, title/menu jumps and calls, PGC/program/cell/chapter links,
-resume, stream/highlight selection, register moves, arithmetic, and
-comparisons. It rejects swap, random, counter mode, timers, parental
+(accessed 2026-09-29) describes menu/title domains. Controls are arrows, pointer, Enter, M root-menu call with title resume,
+and Escape. A title-set menu call keeps playback if the menu is absent.
+The navigator runs first-play, buttons, stream selection, and menu/title
+returns. VM types 0–3 include NOP, Goto, Break, Exit, title/menu jumps and
+calls, PGC/program/cell/chapter links, resume, stream/highlight selection,
+register moves, arithmetic, and comparisons. It rejects swap, random, counter mode, timers, parental
 operations, and combined types 4–6. Each table has a 1,024-instruction
 budget; command-only navigation has 128 transitions. On failure, registers
 keep their values.
 
-The host selects English or the first disc language and supports sequential
-cells, silent menus, stills, and loops. Menu video is 720x480 or 720x576.
-A 4:3 or 16:9 viewport transforms video, overlays, and button bounds.
-Letterbox/pan-and-scan button groups and reduced overlay coordinates are
-outside the subset. NAV sector, VOB, and cell IDs must match IFO; highlight
-timing requires NAV timestamps before wrap. Transitions advance the epoch.
+The host selects English or the first disc language. Routes support
+sequential cells, silent menus, stills, loops. Menu video is 720x480 or
+720x576; 4:3/16:9 viewports transform video, overlays, button bounds.
+Menus use native NAV groups and full overlay coordinates. NAV sector,
+VOB/cell IDs must match IFO; highlight times precede NAV timestamp wrap.
+Transitions advance the epoch.
 
 SourceForge PGC labels still time at `0xA2` and playback mode at `0xA3`;
 dvdauthor 0.7.2 places infinite still `0xFF` at `0xA3`. The project infers
 still time at `0xA3` and mode at `0xA2`. Still zero ends at once; 255 holds.
-Button activation waits 120 ms unpaused. At an indefinite P4 still, `enter`
-or video-window Enter activates the default;
-`button N` activates 1–36 after validation against the latest NAV. Input
-during route decode runs after the route. Host menu IFO cache holds 32 MiB;
-P4 uses 2 MiB sector-rounded PSRAM IFO allocations with least-recent
-eviction and 32 MiB retained handles. Failed reads or drive changes clear
-it. Host decode holds 16 events; the window holds 32 pictures and 64 NAV/SPU
+P4 accepts arrows, pointer hover/click, Enter, `button N` (1–36), and
+M or `menu` for root-menu calls. It follows active NAV links and bounds;
+[menu messages](COMPANION.md) carry state and highlight changes. Activation
+waits 120 ms unpaused. Root-menu calls interrupt title read-ahead and keep
+the resume position. Host IFO cache holds 32 MiB. P4 uses 2 MiB
+sector-rounded PSRAM allocations, least-recent eviction, and 32 MiB
+retained handles; failed reads or drive changes clear the cache.
+Host decode holds 16 events; the window holds 32 pictures and 64 NAV/SPU
 events of each kind.
 
 ## Subpictures and captions
 
-An SPU is a bitmap overlay with SPUH, four-colour runs, control sequences,
-palette/alpha, and field offsets. Assembly is at most 53,220 bytes and 256
-control blocks; regional colour command 07 is rejected. Coordinates have
-inclusive ends. SourceForge calls fields “small endian” but gives the
-least-significant byte last; authored streams confirm big-endian words.
+SPU bitmap overlays hold SPUH, four-colour runs, controls, palette/alpha,
+and field offsets. Assembly limits: 53,220 bytes, 256 control blocks;
+command 07 regional colour fails. Coordinate ends are inclusive.
+SourceForge's “small endian” description puts the least-significant byte
+last; generated streams confirm big-endian words.
 SPRM 2 bit 6 controls normal visibility. Forced SPU stays visible; this
 agrees with `spumux` 0.7.2 [options](https://dvdauthor.sourceforge.net/doc/spumux.html)
 (`force`, `start`/`end`, accessed 2026-09-18). SPRM 2 value 62 means no

@@ -391,6 +391,7 @@ fn serve(link_spec: &LinkSpec, drive_spec: &DriveSpec) -> Result<(), Box<dyn Err
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 fn play_p4(
     link_spec: &LinkSpec,
     drive_spec: &DriveSpec,
@@ -412,11 +413,43 @@ fn play_p4(
         mpsc::sync_channel::<dvd_p4_host::playback::ProxyControl>(1);
     let keyboard_controls = control_sender.clone();
     thread::spawn(move || {
+        use dvd_p4_companion_protocol::NavAction;
+        use dvd_p4_host::playback::ProxyControl;
         use dvd_p4_player_core::presentation::{AudioSelection, ChapterSelection, PlayerCommand};
         use std::io::BufRead;
         for line in std::io::stdin().lock().lines() {
             let Ok(line) = line else { break };
             let words: Vec<_> = line.split_whitespace().collect();
+            let nav = match words.as_slice() {
+                ["up"] => Some(NavAction::Up),
+                ["down"] => Some(NavAction::Down),
+                ["left"] => Some(NavAction::Left),
+                ["right"] => Some(NavAction::Right),
+                ["menu"] => Some(NavAction::RootMenu),
+                ["enter"] => Some(NavAction::Activate),
+                ["button", number] => number.parse::<u8>().ok().and_then(|button| match button {
+                    0 => Some(NavAction::Activate),
+                    1..=36 => Some(NavAction::Select(button)),
+                    _ => None,
+                }),
+                ["point" | "click", x, y] => {
+                    x.parse::<u16>()
+                        .ok()
+                        .zip(y.parse::<u16>().ok())
+                        .map(|(x, y)| NavAction::Point {
+                            x,
+                            y,
+                            activate: words[0] == "click",
+                        })
+                }
+                _ => None,
+            };
+            if let Some(action) = nav {
+                if control_sender.send(ProxyControl::Nav(action)).is_err() {
+                    break;
+                }
+                continue;
+            }
             let command = match words.as_slice() {
                 ["chapter", number] => {
                     number
@@ -458,17 +491,11 @@ fn play_p4(
                 ["subtitles", "off"] => Some(PlayerCommand::Subtitles(false)),
                 ["pause"] => Some(PlayerCommand::Pause(true)),
                 ["resume"] => Some(PlayerCommand::Pause(false)),
-                ["button", number] => number
-                    .parse::<u8>()
-                    .ok()
-                    .filter(|&number| number <= 36)
-                    .map(PlayerCommand::MenuButton),
-                ["enter"] => Some(PlayerCommand::MenuButton(0)),
                 _ => None,
             };
             let Some(command) = command else {
                 eprintln!(
-                    "proxy control: expected button 0..36, enter, chapter N, seek SECONDS, audio N, subtitle N, cc 0..4, subtitles on/off, pause, or resume"
+                    "proxy control: expected up/down/left/right, menu, point X Y, click X Y, button 0..36, enter, chapter N, seek SECONDS, audio N, subtitle N, cc 0..4, subtitles on/off, pause, or resume"
                 );
                 continue;
             };

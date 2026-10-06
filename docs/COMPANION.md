@@ -25,7 +25,7 @@ The 16-byte header is:
 | Kind | Name | Payload, fields in order |
 |---|---|---|
 | `01h` | HELLO | From the P4. END set, id zero. 32-byte capability layout below |
-| `02h` | CAPABILITIES | END, id zero. Offsets 0/4/8/12: payload/MMC limits, features, audio credit (u32). Offsets 16/18/20: video credit, width, height (u16). Host to P4: audio track u16 at 22 (1–8), title/chapter u16 at 24/26 (one-based). Surround mask u8 at 28: bits 0–3 = 48 kHz S16/S24, 96 kHz S16/S24. Bytes 29–31 zero. Required: 16 KiB payload, 128 KiB MMC, MMC/audio/video/clock, 720x576, nonzero bounded credits. Feature bits: 4 first-play and menu button input; 8 prior overlay reuse |
+| `02h` | CAPABILITIES | END, id zero. Offsets 0/4/8/12: payload/MMC limits, features, audio credit (u32). Offsets 16/18/20: video credit, width, height (u16). Host to P4: audio track u16 at 22 (1–8), title/chapter u16 at 24/26 (one-based). Surround mask u8 at 28: bits 0–3 = 48 kHz S16/S24, 96 kHz S16/S24. Bytes 29–31 zero. Required: 16 KiB payload, 128 KiB MMC, MMC/audio/video/clock, 720x576, nonzero bounded credits. Feature bits: 4 first-play; 5 menu input/state/overlays; 8 prior overlay reuse |
 | `10h` | MMC_REQUEST | END. 28 bytes: LUN u8 (0), CDB length u8 (1–16), direction u8 (0 none, 1 from drive, 2 to drive), reserved u8 zero, transfer length u32 (at most 128 KiB; zero for direction 0, otherwise nonzero), timeout u32 ms (nonzero), zero-padded 16-byte CDB |
 | `11h` | MMC_DATA | offset u32, then at most 16,380 bytes |
 | `12h` | MMC_COMPLETE | END. 16-byte prefix: SCSI status/sense length u8, host/driver status u16, reserved u16 zero, residual u32, duration u32 ms; at most 252 sense bytes |
@@ -50,12 +50,13 @@ The 16-byte header is:
 | `55h` | AUDIO_SELECTION_RESULT | END. Matching id, zero at setup. Epoch u32, track u16, mask u8 (track 1 = bit 0; silent track/mask zero), applied u8 (0 rejected, 1 applied) |
 | `56h` | SEEK | END set, increasing nonzero control id. Current epoch u32, four zero bytes, absolute 720 kHz target u64 |
 | `57h` | SEEK_RESULT | END set, matching nonzero request id. New epoch u32, four zero bytes, resolved 720 kHz target u64 |
-| `5ch` | ACTIVATE_MENU_BUTTON | Host to P4. END set, increasing nonzero control id. One u8 button number (1 through 36); zero selects the authored default. The P4 validates the number against the active NAV button table and runs its command after route decoding ends |
-| `5dh` | MENU_WAITING | P4 to host. END set, id zero. Two u8 values: NAV button count (0 through 36) and preferred button (0 through count). The P4 sends it at an indefinite menu still. The host suspends its peer-silence watchdog until a button request or a new video epoch |
 | `58h` | SELECT_SUBTITLE | END set, increasing nonzero control id. Logical subtitle track u16, 1 through 32 |
 | `59h` | SUBTITLE_SELECTION_RESULT | END. Matching id, zero at setup. Epoch u32, track u16, applied u8, zero u8, mask u32, four zero bytes. Track zero requires mask zero |
 | `5ah` | SET_OVERLAY_STATE | END set, nonzero control id. Epoch u32, caption channel u8 (0=off, 1..4=CC1..CC4), normal subtitles u8 (0 or 1), two zero bytes |
 | `5bh` | OVERLAY_STATE | END set. Matching control id, or zero after configuration. Same eight-byte payload as SET_OVERLAY_STATE |
+| `5ch` | NAV_INPUT | Host to P4. END, increasing nonzero control id. 12 bytes: epoch u32, action/button u8, source x/y u16, two reserved zero bytes. Actions: 1–4 up/down/left/right, 5 activate selection, 6 select/activate button 1–36, 7 point, 8 point/activate, 9 root menu. Button applies to 6, coordinates to 7–8; unused fields zero |
+| `5dh` | MENU_STATE | P4 to host. END, id zero. Eight bytes: epoch u32, menu domain/waiting/NAV count/selection u8. Sent at setup, selection change, and still entry; waiting suspends the host silence watchdog |
+| `5eh` | MENU_OVERLAY | P4 to host, id zero. Chunk prefix: epoch u32, rectangle x/y/width/height u16, offset u32, forced-display u8, three reserved zero bytes; then cropped straight-alpha RGBA. Contiguous offsets, final END. Zero rectangle with END clears overlay. Host updates the last displayed picture after queued pictures drain |
 | `7fh` | ERROR | END set. code u16, reserved u16, optional UTF-8 text |
 
 PCM is interleaved in FL, FR, FC, LFE, SL, SR order for six channels;
@@ -76,6 +77,11 @@ refunds skipped video IDs, fills audio gaps with silence. Eight realignments
 in two seconds end the session. Bad OVERLAY_REUSE drops the picture;
 OVERLAY_REFRESH precedes credit return and requests the next full rectangle.
 A blank overlay clears the base.
+
+NAV_INPUT uses the video epoch. P4 checks NAV links, bounds, and UOPs;
+updates the selection VM register; highlights activation for 120 ms; then
+runs the button command. Root-menu calls interrupt title read-ahead and
+keep resume position. First-play negotiates feature bits 4 and 5 together.
 
 ### Diagnostic stream protocol
 
@@ -147,7 +153,7 @@ SET_OVERLAY_STATE/OVERLAY_STATE keep preferences across restarts.
 ## P4 status and provenance
 
 Physical LPCM checks covered pause, seek, selection rejection, and title
-end. P4 menus accept default or numbered buttons. Generated AC-3, silent, caption, and subtitle routes have host/board
+end. Generated AC-3, silent, caption, and subtitle routes have host/board
 checks. [Testing](TESTING.md) covers early-audio-end credit. AC-3 starvation
 and upstream framing need further checks.
 

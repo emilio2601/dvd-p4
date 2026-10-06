@@ -160,23 +160,93 @@ fn pause_request(id: u8, epoch: u8, paused: u8) -> Vec<u8> {
     ]
 }
 #[test]
-fn menu_button_requires_first_play_and_is_consumed_once() {
+fn navigation_input_requires_first_play_and_is_consumed_once() {
     let (mut remote, mut control) = ready();
     let mut peer = RemotePorts {
         remote: &mut remote,
         control: &mut control,
     };
-    let request = [
-        b'D', b'4', b'A', b'V', 0x5c, 0, 1, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0,
-    ];
-    peer.link.input = Cursor::new(request.to_vec());
+    let input = dvd_p4_companion_protocol::NavInput {
+        epoch: 1,
+        action: dvd_p4_companion_protocol::NavAction::Activate,
+    };
+    let mut request = MemoryLink::default();
+    write_frame(
+        &mut request,
+        FrameHeader {
+            kind: FrameKind::NavInput,
+            flags: FLAG_END,
+            id: 1,
+            payload_len: dvd_p4_companion_protocol::NavInput::LEN as u32,
+        },
+        &input.encode(),
+    )
+    .unwrap();
+    peer.link.input = Cursor::new(request.output);
     let frame = read_frame(&mut peer.link).unwrap();
     assert!(peer.accept_async(&frame).is_err());
     peer.first_play = true;
+    peer.menu_input = true;
     assert!(peer.accept_async(&frame).unwrap());
-    assert_eq!(peer.take_menu_button(), Some(0));
-    assert_eq!(peer.take_menu_button(), None);
+    assert_eq!(peer.take_nav_input(), Some(input));
+    assert_eq!(peer.take_nav_input(), None);
     assert!(peer.accept_async(&frame).is_err());
+}
+
+#[test]
+fn root_menu_input_interrupts_read_ahead_only_when_allowed() {
+    let (mut remote, mut control) = ready();
+    remote.first_play = true;
+    remote.menu_input = true;
+    let mut peer = RemotePorts {
+        remote: &mut remote,
+        control: &mut control,
+    };
+    let input = dvd_p4_companion_protocol::NavInput {
+        epoch: 1,
+        action: dvd_p4_companion_protocol::NavAction::RootMenu,
+    };
+    let frame = IncomingFrame {
+        header: FrameHeader {
+            kind: FrameKind::NavInput,
+            flags: FLAG_END,
+            id: 1,
+            payload_len: dvd_p4_companion_protocol::NavInput::LEN as u32,
+        },
+        payload: input.encode().to_vec(),
+    };
+    peer.set_root_menu_allowed(false);
+    assert!(peer.accept_async(&frame).unwrap());
+    assert!(!peer.menu_interrupt_requested());
+    assert_eq!(peer.take_nav_input(), None);
+    peer.set_root_menu_allowed(true);
+    let mut allowed = frame;
+    allowed.header.id = 2;
+    assert!(peer.accept_async(&allowed).unwrap());
+    assert!(peer.menu_interrupt_requested());
+    assert_eq!(peer.take_nav_input(), Some(input));
+    assert!(!peer.menu_interrupt_requested());
+}
+
+#[test]
+fn menu_overlay_sends_only_the_active_rectangle() {
+    let (mut remote, mut control) = ready();
+    remote.menu_input = true;
+    let mut peer = RemotePorts {
+        remote: &mut remote,
+        control: &mut control,
+    };
+    let pixels = [0, 0, 0, 0, 1, 2, 3, 255, 0, 0, 0, 0, 4, 5, 6, 255];
+    peer.menu_overlay((2, 2), &pixels, true).unwrap();
+    let mut wire = Cursor::new(&peer.link.output);
+    let frame = read_frame(&mut wire).unwrap();
+    assert_eq!(frame.header.kind, FrameKind::MenuOverlay);
+    assert_eq!(frame.header.flags, FLAG_END);
+    assert_eq!(&frame.payload[..4], &1_u32.to_le_bytes());
+    assert_eq!(&frame.payload[4..12], &[1, 0, 0, 0, 1, 0, 2, 0]);
+    assert_eq!(&frame.payload[12..16], &[0; 4]);
+    assert_eq!(frame.payload[16], 1);
+    assert_eq!(&frame.payload[20..], &[1, 2, 3, 255, 4, 5, 6, 255]);
 }
 
 #[test]

@@ -104,8 +104,11 @@ fn silent_p4_decode_finishes_without_pcm_and_ignores_unselected_audio() {
                     }
                     LinkCommand::Audio(_) => panic!("silent route produced PCM"),
                     LinkCommand::NewFormat(_, _)
+                    | LinkCommand::MenuOverlay { .. }
+                    | LinkCommand::MenuState { .. }
                     | LinkCommand::InputConsumed
                     | LinkCommand::AudioEnd
+                    | LinkCommand::CancelRoute
                     | LinkCommand::Ac3Packet { .. }
                     | LinkCommand::Ac3Reset
                     | LinkCommand::DtsPacket { .. }
@@ -511,6 +514,8 @@ fn menu_highlight_is_forced_output_without_forced_spu() {
             navigation: Some(NavigationOverlay {
                 preferred_button: 1,
                 subtitles_enabled: false,
+                prohibited: 0,
+                root_menu_bit: 10,
             }),
             stream: Some(0),
             palette: [0x00eb_8080; 16],
@@ -556,7 +561,10 @@ fn menu_highlight_is_forced_output_without_forced_spu() {
         .unwrap()
         .push_nav(nav.clone())
         .unwrap();
+    let root_menu_allowed = Arc::new(AtomicBool::new(true));
+    state.root_menu_allowed = Some(Arc::clone(&root_menu_allowed));
     let (pixels, forced) = state.picture(0, (2, 2)).unwrap();
+    assert!(root_menu_allowed.load(Ordering::Acquire));
     assert!(!state.pipeline.as_ref().unwrap().forced(0).unwrap());
     assert!(forced);
     assert!(
@@ -569,6 +577,24 @@ fn menu_highlight_is_forced_output_without_forced_spu() {
             .iter()
             .all(|p| p[3] == 255)
     );
+    let input = dvd_p4_companion_protocol::NavInput {
+        epoch: 1,
+        action: dvd_p4_companion_protocol::NavAction::Activate,
+    };
+    state.live_inputs = Some(Arc::new(Mutex::new(VecDeque::from([input]))));
+    let update = state.poll_live_menu(0, (2, 2)).unwrap().unwrap();
+    assert_eq!(update.selected, 1);
+    assert_eq!(update.action, Some([0; 8]));
+    assert!(
+        state
+            .live_inputs
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .is_empty()
+    );
+    state.action_pending = false;
     let (pixels, forced) = state.picture(1, (2, 2)).unwrap();
     assert!(!forced);
     assert!(pixels.unwrap().as_ref().as_ref().iter().all(|&p| p == 0));
@@ -578,6 +604,7 @@ fn menu_highlight_is_forced_output_without_forced_spu() {
     forced_nav.highlights.start = 2;
     forced_nav.highlights.end = 3;
     forced_nav.highlights.forced_action = 1;
+    forced_nav.highlights.prohibited = 1 << 10;
     forced_nav.highlights.buttons[0].command = [0x30, 2, 0, 0, 0, 1, 0, 0];
     state
         .pipeline
@@ -586,6 +613,7 @@ fn menu_highlight_is_forced_output_without_forced_spu() {
         .push_nav(forced_nav)
         .unwrap();
     state.advance(2).unwrap();
+    assert!(!root_menu_allowed.load(Ordering::Acquire));
     assert_eq!(state.forced_action, Some([0x30, 2, 0, 0, 0, 1, 0, 0]));
 }
 
@@ -802,7 +830,10 @@ fn pre_roll_trims_lpcm_and_rebases_output_samples() {
                 }
                 LinkCommand::InputConsumed => input_consumed = true,
                 LinkCommand::NewFormat(_, _)
+                | LinkCommand::MenuOverlay { .. }
+                | LinkCommand::MenuState { .. }
                 | LinkCommand::AudioEnd
+                | LinkCommand::CancelRoute
                 | LinkCommand::Ac3Packet { .. }
                 | LinkCommand::Ac3Reset
                 | LinkCommand::DtsPacket { .. }
@@ -1724,6 +1755,8 @@ fn generated_p4_navigator_routes_reuse_metadata_and_decode_menu_and_title() {
                 navigation: Some(NavigationOverlay {
                     preferred_button: 1,
                     subtitles_enabled: true,
+                    prohibited: 0,
+                    root_menu_bit: 10,
                 }),
                 stream: route.subpicture,
                 palette: route.palette,
@@ -1756,6 +1789,7 @@ fn generated_p4_navigator_routes_reuse_metadata_and_decode_menu_and_title() {
         Some(ResolvedRoute {
             preferred_button: 1,
             generation: generation.wrapping_add(1),
+            root_menu_available: true,
             route: menu.clone(),
         }),
     );
@@ -1774,16 +1808,25 @@ fn generated_p4_navigator_routes_reuse_metadata_and_decode_menu_and_title() {
             Some(ResolvedRoute {
                 preferred_button,
                 generation,
+                root_menu_available: true,
                 route,
             }),
         );
         session = returned;
         let report = report.unwrap();
-        assert_eq!((report.frames, report.audio_frames), (frames, samples));
-        assert_eq!(report.dropped_frames, 0);
+        assert_eq!(report.decoded_frames, frames);
+        assert_eq!(report.frames + report.dropped_frames, frames);
+        assert_eq!(report.audio_frames, samples);
+        if samples == 0 {
+            assert_eq!(report.frames, frames);
+            assert_eq!(report.dropped_frames, 0);
+        }
         let observed = output.lock().unwrap();
         assert!(observed.configured);
-        assert_eq!((observed.frames, observed.samples), (frames, samples));
+        assert_eq!(
+            (observed.frames, observed.samples),
+            (report.frames, samples)
+        );
         assert!(observed.overlays > 0);
         assert_eq!(observed.transparent_overlays, 0);
         if samples == 0 {

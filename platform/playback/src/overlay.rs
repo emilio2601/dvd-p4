@@ -731,6 +731,26 @@ impl SubtitlePipeline {
     pub fn update(&mut self, pts: u64, preferred: u8) -> Option<[u8; 8]> {
         self.overlays.update(pts, preferred)
     }
+    /// Applies an input to the active DVD button group.
+    pub fn menu_input(
+        &mut self,
+        context: MenuInputContext,
+        input: MenuInput,
+    ) -> Option<MenuSelection> {
+        self.overlays.input(context, input)
+    }
+    /// Returns the selected NAV button, or zero before selection.
+    #[must_use]
+    pub fn selected_button(&self) -> u8 {
+        self.overlays.selected
+    }
+    /// Returns active NAV user-operation limits for menu commands.
+    #[must_use]
+    pub fn menu_prohibited(&self, pts: u64) -> u32 {
+        self.overlays
+            .active(pts)
+            .map_or(0, |highlights| highlights.prohibited)
+    }
     /// Aligns raw 33-bit PES times to the current unwrapped video clock.
     /// A subtitle must be within half a PTS wrap of the picture reference.
     pub fn align_pts(&mut self, reference: u64) {

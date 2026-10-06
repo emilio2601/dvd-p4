@@ -190,7 +190,6 @@ impl PlaybackControl {
             return Err(ControlError::NotReady);
         }
         match command {
-            PlayerCommand::MenuButton(_) => Err(ControlError::InvalidRoute),
             PlayerCommand::Chapter(selection) => {
                 if self.request_chapter(ChapterRequest { token, selection })? {
                     Ok(CommandOutcome::RestartQueued)
@@ -599,6 +598,11 @@ impl PlaybackControl {
             || self.pending_audio.is_some()
             || self.pending_time.is_some()
             || self.pending_subtitle.is_some()
+    }
+    /// Latest host-rendered position on the 720 kHz playback clock.
+    #[must_use]
+    pub const fn played_tick(&self) -> Option<u64> {
+        self.played_tick
     }
 
     /// Takes a request after the platform has stopped and joined the old

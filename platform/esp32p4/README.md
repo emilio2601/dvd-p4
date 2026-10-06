@@ -1,8 +1,8 @@
 # ESP32-P4 platform package
 
 This Rust `std` package targets `riscv32imafc-esp-espidf`. Run Cargo from
-`platform/esp32p4`. See [MPEG-2](../../docs/MPEG2.md) for the decoder and
-[companion](../../docs/COMPANION.md) for the wire format.
+`platform/esp32p4`. See [MPEG-2](../../docs/MPEG2.md) and
+[companion](../../docs/COMPANION.md) for decode and wire rules.
 
 ## Build and board
 
@@ -46,11 +46,11 @@ python3 scripts/usb-stream.py PORT /path/to/verified-sample.m2v \
   --benchmark-iterations 5
 ```
 
-CDC VID/PID is `303a:4001`. `INPUT.m2v` is an elementary stream. FPS
-measures USB receive and decode. Optional guards check count and checksum.
-`STREAM/2` checks USB CRC and bytes; SELFTEST compares scalar/PIE kernels.
-BENCH holds at most 1 MiB in PSRAM and times CPU0 with `rdcycle`. The
-[diagnostic protocol](../../docs/COMPANION.md) gives responses.
+CDC VID/PID: `303a:4001`. `INPUT.m2v` is an elementary stream. FPS covers
+USB receive/decode; optional guards check count/checksum. `STREAM/2` checks
+USB CRC/bytes; SELFTEST compares scalar and PIE. BENCH holds at most 1 MiB
+in PSRAM and times CPU0 with `rdcycle`. See
+[diagnostic responses](../../docs/COMPANION.md).
 
 ## Remote drive and playback
 
@@ -65,13 +65,13 @@ sudo /tmp/dvd-p4-host serve \
   /dev/bsg/1:0:0:0
 ```
 
-`playback-proxy` mounts UDF, validates IFO routes, and maps VOB addresses.
-It plays LPCM, AC-3, MPEG-1 Layer II, or DTS Core with search, pause, track
-selection, captions, and DVD overlays. Routes stop at cell and VOB bounds.
-Limits are 2 MiB per IFO and 1,024 chapters. Video is visible YUV420 under credit.
-The link sends one of every four, three, or two pictures below queued-audio
-levels of 6,000, 12,000, or 24,000 frames; it sends all above that or on
-silent routes. Disc reads and PCM have priority. Rendered audio times video.
+`playback-proxy` mounts UDF, checks IFO routes, maps VOB addresses, and
+plays LPCM, AC-3, MPEG-1 Layer II, or DTS Core with search, pause, tracks,
+captions, and overlays. Routes stop at cell/VOB bounds; limits are 2 MiB per
+IFO and 1,024 chapters. Video is visible YUV420 under credit. Below queued
+audio levels of 6,000/12,000/24,000 frames, the link sends one picture in
+four/three/two; above that or on silent routes it sends all. Disc reads and
+PCM have priority. Rendered audio times video.
 
 ```sh
 cargo build --release --locked --features playback-proxy
@@ -81,14 +81,14 @@ XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=wayland-kiosk \
   --title 1 --chapter 9
 ```
 
-The host follows first-play by default. Host standard input accepts
-`chapter N`, `audio N`, `subtitle N`, `seek SECONDS`, `pause`, `resume`,
-`cc N`, `subtitles on/off`, `enter`, and `button N`. Video-window Enter
-activates the default menu button. Rejected selections keep the route.
-A link failure ends its DTR generation; a media failure retries after two
-seconds. A stalled write ends after ten seconds. Host and firmware are
-updated together. For owned fixtures, `play iso:/path/to/test.iso --p4 usb`
-lets the host read sectors while P4 parses and decodes.
+The host follows first-play by default. Standard input accepts `chapter N`,
+`audio N`, `subtitle N`, `seek SECONDS`, `pause`, `resume`, `cc N`,
+`subtitles on/off`, `up`, `down`, `left`, `right`, `menu`, `point X Y`,
+`click X Y`, `enter`, and `button N`. Window arrows/pointer select menu
+buttons, Enter activates selection, and M calls the root menu. See
+[navigation](../../docs/DVD_NAVIGATION.md). Rejected selections keep the route.
+Media failure retries after two seconds; stalled writes end after ten.
+Update host and firmware together. `play iso:/path/to/test.iso --p4 usb` tests owned fixtures.
 
 `playback-timing` reports decode and overlay time per 30 pictures;
 `playback-frame-budget` reports 300-picture coded-work windows. Release
@@ -106,9 +106,9 @@ cargo clippy --release --locked --features mmc-proxy -- -D warnings
 cargo clippy --release --locked --features playback-proxy -- -D warnings
 ```
 
-Scalar MPEG-2 kernels are the reference. P4 PIE runs Q15 IDCT,
-quantization, motion, and fused coefficient decode. Portable Rust owns
-syntax, bounds, and references; PIE and unsafe FFI stay in this package.
+Scalar MPEG-2 is the reference. P4 PIE runs Q15 IDCT, quantization, motion,
+and fused coefficient decode. Portable Rust owns syntax/bounds/references;
+this package owns PIE and unsafe FFI.
 Instructions follow Espressif's
 public [PIE guide](https://github.com/espressif/esp-dl/blob/master/tools/agents/skills/esp32p4-pie-simd/SKILL.md)
 and [instruction list](https://github.com/espressif/esp-dl/blob/master/tools/agents/skills/esp32p4-pie-simd/references/instructions.md).
@@ -116,14 +116,12 @@ H.262 (02/2000) clauses 4.1, 6.1.3, 6.2.5–6.2.6, 6.3.10–6.3.11,
 6.3.17–6.3.18, 7.2–7.6, Annex A, and Annex B Tables B.1,
 B.3–B.4, B.9–B.10, B.12–B.16 govern those kernels.
 
-Q15 IDCT shifts by 14 and 18, rounds halves away from zero, and clamps to
-`[-256,255]`; 128-bit loads need 16-byte alignment. An oracle checks 8,707
-blocks. Non-intra quantization uses `(2*q+sign(q))*weight*scale/32`,
-truncates toward zero, clamps to `[-2048,2047]`, and adjusts coefficient 63;
-3,968 cases are checked. Motion checks 123 cases. Two-tap interpolation is
-`ceil((a+b)/2) = (a|b)-((a^b)>>1)` on tested silicon; diagonal is
-`(a+b+c+d+2)>>2`. Primary VLC uses eight DC or ten AC bits; long codes use
-the scalar reader. Tests cover every two-byte value at eight alignments.
-USB reads 10,000-byte chunks; cross-chunk start codes use assembly storage.
-Hot PIE helpers use internal memory. At 400 MHz CPU and 250 MHz PSRAM,
-targets are about 35 buffered frames/s and 30 frames/s over USB.
+Q15 IDCT and quantization follow the [decoder equations](../../docs/MPEG2.md).
+128-bit loads require 16-byte alignment. Oracle checks cover
+8,707 IDCT blocks, 3,968 quantization cases, and 123 motion cases. Tested two-tap interpolation is
+`ceil((a+b)/2) = (a|b)-((a^b)>>1)`; diagonal is `(a+b+c+d+2)>>2`.
+Primary VLC uses eight DC/ten AC bits, then scalar reads for long codes.
+Tests cover every two-byte value at eight alignments. USB reads 10,000-byte
+chunks with assembly storage for crossing start codes. Hot PIE helpers use
+internal memory. At 400 MHz CPU/250 MHz PSRAM, targets are about 35 buffered
+frames/s and 30 frames/s over USB.

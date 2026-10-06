@@ -52,10 +52,185 @@ pub mod features {
     pub const CLOCK: u32 = 1 << 3;
     /// Start at authored first-play and follow DVD navigation routes.
     pub const FIRST_PLAY: u32 = 1 << 4;
+    /// Semantic DVD menu input and explicit menu state.
+    pub const MENU_INPUT: u32 = 1 << 5;
     /// Reuse the immediately prior decoded DVD overlay rectangle.
     pub const OVERLAY_REUSE: u32 = 1 << 8;
     /// Complete M3 feature set.
     pub const M3: u32 = MMC | AUDIO | VIDEO | CLOCK;
+}
+
+/// A host input in DVD source coordinates. The epoch rejects stale clicks.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NavInput {
+    pub epoch: u32,
+    pub action: NavAction,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NavAction {
+    Up,
+    Down,
+    Left,
+    Right,
+    Activate,
+    Select(u8),
+    Point { x: u16, y: u16, activate: bool },
+    RootMenu,
+}
+
+impl PayloadCodec for NavInput {
+    type Encoded = [u8; 12];
+    const LEN: usize = 12;
+
+    fn encode(self) -> Self::Encoded {
+        let mut bytes = [0; 12];
+        bytes[..4].copy_from_slice(&self.epoch.to_le_bytes());
+        match self.action {
+            NavAction::Up => bytes[4] = 1,
+            NavAction::Down => bytes[4] = 2,
+            NavAction::Left => bytes[4] = 3,
+            NavAction::Right => bytes[4] = 4,
+            NavAction::Activate => bytes[4] = 5,
+            NavAction::Select(button) => {
+                bytes[4] = 6;
+                bytes[5] = button;
+            }
+            NavAction::Point { x, y, activate } => {
+                bytes[4] = if activate { 8 } else { 7 };
+                bytes[6..8].copy_from_slice(&x.to_le_bytes());
+                bytes[8..10].copy_from_slice(&y.to_le_bytes());
+            }
+            NavAction::RootMenu => bytes[4] = 9,
+        }
+        bytes
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, ProtocolError> {
+        let bytes: &[u8; 12] = bytes
+            .try_into()
+            .map_err(|_| ProtocolError::InvalidValue("navigation input length"))?;
+        if bytes[10..] != [0, 0] {
+            return Err(ProtocolError::InvalidValue("navigation input reserved"));
+        }
+        let action = match bytes[4] {
+            1..=5 if bytes[5..10] == [0; 5] => match bytes[4] {
+                1 => NavAction::Up,
+                2 => NavAction::Down,
+                3 => NavAction::Left,
+                4 => NavAction::Right,
+                _ => NavAction::Activate,
+            },
+            6 if bytes[6..10] == [0; 4] && (1..=36).contains(&bytes[5]) => {
+                NavAction::Select(bytes[5])
+            }
+            7 | 8 if bytes[5] == 0 => NavAction::Point {
+                x: u16::from_le_bytes([bytes[6], bytes[7]]),
+                y: u16::from_le_bytes([bytes[8], bytes[9]]),
+                activate: bytes[4] == 8,
+            },
+            9 if bytes[5..10] == [0; 5] => NavAction::RootMenu,
+            _ => return Err(ProtocolError::InvalidValue("navigation input action")),
+        };
+        Ok(Self {
+            epoch: u32::from_le_bytes(bytes[..4].try_into().expect("four bytes")),
+            action,
+        })
+    }
+}
+
+/// Current navigator domain and selected button for host input gating.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MenuState {
+    pub epoch: u32,
+    pub menu: bool,
+    pub waiting: bool,
+    pub count: u8,
+    pub selected: u8,
+}
+
+impl PayloadCodec for MenuState {
+    type Encoded = [u8; 8];
+    const LEN: usize = 8;
+
+    fn encode(self) -> Self::Encoded {
+        let mut bytes = [0; 8];
+        bytes[..4].copy_from_slice(&self.epoch.to_le_bytes());
+        bytes[4] = u8::from(self.menu);
+        bytes[5] = u8::from(self.waiting);
+        bytes[6] = self.count;
+        bytes[7] = self.selected;
+        bytes
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, ProtocolError> {
+        let bytes: &[u8; 8] = bytes
+            .try_into()
+            .map_err(|_| ProtocolError::InvalidValue("menu state length"))?;
+        if bytes[4] > 1
+            || bytes[5] > 1
+            || bytes[6] > 36
+            || bytes[7] > bytes[6]
+            || (bytes[4] == 0 && bytes[6] != 0)
+        {
+            return Err(ProtocolError::InvalidValue("menu state value"));
+        }
+        Ok(Self {
+            epoch: u32::from_le_bytes(bytes[..4].try_into().expect("four bytes")),
+            menu: bytes[4] != 0,
+            waiting: bytes[5] != 0,
+            count: bytes[6],
+            selected: bytes[7],
+        })
+    }
+}
+
+#[cfg(test)]
+mod navigation_wire_tests {
+    use super::*;
+
+    #[test]
+    fn input_has_epoch_and_rejects_reserved_or_invalid_actions() {
+        let input = NavInput {
+            epoch: 7,
+            action: NavAction::Point {
+                x: 719,
+                y: 479,
+                activate: true,
+            },
+        };
+        let encoded = input.encode();
+        assert_eq!(encoded, [7, 0, 0, 0, 8, 0, 207, 2, 223, 1, 0, 0]);
+        assert_eq!(NavInput::decode(&encoded), Ok(input));
+        let mut bad = encoded;
+        bad[10] = 1;
+        assert!(NavInput::decode(&bad).is_err());
+        bad = encoded;
+        bad[4] = 10;
+        assert!(NavInput::decode(&bad).is_err());
+        bad = NavInput {
+            epoch: 7,
+            action: NavAction::Select(1),
+        }
+        .encode();
+        bad[5] = 37;
+        assert!(NavInput::decode(&bad).is_err());
+    }
+
+    #[test]
+    fn menu_state_bounds_selected_button() {
+        let state = MenuState {
+            epoch: 3,
+            menu: true,
+            waiting: true,
+            count: 36,
+            selected: 2,
+        };
+        assert_eq!(MenuState::decode(&state.encode()), Ok(state));
+        let mut bad = state.encode();
+        bad[7] = 37;
+        assert!(MenuState::decode(&bad).is_err());
+    }
 }
 
 /// message kind.
@@ -92,8 +267,9 @@ pub enum FrameKind {
     SubtitleSelectionResult = 0x59,
     SetOverlayState = 0x5a,
     OverlayState = 0x5b,
-    ActivateMenuButton = 0x5c,
-    MenuWaiting = 0x5d,
+    NavInput = 0x5c,
+    MenuState = 0x5d,
+    MenuOverlay = 0x5e,
     Error = 0x7f,
 }
 
@@ -132,8 +308,9 @@ impl TryFrom<u8> for FrameKind {
             0x59 => Ok(Self::SubtitleSelectionResult),
             0x5a => Ok(Self::SetOverlayState),
             0x5b => Ok(Self::OverlayState),
-            0x5c => Ok(Self::ActivateMenuButton),
-            0x5d => Ok(Self::MenuWaiting),
+            0x5c => Ok(Self::NavInput),
+            0x5d => Ok(Self::MenuState),
+            0x5e => Ok(Self::MenuOverlay),
             0x7f => Ok(Self::Error),
             value => Err(value),
         }
@@ -340,7 +517,7 @@ impl FrameHeader {
                 | FrameKind::SeekResult
                 | FrameKind::SelectSubtitle
                 | FrameKind::SetOverlayState
-                | FrameKind::ActivateMenuButton
+                | FrameKind::NavInput
         );
         let requires_zero = !requires_id
             && !matches!(

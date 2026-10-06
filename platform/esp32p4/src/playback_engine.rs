@@ -49,7 +49,7 @@ use std::{
     collections::VecDeque,
     fmt, io,
     sync::{
-        Arc, Weak,
+        Arc, Mutex, Weak,
         mpsc::{self, Receiver, Sender, SyncSender, TrySendError},
     },
     thread,
@@ -314,12 +314,28 @@ pub(super) trait ControlBackend {
     fn control(&self) -> &PlaybackControl;
     fn control_mut(&mut self) -> &mut PlaybackControl;
     fn receive_async(&mut self) -> Result<(), BackendError>;
-    /// Returns one menu button command received from the host.
-    fn take_menu_button(&mut self) -> Option<u8> {
+    fn set_root_menu_allowed(&mut self, _allowed: bool) {}
+    /// Returns one semantic menu input received from the host.
+    fn take_nav_input(&mut self) -> Option<dvd_p4_companion_protocol::NavInput> {
         None
     }
-    /// Reports an indefinite menu still to the host.
-    fn menu_waiting(&mut self, _count: u8, _preferred: u8) -> Result<(), BackendError> {
+    fn menu_interrupt_requested(&self) -> bool {
+        false
+    }
+    /// Reports the navigator domain and selected button to the host.
+    fn menu_state(
+        &mut self,
+        _state: dvd_p4_companion_protocol::MenuState,
+    ) -> Result<(), BackendError> {
+        Ok(())
+    }
+    /// Replaces the displayed DVD overlay after a menu selection changes.
+    fn menu_overlay(
+        &mut self,
+        _size: (u16, u16),
+        _pixels: &[u8],
+        _forced: bool,
+    ) -> Result<(), BackendError> {
         Ok(())
     }
     fn report_selection(&mut self, token: u32, applied: bool) -> Result<(), BackendError>;
@@ -346,6 +362,24 @@ impl<T: DriveBackend + OutputBackend + ControlBackend + Send + 'static> Playback
 /// Borrows engine-owned state for one device operation. A multiplexed adapter
 /// can process commands while waiting for drive data or output capacity.
 pub(super) trait SessionAdapter {
+    fn supports_surround(&self, _sample_rate: u32, _bits: u8) -> bool {
+        false
+    }
+    fn menu_interrupt_requested(&self) -> bool {
+        false
+    }
+    fn menu_interrupt_signal(&self) -> Option<Arc<AtomicBool>> {
+        None
+    }
+    fn nav_input_queue(&self) -> Option<Arc<Mutex<VecDeque<dvd_p4_companion_protocol::NavInput>>>> {
+        None
+    }
+    fn nav_paused(&self) -> Option<Arc<AtomicBool>> {
+        None
+    }
+    fn root_menu_allowed(&self) -> Option<Arc<AtomicBool>> {
+        None
+    }
     fn audio_capacity(&self) -> u32;
     fn audio_buffered_frames(&self) -> Option<u32> {
         None
@@ -355,9 +389,6 @@ pub(super) trait SessionAdapter {
         true
     }
     fn audio_packet_frames(&self) -> usize;
-    fn supports_surround(&self, _sample_rate: u32, _bits: u8) -> bool {
-        false
-    }
     fn bind<'a>(
         &'a mut self,
         control: &'a mut PlaybackControl,
@@ -521,13 +552,32 @@ impl<B: SessionAdapter> ControlBackend for PlaybackSession<B> {
     fn receive_async(&mut self) -> Result<(), BackendError> {
         self.backend.bind(&mut self.control).receive_async()
     }
-    fn take_menu_button(&mut self) -> Option<u8> {
-        self.backend.bind(&mut self.control).take_menu_button()
-    }
-    fn menu_waiting(&mut self, count: u8, preferred: u8) -> Result<(), BackendError> {
+    fn set_root_menu_allowed(&mut self, allowed: bool) {
         self.backend
             .bind(&mut self.control)
-            .menu_waiting(count, preferred)
+            .set_root_menu_allowed(allowed);
+    }
+    fn take_nav_input(&mut self) -> Option<dvd_p4_companion_protocol::NavInput> {
+        self.backend.bind(&mut self.control).take_nav_input()
+    }
+    fn menu_interrupt_requested(&self) -> bool {
+        self.backend.menu_interrupt_requested()
+    }
+    fn menu_state(
+        &mut self,
+        state: dvd_p4_companion_protocol::MenuState,
+    ) -> Result<(), BackendError> {
+        self.backend.bind(&mut self.control).menu_state(state)
+    }
+    fn menu_overlay(
+        &mut self,
+        size: (u16, u16),
+        pixels: &[u8],
+        forced: bool,
+    ) -> Result<(), BackendError> {
+        self.backend
+            .bind(&mut self.control)
+            .menu_overlay(size, pixels, forced)
     }
     fn report_selection(&mut self, token: u32, applied: bool) -> Result<(), BackendError> {
         self.backend
@@ -700,11 +750,14 @@ fn run_navigation_session<B: SessionAdapter + Send + 'static>(
             Some(ResolvedRoute {
                 preferred_button,
                 generation,
+                root_menu_available: navigator.root_menu_available().map_err(|error| {
+                    SessionFailure::Selection(format!("root menu availability: {error}"))
+                })?,
                 route: route.clone(),
             }),
         );
         transport = returned;
-        let report = result?;
+        let mut report = result?;
         total.vob_files = total.vob_files.max(report.vob_files);
         total.frames = total.frames.saturating_add(report.frames);
         total.dropped_frames = total.dropped_frames.saturating_add(report.dropped_frames);
@@ -724,50 +777,143 @@ fn run_navigation_session<B: SessionAdapter + Send + 'static>(
         total.audio_queue_below_reserve = total
             .audio_queue_below_reserve
             .saturating_add(report.audio_queue_below_reserve);
+        if !matches!(route.position.domain, Domain::Title(_))
+            && let Some(selected) = report
+                .subtitles
+                .as_ref()
+                .and_then(|subtitles| subtitles.pipeline.as_ref())
+                .map(dvd_p4_playback::overlay::SubtitlePipeline::selected_button)
+        {
+            navigator.machine.system[8] = u16::from(selected) << 10;
+        }
         let next = if let Some(command) = report.forced_action {
             log::info!("playback_proxy forced_menu_action={command:02x?}");
             navigator.activate(command)
         } else {
+            use dvd_p4_companion_protocol::{MenuState, NavAction};
+            use dvd_p4_playback::overlay::{
+                BUTTON_ACTION_DELAY_MS, MenuDirection, MenuInput, MenuInputContext,
+            };
+
+            enum Decision {
+                End,
+                Activate([u8; 8]),
+                Root(u64),
+            }
+            let mut subtitles = report.subtitles.take();
             let still = navigator.still(&route).map_err(|error| {
                 SessionFailure::Selection(format!("DVD still duration: {error}"))
             })?;
-            if still == 255 {
-                transport.menu_waiting(report.menu_button_count, preferred_button)?;
-            }
-            let deadline = (still != 0 && still != 255)
-                .then(|| Instant::now() + Duration::from_secs(u64::from(still)));
-            let button = loop {
-                if let Some(button) = transport.take_menu_button() {
-                    break Some(button);
+            let epoch = transport
+                .control()
+                .result(true)
+                .map_err(|error| SessionFailure::Selection(format!("menu epoch: {error:?}")))?
+                .epoch;
+            let menu = !matches!(route.position.domain, Domain::Title(_));
+            let mut state = MenuState {
+                epoch,
+                menu,
+                waiting: still != 0,
+                count: report.menu_button_count,
+                selected: subtitles
+                    .as_ref()
+                    .and_then(|subtitles| subtitles.pipeline.as_ref())
+                    .map_or(
+                        0,
+                        dvd_p4_playback::overlay::SubtitlePipeline::selected_button,
+                    )
+                    .min(report.menu_button_count),
+            };
+            transport.menu_state(state)?;
+            let mut remaining =
+                (still != 0 && still != 255).then(|| Duration::from_secs(u64::from(still)));
+            let mut last_still_tick = Instant::now();
+            let decision = loop {
+                let now = Instant::now();
+                if !transport.control().paused()
+                    && let Some(remaining) = &mut remaining
+                {
+                    *remaining = remaining.saturating_sub(now.duration_since(last_still_tick));
                 }
-                if still == 0 || deadline.is_some_and(|end| Instant::now() >= end) {
-                    break None;
+                last_still_tick = now;
+                if let Some(input) = transport.take_nav_input() {
+                    if input.epoch != epoch {
+                        continue;
+                    }
+                    if input.action == NavAction::RootMenu {
+                        let tick = transport.control().played_tick().unwrap_or_else(|| {
+                            subtitles
+                                .as_ref()
+                                .and_then(|subtitles| subtitles.last_picture)
+                                .map_or(0, |(pts, _)| pts.saturating_mul(8))
+                        });
+                        break Decision::Root(tick);
+                    }
+                    if !menu {
+                        continue;
+                    }
+                    let Some(subtitles) = subtitles.as_mut() else {
+                        continue;
+                    };
+                    let Some((pts, size)) = subtitles.last_picture else {
+                        continue;
+                    };
+                    let Some(pipeline) = subtitles.pipeline.as_mut() else {
+                        continue;
+                    };
+                    let action = match input.action {
+                        NavAction::Up => MenuInput::Move(MenuDirection::Up),
+                        NavAction::Down => MenuInput::Move(MenuDirection::Down),
+                        NavAction::Left => MenuInput::Move(MenuDirection::Left),
+                        NavAction::Right => MenuInput::Move(MenuDirection::Right),
+                        NavAction::Activate => MenuInput::Activate,
+                        NavAction::Select(button) => MenuInput::Select {
+                            button,
+                            activate: true,
+                        },
+                        NavAction::Point { x, y, activate } => MenuInput::Point {
+                            x: f64::from(x),
+                            y: f64::from(y),
+                            activate,
+                        },
+                        NavAction::RootMenu => unreachable!(),
+                    };
+                    let context = MenuInputContext {
+                        pts_90khz: pts,
+                        pgc_prohibited: route.prohibited,
+                        paused: transport.control().paused(),
+                        action_pending: false,
+                    };
+                    let Some(selection) = pipeline.menu_input(context, action) else {
+                        continue;
+                    };
+                    navigator.machine.system[8] = u16::from(selection.button) << 10;
+                    state.selected = selection.button;
+                    state.waiting = false;
+                    transport.menu_state(state)?;
+                    subtitles.action_pending = selection.action.is_some();
+                    let (pixels, forced) = subtitles.picture(pts, size)?;
+                    transport.menu_overlay(
+                        size,
+                        pixels.as_deref().map_or(&[], AsRef::as_ref),
+                        forced,
+                    )?;
+                    if let Some(command) = selection.action {
+                        thread::sleep(Duration::from_millis(BUTTON_ACTION_DELAY_MS));
+                        break Decision::Activate(command);
+                    }
+                    state.waiting = still != 0;
+                    transport.menu_state(state)?;
+                }
+                if still == 0 || remaining.is_some_and(|time| time.is_zero()) {
+                    break Decision::End;
                 }
                 transport.receive_async()?;
             };
-            if let Some(button) = button {
-                let selected = if button == 0 {
-                    if (1..=report.menu_button_count).contains(&preferred_button) {
-                        preferred_button
-                    } else {
-                        1
-                    }
-                } else {
-                    button
-                };
-                let command = report
-                    .menu_buttons
-                    .filter(|_| (1..=report.menu_button_count).contains(&selected))
-                    .map(|buttons| buttons[usize::from(selected - 1)])
-                    .ok_or_else(|| {
-                        SessionFailure::Selection(format!(
-                            "menu button {selected} is not present in NAV"
-                        ))
-                    })?;
-                log::info!("playback_proxy menu_button={selected} action={command:02x?}");
-                navigator.activate(command)
-            } else {
-                navigator.end(&route)
+            match decision {
+                Decision::End => navigator.end(&route),
+                Decision::Activate(command) => navigator.activate(command),
+                Decision::Root(tick) => navigator.menu(tick),
             }
         }
         .map_err(|error| SessionFailure::Selection(format!("DVD navigation: {error}")))?;
@@ -782,7 +928,7 @@ fn run_navigation_session<B: SessionAdapter + Send + 'static>(
     ))
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Default)]
 pub(super) struct VideoPlaybackReport {
     pub(super) vob_files: u8,
     pub(super) seek_anchor: Option<u32>,
@@ -796,7 +942,19 @@ pub(super) struct VideoPlaybackReport {
     pub(super) audio_queue_below_reserve: u64,
     forced_action: Option<[u8; 8]>,
     menu_button_count: u8,
-    menu_buttons: Option<[[u8; 8]; 36]>,
+    subtitles: Option<SubtitleState>,
+}
+impl std::fmt::Debug for VideoPlaybackReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VideoPlaybackReport")
+            .field("seek_anchor", &self.seek_anchor)
+            .field("frames", &self.frames)
+            .field("decoded_frames", &self.decoded_frames)
+            .field("dropped_frames", &self.dropped_frames)
+            .field("audio_frames", &self.audio_frames)
+            .field("private_packets", &self.private_packets)
+            .finish_non_exhaustive()
+    }
 }
 
 type CaptionPipeline = dvd_p4_playback::captions::Pipeline<crate::psram::PsramCaptionDecoder>;
@@ -883,8 +1041,21 @@ enum LinkCommand {
     DtsReset,
     /// All selected PCM has been produced for the current epoch.
     AudioEnd,
+    /// Close the current audio prefix after a navigation action.
+    CancelRoute,
     /// Transmit a decoded frame under receiver credit.
     Frame(FrameToSend),
+    MenuOverlay {
+        size: (u16, u16),
+        pixels: Option<Arc<PsramBuffer>>,
+        forced: bool,
+        count: u8,
+        selected: u8,
+    },
+    MenuState {
+        count: u8,
+        selected: u8,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -898,6 +1069,8 @@ struct SubtitleRoute {
 struct NavigationOverlay {
     preferred_button: u8,
     subtitles_enabled: bool,
+    prohibited: u32,
+    root_menu_bit: u8,
 }
 
 #[derive(Clone, Copy)]
@@ -916,9 +1089,111 @@ struct SubtitleState {
     live: Vec<Weak<PsramBuffer>>,
     forced_action: Option<[u8; 8]>,
     menu_button_count: u8,
-    menu_buttons: Option<[[u8; 8]; 36]>,
+    last_picture: Option<(u64, (u16, u16))>,
+    action_pending: bool,
+    live_inputs: Option<Arc<Mutex<VecDeque<dvd_p4_companion_protocol::NavInput>>>>,
+    nav_paused: Option<Arc<AtomicBool>>,
+    action_interrupt: Option<Arc<AtomicBool>>,
+    root_interrupt: Option<Arc<AtomicBool>>,
+    root_menu_allowed: Option<Arc<AtomicBool>>,
+    last_menu_state: Option<(u8, u8)>,
+}
+struct LiveMenuUpdate {
+    pixels: Option<Arc<PsramBuffer>>,
+    forced: bool,
+    count: u8,
+    selected: u8,
+    action: Option<[u8; 8]>,
+    size: (u16, u16),
 }
 impl SubtitleState {
+    fn interrupted(&self) -> bool {
+        self.action_interrupt
+            .as_ref()
+            .is_some_and(|signal| signal.load(Ordering::Acquire))
+            || self
+                .root_interrupt
+                .as_ref()
+                .is_some_and(|signal| signal.load(Ordering::Acquire))
+    }
+    fn poll_live_menu(
+        &mut self,
+        pts: u64,
+        size: (u16, u16),
+    ) -> Result<Option<LiveMenuUpdate>, SessionFailure> {
+        use dvd_p4_companion_protocol::NavAction;
+        use dvd_p4_playback::overlay::{MenuDirection, MenuInput, MenuInputContext};
+        if self.interrupted() {
+            return Ok(None);
+        }
+        let Some(queue) = &self.live_inputs else {
+            return Ok(None);
+        };
+        let Some(input) = queue.lock().expect("navigation queue").front().copied() else {
+            return Ok(None);
+        };
+        if input.action == NavAction::RootMenu
+            || self
+                .nav_paused
+                .as_ref()
+                .is_some_and(|paused| paused.load(Ordering::Acquire))
+        {
+            return Ok(None);
+        }
+        let Some(navigation) = self.route.and_then(|route| route.navigation) else {
+            return Ok(None);
+        };
+        let Some(pipeline) = self.pipeline.as_mut() else {
+            return Ok(None);
+        };
+        if !pipeline.highlight_active(pts) {
+            return Ok(None);
+        }
+        let previous_button = pipeline.selected_button();
+        let action = match input.action {
+            NavAction::Up => MenuInput::Move(MenuDirection::Up),
+            NavAction::Down => MenuInput::Move(MenuDirection::Down),
+            NavAction::Left => MenuInput::Move(MenuDirection::Left),
+            NavAction::Right => MenuInput::Move(MenuDirection::Right),
+            NavAction::Activate => MenuInput::Activate,
+            NavAction::Select(button) => MenuInput::Select {
+                button,
+                activate: true,
+            },
+            NavAction::Point { x, y, activate } => MenuInput::Point {
+                x: f64::from(x),
+                y: f64::from(y),
+                activate,
+            },
+            NavAction::RootMenu => unreachable!(),
+        };
+        let selection = pipeline.menu_input(
+            MenuInputContext {
+                pts_90khz: pts,
+                pgc_prohibited: navigation.prohibited,
+                paused: false,
+                action_pending: self.action_pending,
+            },
+            action,
+        );
+        queue.lock().expect("navigation queue").pop_front();
+        let Some(selection) = selection else {
+            return Ok(None);
+        };
+        if selection.button == previous_button && selection.action.is_none() {
+            return Ok(None);
+        }
+        self.action_pending = selection.action.is_some();
+        let (pixels, forced) = self.picture(pts, size)?;
+        Ok(Some(LiveMenuUpdate {
+            pixels,
+            forced,
+            count: self.menu_button_count,
+            selected: selection.button,
+            action: selection.action,
+            size,
+        }))
+    }
     fn reset(&mut self) -> Result<(), SessionFailure> {
         if let Some(route) = self.route.take() {
             self.configure(route)?;
@@ -936,6 +1211,7 @@ impl SubtitleState {
         );
         self.route = Some(route);
         self.current = None;
+        self.last_menu_state = None;
         Ok(())
     }
     fn push(&mut self, pts: Option<u64>, payload: &[u8]) -> Result<(), SessionFailure> {
@@ -970,8 +1246,6 @@ impl SubtitleState {
                 .push_nav(nav.clone())
                 .map_err(|e| SessionFailure::Selection(format!("NAV queue: {e}")))?;
             self.menu_button_count = nav.highlights.count;
-            self.menu_buttons = (nav.highlights.count != 0)
-                .then(|| std::array::from_fn(|index| nav.highlights.buttons[index].command));
         }
         Ok(())
     }
@@ -985,6 +1259,19 @@ impl SubtitleState {
                 .map_or(1, |n| n.preferred_button);
             if let Some(command) = pipeline.update(pts, preferred) {
                 self.forced_action.get_or_insert(command);
+                if let Some(interrupt) = &self.action_interrupt {
+                    interrupt.store(true, Ordering::Release);
+                }
+            }
+            if let Some(navigation) = self.route.and_then(|route| route.navigation)
+                && let Some(allowed) = &self.root_menu_allowed
+            {
+                allowed.store(
+                    (navigation.prohibited | pipeline.menu_prohibited(pts))
+                        & (1 << navigation.root_menu_bit)
+                        == 0,
+                    Ordering::Release,
+                );
             }
         }
         Ok(())
@@ -995,6 +1282,7 @@ impl SubtitleState {
         pts: u64,
         size: (u16, u16),
     ) -> Result<(Option<Arc<PsramBuffer>>, bool), SessionFailure> {
+        self.last_picture = Some((pts, size));
         #[cfg(feature = "playback-timing")]
         let phase_started = Instant::now();
         self.advance(pts)?;
@@ -1033,7 +1321,7 @@ impl SubtitleState {
         let phase_started = Instant::now();
         let needs_render = self.current.is_none()
             || pipeline
-                .needs_render(pts, size, &palette, false, enabled)
+                .needs_render(pts, size, &palette, self.action_pending, enabled)
                 .map_err(|e| format!("subtitle cache: {e}"))?;
         #[cfg(feature = "playback-timing")]
         SUBTITLE_CHECK_MICROS.fetch_add(
@@ -1077,7 +1365,7 @@ impl SubtitleState {
                     pts,
                     size,
                     &palette,
-                    false,
+                    self.action_pending,
                     enabled,
                     pixels.as_mut(),
                     self.codes
@@ -1157,13 +1445,13 @@ struct LinkReport {
 }
 
 /// Decode-task tallies folded into the combined report.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Default)]
 struct DecodeReport {
     decoded_frames: u64,
     private_packets: u64,
     forced_action: Option<[u8; 8]>,
     menu_button_count: u8,
-    menu_buttons: Option<[[u8; 8]; 36]>,
+    subtitles: Option<SubtitleState>,
 }
 
 /// Current A/V epoch kept on the link task.
@@ -1921,6 +2209,7 @@ type LinkUdf<'a, B> = UdfReader<DvdMmcDevice<&'a mut B>>;
 struct ResolvedRoute {
     preferred_button: u8,
     generation: u64,
+    root_menu_available: bool,
     route: dvd_p4_playback::navigation::Route,
 }
 
@@ -1942,6 +2231,12 @@ fn run_pipeline_route<B: SessionAdapter + Send + 'static>(
     PlaybackSession<B>,
     Result<VideoPlaybackReport, SessionFailure>,
 ) {
+    let live_inputs = transport.backend.nav_input_queue();
+    let nav_paused = transport.backend.nav_paused();
+    let root_interrupt = transport.backend.menu_interrupt_signal();
+    let root_menu_allowed = transport.backend.root_menu_allowed();
+    let action_interrupt = Arc::new(AtomicBool::new(false));
+    let link_action_interrupt = Arc::clone(&action_interrupt);
     let seek_at_start = true;
     let (start_tx, start_rx) = mpsc::sync_channel::<DecodeStart>(1);
     let (sector_tx, sector_rx) = mpsc::sync_channel::<SectorBatch>(SECTOR_CHANNEL_DEPTH);
@@ -1970,6 +2265,7 @@ fn run_pipeline_route<B: SessionAdapter + Send + 'static>(
                 &mut metadata,
                 resolved,
                 &link_decoder_waiting,
+                &link_action_interrupt,
             );
             if result.is_err()
                 && !matches!(
@@ -2016,6 +2312,11 @@ fn run_pipeline_route<B: SessionAdapter + Send + 'static>(
             seek_at_start,
             resume_tick,
             &decoder_waiting,
+            live_inputs,
+            nav_paused,
+            action_interrupt,
+            root_interrupt,
+            root_menu_allowed,
         ),
         Err(_) => Err(SessionFailure::Selection(
             "route setup did not complete".into(),
@@ -2050,7 +2351,7 @@ fn run_pipeline_route<B: SessionAdapter + Send + 'static>(
             audio_queue_below_reserve: link.audio_queue_below_reserve_total,
             forced_action: decode.forced_action,
             menu_button_count: decode.menu_button_count,
-            menu_buttons: decode.menu_buttons,
+            subtitles: decode.subtitles,
         }),
     };
     (transport, result)
@@ -2170,8 +2471,12 @@ fn link_run<B: PlaybackBackend>(
     metadata: &mut playback_metadata::Cache,
     resolved: Option<ResolvedRoute>,
     decoder_waiting: &AtomicBool,
+    action_interrupt: &AtomicBool,
 ) -> Result<LinkReport, SessionFailure> {
     set_task_priority(LINK_TASK_PRIORITY);
+    let navigation_menu = resolved
+        .as_ref()
+        .map(|resolved| !matches!(resolved.route.position.domain, Domain::Title(_)));
     let mut free = Vec::with_capacity(SECTOR_BUFFER_COUNT);
     for _ in 0..SECTOR_BUFFER_COUNT {
         free.push(PsramBuffer::try_allocate(VOB_READ_BYTES).map_err(|error| {
@@ -2206,6 +2511,14 @@ fn link_run<B: PlaybackBackend>(
                 .map_err(|_| {
                     SessionFailure::Selection("pending input during navigation setup".into())
                 })?;
+            let root_menu_bit = if route.position.domain == Domain::Manager {
+                10
+            } else {
+                11
+            };
+            udf.device_mut().transport_mut().set_root_menu_allowed(
+                resolved.root_menu_available && route.prohibited & (1 << root_menu_bit) == 0,
+            );
             (
                 route.cells,
                 vobs,
@@ -2215,6 +2528,8 @@ fn link_run<B: PlaybackBackend>(
                         .then_some(NavigationOverlay {
                             preferred_button: resolved.preferred_button,
                             subtitles_enabled: route.subtitles_enabled,
+                            prohibited: route.prohibited,
+                            root_menu_bit,
                         }),
                     stream: route.subpicture,
                     palette: route.palette,
@@ -2443,6 +2758,12 @@ fn link_run<B: PlaybackBackend>(
     )?;
     loop {
         udf.device_mut().transport_mut().check_selection()?;
+        if udf.device_mut().transport_mut().menu_interrupt_requested()
+            || action_interrupt.load(Ordering::Acquire)
+        {
+            sector_tx = None;
+            pending = None;
+        }
         while let Ok(buffer) = return_rx.try_recv() {
             free.push(buffer);
         }
@@ -2481,7 +2802,24 @@ fn link_run<B: PlaybackBackend>(
                         audio_return_tx,
                     )?;
                 } else {
+                    let format = matches!(command, LinkCommand::NewFormat(_, _));
                     handle_command(transport, command, &mut av, &mut report, audio_return_tx)?;
+                    if format && let Some(menu) = navigation_menu {
+                        let epoch = transport
+                            .control()
+                            .result(true)
+                            .map_err(|error| {
+                                SessionFailure::Selection(format!("menu state epoch: {error:?}"))
+                            })?
+                            .epoch;
+                        transport.menu_state(dvd_p4_companion_protocol::MenuState {
+                            epoch,
+                            menu,
+                            waiting: false,
+                            count: 0,
+                            selected: 0,
+                        })?;
+                    }
                 }
             }
             None => break,
@@ -2859,7 +3197,12 @@ fn read_batch<B: PlaybackBackend>(
 
 fn command_can_run_without_input<B: PlaybackBackend>(transport: &B, command: &LinkCommand) -> bool {
     match command {
-        LinkCommand::NewFormat(_, _) | LinkCommand::InputConsumed | LinkCommand::AudioEnd => true,
+        LinkCommand::NewFormat(_, _)
+        | LinkCommand::InputConsumed
+        | LinkCommand::AudioEnd
+        | LinkCommand::CancelRoute
+        | LinkCommand::MenuOverlay { .. }
+        | LinkCommand::MenuState { .. } => true,
         LinkCommand::Ac3Packet { .. }
         | LinkCommand::Ac3Reset
         | LinkCommand::DtsPacket { .. }
@@ -2932,6 +3275,17 @@ fn handle_command<B: PlaybackBackend>(
             }
             if let Some(dts) = av.dts.as_mut() {
                 dts.clear_end();
+            }
+        }
+        LinkCommand::CancelRoute => {
+            if let Some(ac3) = av.ac3.as_mut() {
+                ac3.reset();
+            }
+            if let Some(dts) = av.dts.as_mut() {
+                dts.reset();
+            }
+            if av.epoch != 0 {
+                finish_link_audio(transport, av)?;
             }
         }
         LinkCommand::NewFormat(format, selected_audio) => {
@@ -3037,6 +3391,34 @@ fn handle_command<B: PlaybackBackend>(
                 .ok_or(BackendError::InvalidState("final audio sample overflow"))?;
             report.audio_frames = report.audio_frames.saturating_add(frames);
             let _ = audio_return_tx.send(audio.buffer);
+        }
+        LinkCommand::MenuOverlay {
+            size,
+            pixels,
+            forced,
+            count,
+            selected,
+        } => {
+            transport.menu_state(dvd_p4_companion_protocol::MenuState {
+                epoch: av.epoch,
+                menu: true,
+                waiting: false,
+                count,
+                selected,
+            })?;
+            let pixels = pixels
+                .as_ref()
+                .map_or(&[][..], |pixels| pixels.as_ref().as_ref());
+            transport.menu_overlay(size, pixels, forced)?;
+        }
+        LinkCommand::MenuState { count, selected } => {
+            transport.menu_state(dvd_p4_companion_protocol::MenuState {
+                epoch: av.epoch,
+                menu: true,
+                waiting: false,
+                count,
+                selected,
+            })?;
         }
         LinkCommand::Frame(frame) => {
             // Give disc reads and PCM delivery time on the shared link task.
@@ -3203,9 +3585,15 @@ fn decode_run(
         seek_at_start,
         start,
         &AtomicBool::new(false),
+        None,
+        None,
+        Arc::new(AtomicBool::new(false)),
+        None,
+        None,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decode_run_with_signal(
     sector_rx: &Receiver<SectorBatch>,
     command_tx: &SyncSender<LinkCommand>,
@@ -3214,6 +3602,11 @@ fn decode_run_with_signal(
     seek_at_start: bool,
     start: DecodeStart,
     decoder_waiting: &AtomicBool,
+    live_inputs: Option<Arc<Mutex<VecDeque<dvd_p4_companion_protocol::NavInput>>>>,
+    nav_paused: Option<Arc<AtomicBool>>,
+    action_interrupt: Arc<AtomicBool>,
+    root_interrupt: Option<Arc<AtomicBool>>,
+    root_menu_allowed: Option<Arc<AtomicBool>>,
 ) -> Result<DecodeReport, SessionFailure> {
     let resume_tick = start.tick;
     let audio_end = start.audio_end;
@@ -3246,6 +3639,11 @@ fn decode_run_with_signal(
     let mut captions =
         CaptionPipeline::with_decoder(crate::psram::PsramCaptionDecoder::try_allocate);
     let mut subtitles = start.subtitles;
+    subtitles.live_inputs = live_inputs;
+    subtitles.nav_paused = nav_paused;
+    subtitles.action_interrupt = Some(action_interrupt);
+    subtitles.root_interrupt = root_interrupt;
+    subtitles.root_menu_allowed = root_menu_allowed;
     let mut decoded_frames = 0_u64;
     #[cfg(feature = "playback-timing")]
     let mut timing_window = Instant::now();
@@ -3256,6 +3654,9 @@ fn decode_run_with_signal(
     let mut skipped_video_bytes = 0_u64;
 
     loop {
+        if subtitles.interrupted() {
+            break;
+        }
         #[cfg(feature = "playback-profile")]
         let input_started = Instant::now();
         decoder_waiting.store(true, Ordering::Release);
@@ -3297,6 +3698,9 @@ fn decode_run_with_signal(
                     let significant = bytes.len();
                     let mut offset = 0_usize;
                     while offset < significant {
+                        if subtitles.interrupted() {
+                            break;
+                        }
                         #[cfg(feature = "playback-timing")]
                         let demux_started = Instant::now();
                         let progress = parser.push(&bytes[offset..significant]);
@@ -3671,6 +4075,17 @@ fn decode_run_with_signal(
         }
     }
 
+    if subtitles.interrupted() {
+        if !lpcm.end_sent {
+            send_command(command_tx, LinkCommand::CancelRoute)?;
+        }
+        report.forced_action = subtitles.forced_action;
+        report.decoded_frames = decoded_frames;
+        report.menu_button_count = subtitles.menu_button_count;
+        report.subtitles = Some(subtitles);
+        return Ok(report);
+    }
+
     parser
         .finish()
         .map_err(|error| format!("program stream finish failed: {error:?}"))?;
@@ -3714,7 +4129,7 @@ fn decode_run_with_signal(
     report.forced_action = subtitles.forced_action;
     report.decoded_frames = decoded_frames;
     report.menu_button_count = subtitles.menu_button_count;
-    report.menu_buttons = subtitles.menu_buttons;
+    report.subtitles = Some(subtitles);
     Ok(report)
 }
 
@@ -3817,10 +4232,18 @@ fn emit_frame(
                 .map_err(|error| format!("video layout failed: {error}"))?;
             #[cfg(feature = "playback-timing")]
             let subtitle_started = Instant::now();
-            let (overlay, forced) = subtitles.picture(
+            let (mut overlay, mut forced) = subtitles.picture(
                 timestamp.pts_90khz,
                 (frame.layout.visible_width, frame.layout.visible_height),
             )?;
+            let live_update = subtitles.poll_live_menu(
+                timestamp.pts_90khz,
+                (frame.layout.visible_width, frame.layout.visible_height),
+            )?;
+            if let Some(update) = &live_update {
+                overlay = update.pixels.clone();
+                forced = update.forced;
+            }
             #[cfg(feature = "playback-timing")]
             SUBTITLE_PICTURE_MICROS.fetch_add(
                 u32::try_from(subtitle_started.elapsed().as_micros()).unwrap_or(u32::MAX),
@@ -3848,6 +4271,52 @@ fn emit_frame(
                     pooled: frame.frame,
                 }),
             )?;
+            if subtitles.route.and_then(|route| route.navigation).is_some() {
+                let state = (
+                    subtitles.menu_button_count,
+                    subtitles
+                        .pipeline
+                        .as_ref()
+                        .map_or(
+                            0,
+                            dvd_p4_playback::overlay::SubtitlePipeline::selected_button,
+                        )
+                        .min(subtitles.menu_button_count),
+                );
+                if subtitles.last_menu_state != Some(state) {
+                    subtitles.last_menu_state = Some(state);
+                    if live_update.is_none() {
+                        send_command(
+                            command_tx,
+                            LinkCommand::MenuState {
+                                count: state.0,
+                                selected: state.1,
+                            },
+                        )?;
+                    }
+                }
+            }
+            if let Some(update) = live_update {
+                send_command(
+                    command_tx,
+                    LinkCommand::MenuOverlay {
+                        size: update.size,
+                        pixels: update.pixels,
+                        forced: update.forced,
+                        count: update.count,
+                        selected: update.selected,
+                    },
+                )?;
+                if let Some(command) = update.action {
+                    thread::sleep(Duration::from_millis(
+                        dvd_p4_playback::overlay::BUTTON_ACTION_DELAY_MS,
+                    ));
+                    subtitles.forced_action = Some(command);
+                    if let Some(interrupt) = &subtitles.action_interrupt {
+                        interrupt.store(true, Ordering::Release);
+                    }
+                }
+            }
         }
         VideoEvent::StreamEnded { .. } => {}
     }
@@ -3865,7 +4334,12 @@ fn send_command(
             Some(&AUDIO_COMMAND_WAIT_MICROS)
         }
         LinkCommand::Frame(_) => Some(&VIDEO_COMMAND_WAIT_MICROS),
-        LinkCommand::NewFormat(_, _) | LinkCommand::InputConsumed | LinkCommand::AudioEnd => None,
+        LinkCommand::NewFormat(_, _)
+        | LinkCommand::InputConsumed
+        | LinkCommand::AudioEnd
+        | LinkCommand::CancelRoute
+        | LinkCommand::MenuOverlay { .. }
+        | LinkCommand::MenuState { .. } => None,
         LinkCommand::Ac3Reset | LinkCommand::DtsReset => None,
     };
     #[cfg(feature = "playback-profile")]

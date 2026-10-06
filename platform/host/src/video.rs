@@ -1,6 +1,7 @@
 //! Cross-platform Wayland/EGL-first YUV420 video presentation.
 
 pub use crate::caption_text::paint_captions;
+use dvd_p4_companion_protocol::NavAction;
 use dvd_p4_playback::captions::CaptionScreens;
 use dvd_p4_player_core::output::{VideoGate, VideoPermit};
 use dvd_p4_player_core::presentation::{CaptionChannel, PlayerCommand};
@@ -366,6 +367,12 @@ pub enum VideoCommand {
     Captions(CaptionChannel),
     /// Holds normal subtitles off or on; forced overlays remain visible.
     Subtitles(bool),
+    /// Replace the DVD overlay on the most recently displayed menu picture.
+    MenuOverlay {
+        epoch: u32,
+        pixels: Vec<u8>,
+        forced: bool,
+    },
     /// Create or replace the renderer for a discontinuity epoch.
     Configure(VideoConfig),
     /// Discard queued frames before the presentation clock enters `epoch`.
@@ -415,10 +422,15 @@ fn proxy_key_input(
 
     match key {
         Key::Named(NamedKey::Space) => Some(ProxyControl::TogglePause),
-        Key::Named(NamedKey::ArrowLeft) => Some(ProxyControl::ChapterBy(-1)),
-        Key::Named(NamedKey::ArrowRight) => Some(ProxyControl::ChapterBy(1)),
+        Key::Named(NamedKey::ArrowLeft) => Some(ProxyControl::Nav(NavAction::Left)),
+        Key::Named(NamedKey::ArrowRight) => Some(ProxyControl::Nav(NavAction::Right)),
+        Key::Named(NamedKey::ArrowUp) => Some(ProxyControl::Nav(NavAction::Up)),
+        Key::Named(NamedKey::ArrowDown) => Some(ProxyControl::Nav(NavAction::Down)),
         Key::Named(NamedKey::Home) => Some(ProxyControl::FirstChapter),
-        Key::Named(NamedKey::Enter) => Some(PlayerCommand::MenuButton(0).into()),
+        Key::Named(NamedKey::Enter) => Some(ProxyControl::Nav(NavAction::Activate)),
+        Key::Character(text) if text.eq_ignore_ascii_case("m") => {
+            Some(ProxyControl::Nav(NavAction::RootMenu))
+        }
         Key::Character(text) if text.eq_ignore_ascii_case("j") => {
             Some(ProxyControl::SeekBySeconds(if text.as_str() == "J" {
                 -60
@@ -446,6 +458,26 @@ fn proxy_key_input(
         }
         _ => None,
     }
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn proxy_pointer_input(
+    position: (f64, f64),
+    config: VideoConfig,
+    framebuffer: (u32, u32),
+    activate: bool,
+) -> Option<ProxyControl> {
+    let viewport = dvd_p4_player_core::geometry::Viewport::fit(
+        (config.width, config.height),
+        (config.display_aspect_num, config.display_aspect_den),
+        framebuffer,
+    )?;
+    let (x, y) = viewport.source_point(position.0, position.1)?;
+    Some(ProxyControl::Nav(NavAction::Point {
+        x: x.floor() as u16,
+        y: y.floor() as u16,
+        activate,
+    }))
 }
 
 /// Runs the production video event loop on the process main thread.
@@ -488,6 +520,9 @@ pub fn run_video_session(
     let mut last_captions = None;
     let mut last_overlay = Vec::new();
     let mut last_overlay_forced = false;
+    let mut pending_menu_overlay: Option<(u32, Vec<u8>, bool)> = None;
+    let mut cursor = None;
+    let mut pending_controls = VecDeque::with_capacity(8);
     let mut subtitles_enabled = true;
     let mut last_caption_pts = 0;
     let mut presentation_gate = None;
@@ -515,6 +550,42 @@ pub fn run_video_session(
                     }
                 }
                 Event::WindowEvent {
+                    event: WindowEvent::CursorMoved { position, .. },
+                    ..
+                } => {
+                    cursor = Some((position.x, position.y));
+                    if pending_controls.is_empty()
+                        && let Some(renderer) = &sink
+                        && let Some(command) = proxy_pointer_input(
+                            (position.x, position.y),
+                            renderer.config,
+                            (window.inner_size().width, window.inner_size().height),
+                            false,
+                        )
+                    {
+                        let _ = controls.try_send(command);
+                    }
+                }
+                Event::WindowEvent {
+                    event: WindowEvent::MouseInput { state, button, .. },
+                    ..
+                } if state == glium::winit::event::ElementState::Pressed
+                    && button == glium::winit::event::MouseButton::Left =>
+                {
+                    if let (Some(position), Some(renderer)) = (cursor, &sink)
+                        && let Some(command) = proxy_pointer_input(
+                            position,
+                            renderer.config,
+                            (window.inner_size().width, window.inner_size().height),
+                            true,
+                        )
+                        && (!pending_controls.is_empty() || controls.try_send(command).is_err())
+                        && pending_controls.len() < 8
+                    {
+                        pending_controls.push_back(command);
+                    }
+                }
+                Event::WindowEvent {
                     event: WindowEvent::KeyboardInput { event, .. },
                     ..
                 } if event.state == glium::winit::event::ElementState::Pressed && !event.repeat => {
@@ -532,13 +603,20 @@ pub fn run_video_session(
                     else {
                         return;
                     };
-                    // The renderer changes only after the engine acknowledges
-                    // the request. Never block the event loop on the link.
-                    if controls.try_send(command).is_err() {
-                        eprintln!("proxy control busy: presentation request not queued");
+                    // The renderer changes after the engine accepts the request.
+                    if (!pending_controls.is_empty() || controls.try_send(command).is_err())
+                        && pending_controls.len() < 8
+                    {
+                        pending_controls.push_back(command);
                     }
                 }
                 Event::AboutToWait => {
+                    while let Some(command) = pending_controls.front().copied() {
+                        if controls.try_send(command).is_err() {
+                            break;
+                        }
+                        pending_controls.pop_front();
+                    }
                     loop {
                         let command = match commands.try_recv() {
                             Ok(command) => command,
@@ -552,7 +630,15 @@ pub fn run_video_session(
                             VideoCommand::Flush(epoch) => {
                                 queued.clear();
                                 headroom.clear();
+                                pending_menu_overlay = None;
                                 send_feedback(&feedback, VideoFeedback::Flushed(epoch));
+                            }
+                            VideoCommand::MenuOverlay {
+                                epoch,
+                                pixels,
+                                forced,
+                            } => {
+                                pending_menu_overlay = Some((epoch, pixels, forced));
                             }
                             VideoCommand::Subtitles(enabled) => {
                                 subtitles_enabled = enabled;
@@ -607,6 +693,7 @@ pub fn run_video_session(
                                 last_captions = None;
                                 last_overlay.clear();
                                 last_overlay_forced = false;
+                                pending_menu_overlay = None;
                                 last_caption_pts = 0;
                                 queued.clear();
                                 let result = if let Some(renderer) = &mut sink {
@@ -645,19 +732,22 @@ pub fn run_video_session(
                                 audio_queue_frames,
                                 pause_offset_ns,
                                 clock,
-                            } => queued.push_back(ScheduledFrame {
-                                overlay,
-                                captions,
-                                frame,
-                                pixels,
-                                deadline_ns,
-                                drop_after_ns,
-                                target_ns,
-                                ready_headroom_us,
-                                audio_queue_frames,
-                                pause_offset_ns,
-                                clock,
-                            }),
+                            } => {
+                                pending_menu_overlay = None;
+                                queued.push_back(ScheduledFrame {
+                                    overlay,
+                                    captions,
+                                    frame,
+                                    pixels,
+                                    deadline_ns,
+                                    drop_after_ns,
+                                    target_ns,
+                                    ready_headroom_us,
+                                    audio_queue_frames,
+                                    pause_offset_ns,
+                                    clock,
+                                });
+                            }
                             VideoCommand::End { drain } => {
                                 if drain {
                                     ending = true;
@@ -836,6 +926,29 @@ pub fn run_video_session(
                                 target.exit();
                                 return;
                             }
+                        }
+                    }
+                    if queued.is_empty()
+                        && let Some((epoch, pixels, forced)) = pending_menu_overlay.take()
+                        && let Some(renderer) = &mut sink
+                        && renderer.config.epoch == epoch
+                    {
+                        last_overlay = pixels;
+                        last_overlay_forced = forced;
+                        if let Err(error) = apply_proxy_captions(
+                            renderer,
+                            last_captions.as_ref(),
+                            &last_overlay,
+                            caption_channel,
+                            last_caption_pts,
+                            subtitles_enabled,
+                            last_overlay_forced,
+                        )
+                        .and_then(|()| renderer.redraw())
+                        {
+                            send_feedback(&feedback, VideoFeedback::Failed(error.to_string()));
+                            target.exit();
+                            return;
                         }
                     }
                     if ending && queued.is_empty() {
@@ -1295,7 +1408,7 @@ mod tests {
         );
         assert_eq!(
             input(Key::Named(NamedKey::ArrowRight)),
-            Some(ProxyControl::ChapterBy(1))
+            Some(ProxyControl::Nav(NavAction::Right))
         );
         assert_eq!(
             input(Key::Character("j".into())),
@@ -1315,7 +1428,35 @@ mod tests {
         );
         assert_eq!(
             input(Key::Named(NamedKey::Enter)),
-            Some(ProxyControl::Direct(PlayerCommand::MenuButton(0)))
+            Some(ProxyControl::Nav(NavAction::Activate))
+        );
+    }
+
+    #[test]
+    fn proxy_pointer_uses_dvd_coordinates_and_excludes_bars() {
+        let config = VideoConfig {
+            epoch: 1,
+            width: 720,
+            height: 480,
+            pixel_format: PixelFormat::Yuv420Planar,
+            range: VideoRange::Limited,
+            matrix: ColourMatrix::Bt601,
+            frame_rate_num: 25,
+            frame_rate_den: 1,
+            display_aspect_num: 16,
+            display_aspect_den: 9,
+        };
+        assert_eq!(
+            proxy_pointer_input((400.0, 300.0), config, (800, 600), true),
+            Some(ProxyControl::Nav(NavAction::Point {
+                x: 360,
+                y: 240,
+                activate: true
+            }))
+        );
+        assert_eq!(
+            proxy_pointer_input((400.0, 50.0), config, (800, 600), false),
+            None
         );
     }
 

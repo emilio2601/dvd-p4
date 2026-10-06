@@ -613,6 +613,15 @@ impl<B: AsRef<[u8]>> Navigator<B> {
             self.follow(Action::Continue, true)
         }
     }
+    /// Reports whether the current title set has a menu domain for a root-menu call.
+    /// # Errors
+    /// Rejects invalid title-set metadata.
+    pub fn root_menu_available(&self) -> Result<bool> {
+        match self.position.domain {
+            Domain::Title(set) => Ok(self.set(set)?.menus().map_err(invalid)?.is_some()),
+            Domain::Manager | Domain::Menu(_) => Ok(true),
+        }
+    }
 }
 
 #[cfg(test)]

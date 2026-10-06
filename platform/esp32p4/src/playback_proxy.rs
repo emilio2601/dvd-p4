@@ -18,9 +18,10 @@ use dvd_p4_player_core::presentation::{
     SubtitleSelection, SubtitleSelectionResult,
 };
 use std::{
+    collections::VecDeque,
     io::{self, Read, Write},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU32, Ordering},
         mpsc::{self, Receiver, SyncSender},
     },
@@ -134,16 +135,20 @@ struct RemoteMmcTransport<L> {
     video_credit: u32,
     audio_epoch: Option<u32>,
     audio_config: Option<AudioConfig>,
-    surround_formats: u8,
     video_epoch: Option<u32>,
     last_control_id: u32,
     first_play: bool,
+    menu_input: bool,
     overlay_reuse: bool,
+    surround_formats: u8,
     overlay_generation: Option<u64>,
     overlay_rectangle: Option<dvd_p4_companion_protocol::overlay::OverlayRect>,
     overlay_reference_id: u32,
     overlay_refresh: Arc<AtomicBool>,
-    menu_button: Option<u8>,
+    nav_input: Arc<Mutex<VecDeque<dvd_p4_companion_protocol::NavInput>>>,
+    nav_paused: Arc<AtomicBool>,
+    root_menu_allowed: Arc<AtomicBool>,
+    menu_interrupt: Arc<AtomicBool>,
 }
 
 struct VideoSendJob {
@@ -444,16 +449,20 @@ impl<L: Read + Write> RemoteMmcTransport<L> {
             video_credit: 0,
             audio_epoch: None,
             audio_config: None,
-            surround_formats: 0,
             video_epoch: None,
             last_control_id: 0,
             first_play: false,
+            menu_input: false,
             overlay_reuse: false,
+            surround_formats: 0,
             overlay_generation: None,
             overlay_rectangle: None,
             overlay_reference_id: 0,
             overlay_refresh: Arc::new(AtomicBool::new(false)),
-            menu_button: None,
+            nav_input: Arc::new(Mutex::new(VecDeque::new())),
+            nav_paused: Arc::new(AtomicBool::new(false)),
+            root_menu_allowed: Arc::new(AtomicBool::new(true)),
+            menu_interrupt: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -470,6 +479,7 @@ impl<L: Read + Write> RemoteMmcTransport<L> {
             &Capabilities {
                 features: Capabilities::M3.features
                     | dvd_p4_companion_protocol::features::FIRST_PLAY
+                    | dvd_p4_companion_protocol::features::MENU_INPUT
                     | dvd_p4_companion_protocol::features::OVERLAY_REUSE,
                 ..Capabilities::M3
             }
@@ -495,11 +505,18 @@ impl<L: Read + Write> RemoteMmcTransport<L> {
         }
         let control = PlaybackControl::with_audio(capabilities.selection, capabilities.audio_track)
             .map_err(|_| RemoteError::InvalidState("invalid initial audio track"))?;
-        self.surround_formats = capabilities.surround_formats;
         self.first_play =
             capabilities.features & dvd_p4_companion_protocol::features::FIRST_PLAY != 0;
+        self.menu_input =
+            capabilities.features & dvd_p4_companion_protocol::features::MENU_INPUT != 0;
+        if self.first_play != self.menu_input {
+            return Err(RemoteError::InvalidState(
+                "first-play menu input capability mismatch",
+            ));
+        }
         self.overlay_reuse =
             capabilities.features & dvd_p4_companion_protocol::features::OVERLAY_REUSE != 0;
+        self.surround_formats = capabilities.surround_formats;
         Ok((control, self.first_play))
     }
 }
@@ -534,6 +551,21 @@ impl<L> std::ops::DerefMut for RemotePorts<'_, L> {
 impl<L: Read + Write> SessionAdapter for RemoteMmcTransport<L> {
     fn supports_surround(&self, sample_rate: u32, bits: u8) -> bool {
         self.surround_formats & Capabilities::surround_format_bit(sample_rate, bits) != 0
+    }
+    fn menu_interrupt_requested(&self) -> bool {
+        self.menu_interrupt.load(Ordering::Acquire)
+    }
+    fn menu_interrupt_signal(&self) -> Option<Arc<AtomicBool>> {
+        Some(Arc::clone(&self.menu_interrupt))
+    }
+    fn nav_input_queue(&self) -> Option<Arc<Mutex<VecDeque<dvd_p4_companion_protocol::NavInput>>>> {
+        Some(Arc::clone(&self.nav_input))
+    }
+    fn nav_paused(&self) -> Option<Arc<AtomicBool>> {
+        Some(Arc::clone(&self.nav_paused))
+    }
+    fn root_menu_allowed(&self) -> Option<Arc<AtomicBool>> {
+        Some(Arc::clone(&self.root_menu_allowed))
     }
     fn bind<'a>(
         &'a mut self,
@@ -798,6 +830,7 @@ impl<L: Read + Write> RemotePorts<'_, L> {
             &config.encode(),
         )?;
         self.video_epoch = Some(config.epoch);
+        self.nav_input.lock().expect("navigation queue").clear();
         self.video_credit = 0;
         self.next_video_id = 1;
         self.overlay_generation = None;
@@ -1159,20 +1192,57 @@ impl<L: Read + Write> RemotePorts<'_, L> {
 
     fn accept_async(&mut self, frame: &IncomingFrame) -> Result<bool, RemoteError> {
         match frame.header.kind {
-            FrameKind::ActivateMenuButton if frame.header.flags == FLAG_END => {
-                let button = match frame.payload.as_slice() {
-                    [button @ 0..=36] => *button,
-                    _ => return Err(RemoteError::InvalidState("invalid menu button payload")),
-                };
+            FrameKind::NavInput if frame.header.flags == FLAG_END => {
+                let input = dvd_p4_companion_protocol::NavInput::decode(&frame.payload)?;
                 if !self.first_play
-                    || self.video_epoch.is_none()
+                    || !self.menu_input
+                    || self.video_epoch != Some(input.epoch)
                     || frame.header.id <= self.last_control_id
-                    || self.menu_button.is_some()
                 {
-                    return Err(RemoteError::InvalidState("menu button is not ready"));
+                    return Err(RemoteError::InvalidState("navigation input is not ready"));
                 }
                 self.last_control_id = frame.header.id;
-                self.menu_button = Some(button);
+                if self.control.paused() {
+                    return Ok(true);
+                }
+                if input.action == dvd_p4_companion_protocol::NavAction::RootMenu {
+                    if !self.root_menu_allowed.load(Ordering::Acquire) {
+                        return Ok(true);
+                    }
+                    let mut queue = self.nav_input.lock().expect("navigation queue");
+                    queue.clear();
+                    queue.push_back(input);
+                    self.menu_interrupt.store(true, Ordering::Release);
+                    return Ok(true);
+                }
+                let mut queue = self.nav_input.lock().expect("navigation queue");
+                if queue
+                    .iter()
+                    .any(|queued| queued.action == dvd_p4_companion_protocol::NavAction::RootMenu)
+                {
+                    return Ok(true);
+                }
+                if matches!(
+                    input.action,
+                    dvd_p4_companion_protocol::NavAction::Point {
+                        activate: false,
+                        ..
+                    }
+                ) && queue.back().is_some_and(|queued| {
+                    matches!(
+                        queued.action,
+                        dvd_p4_companion_protocol::NavAction::Point {
+                            activate: false,
+                            ..
+                        }
+                    )
+                }) {
+                    queue.pop_back();
+                }
+                if queue.len() == 32 {
+                    queue.pop_front();
+                }
+                queue.push_back(input);
                 Ok(true)
             }
             FrameKind::SetOverlayState if frame.header.flags == FLAG_END => {
@@ -1260,6 +1330,7 @@ impl<L: Read + Write> RemotePorts<'_, L> {
                 self.control
                     .request(frame.header.id, PlayerCommand::Pause(pause.paused))
                     .map_err(|_| RemoteError::InvalidState("pause request while not ready"))?;
+                self.nav_paused.store(pause.paused, Ordering::Release);
                 self.report_pause(frame.header.id)?;
                 Ok(true)
             }
@@ -1703,6 +1774,9 @@ impl<L: Read + Write> DriveBackend for RemotePorts<'_, L> {
     }
 }
 impl<L: Read + Write> OutputBackend for RemotePorts<'_, L> {
+    fn supports_surround(&self, sample_rate: u32, bits: u8) -> bool {
+        self.remote.surround_formats & Capabilities::surround_format_bit(sample_rate, bits) != 0
+    }
     fn finish_audio(
         &mut self,
         end: dvd_p4_player_core::presentation::AudioEnd,
@@ -1741,9 +1815,6 @@ impl<L: Read + Write> OutputBackend for RemotePorts<'_, L> {
         self.next_audio_id = 1;
         self.last_clock = None;
         Ok(())
-    }
-    fn supports_surround(&self, sample_rate: u32, bits: u8) -> bool {
-        self.remote.surround_formats & Capabilities::surround_format_bit(sample_rate, bits) != 0
     }
     fn configure_audio(&mut self, config: AudioConfig) -> Result<(), RemoteError> {
         Self::configure_audio(self, config)
@@ -1844,21 +1915,111 @@ impl<L: Read + Write> ControlBackend for RemotePorts<'_, L> {
     fn receive_async(&mut self) -> Result<(), RemoteError> {
         Self::receive_async(self)
     }
-    fn take_menu_button(&mut self) -> Option<u8> {
-        self.menu_button.take()
+    fn set_root_menu_allowed(&mut self, allowed: bool) {
+        self.root_menu_allowed.store(allowed, Ordering::Release);
     }
-    fn menu_waiting(&mut self, count: u8, preferred: u8) -> Result<(), RemoteError> {
+    fn take_nav_input(&mut self) -> Option<dvd_p4_companion_protocol::NavInput> {
+        let input = self.nav_input.lock().expect("navigation queue").pop_front();
+        if input.is_some_and(|input| input.action == dvd_p4_companion_protocol::NavAction::RootMenu)
+        {
+            self.menu_interrupt.store(false, Ordering::Release);
+        }
+        input
+    }
+    fn menu_interrupt_requested(&self) -> bool {
+        self.menu_interrupt.load(Ordering::Acquire)
+    }
+    fn menu_state(
+        &mut self,
+        state: dvd_p4_companion_protocol::MenuState,
+    ) -> Result<(), RemoteError> {
+        if !self.menu_input {
+            return Ok(());
+        }
         self.wait_video_sender()?;
         write_frame(
             &mut self.link,
             FrameHeader {
-                kind: FrameKind::MenuWaiting,
+                kind: FrameKind::MenuState,
                 flags: FLAG_END,
                 id: 0,
-                payload_len: 2,
+                payload_len: dvd_p4_companion_protocol::MenuState::LEN as u32,
             },
-            &[count, preferred],
+            &state.encode(),
         )
+    }
+    fn menu_overlay(
+        &mut self,
+        size: (u16, u16),
+        pixels: &[u8],
+        forced: bool,
+    ) -> Result<(), RemoteError> {
+        if !self.menu_input {
+            return Ok(());
+        }
+        use dvd_p4_companion_protocol::overlay::OverlayRect;
+        self.wait_video_sender()?;
+        let epoch = self
+            .video_epoch
+            .ok_or(RemoteError::InvalidState("menu overlay before video"))?;
+        let rectangle = if pixels.is_empty() {
+            None
+        } else {
+            OverlayRect::bounds(pixels, size.0, size.1)?
+        };
+        let mut prefix = [0_u8; 20];
+        prefix[..4].copy_from_slice(&epoch.to_le_bytes());
+        if let Some(rectangle) = rectangle {
+            prefix[4..12].copy_from_slice(&rectangle.encode());
+        }
+        prefix[16] = u8::from(forced);
+        let Some(rectangle) = rectangle else {
+            return write_frame(
+                &mut self.link,
+                FrameHeader {
+                    kind: FrameKind::MenuOverlay,
+                    flags: FLAG_END,
+                    id: 0,
+                    payload_len: 20,
+                },
+                &prefix,
+            );
+        };
+        let total = rectangle.byte_len();
+        let mut offset = 0_usize;
+        let mut payload = Vec::with_capacity(MAX_FRAME_PAYLOAD as usize);
+        while offset < total {
+            payload.clear();
+            prefix[12..16].copy_from_slice(
+                &u32::try_from(offset)
+                    .map_err(|_| RemoteError::InvalidState("menu overlay offset"))?
+                    .to_le_bytes(),
+            );
+            payload.extend_from_slice(&prefix);
+            let chunk_end = (offset + MAX_FRAME_PAYLOAD as usize - prefix.len()).min(total);
+            while offset < chunk_end {
+                let row = offset / (usize::from(rectangle.width) * 4);
+                let column = offset % (usize::from(rectangle.width) * 4);
+                let available = (usize::from(rectangle.width) * 4 - column).min(chunk_end - offset);
+                let source = (usize::from(rectangle.y) + row) * usize::from(size.0) * 4
+                    + usize::from(rectangle.x) * 4
+                    + column;
+                payload.extend_from_slice(&pixels[source..source + available]);
+                offset += available;
+            }
+            write_frame(
+                &mut self.link,
+                FrameHeader {
+                    kind: FrameKind::MenuOverlay,
+                    flags: if offset == total { FLAG_END } else { 0 },
+                    id: 0,
+                    payload_len: u32::try_from(payload.len())
+                        .map_err(|_| RemoteError::InvalidState("menu overlay length"))?,
+                },
+                &payload,
+            )?;
+        }
+        Ok(())
     }
     fn report_selection(&mut self, token: u32, applied: bool) -> Result<(), RemoteError> {
         let kind = self.control.take_restart_kind();

@@ -7,7 +7,7 @@ portability, correctness, and modest hardware requirements.
 
 ## Play a DVD
 
-Build the host from the repository root:
+Build from the repository root:
 
 ```sh
 cargo build --release --locked -p dvd-p4-host
@@ -28,21 +28,18 @@ that it is an optical drive. For several candidates, use
 `usb[:VVVV:PPPP[:SERIAL]]`. The P4 needs `playback-proxy` firmware; see
 [firmware setup](platform/esp32p4/README.md).
 
-`play` follows the disc's first-play commands. Use `--title N --chapter N`
-for direct chapter entry, `--first-play` for first-play, and
-`--audio N` for the initial audio track.
+`play` follows first-play commands. `--title N --chapter N` selects direct
+entry; `--first-play` selects disc startup; `--audio N` selects audio.
 
 ## Controls
 
 Space pauses; J/L seek 10 seconds; Shift+J/L seek 60; Escape quits.
 On a direct title, Left/Right change chapters, Home selects chapter 1, R
-restarts it, and A changes audio tracks. On a host-decoded menu, arrows or
-mouse select a button, Enter activates it, and M opens the root menu. S, T,
-and C control subtitles and captions. For P4 decoding, Enter activates the
-default menu button. Host standard input accepts `pause`, `seek SECONDS`,
-`chapter N`, `audio N`, `subtitle N`, `enter`, and `button N`. See
-[navigation](docs/DVD_NAVIGATION.md)
-and [audio formats](docs/AUDIO_FORMATS.md) for limits.
+restarts it, and A changes audio. Menu arrows or pointer select a button;
+Enter activates it; M opens the root menu. S, T, and C control subtitles
+and captions. Host and P4 controls, standard-input commands, and limits are
+in [navigation](docs/DVD_NAVIGATION.md), [firmware setup](platform/esp32p4/README.md),
+and [audio formats](docs/AUDIO_FORMATS.md).
 
 ## Check and develop
 
