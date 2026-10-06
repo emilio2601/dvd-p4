@@ -134,6 +134,7 @@ struct RemoteMmcTransport<L> {
     video_credit: u32,
     audio_epoch: Option<u32>,
     audio_config: Option<AudioConfig>,
+    surround_formats: u8,
     video_epoch: Option<u32>,
     last_control_id: u32,
     first_play: bool,
@@ -443,6 +444,7 @@ impl<L: Read + Write> RemoteMmcTransport<L> {
             video_credit: 0,
             audio_epoch: None,
             audio_config: None,
+            surround_formats: 0,
             video_epoch: None,
             last_control_id: 0,
             first_play: false,
@@ -493,6 +495,7 @@ impl<L: Read + Write> RemoteMmcTransport<L> {
         }
         let control = PlaybackControl::with_audio(capabilities.selection, capabilities.audio_track)
             .map_err(|_| RemoteError::InvalidState("invalid initial audio track"))?;
+        self.surround_formats = capabilities.surround_formats;
         self.first_play =
             capabilities.features & dvd_p4_companion_protocol::features::FIRST_PLAY != 0;
         self.overlay_reuse =
@@ -529,6 +532,9 @@ impl<L> std::ops::DerefMut for RemotePorts<'_, L> {
     }
 }
 impl<L: Read + Write> SessionAdapter for RemoteMmcTransport<L> {
+    fn supports_surround(&self, sample_rate: u32, bits: u8) -> bool {
+        self.surround_formats & Capabilities::surround_format_bit(sample_rate, bits) != 0
+    }
     fn bind<'a>(
         &'a mut self,
         control: &'a mut PlaybackControl,
@@ -1735,6 +1741,9 @@ impl<L: Read + Write> OutputBackend for RemotePorts<'_, L> {
         self.next_audio_id = 1;
         self.last_clock = None;
         Ok(())
+    }
+    fn supports_surround(&self, sample_rate: u32, bits: u8) -> bool {
+        self.remote.surround_formats & Capabilities::surround_format_bit(sample_rate, bits) != 0
     }
     fn configure_audio(&mut self, config: AudioConfig) -> Result<(), RemoteError> {
         Self::configure_audio(self, config)

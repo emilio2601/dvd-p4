@@ -2004,11 +2004,13 @@ mod runtime {
     ///
     /// Returns on link, protocol, SCSI, audio, video, worker, or timeout
     /// failure. A best-effort ERROR is sent before protocol teardown.
+    #[allow(clippy::too_many_arguments)]
     pub fn run_session(
         link: &LinkSpec,
         drive: &DriveSpec,
         start: dvd_p4_player_core::presentation::PlaybackStart,
         first_play: bool,
+        output: crate::audio::OutputPreference,
         controls: &mpsc::Receiver<ProxyControl>,
         video_commands: &mpsc::SyncSender<VideoCommand>,
         video_feedback: &mpsc::Receiver<VideoFeedback>,
@@ -2018,6 +2020,7 @@ mod runtime {
             drive,
             start,
             first_play,
+            output,
             controls,
             video_commands,
             video_feedback,
@@ -2028,11 +2031,13 @@ mod runtime {
         result
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_session_on_link(
         link: &LinkSpec,
         drive: &DriveSpec,
         start: dvd_p4_player_core::presentation::PlaybackStart,
         first_play: bool,
+        output: crate::audio::OutputPreference,
         controls: &mpsc::Receiver<ProxyControl>,
         video_commands: &mpsc::SyncSender<VideoCommand>,
         video_feedback: &mpsc::Receiver<VideoFeedback>,
@@ -2041,9 +2046,12 @@ mod runtime {
         eprintln!("link {}", link.description());
         let reader = LinkReader::spawn(Arc::clone(&link));
         let writer = LinkWriter::spawn(&link);
+        let surround_formats = CpalAudioSink::surround_formats(output);
+        eprintln!("audio capability surround_formats=0x{surround_formats:02x}");
         let capabilities = Capabilities {
             selection: start.selection,
             audio_track: start.audio.track,
+            surround_formats,
             features: Capabilities::M3.features
                 | dvd_p4_companion_protocol::features::OVERLAY_REUSE
                 | if first_play {
@@ -2058,6 +2066,7 @@ mod runtime {
             &writer,
             drive,
             capabilities,
+            output,
             controls,
             video_commands,
             video_feedback,
@@ -2089,12 +2098,13 @@ mod runtime {
         late_on_arrival: u64,
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn run_session_inner(
         reader: &LinkReader,
         writer: &LinkWriter,
         drive: &DriveSpec,
         capabilities: Capabilities,
+        output: crate::audio::OutputPreference,
         controls: &mpsc::Receiver<ProxyControl>,
         video_commands: &mpsc::SyncSender<VideoCommand>,
         video_feedback: &mpsc::Receiver<VideoFeedback>,
@@ -2390,6 +2400,7 @@ mod runtime {
                                     video_feedback,
                                     &mut fallback_video_clock,
                                     &mut timing,
+                                    output,
                                 )?;
                                 if ended {
                                     drain_session(
@@ -2481,6 +2492,7 @@ mod runtime {
         video_feedback: &mpsc::Receiver<VideoFeedback>,
         fallback_video_clock: &mut VideoClockFallback,
         timing: &mut StageTiming,
+        output: crate::audio::OutputPreference,
     ) -> Result<bool, PlaybackRunError> {
         if let Some(epoch) = session.take_overlay_refresh_request() {
             send_overlay_refresh(writer, epoch)?;
@@ -2583,9 +2595,10 @@ mod runtime {
                         .start_epoch(config)?;
                 } else {
                     let paused = audio.as_ref().is_some_and(|sink| sink.is_paused());
-                    let sink = Arc::new(CpalAudioSink::open_default(
+                    let sink = Arc::new(CpalAudioSink::open_proxy(
                         config,
                         Capabilities::M3.audio_credit_frames,
+                        output,
                     )?);
                     if paused {
                         sink.set_paused(true)?;
@@ -3562,6 +3575,7 @@ mod runtime {
                 &events,
                 &mut fallback,
                 &mut timing,
+                crate::audio::OutputPreference::Auto,
             )
             .unwrap();
             assert!(audio.is_none());
@@ -3585,6 +3599,7 @@ mod runtime {
                 &events,
                 &mut fallback,
                 &mut timing,
+                crate::audio::OutputPreference::Auto,
             )
             .unwrap();
             assert!(
@@ -3611,6 +3626,7 @@ mod runtime {
                 &events,
                 &mut fallback,
                 &mut timing,
+                crate::audio::OutputPreference::Auto,
             )
             .unwrap();
             assert!(silent.is_paused());
@@ -3638,6 +3654,7 @@ mod runtime {
                 &events,
                 &mut fallback,
                 &mut timing,
+                crate::audio::OutputPreference::Auto,
             )
             .unwrap();
             let VideoCommand::Frame { clock: timing, .. } = video.recv().unwrap() else {

@@ -85,6 +85,7 @@ impl Cache {
 pub(super) struct DecodeStart {
     pub(super) tick: Option<u64>,
     pub(super) audio_end: Option<u64>,
+    pub(super) audio_output_channels: u8,
     pub(super) subtitles: SubtitleState,
 }
 

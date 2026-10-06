@@ -14,7 +14,6 @@ use dvd_p4_playback::audio::{
 };
 use std::{io, ops::DerefMut, time::Instant};
 
-const PCM_BYTES: usize = MAX_SAMPLES_PER_FRAME * 4;
 const PRIMARY_SAMPLES: usize = MAX_PRIMARY_CHANNELS * 1024;
 
 struct DtsRuntime {
@@ -27,11 +26,12 @@ struct DtsRuntime {
     lfe: PsramF32Buffer,
     pcm: PsramBuffer,
     channels: u8,
+    output_channels: u8,
 }
 
 impl DtsRuntime {
     #[inline(never)]
-    fn try_new(stream: u8, channels: u8) -> Result<Self, SessionFailure> {
+    fn try_new(stream: u8, channels: u8, output_channels: u8) -> Result<Self, SessionFailure> {
         let encoded = PsramBuffer::try_allocate(MAX_FRAME_LEN)
             .map_err(|error| SessionFailure::Media(format!("DTS encoded frame: {error}")))?;
         let assembler = DvdFrameAssembler::with_storage(stream, encoded)
@@ -60,9 +60,12 @@ impl DtsRuntime {
                 .map_err(|error| SessionFailure::Media(format!("DTS primary PCM: {error}")))?,
             lfe: PsramF32Buffer::try_allocate(1024)
                 .map_err(|error| SessionFailure::Media(format!("DTS LFE PCM: {error}")))?,
-            pcm: PsramBuffer::try_allocate(PCM_BYTES)
-                .map_err(|error| SessionFailure::Media(format!("DTS output PCM: {error}")))?,
+            pcm: PsramBuffer::try_allocate(
+                MAX_SAMPLES_PER_FRAME * usize::from(output_channels) * 2,
+            )
+            .map_err(|error| SessionFailure::Media(format!("DTS output PCM: {error}")))?,
             channels,
+            output_channels,
         })
     }
 
@@ -125,8 +128,17 @@ impl LinkDtsState {
         av: &mut AvState,
         report: &mut LinkReport,
     ) -> Result<(), SessionFailure> {
+        let output_channels = if self.channels == 6 && transport.supports_surround(48_000, 16) {
+            6
+        } else {
+            2
+        };
         if self.runtime.is_none() {
-            self.runtime = Some(DtsRuntime::try_new(self.stream, self.channels)?);
+            self.runtime = Some(DtsRuntime::try_new(
+                self.stream,
+                self.channels,
+                output_channels,
+            )?);
         }
         let runtime = self.runtime.as_mut().expect("DTS runtime initialized");
         let free = &mut self.free;
@@ -145,6 +157,7 @@ impl LinkDtsState {
             lfe,
             pcm,
             channels,
+            output_channels,
         } = runtime;
         let result = packets.push_packet(payload, pts_90khz, |frame, start| {
             let delivery = (|| {
@@ -167,7 +180,7 @@ impl LinkDtsState {
                     &mut storage,
                     pcm.as_mut(),
                     *channels,
-                    2,
+                    *output_channels,
                     &mut profile,
                 )
                 .map_err(|error| SessionFailure::Stream(format!("DVD DTS decode: {error}")))?;
@@ -186,14 +199,15 @@ impl LinkDtsState {
                 report.dts_synthesis_us =
                     report.dts_synthesis_us.saturating_add(profile.synthesis_us);
                 report.dts_mix_us = report.dts_mix_us.saturating_add(profile.mix_us);
-                let len = frames * 4;
+                let frame_bytes = usize::from(*output_channels) * 2;
+                let len = frames * frame_bytes;
                 let mut buffer = if let Some(buffer) = free.pop() {
                     buffer
                 } else if *allocated < AUDIO_PACKET_BUFFER_COUNT {
                     *allocated += 1;
-                    PsramBuffer::try_allocate(PCM_BYTES).map_err(|error| {
-                        SessionFailure::Media(format!("DTS packet buffer: {error}"))
-                    })?
+                    PsramBuffer::try_allocate(MAX_SAMPLES_PER_FRAME * frame_bytes).map_err(
+                        |error| SessionFailure::Media(format!("DTS packet buffer: {error}")),
+                    )?
                 } else {
                     return Err(SessionFailure::Media(
                         "DTS data preceded video format beyond the bounded packet pool".into(),
@@ -206,7 +220,7 @@ impl LinkDtsState {
                     len,
                     first_sample: start.first_sample,
                     first_timestamp_720khz: start.first_tick_720khz,
-                    frame_bytes: 4,
+                    frame_bytes,
                     sample_rate_hz: 48_000,
                 };
                 if !trim_audio(&mut audio, resume_tick, first_kept_sample)? {

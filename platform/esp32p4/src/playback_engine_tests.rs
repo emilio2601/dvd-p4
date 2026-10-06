@@ -839,6 +839,7 @@ struct SessionOutput {
     last_pts: Option<u64>,
     configured: bool,
     finished: bool,
+    surround_formats: u8,
 }
 
 impl SessionOutput {
@@ -877,6 +878,11 @@ impl std::ops::DerefMut for IsoPorts<'_> {
     }
 }
 impl SessionAdapter for IsoBackend {
+    fn supports_surround(&self, sample_rate: u32, bits: u8) -> bool {
+        self.output.lock().unwrap().surround_formats
+            & dvd_p4_companion_protocol::Capabilities::surround_format_bit(sample_rate, bits)
+            != 0
+    }
     fn bind<'a>(
         &'a mut self,
         control: &'a mut PlaybackControl,
@@ -1008,6 +1014,11 @@ impl ControlBackend for IsoPorts<'_> {
 }
 
 impl OutputBackend for IsoPorts<'_> {
+    fn supports_surround(&self, sample_rate: u32, bits: u8) -> bool {
+        self.output.lock().unwrap().surround_formats
+            & dvd_p4_companion_protocol::Capabilities::surround_format_bit(sample_rate, bits)
+            != 0
+    }
     fn finish_audio(&mut self, end: AudioEnd) -> Result<(), BackendError> {
         let mut output = self.output.lock().unwrap();
         assert_eq!(output.audio.unwrap().epoch, end.epoch);
@@ -1193,7 +1204,7 @@ fn generated_p4_audio_end_releases_long_video_tail() {
 #[ignore = "requires project-generated DVDP4_LINEAR_ISO; no board access"]
 fn generated_iso_runs_complete_p4_session() {
     let path = std::env::var_os("DVDP4_LINEAR_ISO").expect("DVDP4_LINEAR_ISO");
-    let iso = std::fs::read(path).unwrap();
+    let iso = std::fs::read(&path).unwrap();
     assert_eq!(iso.len() % 2048, 0);
     let output = Arc::new(std::sync::Mutex::new(SessionOutput::default()));
     let backend = IsoBackend {
@@ -1232,6 +1243,131 @@ fn generated_iso_runs_complete_p4_session() {
     assert_eq!(report.frames, output.frames);
     assert_eq!(report.audio_frames, output.samples);
     assert_eq!(report.dropped_frames, 0);
+}
+
+#[test]
+#[ignore = "requires project-generated DVDP4_AC3_ISO with 5.1 on track 2"]
+fn generated_ac3_51_iso_uses_six_channel_p4_output() {
+    let path = std::env::var_os("DVDP4_AC3_ISO").expect("DVDP4_AC3_ISO");
+    let iso = std::fs::read(path).unwrap();
+    let output = Arc::new(std::sync::Mutex::new(SessionOutput {
+        surround_formats: dvd_p4_companion_protocol::Capabilities::surround_format_bit(48_000, 16),
+        ..SessionOutput::default()
+    }));
+    let backend = IsoBackend {
+        unit_attention: false,
+        iso,
+        output: Arc::clone(&output),
+        pending: None,
+        deadline: Instant::now() + Duration::from_secs(30),
+    };
+    let control = PlaybackControl::with_audio(
+        dvd_p4_player_core::presentation::ChapterSelection::BEGINNING,
+        2,
+    )
+    .unwrap();
+    let report = run_session(PlaybackSession::new(backend, control)).unwrap();
+    let output = output.lock().unwrap();
+    assert!(output.finished);
+    assert_eq!(output.audio.unwrap().channels, 6);
+    assert!(output.samples > 0);
+    assert_eq!(report.audio_frames, output.samples);
+}
+
+#[test]
+#[ignore = "requires project-generated DVDP4_DTS_51_ISO"]
+fn generated_dts_51_iso_uses_six_channel_p4_output() {
+    let path = std::env::var_os("DVDP4_DTS_51_ISO").expect("DVDP4_DTS_51_ISO");
+    let iso = std::fs::read(path).unwrap();
+    let output = Arc::new(std::sync::Mutex::new(SessionOutput {
+        surround_formats: dvd_p4_companion_protocol::Capabilities::surround_format_bit(48_000, 16),
+        ..SessionOutput::default()
+    }));
+    let backend = IsoBackend {
+        unit_attention: false,
+        iso,
+        output: Arc::clone(&output),
+        pending: None,
+        deadline: Instant::now() + Duration::from_secs(30),
+    };
+    let control =
+        PlaybackControl::new(dvd_p4_player_core::presentation::ChapterSelection::BEGINNING);
+    let report = run_session(PlaybackSession::new(backend, control)).unwrap();
+    let output = output.lock().unwrap();
+    assert!(output.finished);
+    assert_eq!(output.audio.unwrap().channels, 6);
+    assert!(output.samples > 0);
+    assert_eq!(report.audio_frames, output.samples);
+}
+
+#[test]
+#[ignore = "requires project-generated DVDP4_LPCM_ISO; no board access"]
+fn generated_lpcm_iso_runs_complete_p4_session() {
+    let path = std::env::var_os("DVDP4_LPCM_ISO").expect("DVDP4_LPCM_ISO");
+    let name = path.to_string_lossy();
+    let rate = if name.contains("96k") { 96_000 } else { 48_000 };
+    let bits = if name.contains("s20-") {
+        20
+    } else if name.contains("s24-") {
+        24
+    } else {
+        16
+    };
+    let expected_frames = u64::from(rate) * 6;
+    let iso = std::fs::read(&path).unwrap();
+    assert_eq!(iso.len() % 2048, 0);
+    let surround = name.contains("5.1");
+    let output = Arc::new(std::sync::Mutex::new(SessionOutput {
+        surround_formats: if surround {
+            dvd_p4_companion_protocol::Capabilities::surround_format_bit(
+                rate,
+                if bits == 16 { 16 } else { 24 },
+            )
+        } else {
+            0
+        },
+        ..SessionOutput::default()
+    }));
+    let backend = IsoBackend {
+        unit_attention: false,
+        iso,
+        output: Arc::clone(&output),
+        pending: None,
+        deadline: Instant::now() + Duration::from_secs(30),
+    };
+    let report = run_session(PlaybackSession::new(
+        backend,
+        PlaybackControl::new(dvd_p4_player_core::presentation::ChapterSelection::BEGINNING),
+    ))
+    .unwrap();
+    let output = output.lock().unwrap();
+    assert!(output.finished);
+    assert_eq!(report.decoded_frames, 180);
+    assert_eq!(report.frames + report.dropped_frames, 180);
+    assert_eq!(report.audio_frames, expected_frames);
+    assert_eq!(output.samples, expected_frames);
+    assert_eq!(
+        output.audio_end,
+        Some(AudioEnd {
+            epoch: 1,
+            end_sample: expected_frames,
+        })
+    );
+    assert_eq!(output.audio.unwrap().sample_rate, rate);
+    assert_eq!(output.audio.unwrap().channels, if surround { 6 } else { 2 });
+    assert_eq!(
+        output.audio.unwrap().format,
+        if bits == 16 {
+            SampleFormat::Signed16LittleEndian
+        } else {
+            SampleFormat::Signed24LittleEndian
+        }
+    );
+    assert_eq!(
+        (output.video.unwrap().width, output.video.unwrap().height),
+        (352, 240)
+    );
+    assert_eq!(output.frames, report.frames);
 }
 
 #[test]
@@ -1668,63 +1804,4 @@ fn generated_p4_navigator_routes_reuse_metadata_and_decode_menu_and_title() {
         }
         assert!(!observed.finished, "the caller owns route completion");
     }
-}
-
-#[test]
-#[ignore = "requires project-generated DVDP4_LPCM_ISO; no board access"]
-fn generated_lpcm_iso_runs_complete_p4_session() {
-    let path = std::env::var_os("DVDP4_LPCM_ISO").expect("DVDP4_LPCM_ISO");
-    let name = path.to_string_lossy();
-    let rate = if name.contains("96k") { 96_000 } else { 48_000 };
-    let bits = if name.contains("s20-") {
-        20
-    } else if name.contains("s24-") {
-        24
-    } else {
-        16
-    };
-    let expected_frames = u64::from(rate) * 6;
-    let iso = std::fs::read(&path).unwrap();
-    assert_eq!(iso.len() % 2048, 0);
-    let output = Arc::new(std::sync::Mutex::new(SessionOutput::default()));
-    let backend = IsoBackend {
-        unit_attention: false,
-        iso,
-        output: Arc::clone(&output),
-        pending: None,
-        deadline: Instant::now() + Duration::from_secs(30),
-    };
-    let report = run_session(PlaybackSession::new(
-        backend,
-        PlaybackControl::new(dvd_p4_player_core::presentation::ChapterSelection::BEGINNING),
-    ))
-    .unwrap();
-    let output = output.lock().unwrap();
-    assert!(output.finished);
-    assert_eq!(report.decoded_frames, 180);
-    assert_eq!(report.frames + report.dropped_frames, 180);
-    assert_eq!(report.audio_frames, expected_frames);
-    assert_eq!(output.samples, expected_frames);
-    assert_eq!(
-        output.audio_end,
-        Some(AudioEnd {
-            epoch: 1,
-            end_sample: expected_frames,
-        })
-    );
-    assert_eq!(output.audio.unwrap().sample_rate, rate);
-    assert_eq!(output.audio.unwrap().channels, 2);
-    assert_eq!(
-        output.audio.unwrap().format,
-        if bits == 16 {
-            SampleFormat::Signed16LittleEndian
-        } else {
-            SampleFormat::Signed24LittleEndian
-        }
-    );
-    assert_eq!(
-        (output.video.unwrap().width, output.video.unwrap().height),
-        (352, 240)
-    );
-    assert_eq!(output.frames, report.frames);
 }

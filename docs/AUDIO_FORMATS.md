@@ -1,9 +1,11 @@
 # Audio formats
 
 Portable `dvd-lpcm`, `ac3`, `mp2`, and `dts` crates use `no_std`.
-Platforms own I/O, allocation, clocks, and gain. P4 sends stereo S16LE
+Platforms own I/O, allocation, clocks, and gain. P4 sends 48 kHz S16LE
 for AC-3, DTS Core, and MP2; LPCM keeps its source rate and width.
-Local playback maps six-channel AC-3, DTS Core, and LPCM to six channels.
+A six-channel AC-3, DTS Core, or LPCM source uses six-channel output with
+a compatible host format and speaker map; other P4 routes use stereo.
+Local playback also maps AC-3 and DTS Core to six channels.
 
 The [PCM link](COMPANION.md) accepts 44.1, 48, or 96 kHz, one to eight
 channels, and S16LE or S24LE. The host opens the exact rate and channel

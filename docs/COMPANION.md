@@ -25,7 +25,7 @@ The 16-byte header is:
 | Kind | Name | Payload, fields in order |
 |---|---|---|
 | `01h` | HELLO | From the P4. END set, id zero. 32-byte capability layout below |
-| `02h` | CAPABILITIES | END set, id zero. At offsets 0, 4, 8, 12: payload limit, MMC limit, feature bits, audio credit (u32). At 16, 18, 20: video credit, width, height (u16). Initial logical audio track u16 at 22 (1 through 8), meaningful host to P4. One-based title u16 at 24, chapter u16 at 26; meaningful host to P4. Reserved u32 at 28. Required: 16 KiB payload, 128 KiB MMC transfer, MMC/audio/video/clock features, 720x576, nonzero bounded credits. Feature bit 4 selects first-play navigation and menu button input. Bit 8 selects reuse of the immediately prior overlay rectangle |
+| `02h` | CAPABILITIES | END, id zero. Offsets 0/4/8/12: payload/MMC limits, features, audio credit (u32). Offsets 16/18/20: video credit, width, height (u16). Host to P4: audio track u16 at 22 (1–8), title/chapter u16 at 24/26 (one-based). Surround mask u8 at 28: bits 0–3 = 48 kHz S16/S24, 96 kHz S16/S24. Bytes 29–31 zero. Required: 16 KiB payload, 128 KiB MMC, MMC/audio/video/clock, 720x576, nonzero bounded credits. Feature bits: 4 first-play and menu button input; 8 prior overlay reuse |
 | `10h` | MMC_REQUEST | END. 28 bytes: LUN u8 (0), CDB length u8 (1–16), direction u8 (0 none, 1 from drive, 2 to drive), reserved u8 zero, transfer length u32 (at most 128 KiB; zero for direction 0, otherwise nonzero), timeout u32 ms (nonzero), zero-padded 16-byte CDB |
 | `11h` | MMC_DATA | offset u32, then at most 16,380 bytes |
 | `12h` | MMC_COMPLETE | END. 16-byte prefix: SCSI status/sense length u8, host/driver status u16, reserved u16 zero, residual u32, duration u32 ms; at most 252 sense bytes |

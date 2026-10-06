@@ -89,6 +89,69 @@ pub struct CpalAudioSink {
 }
 
 impl CpalAudioSink {
+    /// Report six-channel PCM formats with a known device speaker map.
+    #[must_use]
+    pub fn surround_formats(preference: OutputPreference) -> u8 {
+        let Ok(device) = cpal::default_host()
+            .default_output_device()
+            .ok_or(AudioSinkError::NoOutputDevice)
+        else {
+            return 0;
+        };
+        let map = match preference {
+            OutputPreference::Stereo => None,
+            OutputPreference::Surround(map) => Some(map),
+            OutputPreference::Auto => detected_map(&device),
+        };
+        if map.is_none() {
+            return 0;
+        }
+        let mut formats = 0;
+        for (rate, bits) in [(48_000, 16), (48_000, 24), (96_000, 16), (96_000, 24)] {
+            let config = AudioConfig {
+                epoch: 1,
+                sample_rate: rate,
+                channels: 6,
+                format: if bits == 16 {
+                    WireSampleFormat::Signed16LittleEndian
+                } else {
+                    WireSampleFormat::Signed24LittleEndian
+                },
+            };
+            if select_supported_config(&device, config).is_ok() {
+                formats |= dvd_p4_companion_protocol::Capabilities::surround_format_bit(rate, bits);
+            }
+        }
+        formats
+    }
+
+    /// Open the exact proxy output format, with a known map for six channels.
+    ///
+    /// # Errors
+    /// Returns an error if the device or requested format is unavailable.
+    pub fn open_proxy(
+        config: AudioConfig,
+        capacity_frames: u32,
+        preference: OutputPreference,
+    ) -> Result<Self, AudioSinkError> {
+        validate_config(config)?;
+        let device = cpal::default_host()
+            .default_output_device()
+            .ok_or(AudioSinkError::NoOutputDevice)?;
+        let map = if config.channels == 6 {
+            Some(match preference {
+                OutputPreference::Stereo => return Err(AudioSinkError::UnsupportedCanonicalFormat),
+                OutputPreference::Surround(map) => map,
+                OutputPreference::Auto => {
+                    detected_map(&device).ok_or(AudioSinkError::UnsupportedCanonicalFormat)?
+                }
+            })
+        } else {
+            None
+        };
+        Self::open_device(&device, config, capacity_frames, map)
+    }
+
     /// Opens the default output device for the requested PCM stream.
     ///
     /// # Errors

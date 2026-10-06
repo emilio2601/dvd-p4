@@ -399,6 +399,8 @@ pub struct Capabilities {
     pub selection: ChapterSelection,
     /// Initial logical audio track, from 1 through 8.
     pub audio_track: u16,
+    /// Six-channel device formats. Bits 0–3 select 48/96 kHz and S16/S24.
+    pub surround_formats: u8,
 }
 
 impl PayloadCodec for ChapterSelection {
@@ -461,6 +463,22 @@ impl PayloadCodec for SelectionResult {
 
 impl Capabilities {
     pub const LEN: usize = 32;
+    /// Format bit for six-channel PCM at the given rate and width.
+    #[must_use]
+    pub const fn surround_format_bit(sample_rate: u32, bits: u8) -> u8 {
+        match (sample_rate, bits) {
+            (48_000, 16) => 1,
+            (48_000, 24) => 2,
+            (96_000, 16) => 4,
+            (96_000, 24) => 8,
+            _ => 0,
+        }
+    }
+    /// Whether the host can open this six-channel device format.
+    #[must_use]
+    pub const fn supports_surround(self, sample_rate: u32, bits: u8) -> bool {
+        self.surround_formats & Self::surround_format_bit(sample_rate, bits) != 0
+    }
     /// Minimum complete M3 capability set.
     pub const M3: Self = Self {
         max_frame_payload: MAX_FRAME_PAYLOAD,
@@ -472,6 +490,7 @@ impl Capabilities {
         max_video_height: 576,
         selection: ChapterSelection::BEGINNING,
         audio_track: 1,
+        surround_formats: 0,
     };
 
     #[must_use]
@@ -486,6 +505,7 @@ impl Capabilities {
         put_u16(&mut bytes, 20, self.max_video_height);
         put_u16(&mut bytes, 22, self.audio_track);
         bytes[24..28].copy_from_slice(&self.selection.encode());
+        bytes[28] = self.surround_formats;
         bytes
     }
 
@@ -497,7 +517,7 @@ impl Capabilities {
     /// transport limits are invalid.
     pub fn decode(bytes: &[u8]) -> Result<Self, ProtocolError> {
         exact_len(bytes, Self::LEN)?;
-        if bytes[28..32] != [0; 4] {
+        if bytes[29..32] != [0; 3] {
             return Err(ProtocolError::ReservedPayload);
         }
         let selection = ChapterSelection::decode(&bytes[24..28])?;
@@ -511,7 +531,11 @@ impl Capabilities {
             max_video_height: get_u16(bytes, 20),
             selection,
             audio_track: get_u16(bytes, 22),
+            surround_formats: bytes[28],
         };
+        if result.surround_formats & !0x0f != 0 {
+            return Err(ProtocolError::InvalidValue("surround formats"));
+        }
         if !(1..=8).contains(&result.audio_track) {
             return Err(ProtocolError::InvalidValue("initial audio track"));
         }
@@ -1268,6 +1292,24 @@ mod tests {
         ];
         assert_eq!(Capabilities::decode(&literal), Ok(Capabilities::M3));
         assert_eq!(Capabilities::M3.encode(), literal);
+    }
+
+    #[test]
+    fn six_channel_formats_use_the_first_reserved_capability_byte() {
+        let value = Capabilities {
+            surround_formats: 0b1011,
+            ..Capabilities::M3
+        };
+        let encoded = value.encode();
+        assert_eq!(encoded[28..32], [0b1011, 0, 0, 0]);
+        assert_eq!(Capabilities::decode(&encoded), Ok(value));
+        assert!(value.supports_surround(48_000, 16));
+        assert!(value.supports_surround(48_000, 24));
+        assert!(!value.supports_surround(96_000, 16));
+        assert!(value.supports_surround(96_000, 24));
+        let mut invalid = encoded;
+        invalid[28] = 0x10;
+        assert!(Capabilities::decode(&invalid).is_err());
     }
 
     #[test]

@@ -106,6 +106,14 @@ Use `dvd-p4-host play iso:ISO --p4 usb --title 1 --chapter 1`
 on the connected host for a P4 check. The 20-bit sample-pair packing follows
 [US 6,112,170](https://patents.justia.com/patent/6112170), Figure 1C.
 
+Check Linux's active sink with `wpctl inspect @DEFAULT_AUDIO_SINK@`.
+[Audio formats](AUDIO_FORMATS.md) defines automatic speaker detection,
+`--speaker-map FL,FR,FC,LFE,SL,SR`, `--stereo`, and P4 surround negotiation.
+Ignored engine tests accept `DVDP4_AC3_ISO` (5.1 on track 2) and
+`DVDP4_DTS_51_ISO` (5.1 on track 1). Generate them with
+`python3 tools/ac3/generate-dvd.py` and
+`python3 tools/dts/generate-dvd.py --output work/dts-51-dvd --channels 6`.
+
 A six-second video route with 0.25 seconds of audio exercises the open
 credit-backpressure failure:
 

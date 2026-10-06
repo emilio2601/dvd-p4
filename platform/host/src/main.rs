@@ -67,7 +67,13 @@ fn run() -> Result<(), Box<dyn Error>> {
                         track: options.audio,
                     },
                 };
-                play_p4(&link, &options.source, start, options.first_play)
+                play_p4(
+                    &link,
+                    &options.source,
+                    start,
+                    options.first_play,
+                    options.output,
+                )
             } else {
                 dvd_play::run(&options)
             }
@@ -174,11 +180,8 @@ fn play_arguments(
     if !direct_selection {
         options.first_play = true;
     }
-    if link.is_some()
-        && (options.end_chapter.is_some()
-            || options.output != dvd_p4_host::audio::OutputPreference::Auto)
-    {
-        return Err("--end-chapter, --stereo, and --speaker-map need host decoding".into());
+    if link.is_some() && options.end_chapter.is_some() {
+        return Err("--end-chapter needs host decoding".into());
     }
     Ok((options, link))
 }
@@ -203,7 +206,7 @@ fn benchmark_arguments(
 fn print_usage(program: &Path) {
     let program = program.file_name().unwrap_or_default().to_string_lossy();
     eprintln!(
-        "usage:\n  {program} play [SOURCE] [--p4 LINK] [--first-play] [--title N] [--chapter N] [--end-chapter N] [--audio N] [--stereo | --speaker-map FL,FR,FC,LFE,SL,SR]\n  {program} inspect-dvd IMAGE.iso\n  {program} decode-dvd IMAGE.iso [--title N] [--chapter N] [--end-chapter N] [--audio N]\n  {program} inspect-ps INPUT.mpg\n  {program} serve LINK DRIVE\n  {program} m2v {{inspect|decode|compare|benchmark}} ...\n  {program} probe {{audio|video|link|throughput|drive}} ...\n\nWithout SOURCE, play selects one optical /dev/diskN drive on macOS or one /dev/srN drive on Linux. Playback checks that it is an optical drive. SOURCE can be an ISO path, iso:PATH, a Linux SCSI node (/dev/bsg/*, /dev/sg*, /dev/sr*), or a macOS optical drive (/dev/diskN). Without --p4, decoding runs on the host.\nplay follows the disc's first-play commands by default. --title, --chapter, or --end-chapter selects direct title playback. --first-play explicitly requests disc startup.\n--p4 selects P4 decoding and needs a CDC ACM tty path or usb[:VVVV:PPPP[:SERIAL]] link (default 303a:4001). --end-chapter and speaker options need host decoding.\n--first-play cannot be combined with title or chapter selection."
+        "usage:\n  {program} play [SOURCE] [--p4 LINK] [--first-play] [--title N] [--chapter N] [--end-chapter N] [--audio N] [--stereo | --speaker-map FL,FR,FC,LFE,SL,SR]\n  {program} inspect-dvd IMAGE.iso\n  {program} decode-dvd IMAGE.iso [--title N] [--chapter N] [--end-chapter N] [--audio N]\n  {program} inspect-ps INPUT.mpg\n  {program} serve LINK DRIVE\n  {program} m2v {{inspect|decode|compare|benchmark}} ...\n  {program} probe {{audio|video|link|throughput|drive}} ...\n\nWithout SOURCE, play selects one optical /dev/diskN drive on macOS or one /dev/srN drive on Linux. Playback checks that it is an optical drive. SOURCE can be an ISO path, iso:PATH, a Linux SCSI node (/dev/bsg/*, /dev/sg*, /dev/sr*), or a macOS optical drive (/dev/diskN). Without --p4, decoding runs on the host.\nplay follows the disc's first-play commands by default. --title, --chapter, or --end-chapter selects direct title playback. --first-play explicitly requests disc startup.\n--p4 selects P4 decoding and needs a CDC ACM tty path or usb[:VVVV:PPPP[:SERIAL]] link (default 303a:4001). --end-chapter needs host decoding. --speaker-map enables 5.1 when the device supports it; --stereo selects stereo.\n--first-play cannot be combined with title or chapter selection."
     );
 }
 
@@ -393,6 +396,7 @@ fn play_p4(
     drive_spec: &DriveSpec,
     start: dvd_p4_player_core::presentation::PlaybackStart,
     first_play: bool,
+    output: dvd_p4_host::audio::OutputPreference,
 ) -> Result<(), Box<dyn Error>> {
     use std::{sync::mpsc, thread};
 
@@ -479,6 +483,7 @@ fn play_p4(
             &drive_spec,
             start,
             first_play,
+            output,
             &control_receiver,
             &video_sender,
             &feedback_receiver,
@@ -1007,6 +1012,17 @@ mod tests {
                 .first_play
         );
         assert_eq!(parse(&["/dev/sr0"]).unwrap().0.audio, 1);
+        assert!(parse(&["/dev/sr0", "--p4", "usb", "--stereo"]).is_ok());
+        assert!(
+            parse(&[
+                "/dev/sr0",
+                "--p4",
+                "usb",
+                "--speaker-map",
+                "FL,FR,FC,LFE,SL,SR"
+            ])
+            .is_ok()
+        );
         assert!(parse(&["usb"]).is_err());
         assert!(parse(&["usb:0e8d:1887"]).is_err());
         for options in [
@@ -1019,7 +1035,6 @@ mod tests {
             vec!["/dev/sr0", "--p4"],
             vec!["/dev/sr0", "--p4", "usb", "--p4", "usb"],
             vec!["/dev/sr0", "--p4", "usb", "--end-chapter", "2"],
-            vec!["/dev/sr0", "--p4", "usb", "--stereo"],
         ] {
             assert!(parse(&options).is_err());
         }

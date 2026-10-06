@@ -255,6 +255,9 @@ pub(super) trait DriveBackend: MmcTransport<Error = BackendError> {
 /// Presentation adapter for the platform pipeline. Storage and
 /// backpressure units are independent of the companion wire encoding.
 pub(super) trait OutputBackend {
+    fn supports_surround(&self, _sample_rate: u32, _bits: u8) -> bool {
+        false
+    }
     fn finish_audio(&mut self, end: AudioEnd) -> Result<(), BackendError>;
     fn configure_silent(&mut self, epoch: u32) -> Result<(), BackendError>;
     fn configure_audio(&mut self, config: AudioConfig) -> Result<(), BackendError>;
@@ -352,6 +355,9 @@ pub(super) trait SessionAdapter {
         true
     }
     fn audio_packet_frames(&self) -> usize;
+    fn supports_surround(&self, _sample_rate: u32, _bits: u8) -> bool {
+        false
+    }
     fn bind<'a>(
         &'a mut self,
         control: &'a mut PlaybackControl,
@@ -432,6 +438,9 @@ impl<B: SessionAdapter> DriveBackend for PlaybackSession<B> {
 }
 
 impl<B: SessionAdapter> OutputBackend for PlaybackSession<B> {
+    fn supports_surround(&self, sample_rate: u32, bits: u8) -> bool {
+        self.backend.supports_surround(sample_rate, bits)
+    }
     fn finish_audio(&mut self, end: AudioEnd) -> Result<(), BackendError> {
         self.backend.bind(&mut self.control).finish_audio(end)
     }
@@ -1207,8 +1216,14 @@ impl LinkAc3State {
         av: &mut AvState,
         report: &mut LinkReport,
     ) -> Result<(), SessionFailure> {
+        let output_channels = if channels == 6 && transport.supports_surround(48_000, 16) {
+            6
+        } else {
+            2
+        };
+        let frame_bytes = usize::from(output_channels) * 2;
         if self.decoder.is_none() {
-            self.decoder = Some(allocate_ac3(channels)?);
+            self.decoder = Some(allocate_ac3(channels, output_channels)?);
         }
         let decoder = self.decoder.as_mut().expect("AC-3 decoder initialized");
         let free = &mut self.free;
@@ -1228,9 +1243,10 @@ impl LinkAc3State {
                 let mut buffer = if let Some(buffer) = free.pop() {
                     buffer
                 } else if *allocated < AUDIO_PACKET_BUFFER_COUNT {
-                    let buffer = PsramBuffer::try_allocate(1536 * BYTES_PER_SAMPLE_FRAME).map_err(
-                        |error| SessionFailure::Media(format!("AC-3 packet buffer: {error}")),
-                    )?;
+                    let buffer =
+                        PsramBuffer::try_allocate(1536 * frame_bytes).map_err(|error| {
+                            SessionFailure::Media(format!("AC-3 packet buffer: {error}"))
+                        })?;
                     *allocated += 1;
                     buffer
                 } else {
@@ -1250,7 +1266,7 @@ impl LinkAc3State {
                     len: samples.len(),
                     first_sample: metadata.first_sample,
                     first_timestamp_720khz: metadata.first_tick_720khz,
-                    frame_bytes: BYTES_PER_SAMPLE_FRAME,
+                    frame_bytes,
                     sample_rate_hz: AUDIO_SAMPLE_RATE,
                 };
                 if !trim_audio(&mut audio, resume_tick, first_kept_sample)? {
@@ -1389,13 +1405,14 @@ impl<'a> AudioBufferPool<'a> {
 #[inline(never)]
 fn allocate_ac3(
     channels: u8,
+    output_channels: u8,
 ) -> Result<Box<Ac3Packets<Ac3Workspace, PsramF32Buffer, PsramBuffer>>, SessionFailure> {
     let work = Ac3Workspace::try_allocate().map_err(|e| format!("AC-3 workspace: {e}"))?;
     let native =
         PsramF32Buffer::try_allocate(9216).map_err(|e| format!("AC-3 native samples: {e}"))?;
-    let pcm =
-        PsramBuffer::try_allocate(1536 * 2 * 2).map_err(|e| format!("AC-3 PCM samples: {e}"))?;
-    let packets = Ac3Packets::with_storage(channels, 2, work, native, pcm)
+    let pcm = PsramBuffer::try_allocate(1536 * usize::from(output_channels) * 2)
+        .map_err(|e| format!("AC-3 PCM samples: {e}"))?;
+    let packets = Ac3Packets::with_storage(channels, output_channels, work, native, pcm)
         .map_err(|e| format!("AC-3 buffers: {e}"))?;
     Ok(Box::new(packets))
 }
@@ -2358,6 +2375,7 @@ fn link_run<B: PlaybackBackend>(
     }
     let resume_tick = start.tick;
     let transport: &mut B = udf.device_mut().transport_mut();
+    start.audio_output_channels = selected_output_channels(transport, selected_audio);
     if let Some(tick) = resume_tick {
         transport
             .control_mut()
@@ -2870,6 +2888,25 @@ fn finish_link_audio<B: PlaybackBackend>(
     Ok(())
 }
 
+fn selected_output_channels<B: OutputBackend>(transport: &B, audio: Option<AudioStream>) -> u8 {
+    let Some(source) = audio.filter(|source| source.channels == 6) else {
+        return 2;
+    };
+    let rate = source
+        .lpcm
+        .map_or(AUDIO_SAMPLE_RATE, |lpcm| lpcm.sample_rate_hz);
+    let bits = if source.lpcm.is_some_and(|lpcm| lpcm.bits_per_sample != 16) {
+        24
+    } else {
+        16
+    };
+    if transport.supports_surround(rate, bits) {
+        6
+    } else {
+        2
+    }
+}
+
 fn handle_command<B: PlaybackBackend>(
     transport: &mut B,
     command: LinkCommand,
@@ -2906,7 +2943,7 @@ fn handle_command<B: PlaybackBackend>(
             } else {
                 16
             };
-            let channels = 2;
+            let channels = selected_output_channels(transport, selected_audio);
             let audio_config = AudioConfig {
                 epoch,
                 sample_rate,
@@ -3205,7 +3242,7 @@ fn decode_run_with_signal(
     let mut current_format = None;
     let mut report = DecodeReport::default();
     let mut selected_video_stream = None;
-    let mut lpcm = LpcmDecodeState::new(audio_return_rx, resume_tick, 2);
+    let mut lpcm = LpcmDecodeState::new(audio_return_rx, resume_tick, start.audio_output_channels);
     let mut captions =
         CaptionPipeline::with_decoder(crate::psram::PsramCaptionDecoder::try_allocate);
     let mut subtitles = start.subtitles;

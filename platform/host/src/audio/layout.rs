@@ -1,4 +1,4 @@
-//! Local PCM speaker order. The companion wire format remains stereo.
+//! Six-channel PCM speaker order for local and companion output.
 use std::{fmt, str::FromStr};
 
 /// Device channels in order, as indices into FL, FR, FC, LFE, SL, SR PCM.

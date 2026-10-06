@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
 """Author a local DVD ISO from the project-generated DTS VOB."""
 import json
+import argparse
 from pathlib import Path
 import subprocess
 
-root = Path("work/dts-dvd").resolve()
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--output", type=Path, default=Path("work/dts-dvd"))
+parser.add_argument("--channels", type=int, choices=(2, 6), default=2)
+args = parser.parse_args()
+root = args.output.resolve()
 if root.exists():
     raise SystemExit(f"Output directory already exists: {root}")
 root.mkdir(parents=True)
@@ -32,13 +37,13 @@ run(["ffmpeg", "-nostdin", "-y", "-v", "error",
      "-map", "0:v", "-map", "1:a", "-target", "ntsc-dvd", "-s", "352x240",
      "-aspect", "4:3", "-g", "15", "-bf", "0", "-flags", "+cgop",
      "-sc_threshold", "1000000000", "-b:v", "1000k", "-c:a", "dca",
-     "-strict", "experimental", "-b:a", "768k", "-ac", "2", "-ar", "48000",
+     "-strict", "experimental", "-b:a", "768k", "-ac", str(args.channels), "-ar", "48000",
      "-f", "dvd", str(program)])
 xml = root / "author.xml"
 xml.write_text(
     f'<dvdauthor dest="{root / "dvd"}"><vmgm /><titleset><titles>'
     '<video format="ntsc" aspect="4:3" />'
-    '<audio format="dts" channels="2" lang="en" />'
+    f'<audio format="dts" channels="{args.channels}" lang="en" />'
     f'<pgc><vob file="{program}" /><post>exit;</post></pgc>'
     '</titles></titleset></dvdauthor>\n'
 )
