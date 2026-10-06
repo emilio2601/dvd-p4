@@ -12,6 +12,107 @@ use dvd_p4_mp2::{Decoder as Mp2Decoder, SAMPLES_PER_FRAME, Workspace as Mp2Works
 use dvd_p4_mpeg_ps::MAX_UNIT_BYTES;
 use std::{io, time::Instant};
 
+/// Fold interleaved DVD LPCM channels into the first two channels of the same
+/// buffer. The source order is FL, FR, FC, LFE, SL, SR, BL, BR. Each output
+/// uses its front channel, shared center and LFE, and same-side surrounds.
+/// Fixed-point weights keep the result inside the source sample range.
+///
+/// # Panics
+/// Panics if the buffer cannot hold the input or stereo output, or if the
+/// caller supplies a channel count outside one to eight.
+pub fn fold_lpcm_stereo(samples: &mut [u8], frames: usize, channels: u8, bits: u8) {
+    assert!((1..=8).contains(&channels));
+    let sample_bytes = if bits == 16 { 2 } else { 3 };
+    let source_frame_bytes = usize::from(channels) * sample_bytes;
+    let target_frame_bytes = 2 * sample_bytes;
+    assert!(samples.len() >= frames * source_frame_bytes);
+    if channels == 1 {
+        assert!(samples.len() >= frames * target_frame_bytes);
+        for frame in (0..frames).rev() {
+            let source = frame * sample_bytes;
+            let target = frame * target_frame_bytes;
+            let mut value = [0; 3];
+            value[..sample_bytes].copy_from_slice(&samples[source..source + sample_bytes]);
+            samples[target..target + sample_bytes].copy_from_slice(&value[..sample_bytes]);
+            samples[target + sample_bytes..target + target_frame_bytes]
+                .copy_from_slice(&value[..sample_bytes]);
+        }
+        return;
+    }
+    for frame in 0..frames {
+        let start = frame * source_frame_bytes;
+        let mut values = [0_i32; 8];
+        for (channel, value) in values.iter_mut().enumerate().take(usize::from(channels)) {
+            let at = start + channel * sample_bytes;
+            *value = if sample_bytes == 2 {
+                i32::from(i16::from_le_bytes([samples[at], samples[at + 1]]))
+            } else {
+                i32::from_le_bytes([
+                    samples[at],
+                    samples[at + 1],
+                    samples[at + 2],
+                    if samples[at + 2] & 0x80 == 0 { 0 } else { 0xff },
+                ])
+            };
+        }
+        for side in 0..2 {
+            let mut sum = i64::from(values[side.min(usize::from(channels) - 1)]) * 16_384;
+            let mut weight = 16_384_i64;
+            for (channel, gain) in [
+                (2, 11_585),
+                (3, 4_096),
+                (4 + side, 8_192),
+                (6 + side, 8_192),
+            ] {
+                if channel < usize::from(channels) {
+                    sum += i64::from(values[channel]) * gain;
+                    weight += gain;
+                }
+            }
+            let mut mixed =
+                i32::try_from(sum / weight).unwrap_or(if sum < 0 { i32::MIN } else { i32::MAX });
+            let limit = if bits == 16 { 32_767 } else { 8_388_607 };
+            mixed = mixed.clamp(-limit - 1, limit);
+            if bits == 20 {
+                mixed &= !15;
+            }
+            let at = frame * target_frame_bytes + side * sample_bytes;
+            let bytes = mixed.to_le_bytes();
+            samples[at..at + sample_bytes].copy_from_slice(&bytes[..sample_bytes]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod lpcm_fold_tests {
+    use super::fold_lpcm_stereo;
+
+    #[test]
+    fn center_channel_reaches_both_stereo_sides() {
+        let mut pcm = [0_u8; 12];
+        pcm[4..6].copy_from_slice(&16_384_i16.to_le_bytes());
+        fold_lpcm_stereo(&mut pcm, 1, 6, 16);
+        let left = i16::from_le_bytes([pcm[0], pcm[1]]);
+        let right = i16::from_le_bytes([pcm[2], pcm[3]]);
+        assert!(left > 0);
+        assert_eq!(left, right);
+    }
+
+    #[test]
+    fn mono_expands_and_twenty_bit_fold_keeps_low_nibble_zero() {
+        let mut mono = [0x34, 0x12, 0, 0, 0, 0, 0, 0];
+        fold_lpcm_stereo(&mut mono, 2, 1, 16);
+        assert_eq!(mono, [0x34, 0x12, 0x34, 0x12, 0, 0, 0, 0]);
+
+        let mut pcm = [0_u8; 36];
+        pcm[6..9].copy_from_slice(&[0, 0, 0x40]);
+        fold_lpcm_stereo(&mut pcm, 1, 6, 20);
+        assert_eq!(pcm[0] & 15, 0);
+        assert_eq!(pcm[3] & 15, 0);
+        assert_eq!(&pcm[..3], &pcm[3..6]);
+    }
+}
+
 /// Codec-independent metadata for 48 kHz S16LE samples.
 #[derive(Clone, Copy, Debug)]
 pub struct AudioOutput {
@@ -36,6 +137,13 @@ pub struct Audio {
     expanded: Vec<u8>,
 }
 impl Audio {
+    /// Sample rate of the selected PCM output.
+    #[must_use]
+    pub fn sample_rate_hz(&self) -> u32 {
+        self.selected
+            .lpcm
+            .map_or(48_000, |format| format.sample_rate_hz)
+    }
     #[cfg(test)]
     /// # Errors
     /// Rejects unsupported stream configuration.
@@ -48,7 +156,7 @@ impl Audio {
         if !matches!(output_channels, 2 | 6) {
             return Err(invalid("output channels"));
         }
-        let max_source_channels = if selected.codec == AudioCodec::Dts {
+        let max_source_channels = if matches!(selected.codec, AudioCodec::Dts | AudioCodec::Lpcm) {
             8
         } else {
             6
@@ -59,7 +167,7 @@ impl Audio {
         let codec = match selected.codec {
             AudioCodec::Lpcm => Codec::Lpcm(
                 LpcmDecoder::new(selected.stream_number).map_err(invalid)?,
-                vec![0; MAX_UNIT_BYTES + 4],
+                vec![0; MAX_UNIT_BYTES * 2 + 48],
             ),
             AudioCodec::Ac3 => Codec::Ac3(Box::new(Ac3Packets::new(
                 selected.channels,
@@ -79,8 +187,8 @@ impl Audio {
             selected,
             codec,
             output_channels,
-            expanded: if output_channels == 6 && selected.codec == AudioCodec::Lpcm {
-                vec![0; (MAX_UNIT_BYTES + 4) * 3]
+            expanded: if selected.codec == AudioCodec::Lpcm {
+                vec![0; (MAX_UNIT_BYTES * 2 + 48) * 3]
             } else {
                 Vec::new()
             },
@@ -105,22 +213,55 @@ impl Audio {
         }
         match &mut self.codec {
             Codec::Lpcm(decoder, pcm) => {
+                let format = dvd_p4_dvd_lpcm::PacketHeader::parse(payload)
+                    .map_err(invalid)?
+                    .format;
+                if format.channels != self.selected.channels
+                    || self.selected.lpcm.is_some_and(|expected| {
+                        format.sample_rate_hz != expected.sample_rate_hz
+                            || format.bits_per_sample != expected.bits_per_sample
+                    })
+                {
+                    return Err(invalid("LPCM PES format differs from IFO"));
+                }
                 let output = decoder.push_packet(payload, pts, pcm).map_err(invalid)?;
                 if output.bytes_written != 0 {
-                    let samples = if self.output_channels == 6 {
-                        for (frame, stereo) in pcm[..output.bytes_written]
-                            .as_chunks::<4>()
-                            .0
-                            .iter()
+                    let sample_bytes = if format.bits_per_sample == 16 { 2 } else { 3 };
+                    let source_frame_bytes = format.output_frame_bytes();
+                    let output_frame_bytes = usize::from(self.output_channels) * sample_bytes;
+                    let samples = if format.channels == self.output_channels {
+                        &pcm[..output.bytes_written]
+                    } else if self.output_channels == 2 {
+                        let required = output.sample_frames * output_frame_bytes;
+                        let work_len = output.bytes_written.max(required);
+                        self.expanded[..output.bytes_written]
+                            .copy_from_slice(&pcm[..output.bytes_written]);
+                        fold_lpcm_stereo(
+                            &mut self.expanded[..work_len],
+                            output.sample_frames,
+                            format.channels,
+                            format.bits_per_sample,
+                        );
+                        &self.expanded[..required]
+                    } else {
+                        let required = output.sample_frames * output_frame_bytes;
+                        for (index, source) in pcm[..output.bytes_written]
+                            .chunks_exact(source_frame_bytes)
                             .enumerate()
                         {
-                            let surround = &mut self.expanded[frame * 12..frame * 12 + 12];
-                            surround.fill(0);
-                            surround[..4].copy_from_slice(stereo);
+                            let target = &mut self.expanded
+                                [index * output_frame_bytes..(index + 1) * output_frame_bytes];
+                            target.fill(0);
+                            let copy_channels =
+                                usize::from(format.channels.min(self.output_channels));
+                            target[..copy_channels * sample_bytes]
+                                .copy_from_slice(&source[..copy_channels * sample_bytes]);
+                            if format.channels == 1 {
+                                target[sample_bytes..sample_bytes * 2]
+                                    .copy_from_slice(&source[..sample_bytes]);
+                            }
                         }
-                        &self.expanded[..output.bytes_written * 3]
-                    } else {
-                        &pcm[..output.bytes_written]
+                        &self.expanded[..required]
                     };
                     emit(
                         AudioOutput {
@@ -1300,6 +1441,7 @@ mod tests {
                 codec: AudioCodec::Dts,
                 stream_number: 0,
                 channels: 2,
+                lpcm: None,
             },
             2,
         )
@@ -1385,6 +1527,7 @@ mod tests {
                 codec: AudioCodec::Dts,
                 stream_number: 0,
                 channels: 6,
+                lpcm: None,
             },
             6,
         )
@@ -1422,6 +1565,7 @@ mod tests {
             codec: AudioCodec::Ac3,
             stream_number: 2,
             channels: 1,
+            lpcm: None,
         })
         .unwrap()
     }
@@ -1522,6 +1666,7 @@ mod tests {
             codec: AudioCodec::Ac3,
             stream_number: 2,
             channels: 2,
+            lpcm: None,
         })
         .unwrap();
         assert!(
@@ -1640,6 +1785,7 @@ mod tests {
                 codec: AudioCodec::Lpcm,
                 stream_number: 0,
                 channels: 2,
+                lpcm: None,
             },
             6,
         )
@@ -1767,6 +1913,7 @@ mod tests {
                 codec: AudioCodec::Mp2,
                 stream_number: 3,
                 channels: 2,
+                lpcm: None,
             },
             2,
         )
@@ -1801,6 +1948,7 @@ mod tests {
                 codec: AudioCodec::Mp2,
                 stream_number: 3,
                 channels: 2,
+                lpcm: None,
             },
             6,
         )

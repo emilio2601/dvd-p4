@@ -14,21 +14,20 @@ playback, output timing, and DVD compatibility.
 | `testdata/restricted/`, `testdata/commercial/` | local-only input |
 | `testdata/oracle-cache/` | disposable, untracked oracle output |
 
-Fixtures use independent tables and algorithms. Each tracked `.hex` or
-`.m2v` has one manifest with path, layout, SHA-256, subset, coded/output
-order, frame count, redistribution class, and source kind. `manual` records
-a source; `tool-generated` records generator, version, and arguments. Tests
-check digests and reject unknown, duplicate, or inconsistent fields. Parser
-evidence uses `expected_trace`; decoder evidence uses
-`expected_video_events`, error, and position. Sample evidence uses
-`visible_dimensions`, `sample_evidence_order=presentation`, keyed
+Fixtures use independent tables/algorithms. Each tracked `.hex` or `.m2v`
+has one manifest: path, layout, SHA-256, subset, coded/output order, frame
+count, redistribution class, source kind. `manual` records a source;
+`tool-generated` records generator, version, arguments. Tests verify digests
+and reject unknown, duplicate, or inconsistent fields. Evidence fields:
+parser `expected_trace`; decoder `expected_video_events`, error, position;
+samples `visible_dimensions`, `sample_evidence_order=presentation`, keyed
 `expected_frame_sha256`, or `decoder_output_sha256`.
 
-Frame IDs use `g<group-index>:<coding-type>:<temporal-reference>` and field
-suffix `:T` or `:B`; `none` means empty order. Events are `format`,
-`frame:<identity>`, `stream-ended:sequence-end-code`, and
-`stream-ended:clean-eof`. Whole, bytewise, start-code, and partitioned
-inputs must agree on events, error positions, dimensions, and hashes.
+Frame IDs: `g<group-index>:<coding-type>:<temporal-reference>`, field suffix
+`:T`/`:B`; `none` means empty order. Events: `format`, `frame:<identity>`,
+`stream-ended:sequence-end-code`, `stream-ended:clean-eof`. Whole, bytewise,
+start-code, and partitioned inputs must agree on events, error positions,
+dimensions, hashes.
 
 Visible-frame SHA-256 covers Y, Cb, then Cr visible rows in presentation
 order. Geometry follows ITU-T H.262 (02/2000), second edition, 6.1.1.2,
@@ -36,10 +35,9 @@ order. Geometry follows ITU-T H.262 (02/2000), second edition, 6.1.1.2,
 [NIST FIPS 180-4](https://doi.org/10.6028/NIST.FIPS.180-4). Black-box
 comparison records sample differences, maximum error, MAE, RMSE, and PSNR
 by plane and overall. Use the conformance vector's prescribed tolerance.
-An oracle record gives executable version, command, input, layout, and
-outcome. Automated checks own expected hashes. Board results use a `Test:`
-trailer with hardware, fixture, command, and outcome. Restricted inputs and
-decoded output stay outside Git.
+Oracle records give executable version, command, input, layout, outcome.
+Automated checks own hashes. Board `Test:` trailers give hardware, fixture,
+command, outcome. Keep restricted inputs and decoded output outside Git.
 
 ## Host and fuzz commands
 
@@ -78,12 +76,12 @@ The decoder owns at most three allocations and freezes once per frame.
 
 ## DVD and P4 checks
 
-The controlled fixture is a self-authored single-layer DVD-R or DVD+RW:
-UDF 1.02, one title set/program, MP@ML video, 48 kHz stereo LPCM, aligned
-flashes and clicks. Keep image and decoded output outside Git. Check full
-title playback, storage, PTS/audio timing, transfer/disconnect/sense
-recovery, stable sector/video/PCM output, and A/V offset and drift. Compare
-local and proxy playback on the same drive and disc. Record a `Test:` result.
+Controlled fixture: self-authored single-layer DVD-R/DVD+RW, UDF 1.02,
+one title set/program, MP@ML video, 48 kHz stereo LPCM, aligned flashes/
+clicks. Keep image/decoded output outside Git. Check full-title playback,
+storage, PTS/audio timing, transfer/disconnect/sense recovery, stable
+sector/video/PCM output, A/V offset/drift. Compare local/proxy playback on
+the same drive/disc; record a `Test:` result.
 
 `tools/ac3/`, `tools/mp2/`, and `tools/menus/` generate fixtures with
 version, command, and outcome manifests. Run the P4 engine on a linear ISO:
@@ -93,6 +91,21 @@ python3 tools/menus/generate.py /private/tmp/dvd-p4-session-linear --linear
 DVDP4_LINEAR_ISO=/private/tmp/dvd-p4-session-linear/menus.iso cargo test -p dvd-p4-host --test p4_engine generated_ --locked -- --ignored --nocapture
 ```
 
+`tools/lpcm/generate-dvds.py` makes eight LPCM ISOs in an untracked directory.
+It checks IFO/VOB attributes and decoded 20-bit samples against generated
+source samples. Run the P4 engine test for each ISO:
+
+```sh
+python3 tools/lpcm/generate-dvds.py work/lpcm-dvds-example
+for iso in work/lpcm-dvds-example/*/*.iso; do
+  DVDP4_LPCM_ISO="$PWD/$iso" cargo test -p dvd-p4-host --test p4_engine generated_lpcm_iso_runs_complete_p4_session --locked -- --ignored
+done
+```
+
+Use `dvd-p4-host play iso:ISO --p4 usb --title 1 --chapter 1`
+on the connected host for a P4 check. The 20-bit sample-pair packing follows
+[US 6,112,170](https://patents.justia.com/patent/6112170), Figure 1C.
+
 A six-second video route with 0.25 seconds of audio exercises the open
 credit-backpressure failure:
 
@@ -101,7 +114,6 @@ python3 tools/menus/generate.py /private/tmp/dvd-p4-session-tail --linear --audi
 DVDP4_TAIL_ISO=/private/tmp/dvd-p4-session-tail/menus.iso cargo test -p dvd-p4-host --test p4_engine --features dvd-p4-ac3/f32-synthesis --locked generated_p4_audio_end_releases_long_video_tail -- --ignored --nocapture
 ```
 
-The regression times out after picture 20 when video credit is withheld:
-all 12,288 audio frames have been emitted, while `AUDIO_END` waits behind
-video. The test must continue to detect this timeout. See
-[companion](COMPANION.md) for P4 playback status.
+Withheld video credit causes timeout after picture 20: all 12,288 audio
+frames are emitted; `AUDIO_END` waits behind video. The test must detect
+this timeout. See [companion](COMPANION.md) for P4 status.

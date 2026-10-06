@@ -133,6 +133,7 @@ struct RemoteMmcTransport<L> {
     audio_credit: u32,
     video_credit: u32,
     audio_epoch: Option<u32>,
+    audio_config: Option<AudioConfig>,
     video_epoch: Option<u32>,
     last_control_id: u32,
     first_play: bool,
@@ -441,6 +442,7 @@ impl<L: Read + Write> RemoteMmcTransport<L> {
             audio_credit: 0,
             video_credit: 0,
             audio_epoch: None,
+            audio_config: None,
             video_epoch: None,
             last_control_id: 0,
             first_play: false,
@@ -551,7 +553,10 @@ impl<L: Read + Write> SessionAdapter for RemoteMmcTransport<L> {
             .is_none_or(|sender| !sender.pending && !sender.audio_pending)
     }
     fn audio_packet_frames(&self) -> usize {
-        (MAX_FRAME_PAYLOAD as usize - dvd_p4_companion_protocol::AUDIO_DATA_PREFIX_LEN) / 4
+        let bytes = self
+            .audio_config
+            .map_or(4, |config| config.bytes_per_frame());
+        (MAX_FRAME_PAYLOAD as usize - dvd_p4_companion_protocol::AUDIO_DATA_PREFIX_LEN) / bytes
     }
 }
 impl<L: Read + Write> RemotePorts<'_, L> {
@@ -683,6 +688,9 @@ impl<L: Read + Write> RemotePorts<'_, L> {
 
     fn configure_audio(&mut self, config: AudioConfig) -> Result<(), RemoteError> {
         self.wait_video_sender()?;
+        if !config.is_supported() {
+            return Err(RemoteError::InvalidState("unsupported audio format"));
+        }
         if self.audio_epoch.is_some_and(|epoch| config.epoch <= epoch) {
             return Err(RemoteError::InvalidState("audio epoch did not advance"));
         }
@@ -697,6 +705,7 @@ impl<L: Read + Write> RemotePorts<'_, L> {
             &config.encode(),
         )?;
         self.audio_epoch = Some(config.epoch);
+        self.audio_config = Some(config);
         self.audio_credit = 0;
         self.next_audio_id = 1;
         self.last_clock = None;
@@ -709,43 +718,61 @@ impl<L: Read + Write> RemotePorts<'_, L> {
         first_sample: u64,
         samples_le: &[u8],
     ) -> Result<(), RemoteError> {
-        let epoch = self
-            .audio_epoch
+        let config = self
+            .audio_config
             .ok_or(RemoteError::InvalidState("audio data before configuration"))?;
-        let frames = u32::try_from(samples_le.len() / 4)
-            .map_err(|_| RemoteError::InvalidState("audio packet is too large"))?;
-        if !samples_le.len().is_multiple_of(4) || frames == 0 {
-            return Err(RemoteError::InvalidState("invalid stereo audio byte count"));
+        let frame_bytes = config.bytes_per_frame();
+        if !samples_le.len().is_multiple_of(frame_bytes) || samples_le.is_empty() {
+            return Err(RemoteError::InvalidState("invalid audio byte count"));
         }
-        #[cfg(feature = "playback-profile")]
-        let credit_started = std::time::Instant::now();
-        self.wait_for_credit(CreditStream::Audio, frames)?;
-        #[cfg(feature = "playback-profile")]
-        record_profile_elapsed(&AUDIO_CREDIT_WAIT_MICROS, credit_started);
-        let length = AUDIO_DATA_PREFIX_LEN
-            .checked_add(samples_le.len())
-            .ok_or(RemoteError::InvalidState("audio payload length overflow"))?;
-        if length > MAX_FRAME_PAYLOAD as usize {
-            return Err(RemoteError::InvalidState("audio packet is too large"));
+        let max_frames = (MAX_FRAME_PAYLOAD as usize - AUDIO_DATA_PREFIX_LEN) / frame_bytes;
+        for (chunk_index, chunk) in samples_le.chunks(max_frames * frame_bytes).enumerate() {
+            let offset = chunk_index
+                .checked_mul(max_frames)
+                .ok_or(RemoteError::InvalidState("audio sample index overflow"))?;
+            let offset = u64::try_from(offset)
+                .map_err(|_| RemoteError::InvalidState("audio sample index overflow"))?;
+            let chunk_first = first_sample
+                .checked_add(offset)
+                .ok_or(RemoteError::InvalidState("audio sample index overflow"))?;
+            let pts_offset = u128::from(offset)
+                .checked_mul(90_000)
+                .and_then(|ticks| ticks.checked_add(u128::from(config.sample_rate / 2)))
+                .ok_or(RemoteError::InvalidState("audio PTS overflow"))?
+                / u128::from(config.sample_rate);
+            let chunk_pts = pts_90khz
+                .checked_add(
+                    u64::try_from(pts_offset)
+                        .map_err(|_| RemoteError::InvalidState("audio PTS overflow"))?,
+                )
+                .ok_or(RemoteError::InvalidState("audio PTS overflow"))?;
+            let frames = u32::try_from(chunk.len() / frame_bytes)
+                .map_err(|_| RemoteError::InvalidState("audio packet is too large"))?;
+            #[cfg(feature = "playback-profile")]
+            let credit_started = std::time::Instant::now();
+            self.wait_for_credit(CreditStream::Audio, frames)?;
+            #[cfg(feature = "playback-profile")]
+            record_profile_elapsed(&AUDIO_CREDIT_WAIT_MICROS, credit_started);
+            let length = AUDIO_DATA_PREFIX_LEN + chunk.len();
+            let mut payload = PsramBuffer::try_allocate(length)
+                .map_err(|error| RemoteError::Io(io::Error::other(error)))?;
+            let encoded = encode_audio_data(
+                config,
+                chunk_pts,
+                chunk_first,
+                frames,
+                chunk,
+                payload.as_mut(),
+            )?;
+            debug_assert_eq!(encoded, length);
+            let id = allocate_id(&mut self.next_audio_id);
+            if let Some(sender) = self.video_sender.as_mut() {
+                sender.send_audio_frame(id, payload)?;
+            } else {
+                write_audio_frame(&mut self.link, id, payload.as_ref())?;
+            }
+            self.audio_credit -= frames;
         }
-        let mut payload = PsramBuffer::try_allocate(length)
-            .map_err(|error| RemoteError::Io(io::Error::other(error)))?;
-        let encoded = encode_audio_data(
-            epoch,
-            pts_90khz,
-            first_sample,
-            frames,
-            samples_le,
-            payload.as_mut(),
-        )?;
-        debug_assert_eq!(encoded, length);
-        let id = allocate_id(&mut self.next_audio_id);
-        if let Some(sender) = self.video_sender.as_mut() {
-            sender.send_audio_frame(id, payload)?;
-        } else {
-            write_audio_frame(&mut self.link, id, payload.as_ref())?;
-        }
-        self.audio_credit -= frames;
         Ok(())
     }
 
@@ -1703,6 +1730,7 @@ impl<L: Read + Write> OutputBackend for RemotePorts<'_, L> {
             &payload,
         )?;
         self.audio_epoch = Some(epoch);
+        self.audio_config = None;
         self.audio_credit = 0;
         self.next_audio_id = 1;
         self.last_clock = None;
@@ -1782,7 +1810,11 @@ impl<L: Read + Write> OutputBackend for RemotePorts<'_, L> {
             .map_or(Ok(true), VideoSender::poll)
     }
     fn audio_packet_frames(&self) -> usize {
-        (MAX_FRAME_PAYLOAD as usize - dvd_p4_companion_protocol::AUDIO_DATA_PREFIX_LEN) / 4
+        let bytes = self
+            .remote
+            .audio_config
+            .map_or(4, |config| config.bytes_per_frame());
+        (MAX_FRAME_PAYLOAD as usize - dvd_p4_companion_protocol::AUDIO_DATA_PREFIX_LEN) / bytes
     }
     fn finish(&mut self) -> Result<(), RemoteError> {
         Self::finish(self)

@@ -1,29 +1,34 @@
 # Audio formats
 
-The portable `dvd-lpcm`, `ac3`, `mp2`, and `dts` crates use `no_std`.
-Platforms own I/O, allocation, clocks, and gain. The P4 link sends 48 kHz
-stereo S16LE. Local playback can also map AC-3 or DTS Core to six channels.
+Portable `dvd-lpcm`, `ac3`, `mp2`, and `dts` crates use `no_std`.
+Platforms own I/O, allocation, clocks, and gain. P4 sends stereo S16LE
+for AC-3, DTS Core, and MP2; LPCM keeps its source rate and width.
+Local playback maps six-channel AC-3, DTS Core, and LPCM to six channels.
+
+The [PCM link](COMPANION.md) accepts 44.1, 48, or 96 kHz, one to eight
+channels, and S16LE or S24LE. The host opens the exact rate and channel
+count and preserves S24 precision in 32-bit or floating-point output.
+A 20-bit source uses S24LE with four zero low bits. Stereo LPCM output
+folds center and LFE to both sides and surrounds to their side with
+fixed-point weights.
 
 ## DTS Core
 
-`dvd-p4-dts` accepts 16-bit big-endian, 48 kHz DTS Core frames of at most
-16,384 bytes. Frames hold 256–4,096 samples per channel; termination frames
-may declare fewer. The packet reader joins PES fragments and keeps the PTS
-of each first frame. IFO mode 6 maps to substreams `0x88..=0x8f`. The
-scalar decoder handles direct, block, and Huffman codes; ADPCM, VQ, joint
-and sum/difference subbands; 32-band synthesis; and LFE. The host emits
-S16LE for arrangements 0–15 with matching IFO channel count and removes
-termination deficit samples. P4 uses `f32` stereo; the host defaults to
-`f64`. `f32-synthesis` selects `f32` in the crate. P4 codec storage uses
-PSRAM; PCM takes link priority over video.
+`dvd-p4-dts` accepts 16-bit big-endian, 48 kHz DTS Core frames up to
+16,384 bytes, with 256–4,096 samples per channel; termination frames may
+hold fewer. The packet reader joins PES fragments and keeps first-frame
+PTS. IFO mode 6 maps to `0x88..=0x8f`. Scalar decode handles direct, block,
+and Huffman codes; ADPCM, VQ, joint and sum/difference subbands; 32-band
+synthesis; and LFE. The host emits S16LE for arrangements 0–15 with matching
+IFO count and removes termination deficit samples. `f32-synthesis` selects
+P4's `f32` synthesis; the host defaults to `f64`. P4 uses PSRAM and gives PCM priority.
 
-IFO selection accepts one to eight speakers (ETSI Table 5-4). The six-channel
-bus splits a speaker across two positions at −3 dB each. Dialogue and
-primary gains precede S16 clipping. LFE scale is inferred from the sample
-format. The VQ tables in `crates/dts/src/vq_tables.rs` follow the
-[provenance exception](PROVENANCE.md).
+IFO accepts one to eight speakers (ETSI Table 5-4). Six-channel mapping
+splits speakers across two positions at −3 dB each. Dialogue/primary gains
+precede S16 clipping; sample format determines inferred LFE scale.
+`crates/dts/src/vq_tables.rs` follows the [provenance exception](PROVENANCE.md).
 
-The format source is [ETSI TS 102 114 V1.4.1 (2012-09)](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.04.01_60/ts_102114v010401p.pdf),
+Source: [ETSI TS 102 114 V1.4.1 (2012-09)](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.04.01_60/ts_102114v010401p.pdf),
 5.2–5.5, Tables 5-1–5-7, 5-21, 5-24, 5-26, 5-28–5-29, Annexes
 C.2.1–C.2.6 and D.1–D.3, D.5, D.8, D.10.1–D.10.2. Four D65 codewords
 and D129 symbol +37 use [V1.2.1 (2002-12)](https://multimedia.cx/mirror/dts2.pdf),
@@ -40,10 +45,9 @@ DVD packet sources (accessed 2026-09-29) are Courtier-Dutton,
 [US 6,278,838 B1](https://patents.google.com/patent/US6278838B1/en), Figure 2;
 [EP 1 278 195 A2](https://patents.google.com/patent/EP1278195A2/en), Table 21,
 Notes 1–3; and [EP 1 280 157 A2](https://patents.google.com/patent/EP1280157A2/en),
-Table 1, Figure 8A. These give IFO coding, substream IDs, frame count, and
-pointer fields. A generated VOB confirms a nonzero frame pointer begins at
-payload offset `3 + pointer`. A continuation may point to payload end; the
-parser also accepts pointer zero.
+Table 1, Figure 8A. These define IFO coding, substream IDs, frame counts, and pointers.
+Generated VOBs confirm nonzero pointer origin `3 + pointer`. Continuations
+may point to payload end or use pointer zero.
 
 ## DVD LPCM
 
@@ -100,13 +104,12 @@ output. It buffers at most 47 bytes; `finish` rejects a partial packing group.
 ## AC-3
 
 `dvd-p4-ac3` returns native-channel interleaved `f32`, 1,536 samples per
-channel. `FrameHeader::parse` reads six bytes; `Frame::parse` borrows a
-frame; `decode_frame` checks both CRC regions and six blocks before commit.
-Frames are at most 3,840 bytes. It accepts 32, 44.1, and 48 kHz and
-bit-stream versions 0–8. Enhanced AC-3 and reduced-rate extensions are
-rejected. The caller joins PES fragments and resets on seek,
-discontinuity, rate, or layout change. Each new frame starts with zero
-overlap.
+channel. `FrameHeader::parse` reads six bytes; `Frame::parse` borrows a frame;
+`decode_frame` checks both CRC regions and six blocks before commit.
+Frames are at most 3,840 bytes, at 32/44.1/48 kHz, bit-stream versions 0–8.
+The parser rejects Enhanced AC-3 and reduced-rate extensions. The caller
+joins PES fragments and resets on seek, discontinuity, rate, or layout
+change. Each frame starts with zero overlap.
 
 Header syntax follows [ETSI TS 102 366 V1.3.1 (2014-08)](https://www.etsi.org/deliver/etsi_ts/102300_102399/102366/01.03.01_60/ts_102366v010301p.pdf),
 4.3.1–4.3.2, 4.4.1.1–4.4.1.4, 4.4.2.1–4.4.2.2. Decode follows
@@ -116,36 +119,34 @@ Header syntax follows [ETSI TS 102 366 V1.3.1 (2014-08)](https://www.etsi.org/de
 6.9.4.1–6.9.4.2, 6.10.1–6.10.2, Annex D.1.2. These cover blocks,
 exponents, allocation, mantissas, coupling, rematrix, transform, and CRC.
 
-The decoder handles block switching, LFE, optional BSI, and dynamic range.
-Native PCM clips to [-1,1]; the caller applies gain and downmix.
-Full-bandwidth `acmod` order is 0 Ch1/Ch2; 1 C; 2 L/R; 3 L/C/R; 4 L/R/S;
-5 L/C/R/S; 6 L/R/Ls/Rs; 7 L/C/R/Ls/Rs. LFE is last. Workspace is under
-80 KiB, state under 13 KiB, and output at most 9,216 `f32` values.
+Decode handles block switching, LFE, optional BSI, and dynamic range.
+PCM clips to [-1,1]; callers apply gain/downmix. Full-bandwidth `acmod`
+order: 0 Ch1/Ch2; 1 C; 2 L/R; 3 L/C/R; 4 L/R/S; 5 L/C/R/S; 6 L/R/Ls/Rs;
+7 L/C/R/Ls/Rs; LFE last. Workspace <80 KiB, state <13 KiB, output at most
+9,216 `f32` values.
 
-The scalar reference uses a radix-2 inverse FFT. An independent direct sum
-checks coefficients and overlap. Host decode uses `f64`; P4
-`f32-synthesis` uses `f32`. In 2,048-block tests, peak PCM error is at most
-1/131072 and overlap error 4e-6 against the direct `f64` sum. Allocation
-reuse requires all inputs to match the prior block and resets each frame.
-Fixtures are in `testdata/ac3/manifest.json`. `f32-downmix` differs by at
-most two S16 levels from `f64` across channel modes and LFE states.
+The scalar radix-2 inverse FFT uses `f64` on host and `f32-synthesis` on
+P4. An independent direct `f64` sum checks coefficients and overlap:
+2,048 blocks, peak PCM error at most 1/131072, overlap error 4e-6.
+Allocation reuse requires matching prior-block inputs and resets each frame.
+`testdata/ac3/manifest.json` records fixtures. `f32-downmix` differs from
+`f64` by at most two S16 levels across channel modes and LFE states.
 
 DVD AC-3 substreams start with four private-stream bytes. Sources (accessed
 2026-09-18) are Courtier-Dutton's
 [DVD audio header](https://dvd.sourceforge.net/dvdinfo/lpcm.html) and
 [US 6,278,838 B1](https://patents.google.com/patent/US6278838B1/en), Figure 2.
-Pointer origin `payload_offset = 3 + pointer` is a project inference checked
-with generated mux output. The first complete frame needs PTS; later PTS
-must match 1,536-sample steps within one 90 kHz tick across 33-bit wrap.
-A packet with no frame start has no PTS. Only a selected chapter cut can
-leave an incomplete tail. Playback downmix follows ETSI V1.4.1 4.4.2.4,
+Pointer origin `payload_offset = 3 + pointer` is an inference checked with
+generated mux output. First complete frames need PTS; later PTS matches
+1,536-sample steps within one 90 kHz tick across 33-bit wrap. PTS requires
+a frame start. Selected chapter cuts permit incomplete tails. DVD tracks
+need 48 kHz, at most six channels. Downmix follows ETSI V1.4.1 4.4.2.4,
 4.4.2.5, 4.4.2.8, 6.6, 6.8.1: Lo/Ro weights, fixed headroom, dialogue
-gain, rounded S16LE, no LFE or compression. A DVD track needs 48 kHz and
-at most six channels.
+gain, rounded S16LE; LFE and compression are excluded from downmix.
 
-Local six-channel order is FL, FR, FC, LFE, SL, SR. Output requires
-48 kHz, a compatible device format, and a known speaker map; stereo is
-the fallback. P4 sends stereo PCM. macOS reads CoreAudio's preferred layout through SDK 15.5
+Six-channel order is FL, FR, FC, LFE, SL, SR. Output requires the source
+PCM rate, a compatible device format, and a known speaker map; stereo is
+the fallback. macOS reads CoreAudio's preferred layout through SDK 15.5
 `kAudioDevicePropertyPreferredChannelLayout` and
 `kAudioFormatProperty_ChannelLayoutForTag/Bitmap`. Linux reads the default
 PipeWire sink's `audio.position` through `wpctl` when ALSA default PCM uses
@@ -169,52 +170,48 @@ python3 tools/ac3/manual-fixture.py
 cargo test -p dvd-p4-ac3 --locked
 ```
 
-`decode-ac3` reads elementary frames and writes native-order `f32le` to a
-new path.
+`decode-ac3` writes native-order `f32le` from elementary frames to a new path.
 
 ## MPEG-1 Layer II
 
-`dvd-p4-mp2` emits interleaved `f32`, 1,152 samples per channel. It accepts
-mono, stereo, joint stereo, and dual channel at 32, 44.1, or 48 kHz. The
-four-byte header and borrowed frame are validated before decode; syntax or
-CRC failure keeps output and history. Frames are at most 1,729 bytes;
-output needs 1,152 mono or 2,304 stereo values. State and workspace each
-use under 9 KiB. Seek, discontinuity, rate, or channel-count changes reset
-history; bitrate and stereo-mode changes keep it.
+`dvd-p4-mp2` emits interleaved `f32`, 1,152 samples per channel: mono,
+stereo, joint stereo, or dual channel at 32/44.1/48 kHz. Decode validates
+the four-byte header and borrowed frame; syntax/CRC failure keeps output
+and history. Frames are at most 1,729 bytes; output holds 1,152 mono or
+2,304 stereo values. State and workspace each use under 9 KiB.
+Seek, discontinuity, rate, or channel-count changes reset history;
+bitrate and stereo-mode changes keep it.
 
-Source: ISO/IEC 11172-3:1993, first edition (1993-08-01), 2.4.1.3,
+ISO/IEC 11172-3:1993, first edition (1993-08-01): 2.4.1.3,
 2.4.2.3, 2.4.1.6, 2.4.2.6, 2.4.3.1, 2.4.3.3.1–2.4.3.3.5,
 Figure A.2, A.9, Tables B.1, B.2a–B.2d, B.3–B.5. The
 [public ISO mirror](https://previewnorm.com/iec/ISO%20IEC%2011172-3-1993%20PDF.pdf)
 has OCR errors. Constants were checked against
 [ETSI TS 103 466 V1.1.1 (2016-10)](https://www.etsi.org/deliver/etsi_ts/103400_103499/103466/01.01.01_60/ts_103466v010101p.pdf),
-5.2.3, 5.2.7 Tables 4–5, 5.2.8, 5.3.1, 5.4.1, B.2, C.1. DAB framing and
-extra CRC are unused. Window `D[i] = round(C[i]*2^21)/2^16` agrees with
-readable ISO Table B.3 values.
+5.2.3, 5.2.7 Tables 4–5, 5.2.8, 5.3.1, 5.4.1, B.2, C.1.
+MP2 uses ISO framing and CRC. Window `D[i] = round(C[i]*2^21)/2^16` agrees
+with readable ISO Table B.3 values.
 
-The subset rejects free format, other versions/layers, forbidden bitrate and
+The parser rejects free format, other versions/layers, forbidden bitrate/
 mode pairs, emphasis, invalid quantizers, bad CRC, and truncation. CRC covers
-header suffix, allocation, and scale-factor selection. Ancillary bits are
-ignored. PCM clips to [-1,1]; synthesis history retains its full range.
-DVD `play` selects IFO MPEG-1 coding mode 2 for 48 kHz mono or stereo. PGC
-physical stream selects MPEG audio PES ID `0xc0..=0xc7`. Host and P4 join
-PES fragments, use each first-frame PTS, and send 48 kHz stereo S16LE. Mono
-duplicates to both channels; local six-channel output uses front left/right.
-Missing selected frames, format or timestamp mismatch, and incomplete final
-frames fail. A host chapter cut may discard its partial final frame. MPEG-2
-audio mode 3 is outside the subset.
+header suffix, allocation, scale-factor selection; ancillary bits are
+ignored. PCM clips to [-1,1]; history keeps full range. DVD `play` uses IFO
+MPEG-1 mode 2 for 48 kHz mono/stereo; PGC physical stream selects PES ID
+`0xc0..=0xc7`. Host and P4 join PES fragments, keep first-frame PTS, emit 48 kHz
+stereo S16LE. Mono duplicates left/right; local six-channel output uses
+front left/right. Missing frames, format/PTS mismatch, or incomplete final
+frames fail; host chapter cuts permit partial tails. Mode 3 is rejected.
 
-The unavailable DVD Specifications for Read-Only Disc, Part 3: Video
-Specifications, Version 1.14 follow the [DVD-Book exception](PROVENANCE.md).
-IFO coding mode 2 comes from Courtier-Dutton,
+DVD IFO uses the [DVD-Book exception](PROVENANCE.md) and Book edition
+listed under LPCM. Coding mode 2 comes from Courtier-Dutton,
 [IFO headers](https://dvd.sourceforge.net/dvdinfo/ifo.html)
 (accessed 2026-10-04). MPEG audio PES IDs and PTS rules use ITU-T H.222.0
 (10/2014), 2.4.3.6–2.4.3.7 and 2.5.3.1–2.5.3.7. The physical stream mapping
-is a project inference. Generated tests check parser and playback; a physical
-MP2 DVD check is pending. Fixture commands and digests are in
-`testdata/mp2/manifest.json`; manual streams cover 17 quantizer classes and
-four scale-factor modes. Oracle regression limits RMS to 2e-6 and peak to
-2e-5.
+is a project inference. Generated tests check parser and playback.
+`testdata/mp2/manifest.json` records fixture commands and digests; manual
+streams cover 17 quantizer classes and four scale-factor modes. Oracle
+regression limits RMS to 2e-6 and peak to 2e-5. Physical results are in
+[testing](TESTING.md).
 
 ```sh
 cargo run --release -p dvd-p4-host --bin decode-mp2 -- input.mp2 output.f32
@@ -222,5 +219,5 @@ python3 tools/mp2/generate-fixtures.py
 cargo test -p dvd-p4-mp2 --locked
 ```
 
-`decode-mp2` reads elementary frames and writes mono or left/right `f32le`
-to a new path.
+`decode-mp2` writes mono or left/right `f32le` from elementary frames to a
+new path.

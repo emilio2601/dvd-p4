@@ -269,18 +269,28 @@ fn audio(
     let channels = (format & 7) + 1;
     let codec = match attribute >> 5 {
         0 if channels <= 6 => crate::AudioCodec::Ac3,
-        4 if channels == 2 && format & 0xc0 == 0 => crate::AudioCodec::Lpcm,
+        4 if crate::LpcmAttributes::from_byte(format, channels).is_some() => {
+            crate::AudioCodec::Lpcm
+        }
         6 => crate::AudioCodec::Dts,
         2 if channels <= 2 && format & 0xc0 == 0 => crate::AudioCodec::Mp2,
         _ => return Err(file.error(offset, ErrorKind::Reference)),
     };
-    if attribute & 0x13 != 0 || format & 0x38 != 0 {
+    if attribute & 0x13 != 0 || format & 0x08 != 0 {
+        return Err(file.error(offset, ErrorKind::Reference));
+    }
+    if codec != crate::AudioCodec::Lpcm && format & 0x30 != 0 {
         return Err(file.error(offset, ErrorKind::Reference));
     }
     Ok(Some(crate::AudioStream {
         codec,
         channels,
         stream_number: ((control >> 8) & 7) as u8,
+        lpcm: if codec == crate::AudioCodec::Lpcm {
+            crate::LpcmAttributes::from_byte(format, channels)
+        } else {
+            None
+        },
     }))
 }
 #[derive(Clone, Copy, Debug)]

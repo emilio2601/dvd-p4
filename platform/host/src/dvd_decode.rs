@@ -596,6 +596,7 @@ impl Streams {
                 codec: dvd_p4_dvd_ifo::AudioCodec::Lpcm,
                 stream_number: 0,
                 channels: 2,
+                lpcm: None,
             },
             false,
         )
@@ -676,13 +677,15 @@ impl Streams {
                         continue;
                     }
                     if let Some(audio) = &mut self.audio {
+                        let sample_rate_hz = audio.sample_rate_hz();
                         self.header_disagreements +=
                             audio.push(payload, pts_90khz, |output, samples| {
                                 let time = output.first_tick_720khz;
                                 self.first_audio_tick.get_or_insert(time);
                                 self.end_audio_tick = Some(
                                     time + u64::try_from(output.sample_frames).map_err(invalid)?
-                                        * 15,
+                                        * 720_000
+                                        / u64::from(sample_rate_hz),
                                 );
                                 if self.output.hash {
                                     self.audio_digest.update(samples);
@@ -997,6 +1000,7 @@ mod stream_tests {
                     codec: AudioCodec::Mp2,
                     stream_number: 3,
                     channels: 2,
+                    lpcm: None,
                 },
                 false,
             )

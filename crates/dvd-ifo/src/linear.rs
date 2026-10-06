@@ -42,6 +42,43 @@ pub struct AudioStream {
     pub codec: AudioCodec,
     pub stream_number: u8,
     pub channels: u8,
+    /// DVD LPCM source format. Other codecs use 48 kHz signed 16-bit output.
+    pub lpcm: Option<LpcmAttributes>,
+}
+
+/// Validated DVD-Video LPCM stream attributes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LpcmAttributes {
+    pub sample_rate_hz: u32,
+    pub bits_per_sample: u8,
+}
+
+impl LpcmAttributes {
+    /// Decode the width and rate fields. Reject reserved codes and rates above
+    /// the DVD-Video LPCM limit of 6.144 Mbit/s.
+    #[must_use]
+    pub const fn from_byte(format: u8, channels: u8) -> Option<Self> {
+        let bits_per_sample = match format >> 6 {
+            0 => 16,
+            1 => 20,
+            2 => 24,
+            _ => return None,
+        };
+        let sample_rate_hz = match (format >> 4) & 3 {
+            0 => 48_000,
+            1 => 96_000,
+            _ => return None,
+        };
+        if format & 8 != 0
+            || (sample_rate_hz as u64 * bits_per_sample as u64 * channels as u64) > 6_144_000
+        {
+            return None;
+        }
+        Some(Self {
+            sample_rate_hz,
+            bits_per_sample,
+        })
+    }
 }
 impl AudioStream {
     /// Returns the private substream ID, or the MPEG audio PES stream ID.
@@ -290,20 +327,28 @@ fn validate_streams(
     let attribute = file.byte(0x204 + index * 8)?;
     let format = file.byte(0x205 + index * 8)?;
     // No karaoke, multichannel extensions, reserved rate, or unknown width.
-    if attribute & 0x13 != 0 || format & 0x38 != 0 {
+    if attribute & 0x13 != 0 || format & 0x08 != 0 {
         return Err(SelectionError::StreamAttributes);
     }
     let channels = (format & 7) + 1;
     let codec = match attribute >> 5 {
         0 if channels <= 6 => AudioCodec::Ac3,
-        4 if channels == 2 && format & 0xc0 == 0 => AudioCodec::Lpcm,
+        4 if LpcmAttributes::from_byte(format, channels).is_some() => AudioCodec::Lpcm,
         6 => AudioCodec::Dts,
         2 if channels <= 2 && format & 0xc0 == 0 => AudioCodec::Mp2,
         _ => return Err(SelectionError::StreamAttributes),
     };
+    if codec != AudioCodec::Lpcm && format & 0x30 != 0 {
+        return Err(SelectionError::StreamAttributes);
+    }
     Ok(AudioStream {
         codec,
         channels,
         stream_number: ((control >> 8) & 7) as u8,
+        lpcm: if codec == AudioCodec::Lpcm {
+            LpcmAttributes::from_byte(format, channels)
+        } else {
+            None
+        },
     })
 }

@@ -4,7 +4,19 @@
 /// 48 kHz, so each sample frame spans 15 ticks. Round a partial sample upward.
 #[must_use]
 pub fn audio_skip(first_tick: u64, frames: usize, target: Option<u64>) -> usize {
-    let count = target.unwrap_or(0).saturating_sub(first_tick).div_ceil(15);
+    audio_skip_rate(first_tick, frames, target, 48_000)
+}
+
+/// Return the sample count before a target at the selected PCM rate.
+#[must_use]
+pub fn audio_skip_rate(
+    first_tick: u64,
+    frames: usize,
+    target: Option<u64>,
+    sample_rate_hz: u32,
+) -> usize {
+    let ticks = target.unwrap_or(0).saturating_sub(first_tick);
+    let count = (u128::from(ticks) * u128::from(sample_rate_hz)).div_ceil(720_000);
     usize::try_from(count).unwrap_or(usize::MAX).min(frames)
 }
 

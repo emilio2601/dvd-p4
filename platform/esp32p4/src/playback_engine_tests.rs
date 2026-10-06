@@ -49,6 +49,7 @@ fn silent_p4_decode_finishes_without_pcm_and_ignores_unselected_audio() {
         codec: AudioCodec::Lpcm,
         stream_number: 0,
         channels: 2,
+        lpcm: None,
     };
     for (ps, audio, must_fail) in [
         (&with_audio[..audio_start], None, false),
@@ -102,7 +103,7 @@ fn silent_p4_decode_finishes_without_pcm_and_ignores_unselected_audio() {
                         assert!(frame.pooled.as_ref().iter().all(|&sample| sample == 128));
                     }
                     LinkCommand::Audio(_) => panic!("silent route produced PCM"),
-                    LinkCommand::NewFormat(_)
+                    LinkCommand::NewFormat(_, _)
                     | LinkCommand::InputConsumed
                     | LinkCommand::AudioEnd
                     | LinkCommand::Ac3Packet { .. }
@@ -137,6 +138,7 @@ fn p4_decode_pipeline_runs_without_companion_or_board() {
                         codec: AudioCodec::Lpcm,
                         stream_number: 0,
                         channels: 2,
+                        lpcm: None,
                     }),
                     buffer,
                     len: chunk.len(),
@@ -168,7 +170,7 @@ fn p4_decode_pipeline_runs_without_companion_or_board() {
         let ordered: Vec<_> =
             std::iter::from_fn(|| next_link_command(&priority_receiver, None, &mut deferred))
                 .collect();
-        assert!(matches!(ordered[0], LinkCommand::NewFormat(_)));
+        assert!(matches!(ordered[0], LinkCommand::NewFormat(_, _)));
         assert!(matches!(ordered[1], LinkCommand::Audio(_)));
         assert!(matches!(ordered[2], LinkCommand::AudioEnd));
         assert!(matches!(ordered[3], LinkCommand::Frame(_)));
@@ -177,7 +179,7 @@ fn p4_decode_pipeline_runs_without_companion_or_board() {
             .filter(|event| !matches!(event, LinkCommand::AudioEnd))
             .collect();
         assert_eq!(events.len(), 3);
-        assert!(matches!(events[0], LinkCommand::NewFormat(_)));
+        assert!(matches!(events[0], LinkCommand::NewFormat(_, _)));
         let frame_event = events
             .iter()
             .find(|e| matches!(e, LinkCommand::Frame(_)))
@@ -228,6 +230,7 @@ fn decode_pipeline_exits_when_output_is_cancelled() {
                 codec: AudioCodec::Lpcm,
                 stream_number: 0,
                 channels: 2,
+                lpcm: None,
             }),
             buffer,
             len: ps.len(),
@@ -277,6 +280,7 @@ fn p4_engine_routes_selected_ac3_and_ignores_lpcm() {
                         codec: AudioCodec::Ac3,
                         stream_number: 2,
                         channels: 2,
+                        lpcm: None,
                     }),
                     buffer,
                     len: bytes.len(),
@@ -323,11 +327,12 @@ fn p4_mp2_route_decodes_selected_pes_to_stereo_pcm() {
     let frame_len = dvd_p4_mp2::FrameHeader::parse(input).unwrap().frame_len;
     let (commands, output) = mpsc::sync_channel(4);
     let (_recycle, returned) = mpsc::channel();
-    let mut state = LpcmDecodeState::new(&returned, None);
+    let mut state = LpcmDecodeState::new(&returned, None, 2);
     state.selected = Some(AudioStream {
         codec: AudioCodec::Mp2,
         stream_number: 3,
         channels: 1,
+        lpcm: None,
     });
     state
         .push_mpeg(0xc2, &input[..frame_len], Some(90_000), true, &commands)
@@ -376,6 +381,7 @@ fn p4_program_stream_routes_mp2_pes_to_audio_command() {
                 codec: AudioCodec::Mp2,
                 stream_number: 3,
                 channels: 2,
+                lpcm: None,
             }),
             buffer,
             len: ps.len(),
@@ -449,6 +455,7 @@ fn captions_follow_decoded_pictures_and_erase_without_stale_state() {
                         codec: AudioCodec::Lpcm,
                         stream_number: 0,
                         channels: 2,
+                        lpcm: None,
                     }),
                     buffer,
                     len: chunk.len(),
@@ -613,6 +620,7 @@ fn selected_spu_renders_to_frame_associated_psram_overlay() {
                         codec: AudioCodec::Lpcm,
                         stream_number: 0,
                         channels: 2,
+                        lpcm: None,
                     }),
                     buffer,
                     len: chunk.len(),
@@ -712,6 +720,7 @@ fn read_gap_discards_subtitle_state_before_video_recovery() {
                     codec: AudioCodec::Lpcm,
                     stream_number: 0,
                     channels: 2,
+                    lpcm: None,
                 }),
                 buffer,
                 len: bytes.len(),
@@ -761,6 +770,7 @@ fn pre_roll_trims_lpcm_and_rebases_output_samples() {
                     codec: AudioCodec::Lpcm,
                     stream_number: 0,
                     channels: 2,
+                    lpcm: None,
                 }),
                 buffer,
                 len: ps.len(),
@@ -791,7 +801,7 @@ fn pre_roll_trims_lpcm_and_rebases_output_samples() {
                     assert_eq!(audio.len, (80 - skip) * 4);
                 }
                 LinkCommand::InputConsumed => input_consumed = true,
-                LinkCommand::NewFormat(_)
+                LinkCommand::NewFormat(_, _)
                 | LinkCommand::AudioEnd
                 | LinkCommand::Ac3Packet { .. }
                 | LinkCommand::Ac3Reset
@@ -1020,11 +1030,12 @@ impl OutputBackend for IsoPorts<'_> {
     fn send_audio(&mut self, pts: u64, first: u64, samples: &[u8]) -> Result<(), BackendError> {
         let mut output = self.output.lock().unwrap();
         assert!(output.configured);
-        assert_eq!(samples.len() % 4, 0);
+        let frame_bytes = output.audio.unwrap().bytes_per_frame();
+        assert_eq!(samples.len() % frame_bytes, 0);
         assert_eq!(first, output.samples);
         output.first_audio_pts.get_or_insert(pts);
         output.pcm.extend_from_slice(samples);
-        output.samples += (samples.len() / 4) as u64;
+        output.samples += (samples.len() / frame_bytes) as u64;
         Ok(())
     }
     fn send_video(
@@ -1657,4 +1668,63 @@ fn generated_p4_navigator_routes_reuse_metadata_and_decode_menu_and_title() {
         }
         assert!(!observed.finished, "the caller owns route completion");
     }
+}
+
+#[test]
+#[ignore = "requires project-generated DVDP4_LPCM_ISO; no board access"]
+fn generated_lpcm_iso_runs_complete_p4_session() {
+    let path = std::env::var_os("DVDP4_LPCM_ISO").expect("DVDP4_LPCM_ISO");
+    let name = path.to_string_lossy();
+    let rate = if name.contains("96k") { 96_000 } else { 48_000 };
+    let bits = if name.contains("s20-") {
+        20
+    } else if name.contains("s24-") {
+        24
+    } else {
+        16
+    };
+    let expected_frames = u64::from(rate) * 6;
+    let iso = std::fs::read(&path).unwrap();
+    assert_eq!(iso.len() % 2048, 0);
+    let output = Arc::new(std::sync::Mutex::new(SessionOutput::default()));
+    let backend = IsoBackend {
+        unit_attention: false,
+        iso,
+        output: Arc::clone(&output),
+        pending: None,
+        deadline: Instant::now() + Duration::from_secs(30),
+    };
+    let report = run_session(PlaybackSession::new(
+        backend,
+        PlaybackControl::new(dvd_p4_player_core::presentation::ChapterSelection::BEGINNING),
+    ))
+    .unwrap();
+    let output = output.lock().unwrap();
+    assert!(output.finished);
+    assert_eq!(report.decoded_frames, 180);
+    assert_eq!(report.frames + report.dropped_frames, 180);
+    assert_eq!(report.audio_frames, expected_frames);
+    assert_eq!(output.samples, expected_frames);
+    assert_eq!(
+        output.audio_end,
+        Some(AudioEnd {
+            epoch: 1,
+            end_sample: expected_frames,
+        })
+    );
+    assert_eq!(output.audio.unwrap().sample_rate, rate);
+    assert_eq!(output.audio.unwrap().channels, 2);
+    assert_eq!(
+        output.audio.unwrap().format,
+        if bits == 16 {
+            SampleFormat::Signed16LittleEndian
+        } else {
+            SampleFormat::Signed24LittleEndian
+        }
+    );
+    assert_eq!(
+        (output.video.unwrap().width, output.video.unwrap().height),
+        (352, 240)
+    );
+    assert_eq!(output.frames, report.frames);
 }

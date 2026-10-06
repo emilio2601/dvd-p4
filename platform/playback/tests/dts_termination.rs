@@ -17,6 +17,7 @@ fn termination_frame_emits_only_valid_samples() {
             codec: AudioCodec::Dts,
             stream_number: 0,
             channels: 2,
+            lpcm: None,
         },
         2,
     )
@@ -46,6 +47,7 @@ fn partial_subsubframe_emits_six_blocks_less_deficit() {
             codec: AudioCodec::Dts,
             stream_number: 0,
             channels: 1,
+            lpcm: None,
         },
         2,
     )
@@ -76,6 +78,7 @@ fn termination_frame_follows_normal_frame_without_clock_gap() {
             codec: AudioCodec::Dts,
             stream_number: 0,
             channels: 2,
+            lpcm: None,
         },
         2,
     )

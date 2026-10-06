@@ -7,7 +7,7 @@ use std::{
     io,
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering},
         mpsc,
     },
     thread,
@@ -217,6 +217,9 @@ struct Output<'a> {
     resume_tick: Option<u64>,
     audio_sample: u64,
     channels: u8,
+    sample_rate_hz: u32,
+    sample_bytes: usize,
+    audio_track: u16,
 }
 impl Output<'_> {
     fn emit(&self, media: Media) -> io::Result<()> {
@@ -282,6 +285,15 @@ impl Observer for Output<'_> {
         self.channels
     }
     fn tracks(&mut self, tracks: Vec<AudioTrack>) -> io::Result<()> {
+        if let Some(stream) = tracks
+            .iter()
+            .find(|track| track.number == self.audio_track)
+            .map(|track| track.stream)
+            && let Some(format) = stream.lpcm
+        {
+            self.sample_rate_hz = format.sample_rate_hz;
+            self.sample_bytes = if format.bits_per_sample == 16 { 2 } else { 3 };
+        }
         self.emit(Media::Tracks(tracks))
     }
     fn poll(&mut self) -> io::Result<()> {
@@ -347,23 +359,28 @@ impl Observer for Output<'_> {
         }))
     }
     fn audio(&mut self, mut output: AudioOutput, samples: &[u8]) -> io::Result<()> {
-        let skip = resume_skip(output, self.resume_tick);
+        let skip = dvd_p4_playback::preroll::audio_skip_rate(
+            output.first_tick_720khz,
+            output.sample_frames,
+            self.resume_tick,
+            self.sample_rate_hz,
+        );
         if skip == output.sample_frames {
             return Ok(());
         }
-        output.first_tick_720khz += skip as u64 * 15;
+        output.first_tick_720khz += skip as u64 * 720_000 / u64::from(self.sample_rate_hz);
         output.sample_frames -= skip;
         output.first_sample = self.audio_sample;
         self.audio_sample += output.sample_frames as u64;
         self.emit(Media::Audio {
             output,
-            samples: samples[skip * usize::from(self.channels) * 2..].to_vec(),
+            samples: samples[skip * usize::from(self.channels) * self.sample_bytes..].to_vec(),
         })
     }
 }
 
-// Stereo output uses 15 ticks per sample at 720 kHz. Round up so no
-// old samples enter the new epoch, including a cut inside an AC-3 frame.
+// Keep the 48 kHz boundary assertion used by the local restart test.
+#[cfg(test)]
 fn resume_skip(output: AudioOutput, tick: Option<u64>) -> usize {
     dvd_p4_playback::preroll::audio_skip(output.first_tick_720khz, output.sample_frames, tick)
 }
@@ -372,12 +389,13 @@ fn worker(
     mut options: Options,
     control: &Control,
     channel: &mpsc::SyncSender<Envelope>,
-    output_channels: u8,
+    worker_channels: &AtomicU8,
     started: Instant,
     mut initial_udf: Option<UdfReader<DvdBlockDevice>>,
 ) {
     let mut cache = crate::dvd_seek::Cache::for_live_playback();
     while let Some(request) = control.next() {
+        let output_channels = worker_channels.load(Ordering::Acquire);
         options.chapter = request.chapter;
         if request.audio != 0 {
             options.audio = request.audio;
@@ -394,6 +412,19 @@ fn worker(
             resume_tick: request.resume_tick,
             audio_sample: 0,
             channels: output_channels,
+            sample_rate_hz: request
+                .route
+                .as_ref()
+                .and_then(|route| route.audio)
+                .and_then(|stream| stream.lpcm)
+                .map_or(48_000, |format| format.sample_rate_hz),
+            sample_bytes: request
+                .route
+                .as_ref()
+                .and_then(|route| route.audio)
+                .and_then(|stream| stream.lpcm)
+                .map_or(2, |format| if format.bits_per_sample == 16 { 2 } else { 3 }),
+            audio_track: options.audio,
         };
         output.route.clone_from(&request.route);
         if let Some(stream) = request.route.as_ref().and_then(|route| route.audio) {
@@ -438,12 +469,21 @@ fn worker(
     }
 }
 
-fn audio_config(epoch: u32, channels: u8) -> AudioConfig {
+fn source_audio_config(epoch: u32, selected: Option<AudioStream>) -> AudioConfig {
+    let lpcm = selected.and_then(|stream| stream.lpcm);
     AudioConfig {
         epoch,
-        sample_rate: 48_000,
-        channels,
-        format: SampleFormat::Signed16LittleEndian,
+        sample_rate: lpcm.map_or(48_000, |format| format.sample_rate_hz),
+        channels: if selected.is_some_and(|stream| stream.channels == 6) {
+            6
+        } else {
+            2
+        },
+        format: if lpcm.is_some_and(|format| format.bits_per_sample != 16) {
+            SampleFormat::Signed24LittleEndian
+        } else {
+            SampleFormat::Signed16LittleEndian
+        },
     }
 }
 
@@ -521,6 +561,8 @@ struct Player {
     receiver: mpsc::Receiver<Envelope>,
     control: Arc<Control>,
     audio: CpalAudioSink,
+    worker_channels: Arc<AtomicU8>,
+    output_preference: dvd_p4_host::audio::OutputPreference,
     timeline: AudioTimeline,
     anchored: bool,
     tracks: Vec<AudioTrack>,
@@ -790,6 +832,22 @@ impl Player {
             .checked_add(1)
             .ok_or("playback epoch overflow")?;
         // Invalidate the worker before flushing either output queue.
+        let selected = self
+            .tracks
+            .iter()
+            .find(|track| track.number == target.audio_track)
+            .map(|track| track.stream);
+        let desired = source_audio_config(epoch, selected);
+        if self.audio.config(epoch).sample_rate != desired.sample_rate
+            || self.audio.config(epoch).format != desired.format
+        {
+            self.audio =
+                CpalAudioSink::open_local_config(desired, AUDIO_CAPACITY, self.output_preference)?;
+        } else {
+            self.audio.start_epoch(self.audio.config(epoch))?;
+        }
+        self.worker_channels
+            .store(self.audio.channels(), Ordering::Release);
         self.control.seek(Request {
             route: None,
             epoch,
@@ -799,10 +857,8 @@ impl Player {
         });
         self.selected_audio = target.audio_track;
         self.buffers.reset(epoch);
-        self.audio
-            .start_epoch(audio_config(epoch, self.audio.channels()))?;
         self.audio.set_paused(self.paused_at.is_some())?;
-        self.timeline = AudioTimeline::new(audio_config(epoch, self.audio.channels()));
+        self.timeline = AudioTimeline::new(self.audio.config(epoch));
         self.position_tick = resume_tick;
         self.anchored = false;
         self.tail = None;
@@ -1175,8 +1231,14 @@ fn run_mode(options: &Options, menus: bool) -> Result<()> {
         return Ok(());
     }
     local_log(started, format_args!("playback route ready"));
-    let audio = CpalAudioSink::open_local(1, AUDIO_CAPACITY, options.output)?;
+    let audio = CpalAudioSink::open_local_config(
+        source_audio_config(1, route.as_ref().and_then(|route| route.audio)),
+        AUDIO_CAPACITY,
+        options.output,
+    )?;
     let output_channels = audio.channels();
+    let initial_audio_config = audio.config(1);
+    let worker_channels = Arc::new(AtomicU8::new(output_channels));
     local_log(
         started,
         format_args!(
@@ -1206,12 +1268,13 @@ fn run_mode(options: &Options, menus: bool) -> Result<()> {
     let (sender, receiver) = mpsc::sync_channel(CHANNEL_CAPACITY);
     let worker_control = Arc::clone(&control);
     let worker_options = options.clone();
+    let decode_channels = Arc::clone(&worker_channels);
     let decode = thread::spawn(move || {
         worker(
             worker_options,
             &worker_control,
             &sender,
-            output_channels,
+            &decode_channels,
             started,
             initial_udf,
         );
@@ -1240,7 +1303,9 @@ fn run_mode(options: &Options, menus: bool) -> Result<()> {
         receiver,
         control: Arc::clone(&control),
         audio,
-        timeline: AudioTimeline::new(audio_config(1, output_channels)),
+        worker_channels,
+        output_preference: options.output,
+        timeline: AudioTimeline::new(initial_audio_config),
         anchored: false,
         tracks: Vec::new(),
         selected_audio: options.audio,
@@ -1463,7 +1528,14 @@ mod tests {
         let (sender, receiver) = mpsc::sync_channel(64);
         let worker_control = Arc::clone(&control);
         let worker = thread::spawn(move || {
-            super::worker(options, &worker_control, &sender, 2, Instant::now(), None);
+            super::worker(
+                options,
+                &worker_control,
+                &sender,
+                &AtomicU8::new(2),
+                Instant::now(),
+                None,
+            );
         });
         let started = Instant::now();
         let mut video = Vec::new();
@@ -1522,6 +1594,9 @@ mod tests {
             resume_tick: None,
             audio_sample: 0,
             channels: 2,
+            sample_rate_hz: 48_000,
+            sample_bytes: 2,
+            audio_track: 1,
         };
         // Paint-on then hidden pop-on text, independently specified odd parity.
         for pair in [[0x94, 0x29], [0xc8, 0x49], [0x94, 0x20], [0xc8, 0x49]] {
@@ -1552,6 +1627,9 @@ mod tests {
             resume_tick: Some(720_016),
             audio_sample: 0,
             channels: 2,
+            sample_rate_hz: 48_000,
+            sample_bytes: 2,
+            audio_track: 1,
         };
         let packet = AudioOutput {
             first_sample: 9000,
@@ -1612,7 +1690,7 @@ mod tests {
                     worker_options,
                     &worker_control,
                     &sender,
-                    output_channels,
+                    &AtomicU8::new(output_channels),
                     Instant::now(),
                     None,
                 );
@@ -1676,6 +1754,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires generated subtitle disc: DVDP4_SUBTITLE_ISO"]
+    #[allow(clippy::too_many_lines)] // Exercise the full route and caption state in one worker.
     fn generated_subtitle_worker_resumes_with_active_caption() {
         let options = Options {
             source: image_from_env("DVDP4_SUBTITLE_ISO"),
@@ -1700,7 +1779,14 @@ mod tests {
         let (sender, receiver) = mpsc::sync_channel(16);
         let worker_control = Arc::clone(&control);
         let worker = thread::spawn(move || {
-            super::worker(options, &worker_control, &sender, 2, Instant::now(), None);
+            super::worker(
+                options,
+                &worker_control,
+                &sender,
+                &AtomicU8::new(2),
+                Instant::now(),
+                None,
+            );
         });
         let mut tick = None;
         for epoch in 1..=3 {
@@ -1806,7 +1892,14 @@ mod tests {
         let (sender, receiver) = mpsc::sync_channel(16);
         let worker_control = Arc::clone(&control);
         let worker = thread::spawn(move || {
-            super::worker(options, &worker_control, &sender, 2, Instant::now(), None);
+            super::worker(
+                options,
+                &worker_control,
+                &sender,
+                &AtomicU8::new(2),
+                Instant::now(),
+                None,
+            );
         });
         let mut first = true;
         loop {

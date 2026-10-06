@@ -51,6 +51,7 @@ fn every_core_arrangement_reaches_stereo_and_six_channel_pcm() {
                     codec: AudioCodec::Dts,
                     stream_number: 0,
                     channels,
+                    lpcm: None,
                 },
                 output_channels,
             )
@@ -94,6 +95,7 @@ fn each_primary_channel_reaches_its_output_speakers() {
                         codec: AudioCodec::Dts,
                         stream_number: 0,
                         channels,
+                        lpcm: None,
                     },
                     output_channels,
                 )
@@ -153,6 +155,7 @@ fn flagged_sum_difference_routes_restored_speakers() {
                 codec: AudioCodec::Dts,
                 stream_number: 0,
                 channels,
+                lpcm: None,
             },
             output_channels,
         )

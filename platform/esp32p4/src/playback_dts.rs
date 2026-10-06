@@ -206,6 +206,8 @@ impl LinkDtsState {
                     len,
                     first_sample: start.first_sample,
                     first_timestamp_720khz: start.first_tick_720khz,
+                    frame_bytes: 4,
+                    sample_rate_hz: 48_000,
                 };
                 if !trim_audio(&mut audio, resume_tick, first_kept_sample)? {
                     free.push(audio.buffer);

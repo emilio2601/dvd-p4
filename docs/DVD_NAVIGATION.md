@@ -1,23 +1,22 @@
 # DVD formats and navigation
 
-Portable `udf`, `mpeg-ps`, `dvd-ifo`, `dvd-menu`, and `cea608` code reads a
-bounded DVD-Video subset. Platforms own sector I/O, buffers, clocks, input,
-and rendering. The [DVD-Book exception](PROVENANCE.md) applies to the
-unavailable DVD Specifications for Read-Only Disc, Part 3: Video
-Specifications, Version 1.14.
+Portable `udf`, `mpeg-ps`, `dvd-ifo`, `dvd-menu`, and `cea608` read a bounded
+DVD-Video subset; platforms own I/O, buffers, clocks, input, and rendering.
+The [DVD-Book exception](PROVENANCE.md) applies to DVD Specifications for
+Read-Only Disc, Part 3: Video Specifications, Version 1.14.
 
 ## Disc and Program Stream
 
-`dvd-p4-udf` mounts one read-only UDF 1.02 volume and partition. Root and
-`VIDEO_TS` files each use one recorded extent. `DiscLba` checks partition
-start plus `PartitionLbn`. Mount reads disc LBA 256, bounded Main Volume
+`dvd-p4-udf` mounts one read-only UDF 1.02 volume/partition. Root and
+`VIDEO_TS` files use one recorded extent each. `DiscLba` checks partition
+start plus `PartitionLbn`. Mount reads LBA 256, bounded Main Volume
 Descriptor Sequence, File Set Descriptor, and root/child ICBs. File Entries
-use Strategy Type 4 and one short allocation descriptor. A directory spans
-at most 32 contiguous blocks; a File Identifier Descriptor may cross a
-block in a two-block window. Checks cover tag checksum/CRC, location,
-reserved fields, partition bounds, allocation kind, and arithmetic. The
-subset rejects ISO 9660, virtual/sparing/metadata partitions, extended
-entries, continuations, symbolic links, and multiple file sets.
+use Strategy Type 4 and one short allocation descriptor. Directories hold
+at most 32 contiguous blocks; a two-block window reads crossing File
+Identifier Descriptors. Checks cover tag checksum/CRC, location, reserved
+fields, partition bounds, allocation kind, and arithmetic. The parser
+rejects ISO 9660, virtual/sparing/metadata partitions, extended entries,
+continuations, symbolic links, and multiple file sets.
 
 UDF sources are [ECMA TR/112 Part 7, UDF 1.02, first edition (2023-12)](https://ecma-international.org/wp-content/uploads/ECMA_TR-112-7_1st_edition_december_2023.pdf),
 2.1.1–2.1.4, 2.2.3–2.2.6, 2.3.1, 2.3.2, 2.3.4–2.3.6,
@@ -40,8 +39,7 @@ its lowest-offset entry and infers that picture's time. Source:
 
 ## IFO sources and direct titles
 
-The SourceForge DVD-Video Information pages (no revision, accessed
-2026-09-18) cover [IFO headers](https://dvd.sourceforge.net/dvdinfo/ifo.html),
+SourceForge DVD-Video Information (no revision, accessed 2026-09-18): [IFO headers](https://dvd.sourceforge.net/dvdinfo/ifo.html),
 [VMG](https://dvd.sourceforge.net/dvdinfo/ifo_vmg.html),
 [VTS](https://dvd.sourceforge.net/dvdinfo/ifo_vts.html),
 [PGC](https://dvd.sourceforge.net/dvdinfo/pgc.html),
@@ -50,29 +48,27 @@ The SourceForge DVD-Video Information pages (no revision, accessed
 [operation masks](https://dvd.sourceforge.net/dvdinfo/uops.html),
 [PCI/HLI](https://dvd.sourceforge.net/dvdinfo/pci_pkt.html),
 [DSI/VOBU](https://dvd.sourceforge.net/dvdinfo/dsi_pkt.html), and
-[SPU](https://dvd.sourceforge.net/dvdinfo/spu.html). Generated discs check
-disputed fields and address origins. Manifests hold commands, versions, and
-checked digests.
+[SPU](https://dvd.sourceforge.net/dvdinfo/spu.html). Generated discs check disputed fields and origins; manifests record
+commands, versions, verified digests.
 
-`dvd-p4-dvd-ifo` borrows an IFO slice and reads big-endian fields. A table
-sector pointer is relative to IFO start, a table byte pointer to its table,
-and a PGC byte pointer to its PGC; end addresses are inclusive. Program and
-cell IDs start at 1. `VobSector` is relative to the selected VOB set. The
-ambiguous VMG title-set address is resolved through UDF as
-`VTS_nn_0.IFO`; IFO/UDF disagreement is malformed. Parser checks include
-bounds, overlap, counts, increasing PGC/program maps, and ordered cells.
-Limits are 99 titles, 99 title sets, 1,024 PGCs, and 8 MiB per borrowed IFO.
+`dvd-p4-dvd-ifo` borrows big-endian IFO data. Table sector pointers start
+at IFO origin, table byte pointers at table origin, and PGC byte pointers
+at PGC origin; ends are inclusive. Program/cell IDs start at 1. `VobSector`
+starts at the selected VOB set. UDF resolves the ambiguous VMG title-set
+address as `VTS_nn_0.IFO`; IFO/UDF disagreement fails. Checks cover bounds,
+overlap, counts, increasing PGC/program maps, and ordered cells. Limits:
+99 titles, 99 title sets, 1,024 PGCs, 8 MiB per borrowed IFO.
 
-`LinearTitle` accepts one angle, increasing chapter programs of one PGC,
-sequential cells, no pre/cell commands, and no post command or one
-unconditional `Exit` (SourceForge VM Type 1, Direct 1, CMP 0, CMD 1).
-Direct routes read ordered cells, including gaps. The proxy uses a 2 MiB IFO
-file limit and at most 1,024 chapters. Logical audio and
-subtitle tracks start at 1; PGC controls map them to physical substreams.
-A title may be silent. Supported audio is 48 kHz AC-3 (at most six channels),
-48 kHz stereo 16-bit LPCM, MPEG-1 Layer II mono or stereo, or DTS Core with
-matching IFO count. Video is MPEG-2 stream 0. Subtitles use two-bit RLE,
-native-aspect mapping, and the selected PGC palette. Each decoder checks
+`LinearTitle` accepts one angle, increasing chapter programs in one PGC,
+sequential cells, empty pre/cell command tables, and an empty post table or
+one unconditional `Exit` (SourceForge VM Type 1, Direct 1, CMP 0, CMD 1).
+Direct routes read ordered cells, including gaps. Proxy limits: 2 MiB per
+IFO, 1,024 chapters. Logical audio/subtitle tracks start at 1; PGC controls
+map them to physical substreams.
+Titles can use silent output or [supported audio](AUDIO_FORMATS.md):
+48 kHz AC-3 (at most six channels), DVD LPCM, MPEG-1 Layer II mono/stereo,
+or DTS Core with matching IFO count. Video is MPEG-2 stream 0. Subtitles
+use two-bit RLE, native-aspect mapping, and the PGC palette. Decoders check
 packet formats.
 
 ## Menus and commands
@@ -138,41 +134,39 @@ rejects both fields tagged `FF`. Unknown user data is ignored; malformed
 recognized packets fail local decode.
 
 The core holds CC1–CC4 memories, PAC/tab positions, duplicate controls,
-pop-on, paint-on, roll-up, erase, backspace, and attributes. It drops bad
-parity and suppresses text/XDS. Segments attach to picture offsets and run
-in display order before picture drops. Captions support 29.97 fps with no
-repeated fields; other timing clears memories while A/V continues. C cycles
-off and CC1–CC4. Selection survives restart; memories reset.
-`DVDP4_CC_FONT` sets a TrueType font. The host renders a 15x32 grid; P4
-sends complete picture snapshots. Subpictures and captions can coexist.
+pop-on, paint-on, roll-up, erase, backspace, and attributes. Bad parity is
+dropped; text/XDS is suppressed. Picture-offset segments run in display
+order before picture drops. Caption timing is 29.97 fps; each field is displayed once. Other timing
+clears memories while A/V continues. C cycles off/CC1–CC4.
+Restart keeps selection and clears memories. `DVDP4_CC_FONT` sets a TrueType
+font. Host renders 15x32; P4 sends complete snapshots. Captions and
+subpictures can coexist.
 
 ## Pause, seek, and tracks
 
-Space pauses; J/L seek 10 seconds; Shift+J/L seek 60. Pause keeps queued
-media and epoch; paused seek shows one frame and remains paused. Title
-search follows PGC/NAV masks; menus reject time search. UOP pause and
+[Controls](../README.md#controls) keep queued media and epoch on pause;
+paused seek shows one frame. Title search follows PGC/NAV masks; menu time
+search fails. UOP pause and
 chapter/time masks are `0x80000` and `0x20` from
 [Microsoft VALID_UOP_FLAG](https://learn.microsoft.com/en-us/windows/win32/api/strmif/ne-strmif-valid_uop_flag)
 (updated 2024-02-22). NAV uses PCI/DSI sources above; closed GOP uses
 H.262 (02/2000) 6.2.2.4, 6.3.8.
 
-The shared scanner finds a safe GOP in one VOBU. Pre-roll drops early
-pictures and trims PCM at a 48 kHz sample boundary. Live seek starts with
-empty overlay state; exact seek restores earlier captions and subpictures.
-The time map, scan windows, sector limits, fallback rules, and cancellation
-are in [DVD time search](SEEKING.md). Host storage permits 65,536 NAV
+[DVD time search](SEEKING.md) covers safe-GOP scans, pre-roll, time maps,
+scan windows, fallback, and cancellation. Pre-roll drops early pictures and
+trims PCM at the selected rate's sample boundary. Live seek starts with
+empty overlays; exact seek restores earlier captions and subpictures. Host storage permits 65,536 NAV
 entries, 16 MiB subtitle units, and 4 MiB video units. P4 permits 65,536
 NAV entries, 1 MiB selected subtitle bytes, 4,096 subtitle records, and
 64 KiB video units. Host and P4 VOB reads use 32 sectors per request; P4
-NAV scans use 16. The P4 keys its PSRAM index by drive generation, VOB
-extents, cells, and physical subtitle stream. A failed read clears that
-generation; a selection restart keeps the index.
+NAV scans use 16. P4 keys its PSRAM index by drive generation, VOB extents, cells, physical
+subtitle stream. Failed reads clear the generation; selection restarts
+keep the index.
 
-An audio switch uses the played-sample position from a fresh host clock, not
-queued PCM end. The new track restarts through route-clamped seek and keeps
-pause state. Before an audio anchor exists it starts at route beginning.
-Clock correlation uses 90 kHz PTS; trimming uses 48 kHz samples. Subtitle
-switch uses the same played position. The optional
+Audio and subtitle switches use the played position from a fresh host
+clock. Audio restarts through route-clamped seek and keeps pause state;
+before an audio anchor it starts at route beginning. Clock correlation uses
+90 kHz PTS; trimming uses the selected PCM rate. The optional
 `generated_time_seeks_match_linear_video_audio_and_subtitles` test with
 `DVDP4_SEEK_ISO` compares video/subtitle hashes and PCM count to linear
 decode. AC-3 permits at most eight S16 levels peak difference from restarted

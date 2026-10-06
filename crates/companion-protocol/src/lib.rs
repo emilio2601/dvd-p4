@@ -581,25 +581,31 @@ impl PayloadCodec for AudioConfig {
         bytes
     }
 
-    /// Decodes the canonical MVP audio configuration.
+    /// Decodes a supported interleaved PCM configuration.
     ///
     /// # Errors
     ///
-    /// Returns an error unless the payload describes 48 kHz stereo S16LE.
+    /// Returns an error unless the payload describes a supported PCM format.
     fn decode(bytes: &[u8]) -> Result<Self, ProtocolError> {
         exact_len(bytes, Self::LEN)?;
         if bytes[10..12] != [0, 0] {
             return Err(ProtocolError::ReservedPayload);
         }
-        if get_u32(bytes, 4) != 48_000 || bytes[8] != 2 || bytes[9] != 1 {
+        let format = match bytes[9] {
+            1 => SampleFormat::Signed16LittleEndian,
+            2 => SampleFormat::Signed24LittleEndian,
+            _ => return Err(ProtocolError::InvalidValue("audio format")),
+        };
+        let config = Self {
+            epoch: get_u32(bytes, 0),
+            sample_rate: get_u32(bytes, 4),
+            channels: bytes[8],
+            format,
+        };
+        if !config.is_supported() {
             return Err(ProtocolError::InvalidValue("audio format"));
         }
-        Ok(Self {
-            epoch: get_u32(bytes, 0),
-            sample_rate: 48_000,
-            channels: 2,
-            format: SampleFormat::Signed16LittleEndian,
-        })
+        Ok(config)
     }
 }
 
@@ -613,7 +619,7 @@ pub const AUDIO_DATA_PREFIX_LEN: usize = 24;
 /// Returns an error for an empty or inconsistent sample count, arithmetic
 /// overflow, a packet larger than the wire limit, or insufficient output space.
 pub fn encode_audio_data(
-    epoch: u32,
+    config: AudioConfig,
     pts_90khz: u64,
     first_sample: u64,
     frames: u32,
@@ -622,9 +628,9 @@ pub fn encode_audio_data(
 ) -> Result<usize, ProtocolError> {
     let sample_bytes = usize::try_from(frames)
         .ok()
-        .and_then(|value| value.checked_mul(4))
+        .and_then(|value| value.checked_mul(config.bytes_per_frame()))
         .ok_or(ProtocolError::LengthOverflow)?;
-    if frames == 0 || sample_bytes != samples_le.len() {
+    if !config.is_supported() || frames == 0 || sample_bytes != samples_le.len() {
         return Err(ProtocolError::InvalidValue("audio sample length"));
     }
     let required = AUDIO_DATA_PREFIX_LEN
@@ -636,7 +642,7 @@ pub fn encode_audio_data(
             actual: dst.len(),
         });
     }
-    put_u32(dst, 0, epoch);
+    put_u32(dst, 0, config.epoch);
     put_u64(dst, 4, pts_90khz);
     put_u64(dst, 12, first_sample);
     put_u32(dst, 20, frames);
@@ -648,8 +654,14 @@ pub fn encode_audio_data(
 ///
 /// # Errors
 ///
-/// Returns an error when the prefix or exact stereo sample payload is invalid.
-pub fn decode_audio_data(bytes: &[u8]) -> Result<AudioData<'_>, ProtocolError> {
+/// Returns an error when the prefix or configured sample payload is invalid.
+pub fn decode_audio_data(
+    config: AudioConfig,
+    bytes: &[u8],
+) -> Result<AudioData<'_>, ProtocolError> {
+    if !config.is_supported() {
+        return Err(ProtocolError::InvalidValue("audio format"));
+    }
     if bytes.len() < AUDIO_DATA_PREFIX_LEN {
         return Err(ProtocolError::InvalidPayloadLength {
             expected: AUDIO_DATA_PREFIX_LEN,
@@ -659,7 +671,7 @@ pub fn decode_audio_data(bytes: &[u8]) -> Result<AudioData<'_>, ProtocolError> {
     let frames = get_u32(bytes, 20);
     let sample_bytes = usize::try_from(frames)
         .ok()
-        .and_then(|value| value.checked_mul(4))
+        .and_then(|value| value.checked_mul(config.bytes_per_frame()))
         .ok_or(ProtocolError::LengthOverflow)?;
     let expected = AUDIO_DATA_PREFIX_LEN
         .checked_add(sample_bytes)
@@ -1306,14 +1318,20 @@ mod tests {
 
     #[test]
     fn canonical_audio_data_checks_exact_sample_count() {
+        let config = AudioConfig {
+            epoch: 7,
+            sample_rate: 48_000,
+            channels: 2,
+            format: SampleFormat::Signed16LittleEndian,
+        };
         let samples = [1, 0, 2, 0, 3, 0, 4, 0];
         let mut payload = [0; 32];
         assert_eq!(
-            encode_audio_data(7, 90_000, 48_000, 2, &samples, &mut payload),
+            encode_audio_data(config, 90_000, 48_000, 2, &samples, &mut payload),
             Ok(payload.len())
         );
         assert_eq!(
-            decode_audio_data(&payload),
+            decode_audio_data(config, &payload),
             Ok(AudioData {
                 epoch: 7,
                 pts_90khz: 90_000,
@@ -1324,12 +1342,86 @@ mod tests {
         );
         payload[20] = 3;
         assert_eq!(
-            decode_audio_data(&payload),
+            decode_audio_data(config, &payload),
             Err(ProtocolError::InvalidPayloadLength {
                 expected: 36,
                 actual: 32,
             })
         );
+    }
+
+    #[test]
+    fn audio_config_accepts_dvd_pcm_and_cd_pcm_shapes() {
+        for config in [
+            AudioConfig {
+                epoch: 1,
+                sample_rate: 44_100,
+                channels: 2,
+                format: SampleFormat::Signed16LittleEndian,
+            },
+            AudioConfig {
+                epoch: 2,
+                sample_rate: 48_000,
+                channels: 6,
+                format: SampleFormat::Signed24LittleEndian,
+            },
+            AudioConfig {
+                epoch: 3,
+                sample_rate: 96_000,
+                channels: 2,
+                format: SampleFormat::Signed24LittleEndian,
+            },
+            AudioConfig {
+                epoch: 4,
+                sample_rate: 48_000,
+                channels: 8,
+                format: SampleFormat::Signed16LittleEndian,
+            },
+        ] {
+            assert_eq!(AudioConfig::decode(&config.encode()), Ok(config));
+        }
+        let config = AudioConfig {
+            epoch: 1,
+            sample_rate: 48_000,
+            channels: 2,
+            format: SampleFormat::Signed16LittleEndian,
+        };
+        for (offset, value) in [(4, 0), (8, 0), (8, 9), (9, 3), (10, 1)] {
+            let mut bytes = config.encode();
+            bytes[offset] = value;
+            assert!(AudioConfig::decode(&bytes).is_err());
+        }
+    }
+
+    #[test]
+    fn audio_data_uses_configured_sample_frame_width() {
+        let config = AudioConfig {
+            epoch: 9,
+            sample_rate: 48_000,
+            channels: 6,
+            format: SampleFormat::Signed24LittleEndian,
+        };
+        let samples = [0x55; 36];
+        let mut payload = [0; 60];
+        assert_eq!(
+            encode_audio_data(config, 90_000, 48_000, 2, &samples, &mut payload),
+            Ok(payload.len())
+        );
+        assert_eq!(
+            decode_audio_data(config, &payload).unwrap().samples_le,
+            samples
+        );
+        assert!(
+            decode_audio_data(
+                AudioConfig {
+                    channels: 2,
+                    ..config
+                },
+                &payload
+            )
+            .is_err()
+        );
+        assert!(encode_audio_data(config, 90_000, 48_000, 3, &samples, &mut payload).is_err());
     }
 
     #[test]

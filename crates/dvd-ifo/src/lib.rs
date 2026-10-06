@@ -23,7 +23,9 @@ mod menu;
 pub use menu::{Aspect, Commands, MenuLanguage, Menus, Subtitle, VideoAttributes};
 
 mod linear;
-pub use linear::{AudioCodec, AudioStream, LinearTitle, SelectionError, SubtitleStream};
+pub use linear::{
+    AudioCodec, AudioStream, LinearTitle, LpcmAttributes, SelectionError, SubtitleStream,
+};
 mod route;
 pub use route::{VobRead, locate_vob};
 mod time_map;

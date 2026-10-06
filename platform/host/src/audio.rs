@@ -27,19 +27,16 @@ mod linux_layout;
 #[cfg(target_os = "macos")]
 mod macos_layout;
 
-const CHANNELS: usize = 2;
 const SAMPLE_RATE: u32 = 48_000;
 const MAX_CLOCK_SEGMENTS: usize = 64;
-// Hold each new epoch until decode has one second of PCM.
-const START_BUFFER_FRAMES: usize = 48_000;
 /// Failure to configure or feed the platform audio sink.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AudioSinkError {
     /// No default output device was available.
     NoOutputDevice,
-    /// The device cannot accept the canonical 48 kHz stereo stream.
+    /// The device cannot accept the configured PCM stream.
     UnsupportedCanonicalFormat,
-    /// The supplied protocol configuration is not the canonical MVP format.
+    /// The supplied protocol configuration is unsupported.
     InvalidConfiguration,
     /// A packet belongs to a different discontinuity generation.
     StaleEpoch { expected: u32, actual: u32 },
@@ -78,7 +75,7 @@ pub struct AudioDiagnostics {
     pub stalled: Duration,
 }
 
-/// CPAL-backed 48 kHz stereo or local 5.1 PCM sink.
+/// CPAL-backed interleaved PCM sink.
 pub struct CpalAudioSink {
     stream: Stream,
     shared: Arc<Mutex<CallbackState>>,
@@ -87,10 +84,12 @@ pub struct CpalAudioSink {
     monotonic_origin: StreamInstant,
     device_description: String,
     channels: u8,
+    sample_rate: u32,
+    format: WireSampleFormat,
 }
 
 impl CpalAudioSink {
-    /// Opens the default output device and starts an explicit canonical stream.
+    /// Opens the default output device for the requested PCM stream.
     ///
     /// # Errors
     ///
@@ -102,7 +101,10 @@ impl CpalAudioSink {
         let device = cpal::default_host()
             .default_output_device()
             .ok_or(AudioSinkError::NoOutputDevice)?;
-        Self::open_device(&device, config, capacity_frames, None)
+        let map = (config.channels == 6)
+            .then(|| detected_map(&device))
+            .flatten();
+        Self::open_device(&device, config, capacity_frames, map)
     }
 
     /// Opens local DVD output with a known 5.1 map or stereo output.
@@ -114,6 +116,30 @@ impl CpalAudioSink {
         capacity_frames: u32,
         preference: OutputPreference,
     ) -> Result<Self, AudioSinkError> {
+        Self::open_local_config(
+            AudioConfig {
+                epoch,
+                sample_rate: SAMPLE_RATE,
+                channels: 6,
+                format: WireSampleFormat::Signed16LittleEndian,
+            },
+            capacity_frames,
+            preference,
+        )
+    }
+
+    /// Open a local device at the source PCM rate and width. A stereo route
+    /// uses two output channels. A six-channel route uses a speaker map when
+    /// one is available and otherwise uses stereo output.
+    ///
+    /// # Errors
+    /// Returns an error if the device cannot open the requested rate and
+    /// sample format, or if it has no suitable output channel layout.
+    pub fn open_local_config(
+        config: AudioConfig,
+        capacity_frames: u32,
+        preference: OutputPreference,
+    ) -> Result<Self, AudioSinkError> {
         let device = cpal::default_host()
             .default_output_device()
             .ok_or(AudioSinkError::NoOutputDevice)?;
@@ -122,13 +148,9 @@ impl CpalAudioSink {
             OutputPreference::Surround(map) => Some(map),
             OutputPreference::Auto => detected_map(&device),
         };
-        if let Some(map) = map {
-            let config = AudioConfig {
-                epoch,
-                sample_rate: SAMPLE_RATE,
-                channels: 6,
-                format: WireSampleFormat::Signed16LittleEndian,
-            };
+        if config.channels == 6
+            && let Some(map) = map
+        {
             match Self::open_device(&device, config, capacity_frames, Some(map)) {
                 Ok(sink) => {
                     eprintln!("local output=5.1 speaker_map={map}");
@@ -140,10 +162,10 @@ impl CpalAudioSink {
         Self::open_device(
             &device,
             AudioConfig {
-                epoch,
-                sample_rate: SAMPLE_RATE,
+                epoch: config.epoch,
+                sample_rate: config.sample_rate,
                 channels: 2,
-                format: WireSampleFormat::Signed16LittleEndian,
+                format: config.format,
             },
             capacity_frames,
             None,
@@ -154,6 +176,17 @@ impl CpalAudioSink {
     #[must_use]
     pub const fn channels(&self) -> u8 {
         self.channels
+    }
+
+    /// PCM configuration for a new discontinuity epoch on this device.
+    #[must_use]
+    pub const fn config(&self, epoch: u32) -> AudioConfig {
+        AudioConfig {
+            epoch,
+            sample_rate: self.sample_rate,
+            channels: self.channels,
+            format: self.format,
+        }
     }
 
     fn open_device(
@@ -173,16 +206,15 @@ impl CpalAudioSink {
             |_| "unknown output device".to_owned(),
             |description| description.to_string(),
         );
-        let supported = select_supported_config(device, config.channels)?;
+        let supported = select_supported_config(device, config)?;
         let sample_format = supported.sample_format();
         let mut stream_config = supported.config();
         stream_config.buffer_size = BufferSize::Default;
 
-        let shared = Arc::new(Mutex::new(CallbackState::with_channels(
-            config.epoch,
+        let shared = Arc::new(Mutex::new(CallbackState::with_config(
+            config,
             capacity_frames,
             sample_capacity,
-            usize::from(config.channels),
             map,
         )));
         let underrun_events = Arc::new(AtomicU32::new(0));
@@ -202,6 +234,8 @@ impl CpalAudioSink {
             monotonic_origin,
             device_description,
             channels: config.channels,
+            sample_rate: config.sample_rate,
+            format: config.format,
         })
     }
 
@@ -270,11 +304,11 @@ impl CpalAudioSink {
     ///
     /// # Errors
     ///
-    /// Returns an error when `config` is not the canonical sink format.
+    /// Returns an error when `config` differs from the open device stream.
     pub fn start_epoch(&self, config: AudioConfig) -> Result<(), AudioSinkError> {
         if config.channels != self.channels
-            || config.sample_rate != SAMPLE_RATE
-            || config.format != WireSampleFormat::Signed16LittleEndian
+            || config.sample_rate != self.sample_rate
+            || config.format != self.format
         {
             return Err(AudioSinkError::InvalidConfiguration);
         }
@@ -286,6 +320,14 @@ impl CpalAudioSink {
         self.underrun_events.store(0, Ordering::Relaxed);
         lock_recover(&self.shared).start_epoch(config.epoch);
         Ok(())
+    }
+
+    /// Whether the open device stream can accept another epoch with this format.
+    #[must_use]
+    pub const fn matches_format(&self, config: AudioConfig) -> bool {
+        self.channels == config.channels
+            && self.sample_rate == config.sample_rate
+            && self.format as u8 == config.format as u8
     }
 
     /// Whether playback is currently held by a user pause.
@@ -409,10 +451,7 @@ impl AudioSink for CpalAudioSink {
 }
 
 fn validate_config(config: AudioConfig) -> Result<(), AudioSinkError> {
-    if config.sample_rate == SAMPLE_RATE
-        && usize::from(config.channels) == CHANNELS
-        && config.format == WireSampleFormat::Signed16LittleEndian
-    {
+    if config.is_supported() {
         Ok(())
     } else {
         Err(AudioSinkError::InvalidConfiguration)
@@ -437,38 +476,40 @@ fn detected_map(device: &cpal::Device) -> Option<SurroundMap> {
 
 fn select_supported_config(
     device: &cpal::Device,
-    channels: u8,
+    config: AudioConfig,
 ) -> Result<cpal::SupportedStreamConfig, AudioSinkError> {
     let configs = device
         .supported_output_configs()
         .map_err(|error| AudioSinkError::Backend(error.to_string()))?;
-    choose_config(configs, channels).ok_or(AudioSinkError::UnsupportedCanonicalFormat)
+    choose_config(configs, config).ok_or(AudioSinkError::UnsupportedCanonicalFormat)
 }
 
 fn choose_config(
     configs: impl IntoIterator<Item = cpal::SupportedStreamConfigRange>,
-    channels: u8,
+    requested: AudioConfig,
 ) -> Option<cpal::SupportedStreamConfig> {
     configs
         .into_iter()
         .filter(|config| {
-            config.channels() == u16::from(channels) && config.contains_rate(SAMPLE_RATE)
+            config.channels() == u16::from(requested.channels)
+                && config.contains_rate(requested.sample_rate)
         })
         .filter_map(|config| {
-            format_priority(config.sample_format())
-                .map(|priority| (priority, config.with_sample_rate(SAMPLE_RATE)))
+            format_priority(config.sample_format(), requested.format)
+                .map(|priority| (priority, config.with_sample_rate(requested.sample_rate)))
         })
         .min_by_key(|(priority, _)| *priority)
         .map(|(_, config)| config)
 }
 
-const fn format_priority(format: SampleFormat) -> Option<u8> {
-    match format {
-        SampleFormat::I16 => Some(0),
-        SampleFormat::F32 => Some(1),
-        SampleFormat::F64 => Some(2),
-        SampleFormat::I32 => Some(3),
-        SampleFormat::U16 => Some(4),
+const fn format_priority(format: SampleFormat, wire: WireSampleFormat) -> Option<u8> {
+    match (wire, format) {
+        (WireSampleFormat::Signed16LittleEndian, SampleFormat::I16)
+        | (WireSampleFormat::Signed24LittleEndian, SampleFormat::I32) => Some(0),
+        (_, SampleFormat::F32) => Some(1),
+        (_, SampleFormat::F64) => Some(2),
+        (WireSampleFormat::Signed16LittleEndian, SampleFormat::I32) => Some(3),
+        (WireSampleFormat::Signed16LittleEndian, SampleFormat::U16) => Some(4),
         _ => None,
     }
 }
@@ -497,7 +538,7 @@ fn build_typed_stream<T>(
     underrun_events: Arc<AtomicU32>,
 ) -> Result<Stream, AudioSinkError>
 where
-    T: SizedSample + Sample + FromSample<i16>,
+    T: SizedSample + Sample + FromSample<i32>,
 {
     device
         .build_output_stream(
@@ -519,9 +560,9 @@ fn write_callback<T>(
     info: &OutputCallbackInfo,
     shared: &Arc<Mutex<CallbackState>>,
 ) where
-    T: Sample + FromSample<i16>,
+    T: Sample + FromSample<i32>,
 {
-    let silence = T::from_sample(0_i16);
+    let silence = T::from_sample(0_i32);
     let mut state = lock_recover(shared);
     state.write_output(output, info.timestamp().playback, silence);
 }
@@ -531,10 +572,12 @@ struct CallbackState {
     paused_at: Option<StreamInstant>,
     paused_total_ns: u64,
     channels: usize,
+    sample_rate: u32,
+    format: WireSampleFormat,
     map: Option<SurroundMap>,
     epoch: u32,
     capacity_frames: u32,
-    samples: VecDeque<i16>,
+    samples: VecDeque<i32>,
     next_enqueue_sample: Option<u64>,
     next_output_sample: Option<u64>,
     end_sample: Option<u64>,
@@ -550,6 +593,7 @@ impl CallbackState {
     fn new(epoch: u32, capacity_frames: u32, sample_capacity: usize) -> Self {
         Self::with_channels(epoch, capacity_frames, sample_capacity, 2, None)
     }
+    #[cfg(test)]
     fn with_channels(
         epoch: u32,
         capacity_frames: u32,
@@ -557,12 +601,33 @@ impl CallbackState {
         channels: usize,
         map: Option<SurroundMap>,
     ) -> Self {
+        Self::with_config(
+            AudioConfig {
+                epoch,
+                sample_rate: SAMPLE_RATE,
+                channels: u8::try_from(channels).expect("test channel count"),
+                format: WireSampleFormat::Signed16LittleEndian,
+            },
+            capacity_frames,
+            sample_capacity,
+            map,
+        )
+    }
+
+    fn with_config(
+        config: AudioConfig,
+        capacity_frames: u32,
+        sample_capacity: usize,
+        map: Option<SurroundMap>,
+    ) -> Self {
         Self {
             paused_at: None,
             paused_total_ns: 0,
-            channels,
+            channels: usize::from(config.channels),
+            sample_rate: config.sample_rate,
+            format: config.format,
             map,
-            epoch,
+            epoch: config.epoch,
             capacity_frames,
             samples: VecDeque::with_capacity(sample_capacity),
             next_enqueue_sample: None,
@@ -585,7 +650,7 @@ impl CallbackState {
         }
         let expected_bytes = usize::try_from(packet.frames)
             .ok()
-            .and_then(|frames| frames.checked_mul(self.channels * size_of::<i16>()))
+            .and_then(|frames| frames.checked_mul(self.channels * self.format.bytes_per_sample()))
             .ok_or(AudioSinkError::InvalidSamples)?;
         if packet.frames == 0 || packet.samples_le.len() != expected_bytes {
             return Err(AudioSinkError::InvalidSamples);
@@ -618,20 +683,31 @@ impl CallbackState {
             .first_sample
             .checked_add(u64::from(packet.frames))
             .ok_or(AudioSinkError::InvalidSamples)?;
-        let (samples, remainder) = packet.samples_le.as_chunks::<{ size_of::<i16>() }>();
-        if !remainder.is_empty() {
-            return Err(AudioSinkError::InvalidSamples);
-        }
         self.samples.extend(std::iter::repeat_n(0, silence));
-        if let Some(map) = self.map {
-            for frame in samples.as_chunks::<6>().0 {
-                for index in map.indices() {
-                    self.samples.push_back(i16::from_le_bytes(frame[index]));
-                }
+        for frame in packet
+            .samples_le
+            .chunks_exact(self.channels * self.format.bytes_per_sample())
+        {
+            let mut decoded = [0_i32; 8];
+            for (channel, sample) in decoded.iter_mut().enumerate().take(self.channels) {
+                let at = channel * self.format.bytes_per_sample();
+                *sample = match self.format {
+                    WireSampleFormat::Signed16LittleEndian => {
+                        i32::from(i16::from_le_bytes([frame[at], frame[at + 1]])) << 16
+                    }
+                    WireSampleFormat::Signed24LittleEndian => {
+                        i32::from_le_bytes([0, frame[at], frame[at + 1], frame[at + 2]])
+                    }
+                };
             }
-        } else {
-            self.samples
-                .extend(samples.iter().copied().map(i16::from_le_bytes));
+            if let Some(map) = self.map {
+                for index in map.indices() {
+                    self.samples.push_back(decoded[index]);
+                }
+            } else {
+                self.samples
+                    .extend(decoded[..self.channels].iter().copied());
+            }
         }
         self.next_enqueue_sample = Some(next_enqueue_sample);
         Ok(())
@@ -643,7 +719,12 @@ impl CallbackState {
         }
         let queued_frames = self.samples.len() / self.channels;
         let capacity_frames = usize::try_from(self.capacity_frames).unwrap_or(usize::MAX);
-        let threshold = capacity_frames.min(START_BUFFER_FRAMES);
+        // Keep high-rate PCM from waiting behind video credit for more than
+        // 48,000 audio frames. This is one second at 48 kHz and half a second
+        // at 96 kHz.
+        let threshold = capacity_frames
+            .min(usize::try_from(self.sample_rate).unwrap_or(usize::MAX))
+            .min(48_000);
         queued_frames >= threshold
     }
 
@@ -653,7 +734,7 @@ impl CallbackState {
     /// slows playback instead of losing it.
     fn write_output<T>(&mut self, output: &mut [T], starts_at: StreamInstant, silence: T)
     where
-        T: Sample + FromSample<i16>,
+        T: Sample + FromSample<i32>,
     {
         output.fill(silence);
         if self.paused_at.is_some() {
@@ -747,7 +828,7 @@ impl CallbackState {
             self.segments.pop_front();
         }
         let rendered_frames = self.segments.front().map_or(0, |segment| {
-            let elapsed_frames = segment_elapsed_frames(*segment, now);
+            let elapsed_frames = segment_elapsed_frames(*segment, now, self.sample_rate);
             segment
                 .first_sample
                 .saturating_add(u64::from(elapsed_frames))
@@ -755,14 +836,16 @@ impl CallbackState {
         let software_queued = u64::try_from(self.samples.len() / self.channels).unwrap_or(u64::MAX);
         let device_queued = self.segments.iter().fold(0_u64, |queued, segment| {
             queued.saturating_add(u64::from(
-                segment
-                    .frames
-                    .saturating_sub(segment_elapsed_frames(*segment, now)),
+                segment.frames.saturating_sub(segment_elapsed_frames(
+                    *segment,
+                    now,
+                    self.sample_rate,
+                )),
             ))
         });
         Clock {
             epoch: self.epoch,
-            sample_rate: SAMPLE_RATE,
+            sample_rate: self.sample_rate,
             rendered_frames,
             monotonic_ns,
             queued_frames: u32::try_from(software_queued.saturating_add(device_queued))
@@ -833,10 +916,10 @@ struct PlaybackSegment {
     starts_at: StreamInstant,
 }
 
-fn segment_elapsed_frames(segment: PlaybackSegment, now: StreamInstant) -> u32 {
+fn segment_elapsed_frames(segment: PlaybackSegment, now: StreamInstant, sample_rate: u32) -> u32 {
     let elapsed = now.duration_since(segment.starts_at).as_nanos();
     let frames = elapsed
-        .saturating_mul(u128::from(SAMPLE_RATE))
+        .saturating_mul(u128::from(sample_rate))
         .checked_div(1_000_000_000)
         .unwrap_or(0)
         .min(u128::from(segment.frames));
@@ -876,6 +959,14 @@ mod tests {
             frames,
             samples_le: samples,
         }
+    }
+
+    fn queued_i16(state: &CallbackState) -> Vec<i16> {
+        state
+            .samples
+            .iter()
+            .map(|&sample| (sample >> 16) as i16)
+            .collect()
     }
 
     #[test]
@@ -1011,7 +1102,7 @@ mod tests {
         state.enqueue(packet(4, 2, 1, &samples)).unwrap();
         assert!(state.ready_to_start());
         assert_eq!(
-            state.samples.iter().copied().collect::<Vec<_>>(),
+            queued_i16(&state),
             [
                 10, 30, 20, 50, 60, 40, 0, 0, 0, 0, 0, 0, 10, 30, 20, 50, 60, 40
             ]
@@ -1057,14 +1148,99 @@ mod tests {
             range(6, 44_100, SampleFormat::I16),
             range(8, 48_000, SampleFormat::I16),
         ];
-        assert!(choose_config(configs, 6).is_none());
-        assert_eq!(choose_config(configs, 2).unwrap().channels(), 2);
+        let stereo = AudioConfig {
+            epoch: 1,
+            sample_rate: 48_000,
+            channels: 2,
+            format: WireSampleFormat::Signed16LittleEndian,
+        };
+        assert!(
+            choose_config(
+                configs,
+                AudioConfig {
+                    channels: 6,
+                    ..stereo
+                }
+            )
+            .is_none()
+        );
+        assert_eq!(choose_config(configs, stereo).unwrap().channels(), 2);
         assert_eq!(
-            choose_config([range(6, 48_000, SampleFormat::F32)], 6)
-                .unwrap()
-                .channels(),
+            choose_config(
+                [range(6, 48_000, SampleFormat::F32)],
+                AudioConfig {
+                    channels: 6,
+                    ..stereo
+                }
+            )
+            .unwrap()
+            .channels(),
             6
         );
+        let cd = AudioConfig {
+            sample_rate: 44_100,
+            ..stereo
+        };
+        assert!(choose_config(configs, cd).is_none());
+        assert_eq!(
+            choose_config([range(2, 44_100, SampleFormat::I16)], cd)
+                .unwrap()
+                .sample_rate(),
+            44_100
+        );
+        let high_resolution = AudioConfig {
+            sample_rate: 96_000,
+            format: WireSampleFormat::Signed24LittleEndian,
+            ..stereo
+        };
+        assert!(choose_config([range(2, 96_000, SampleFormat::I16)], high_resolution).is_none());
+        assert_eq!(
+            choose_config([range(2, 96_000, SampleFormat::I32)], high_resolution)
+                .unwrap()
+                .sample_format(),
+            SampleFormat::I32
+        );
+    }
+
+    #[test]
+    fn cd_rate_drives_prefill_and_rendered_clock() {
+        let config = AudioConfig {
+            epoch: 1,
+            sample_rate: 44_100,
+            channels: 2,
+            format: WireSampleFormat::Signed16LittleEndian,
+        };
+        let mut state = CallbackState::with_config(config, 48_000, 96_000, None);
+        state
+            .enqueue(packet(1, 0, 44_099, &vec![0; 44_099 * 4]))
+            .unwrap();
+        assert!(!state.ready_to_start());
+        state.enqueue(packet(1, 44_099, 1, &[0; 4])).unwrap();
+        assert!(state.ready_to_start());
+        let mut output = [0_i32; 882];
+        state.write_output(&mut output, StreamInstant::ZERO, 0);
+        let clock = state.clock(StreamInstant::ZERO + Duration::from_millis(10), 0, 0);
+        assert_eq!(clock.sample_rate, 44_100);
+        assert_eq!(clock.rendered_frames, 441);
+    }
+
+    #[test]
+    fn six_channel_24_bit_pcm_preserves_precision_and_map() {
+        let config = AudioConfig {
+            epoch: 3,
+            sample_rate: 48_000,
+            channels: 6,
+            format: WireSampleFormat::Signed24LittleEndian,
+        };
+        let map = "FL,FC,FR,SL,SR,LFE".parse().unwrap();
+        let mut state = CallbackState::with_config(config, 2, 12, Some(map));
+        let samples = [
+            1, 0, 0, 2, 0, 0, 3, 0, 0, 4, 0, 0, 5, 0, 0, 0xff, 0xff, 0xff,
+        ];
+        state.enqueue(packet(3, 0, 1, &samples)).unwrap();
+        let mut output = [0_i32; 6];
+        state.write_output(&mut output, StreamInstant::ZERO, 0);
+        assert_eq!(output, [256, 768, 512, 1280, -256, 1024]);
     }
 
     #[test]
@@ -1074,10 +1250,7 @@ mod tests {
         assert!(!state.ready_to_start());
         assert_eq!(state.enqueue(packet(4, 10, 2, &two_frames)), Ok(()));
         assert!(!state.ready_to_start());
-        assert_eq!(
-            state.samples.iter().copied().collect::<Vec<_>>(),
-            [1, 2, 3, 4]
-        );
+        assert_eq!(queued_i16(&state), [1, 2, 3, 4]);
         assert_eq!(
             state.enqueue(packet(4, 13, 1, &[0; 4])),
             Err(AudioSinkError::QueueFull {
@@ -1139,6 +1312,23 @@ mod tests {
     }
 
     #[test]
+    fn high_rate_pcm_starts_after_bounded_frame_prefill() {
+        let config = AudioConfig {
+            epoch: 1,
+            sample_rate: 96_000,
+            channels: 2,
+            format: WireSampleFormat::Signed24LittleEndian,
+        };
+        let mut state = CallbackState::with_config(config, 96_000, 192_000, None);
+        state
+            .enqueue(packet(1, 0, 47_999, &vec![0; 47_999 * 6]))
+            .unwrap();
+        assert!(!state.ready_to_start());
+        state.enqueue(packet(1, 47_999, 1, &[0; 6])).unwrap();
+        assert!(state.ready_to_start());
+    }
+
+    #[test]
     fn callback_state_fills_a_skipped_sample_range_with_silence() {
         let mut state = CallbackState::new(4, 3, 6);
         assert_eq!(state.enqueue(packet(4, 10, 1, &[1, 0, 2, 0])), Ok(()));
@@ -1150,10 +1340,7 @@ mod tests {
             })
         );
         assert_eq!(state.enqueue(packet(4, 12, 1, &[3, 0, 4, 0])), Ok(()));
-        assert_eq!(
-            state.samples.iter().copied().collect::<Vec<_>>(),
-            [1, 2, 0, 0, 3, 4]
-        );
+        assert_eq!(queued_i16(&state), [1, 2, 0, 0, 3, 4]);
         assert_eq!(state.next_enqueue_sample, Some(13));
         assert_eq!(
             state.enqueue(packet(4, 12, 1, &[0; 4])),

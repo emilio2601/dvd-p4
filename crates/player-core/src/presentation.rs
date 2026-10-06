@@ -21,6 +21,19 @@ pub struct SelectionResult {
 #[repr(u8)]
 pub enum SampleFormat {
     Signed16LittleEndian = 1,
+    /// Signed 24-bit samples in three little-endian bytes. A 20-bit source
+    /// uses the high 20 bits and sets the low four bits to zero.
+    Signed24LittleEndian = 2,
+}
+
+impl SampleFormat {
+    #[must_use]
+    pub const fn bytes_per_sample(self) -> usize {
+        match self {
+            Self::Signed16LittleEndian => 2,
+            Self::Signed24LittleEndian => 3,
+        }
+    }
 }
 
 /// Audio stream configuration.
@@ -30,6 +43,22 @@ pub struct AudioConfig {
     pub sample_rate: u32,
     pub channels: u8,
     pub format: SampleFormat,
+}
+
+impl AudioConfig {
+    /// Byte count of one interleaved sample frame.
+    #[must_use]
+    pub const fn bytes_per_frame(self) -> usize {
+        self.channels as usize * self.format.bytes_per_sample()
+    }
+
+    /// Supported PCM rates and channel counts for the companion link.
+    #[must_use]
+    pub const fn is_supported(self) -> bool {
+        matches!(self.sample_rate, 44_100 | 48_000 | 96_000)
+            && self.channels >= 1
+            && self.channels <= 8
+    }
 }
 
 /// Output setup for an epoch. Silent routes need no audio device.

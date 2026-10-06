@@ -31,6 +31,55 @@ fn ready() -> (RemoteMmcTransport<MemoryLink>, PlaybackControl) {
 }
 
 #[test]
+fn wide_audio_is_split_at_frame_boundaries_with_advancing_timestamps() {
+    let (mut remote, mut control) = ready();
+    let config = AudioConfig {
+        epoch: 2,
+        sample_rate: 48_000,
+        channels: 6,
+        format: dvd_p4_player_core::presentation::SampleFormat::Signed24LittleEndian,
+    };
+    let samples = vec![0x35; 1_000 * config.bytes_per_frame()];
+    {
+        let mut peer = RemotePorts {
+            remote: &mut remote,
+            control: &mut control,
+        };
+        peer.configure_audio(config).unwrap();
+        peer.audio_credit = 1_000;
+        peer.send_audio(90_000, 48_000, &samples).unwrap();
+        assert_eq!(peer.audio_credit, 0);
+    }
+
+    let mut wire = Cursor::new(remote.link.output);
+    assert_eq!(
+        read_frame(&mut wire).unwrap().header.kind,
+        FrameKind::AudioConfig
+    );
+    let first = read_frame(&mut wire).unwrap();
+    let second = read_frame(&mut wire).unwrap();
+    assert_eq!(first.header.kind, FrameKind::AudioData);
+    assert_eq!(second.header.kind, FrameKind::AudioData);
+    let first = dvd_p4_companion_protocol::decode_audio_data(config, &first.payload).unwrap();
+    let second = dvd_p4_companion_protocol::decode_audio_data(config, &second.payload).unwrap();
+    let first_frames =
+        (MAX_FRAME_PAYLOAD as usize - AUDIO_DATA_PREFIX_LEN) / config.bytes_per_frame();
+    assert_eq!(first.frames as usize, first_frames);
+    assert_eq!(second.frames as usize, 1_000 - first_frames);
+    assert_eq!(first.first_sample, 48_000);
+    assert_eq!(second.first_sample, 48_000 + first_frames as u64);
+    assert_eq!(first.pts_90khz, 90_000);
+    assert_eq!(
+        second.pts_90khz,
+        90_000 + ((first_frames as u64 * 90_000 + 24_000) / 48_000)
+    );
+    assert_eq!(
+        first.samples_le.len() + second.samples_le.len(),
+        samples.len()
+    );
+}
+
+#[test]
 fn video_chunks_preserve_pixels_for_contiguous_and_padded_layouts() {
     use dvd_p4_mpeg2::{
         AspectRatio, DecodeLimits, FrameRate, IntraQuantizerMatrix, NonIntraQuantizerMatrix,

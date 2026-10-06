@@ -273,6 +273,7 @@ enum Phase {
 
 #[derive(Debug)]
 struct AudioState {
+    config: AudioConfig,
     timeline: AudioTimeline,
     credit: CreditWindow,
     last_id: u32,
@@ -1203,6 +1204,7 @@ impl PlaybackSession {
             return Ok(SessionAction::SilentConfig(setup.epoch()));
         };
         self.audio = Some(AudioState {
+            config,
             timeline: AudioTimeline::new(config),
             credit: CreditWindow::new(Capabilities::M3.audio_credit_frames),
             last_id: 0,
@@ -1253,13 +1255,13 @@ impl PlaybackSession {
         frame: Frame<'a>,
     ) -> Result<SessionAction<'a>, PlaybackProtocolError> {
         require_end(&frame, FrameKind::AudioData)?;
-        let packet = decode_audio_data(frame.payload)?;
         let audio = self
             .audio
             .as_mut()
             .ok_or(PlaybackProtocolError::InvalidState(
                 "audio data before configuration",
             ))?;
+        let packet = decode_audio_data(audio.config, frame.payload)?;
         if frame.header.id <= audio.last_id {
             eprintln!(
                 "audio continuity fault previous_id={} received_id={} epoch={} \
@@ -2571,14 +2573,30 @@ mod runtime {
                     .send(VideoCommand::Flush(config.epoch))
                     .map_err(|_| PlaybackRunError::WorkerStopped)?;
                 wait_video_flush(config.epoch, video_feedback)?;
-                if let Some(sink) = audio.as_ref() {
-                    sink.start_epoch(config)?;
+                if audio
+                    .as_ref()
+                    .is_some_and(|sink| sink.matches_format(config))
+                {
+                    audio
+                        .as_ref()
+                        .expect("matching audio sink")
+                        .start_epoch(config)?;
                 } else {
+                    let paused = audio.as_ref().is_some_and(|sink| sink.is_paused());
                     let sink = Arc::new(CpalAudioSink::open_default(
                         config,
                         Capabilities::M3.audio_credit_frames,
                     )?);
-                    eprintln!("audio device: {}", sink.device_description());
+                    if paused {
+                        sink.set_paused(true)?;
+                    }
+                    eprintln!(
+                        "audio device: {} rate={} channels={} format={:?}",
+                        sink.device_description(),
+                        config.sample_rate,
+                        config.channels,
+                        config.format,
+                    );
                     *audio = Some(sink);
                 }
                 let credit =
@@ -4587,7 +4605,7 @@ mod tests {
             Capabilities::M3.audio_credit_frames
         );
         let mut payload = [0_u8; 32];
-        encode_audio_data(1, 0, 0, 2, &[0; 8], &mut payload).unwrap();
+        encode_audio_data(config, 0, 0, 2, &[0; 8], &mut payload).unwrap();
         assert!(matches!(
             session.accept(frame(FrameKind::AudioData, FLAG_END, 1, &payload)),
             Ok(SessionAction::AudioData(AudioData { frames: 2, .. }))
@@ -4606,6 +4624,41 @@ mod tests {
                 CreditError::OverReleased { .. }
             ))
         ));
+    }
+
+    #[test]
+    fn audio_receiver_uses_cd_and_multichannel_pcm_configurations() {
+        for config in [
+            AudioConfig {
+                epoch: 1,
+                sample_rate: 44_100,
+                channels: 2,
+                format: SampleFormat::Signed16LittleEndian,
+            },
+            AudioConfig {
+                epoch: 1,
+                sample_rate: 48_000,
+                channels: 6,
+                format: SampleFormat::Signed24LittleEndian,
+            },
+        ] {
+            let mut session = active_session();
+            assert_eq!(
+                session.accept(frame(FrameKind::AudioConfig, FLAG_END, 0, &config.encode())),
+                Ok(SessionAction::AudioConfig(config))
+            );
+            let samples = vec![0x55; 2 * config.bytes_per_frame()];
+            let mut payload = vec![0; 24 + samples.len()];
+            encode_audio_data(config, 0, 0, 2, &samples, &mut payload).unwrap();
+            assert!(matches!(
+                session.accept(frame(FrameKind::AudioData, FLAG_END, 1, &payload)),
+                Ok(SessionAction::AudioData(AudioData { frames: 2, .. }))
+            ));
+            assert_eq!(
+                session.audio.as_ref().unwrap().credit.available(),
+                Capabilities::M3.audio_credit_frames - 2
+            );
+        }
     }
 
     #[test]
@@ -5377,7 +5430,15 @@ mod tests {
 
     fn audio_packet(pts_90khz: u64, first_sample: u64) -> [u8; 32] {
         let mut payload = [0_u8; 32];
-        encode_audio_data(1, pts_90khz, first_sample, 2, &[0; 8], &mut payload).unwrap();
+        encode_audio_data(
+            audio_config(),
+            pts_90khz,
+            first_sample,
+            2,
+            &[0; 8],
+            &mut payload,
+        )
+        .unwrap();
         payload
     }
 
@@ -5522,7 +5583,7 @@ mod tests {
         );
         let mut samples = [0_u8; 32];
         for id in 1..=12 {
-            let length = encode_audio_data(1, 0, 0, 2, &[0; 8], &mut samples).unwrap();
+            let length = encode_audio_data(audio_config(), 0, 0, 2, &[0; 8], &mut samples).unwrap();
             push_frame(
                 &mut stream,
                 FrameKind::AudioData,

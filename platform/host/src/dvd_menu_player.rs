@@ -1,11 +1,14 @@
 //! Menu event-loop behavior; decoding stays on the existing bounded worker.
 use super::{
     Arc, AudioTimeline, Duration, Instant, Key, NamedKey, Overlays, Player, Request, Result, Route,
-    audio_config,
+    source_audio_config,
 };
+use crate::dvd_play::AUDIO_CAPACITY;
+use dvd_p4_host::audio::CpalAudioSink;
 use dvd_p4_playback::overlay::{
     BUTTON_ACTION_DELAY_MS, MenuDirection, MenuInput, MenuInputContext,
 };
+use std::sync::atomic::Ordering;
 impl Player {
     pub(super) fn transition(&mut self, route: Route) -> Result<()> {
         let epoch = self.buffers.epoch.checked_add(1).ok_or("epoch overflow")?;
@@ -22,6 +25,17 @@ impl Player {
             0
         };
         let route = Arc::new(route);
+        let desired = source_audio_config(epoch, route.audio);
+        if self.audio.config(epoch).sample_rate != desired.sample_rate
+            || self.audio.config(epoch).format != desired.format
+        {
+            self.audio =
+                CpalAudioSink::open_local_config(desired, AUDIO_CAPACITY, self.output_preference)?;
+        } else {
+            self.audio.start_epoch(self.audio.config(epoch))?;
+        }
+        self.worker_channels
+            .store(self.audio.channels(), Ordering::Release);
         self.control.seek(Request {
             epoch,
             route: Some(Arc::clone(&route)),
@@ -30,10 +44,8 @@ impl Player {
             resume_tick,
         });
         self.buffers.reset(epoch);
-        self.audio
-            .start_epoch(audio_config(epoch, self.audio.channels()))?;
         self.audio.set_paused(self.paused_at.is_some())?;
-        self.timeline = AudioTimeline::new(audio_config(epoch, self.audio.channels()));
+        self.timeline = AudioTimeline::new(self.audio.config(epoch));
         self.title = route.position.title;
         self.chapter = route.position.chapter;
         self.chapters = chapters;

@@ -397,7 +397,7 @@ fn selection_rejects_unsupported_navigation_before_reading_media() {
         (4386, 1, SelectionError::CellNavigation),
         (4408, 2, SelectionError::ClockDiscontinuity),
         (512, 0, SelectionError::StreamAttributes),
-        (517, 0x41, SelectionError::StreamAttributes),
+        (517, 0xc1, SelectionError::StreamAttributes),
         (597, 33, SelectionError::StreamAttributes),
         (4140, 0x88, SelectionError::StreamAttributes),
     ] {
@@ -430,6 +430,36 @@ fn selection_rejects_unsupported_navigation_before_reading_media() {
         LinearTitle::select(title, set, 1, None).unwrap_err(),
         SelectionError::ChapterCount
     );
+}
+
+#[test]
+fn dvd_lpcm_attributes_accept_supported_rates_widths_and_channels() {
+    use dvd_p4_dvd_ifo::{LinearTitle, LpcmAttributes};
+    for (format, rate, bits, channels) in [
+        (0x41, 48_000, 20, 2),
+        (0x81, 48_000, 24, 2),
+        (0x11, 96_000, 16, 2),
+        (0x51, 96_000, 20, 2),
+        (0x91, 96_000, 24, 2),
+        (0x05, 48_000, 16, 6),
+        (0x07, 48_000, 16, 8),
+    ] {
+        let mut bytes = sequential_set();
+        bytes[517] = format;
+        let set = TitleSet::parse(&bytes).unwrap();
+        let audio = LinearTitle::select(sequential_title(), set, 1, None)
+            .unwrap()
+            .audio()
+            .unwrap();
+        assert_eq!(audio.channels, channels);
+        assert_eq!(
+            audio.lpcm,
+            Some(LpcmAttributes {
+                sample_rate_hz: rate,
+                bits_per_sample: bits,
+            })
+        );
+    }
 }
 
 #[test]

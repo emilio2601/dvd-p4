@@ -166,7 +166,6 @@ const FRAME_POOL_CAPACITY: usize = 40;
 const PTS_ASSOCIATION_CAPACITY: usize = 16;
 const AUDIO_SAMPLE_RATE: u32 = 48_000;
 const AUDIO_PACKET_BUFFER_COUNT: usize = COMMAND_CHANNEL_DEPTH + 2;
-const AUDIO_EXACT_TICKS_PER_SAMPLE: u64 = 15;
 const MEDIA_RETRY_INTERVAL: Duration = Duration::from_secs(2);
 // One remote MMC round trip per read; matches the deployed Linux SG_IO data
 // limit so the host issues exactly one READ(12) per request.
@@ -807,13 +806,15 @@ pub(super) struct FrameToSend {
     pub(super) pooled: PooledFrame<PsramBuffer>,
 }
 
-/// Canonical stereo S16LE produced from one DVD LPCM PES payload.
+/// Interleaved PCM produced from one selected audio packet.
 struct AudioToSend {
     buffer: PsramBuffer,
     offset: usize,
     len: usize,
     first_sample: u64,
     first_timestamp_720khz: u64,
+    frame_bytes: usize,
+    sample_rate_hz: u32,
 }
 
 /// Trims pre-roll PCM and rebases the first retained sample to zero. Decoders
@@ -826,20 +827,21 @@ fn trim_audio(
     if target.is_none() {
         return Ok(true);
     }
-    let skip = dvd_p4_playback::preroll::audio_skip(
+    let skip = dvd_p4_playback::preroll::audio_skip_rate(
         audio.first_timestamp_720khz,
-        audio.len / BYTES_PER_SAMPLE_FRAME,
+        audio.len / audio.frame_bytes,
         target,
+        audio.sample_rate_hz,
     );
-    if skip == audio.len / BYTES_PER_SAMPLE_FRAME {
+    if skip == audio.len / audio.frame_bytes {
         return Ok(false);
     }
-    let bytes = skip * BYTES_PER_SAMPLE_FRAME;
+    let bytes = skip * audio.frame_bytes;
     audio.offset += bytes;
     audio.len -= bytes;
     audio.first_timestamp_720khz = audio
         .first_timestamp_720khz
-        .checked_add(skip as u64 * 15)
+        .checked_add(skip as u64 * 720_000 / u64::from(audio.sample_rate_hz))
         .ok_or_else(|| "pre-roll timestamp overflow".to_owned())?;
     let sample = audio
         .first_sample
@@ -856,7 +858,7 @@ enum LinkCommand {
     /// Input storage is available even when pre-roll emits no presentation.
     InputConsumed,
     /// Open a new A/V epoch for this format (first format or a discontinuity).
-    NewFormat(VideoFormat),
+    NewFormat(VideoFormat, Option<AudioStream>),
     /// Transmit decoded LPCM under receiver credit, then recycle its buffer.
     Audio(AudioToSend),
     Ac3Packet {
@@ -1248,6 +1250,8 @@ impl LinkAc3State {
                     len: samples.len(),
                     first_sample: metadata.first_sample,
                     first_timestamp_720khz: metadata.first_tick_720khz,
+                    frame_bytes: BYTES_PER_SAMPLE_FRAME,
+                    sample_rate_hz: AUDIO_SAMPLE_RATE,
                 };
                 if !trim_audio(&mut audio, resume_tick, first_kept_sample)? {
                     free.push(audio.buffer);
@@ -1354,7 +1358,7 @@ impl<'a> AudioBufferPool<'a> {
             return Ok(buffer);
         }
         if self.allocated < AUDIO_PACKET_BUFFER_COUNT {
-            let buffer = PsramBuffer::try_allocate(MAX_UNIT_BYTES).map_err(|error| {
+            let buffer = PsramBuffer::try_allocate(MAX_UNIT_BYTES * 2).map_err(|error| {
                 SessionFailure::Media(format!("LPCM packet buffer allocation failed: {error}"))
             })?;
             self.allocated += 1;
@@ -1439,6 +1443,7 @@ struct LpcmDecodeState<'a> {
     discarded_unanchored_frames: u64,
     header_disagreements: u64,
     selected: Option<AudioStream>,
+    output_channels: u8,
     resume_tick: Option<u64>,
     first_kept_sample: Option<u64>,
     end_seen: bool,
@@ -1446,7 +1451,11 @@ struct LpcmDecodeState<'a> {
 }
 
 impl<'a> LpcmDecodeState<'a> {
-    fn new(returned: &'a Receiver<PsramBuffer>, resume_tick: Option<u64>) -> Self {
+    fn new(
+        returned: &'a Receiver<PsramBuffer>,
+        resume_tick: Option<u64>,
+        output_channels: u8,
+    ) -> Self {
         Self {
             decoder: None,
             mp2: None,
@@ -1456,6 +1465,7 @@ impl<'a> LpcmDecodeState<'a> {
             discarded_unanchored_frames: 0,
             header_disagreements: 0,
             selected: None,
+            output_channels,
             resume_tick,
             first_kept_sample: None,
             end_seen: false,
@@ -1531,21 +1541,38 @@ impl<'a> LpcmDecodeState<'a> {
             if substream_id != 0xa0 + selected.stream_number {
                 return Ok(());
             }
-            LpcmPacketHeader::parse(payload).map_err(|error| {
+            let header = LpcmPacketHeader::parse(payload).map_err(|error| {
                 SessionFailure::Stream(format!("DVD LPCM header failed: {error:?}"))
             })?;
+            if header.format.channels != selected.channels
+                || selected.lpcm.is_some_and(|expected| {
+                    header.format.sample_rate_hz != expected.sample_rate_hz
+                        || header.format.bits_per_sample != expected.bits_per_sample
+                })
+            {
+                return Err(SessionFailure::Stream(
+                    "DVD LPCM PES format differs from IFO".into(),
+                ));
+            }
             self.decoder = Some(
                 LpcmDecoder::new(substream_id - 0xa0)
                     .map_err(|error| format!("DVD LPCM selection failed: {error:?}"))?,
             );
             log::info!(
-                "playback_proxy lpcm_selected substream=0x{substream_id:02x} format=48k-stereo-s16le"
+                "playback_proxy lpcm_selected substream=0x{substream_id:02x} rate={} bits={} channels={}",
+                header.format.sample_rate_hz,
+                header.format.bits_per_sample,
+                header.format.channels
             );
         }
         let decoder = self.decoder.as_mut().expect("LPCM decoder initialized");
         if decoder.substream_id() != substream_id {
             return Ok(());
         }
+
+        let format = LpcmPacketHeader::parse(payload)
+            .map_err(|error| SessionFailure::Stream(format!("DVD LPCM header failed: {error:?}")))?
+            .format;
 
         let mut buffer = self.buffers.take(video_configured)?;
         let output = match decoder.push_packet(payload, pts_90khz, buffer.as_mut()) {
@@ -1564,6 +1591,23 @@ impl<'a> LpcmDecodeState<'a> {
             self.buffers.put(buffer);
             return Ok(());
         }
+
+        let sample_bytes = if format.bits_per_sample == 16 { 2 } else { 3 };
+        let output_channels: u8 = if format.channels == 6 && self.output_channels == 6 {
+            6
+        } else {
+            2
+        };
+        let frame_bytes = sample_bytes * usize::from(output_channels);
+        if output_channels == 2 && format.channels != 2 {
+            dvd_p4_playback::audio::fold_lpcm_stereo(
+                buffer.as_mut(),
+                output.sample_frames,
+                format.channels,
+                format.bits_per_sample,
+            );
+        }
+        let decoded_bytes = output.sample_frames * frame_bytes;
 
         let (skip_frames, timestamp) = match output.first_timestamp {
             Some(timestamp) => (0_usize, timestamp.ticks_720khz()),
@@ -1596,10 +1640,9 @@ impl<'a> LpcmDecodeState<'a> {
             },
         };
         let offset = skip_frames
-            .checked_mul(BYTES_PER_SAMPLE_FRAME)
+            .checked_mul(frame_bytes)
             .ok_or_else(|| "DVD LPCM output offset overflow".to_owned())?;
-        let len = output
-            .bytes_written
+        let len = decoded_bytes
             .checked_sub(offset)
             .ok_or_else(|| "DVD LPCM output length underflow".to_owned())?;
         let first_sample = output
@@ -1612,6 +1655,8 @@ impl<'a> LpcmDecodeState<'a> {
             len,
             first_sample,
             first_timestamp_720khz: timestamp,
+            frame_bytes,
+            sample_rate_hz: format.sample_rate_hz,
         };
         if !trim_audio(&mut audio, self.resume_tick, &mut self.first_kept_sample)? {
             self.buffers.put(audio.buffer);
@@ -1683,6 +1728,8 @@ impl<'a> LpcmDecodeState<'a> {
                     len: MP2_SAMPLES_PER_FRAME * BYTES_PER_SAMPLE_FRAME,
                     first_sample: start.first_sample,
                     first_timestamp_720khz: start.first_tick_720khz,
+                    frame_bytes: BYTES_PER_SAMPLE_FRAME,
+                    sample_rate_hz: AUDIO_SAMPLE_RATE,
                 };
                 if !trim_audio(&mut audio, resume_tick, first_kept_sample)? {
                     buffers.put(audio.buffer);
@@ -2524,7 +2571,7 @@ fn next_link_command(
 fn link_order_barrier(command: &LinkCommand) -> bool {
     matches!(
         command,
-        LinkCommand::NewFormat(_) | LinkCommand::Ac3Reset | LinkCommand::DtsReset
+        LinkCommand::NewFormat(_, _) | LinkCommand::Ac3Reset | LinkCommand::DtsReset
     )
 }
 
@@ -2794,12 +2841,12 @@ fn read_batch<B: PlaybackBackend>(
 
 fn command_can_run_without_input<B: PlaybackBackend>(transport: &B, command: &LinkCommand) -> bool {
     match command {
-        LinkCommand::NewFormat(_) | LinkCommand::InputConsumed | LinkCommand::AudioEnd => true,
+        LinkCommand::NewFormat(_, _) | LinkCommand::InputConsumed | LinkCommand::AudioEnd => true,
         LinkCommand::Ac3Packet { .. }
         | LinkCommand::Ac3Reset
         | LinkCommand::DtsPacket { .. }
         | LinkCommand::DtsReset => true,
-        LinkCommand::Audio(audio) => u32::try_from(audio.len / BYTES_PER_SAMPLE_FRAME)
+        LinkCommand::Audio(audio) => u32::try_from(audio.len / audio.frame_bytes)
             .is_ok_and(|frames| transport.audio_capacity() >= frames),
         LinkCommand::Frame(_) => transport.video_capacity() != 0 && transport.video_writer_idle(),
     }
@@ -2850,13 +2897,25 @@ fn handle_command<B: PlaybackBackend>(
                 dts.clear_end();
             }
         }
-        LinkCommand::NewFormat(format) => {
+        LinkCommand::NewFormat(format, selected_audio) => {
             let epoch = transport.next_av_epoch()?;
+            let lpcm = selected_audio.and_then(|selected| selected.lpcm);
+            let sample_rate = lpcm.map_or(AUDIO_SAMPLE_RATE, |source| source.sample_rate_hz);
+            let bits = if lpcm.is_some_and(|source| source.bits_per_sample != 16) {
+                24
+            } else {
+                16
+            };
+            let channels = 2;
             let audio_config = AudioConfig {
                 epoch,
-                sample_rate: AUDIO_SAMPLE_RATE,
-                channels: 2,
-                format: SampleFormat::Signed16LittleEndian,
+                sample_rate,
+                channels,
+                format: if bits == 24 {
+                    SampleFormat::Signed24LittleEndian
+                } else {
+                    SampleFormat::Signed16LittleEndian
+                },
             };
             if transport.control().has_audio() {
                 transport.configure_audio(audio_config)?;
@@ -2881,7 +2940,7 @@ fn handle_command<B: PlaybackBackend>(
                 format.frame_rate.numerator,
                 format.frame_rate.denominator,
                 if transport.control().has_audio() {
-                    "48k-stereo-s16le"
+                    "configured"
                 } else {
                     "none"
                 }
@@ -3146,7 +3205,7 @@ fn decode_run_with_signal(
     let mut current_format = None;
     let mut report = DecodeReport::default();
     let mut selected_video_stream = None;
-    let mut lpcm = LpcmDecodeState::new(audio_return_rx, resume_tick);
+    let mut lpcm = LpcmDecodeState::new(audio_return_rx, resume_tick, 2);
     let mut captions =
         CaptionPipeline::with_decoder(crate::psram::PsramCaptionDecoder::try_allocate);
     let mut subtitles = start.subtitles;
@@ -3662,7 +3721,7 @@ fn emit_frame(
             }
             *current_format = Some(format);
             *timeline = VideoTimeline::new();
-            send_command(command_tx, LinkCommand::NewFormat(format))?;
+            send_command(command_tx, LinkCommand::NewFormat(format, lpcm.selected))?;
             lpcm.flush_pending(command_tx)?;
         }
         VideoEvent::Frame(frame) => {
@@ -3683,7 +3742,7 @@ fn emit_frame(
                         captions.clear_memories();
                         subtitles.reset()?;
                         *timeline = VideoTimeline::new();
-                        send_command(command_tx, LinkCommand::NewFormat(format))?;
+                        send_command(command_tx, LinkCommand::NewFormat(format, lpcm.selected))?;
                         timeline
                             .resolve(explicit_pts, duration.numerator, duration.denominator)
                             .map_err(|error| {
@@ -3769,7 +3828,7 @@ fn send_command(
             Some(&AUDIO_COMMAND_WAIT_MICROS)
         }
         LinkCommand::Frame(_) => Some(&VIDEO_COMMAND_WAIT_MICROS),
-        LinkCommand::NewFormat(_) | LinkCommand::InputConsumed | LinkCommand::AudioEnd => None,
+        LinkCommand::NewFormat(_, _) | LinkCommand::InputConsumed | LinkCommand::AudioEnd => None,
         LinkCommand::Ac3Reset | LinkCommand::DtsReset => None,
     };
     #[cfg(feature = "playback-profile")]
@@ -3857,20 +3916,20 @@ fn send_lpcm_audio<B: PlaybackBackend>(
         .as_ref()
         .get(audio.offset..end)
         .ok_or_else(|| SessionFailure::Media("DVD LPCM packet range is invalid".into()))?;
-    if samples.is_empty() || !samples.len().is_multiple_of(BYTES_PER_SAMPLE_FRAME) {
+    if samples.is_empty() || !samples.len().is_multiple_of(audio.frame_bytes) {
         return Err(SessionFailure::Media(
             "DVD LPCM packet contains an incomplete sample group".into(),
         ));
     }
-    let total_frames = samples.len() / BYTES_PER_SAMPLE_FRAME;
+    let total_frames = samples.len() / audio.frame_bytes;
     let mut sent_frames = 0_usize;
     while sent_frames < total_frames {
         let frames = (total_frames - sent_frames).min(transport.audio_packet_frames());
         let byte_start = sent_frames
-            .checked_mul(BYTES_PER_SAMPLE_FRAME)
+            .checked_mul(audio.frame_bytes)
             .ok_or_else(|| "DVD LPCM chunk offset overflow".to_owned())?;
         let byte_len = frames
-            .checked_mul(BYTES_PER_SAMPLE_FRAME)
+            .checked_mul(audio.frame_bytes)
             .ok_or_else(|| "DVD LPCM chunk length overflow".to_owned())?;
         let byte_end = byte_start
             .checked_add(byte_len)
@@ -3878,7 +3937,8 @@ fn send_lpcm_audio<B: PlaybackBackend>(
         let sample_offset =
             u64::try_from(sent_frames).map_err(|_| "DVD LPCM sample offset overflow".to_owned())?;
         let timestamp = sample_offset
-            .checked_mul(AUDIO_EXACT_TICKS_PER_SAMPLE)
+            .checked_mul(720_000)
+            .map(|ticks| ticks / u64::from(audio.sample_rate_hz))
             .and_then(|delta| audio.first_timestamp_720khz.checked_add(delta))
             .ok_or_else(|| "DVD LPCM chunk timestamp overflow".to_owned())?;
         let first_sample = audio
