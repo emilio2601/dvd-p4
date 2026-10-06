@@ -26,7 +26,7 @@ use std::{
         mpsc::{self, Receiver, SyncSender},
     },
     thread,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 static AUDIO_UNDERRUNS: AtomicU32 = AtomicU32::new(0);
@@ -49,16 +49,16 @@ pub(crate) fn take_video_sender_wait_us() -> u32 {
 /// overlap. (Measured: the link runs on core 1 about 94% of the time.)
 pub(crate) fn run() -> ! {
     set_task_priority(DECODE_TASK_PRIORITY);
-    AUDIO_UNDERRUNS.store(0, Ordering::Relaxed);
     let link = UsbCdc::install().expect("install USB-OTG TinyUSB playback link");
-    let report = loop {
+    loop {
+        AUDIO_UNDERRUNS.store(0, Ordering::Relaxed);
         log::info!("playback_proxy waiting_for_host interface=usb-otg-tinyusb-cdc");
         link.wait_connected();
         match link.discard_input() {
             Ok(discarded) => log::info!("playback_proxy link_ready discarded_bytes={discarded}"),
             Err(error) => {
                 log::warn!("playback_proxy link_reset_failed error={error}");
-                link.wait_session_end();
+                thread::sleep(std::time::Duration::from_millis(50));
                 continue;
             }
         }
@@ -74,7 +74,28 @@ pub(crate) fn run() -> ! {
             Err(error) => Err(SessionFailure::Link(error)),
         };
         match outcome {
-            Ok(report) => break report,
+            Ok(report) => {
+                let (internal_free_min, internal_largest_min) = crate::memory::minimums();
+                log::info!(
+                    "playback_proxy AV_COMPLETE vob_files={} decoded_frames={} frames={} dropped_frames={} private_packets={} audio_frames={} audio_underruns={} credit_wait_ms={} usb_stall_ms={} audio_queue_min={} audio_queue_below_reserve={} internal_free_min={} internal_largest_min={} uart_dropped={} uart_peak={} status=complete",
+                    report.vob_files,
+                    report.decoded_frames,
+                    report.frames,
+                    report.dropped_frames,
+                    report.private_packets,
+                    report.audio_frames,
+                    AUDIO_UNDERRUNS.load(Ordering::Relaxed),
+                    report.video_credit_wait_ms,
+                    UsbCdc::stall_millis(),
+                    report.audio_queue_min.unwrap_or(0),
+                    report.audio_queue_below_reserve,
+                    internal_free_min,
+                    internal_largest_min,
+                    crate::async_log::dropped(),
+                    crate::async_log::peak_pending(),
+                );
+                link.wait_session_end_for(std::time::Duration::from_secs(3));
+            }
             Err(error) => {
                 log::warn!("playback_proxy session_lost error={error}");
                 log::info!(
@@ -84,31 +105,9 @@ pub(crate) fn run() -> ! {
                 );
                 report_failure(link, &error);
                 link.discard_output();
-                link.wait_session_end();
+                link.wait_session_end_for(std::time::Duration::from_secs(3));
             }
         }
-    };
-    let (internal_free_min, internal_largest_min) = crate::memory::minimums();
-    log::info!(
-        "playback_proxy AV_COMPLETE vob_files={} decoded_frames={} frames={} dropped_frames={} private_packets={} audio_frames={} audio_underruns={} credit_wait_ms={} usb_stall_ms={} audio_queue_min={} audio_queue_below_reserve={} internal_free_min={} internal_largest_min={} uart_dropped={} uart_peak={} status=complete",
-        report.vob_files,
-        report.decoded_frames,
-        report.frames,
-        report.dropped_frames,
-        report.private_packets,
-        report.audio_frames,
-        AUDIO_UNDERRUNS.load(Ordering::Relaxed),
-        report.video_credit_wait_ms,
-        UsbCdc::stall_millis(),
-        report.audio_queue_min.unwrap_or(0),
-        report.audio_queue_below_reserve,
-        internal_free_min,
-        internal_largest_min,
-        crate::async_log::dropped(),
-        crate::async_log::peak_pending(),
-    );
-    loop {
-        thread::sleep(Duration::from_secs(60));
     }
 }
 

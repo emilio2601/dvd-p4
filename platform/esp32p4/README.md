@@ -88,7 +88,9 @@ The host follows first-play by default. Standard input accepts `chapter N`,
 buttons, Enter activates selection, and M calls the root menu. See
 [navigation](../../docs/DVD_NAVIGATION.md). Rejected selections keep the route.
 Media failure retries after two seconds; stalled writes end after ten.
-Update host and firmware together. `play iso:/path/to/test.iso --p4 usb` tests owned fixtures.
+The firmware accepts another session after completion or link failure;
+CDC session-end waits are bounded at three seconds. Update host and firmware
+together. `play iso:/path/to/test.iso --p4 usb` tests owned fixtures.
 
 `playback-timing` reports decode and overlay time per 30 pictures;
 `playback-frame-budget` reports 300-picture coded-work windows. Release

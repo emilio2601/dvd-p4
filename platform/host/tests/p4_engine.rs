@@ -302,6 +302,9 @@ mod usb_cdc {
         pub fn wait_session_end(&self) {
             panic!("board access")
         }
+        pub fn wait_session_end_for(&self, _: std::time::Duration) {
+            panic!("board access")
+        }
         pub fn discard_input(&self) -> io::Result<usize> {
             panic!("board access")
         }

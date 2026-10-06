@@ -99,6 +99,20 @@ impl UsbCdc {
         }
     }
 
+    /// Wait for a CDC generation to close, with a bound for hosts that leave
+    /// DTR asserted after their process exits.
+    #[cfg(feature = "playback-proxy")]
+    pub(crate) fn wait_session_end_for(&self, limit: Duration) {
+        let generation = Self::connection_generation();
+        let started = Instant::now();
+        while Self::connected()
+            && Self::connection_generation() == generation
+            && started.elapsed() < limit
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     /// Discards bytes already received, such as the tail of a previous host
     /// session, so a new session starts on a frame boundary.
     pub(crate) fn discard_input(&self) -> io::Result<usize> {
