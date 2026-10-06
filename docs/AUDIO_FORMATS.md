@@ -47,11 +47,12 @@ parser also accepts pointer zero.
 
 ## DVD LPCM
 
-`dvd-p4-dvd-lpcm` accepts one `private_stream_1` PES payload with optional
-33-bit, 90 kHz PTS and emits stereo S16LE. It accepts substream
-`0xa0..=0xa7`, 48 kHz, 16-bit, two channels, and zero reserved bits. One
-frame has 80 stereo samples (320 bytes, 150 PTS ticks). The caller supplies
-PES boundaries.
+`dvd-p4-dvd-lpcm` accepts caller-delimited `private_stream_1` PES payloads
+with optional 33-bit, 90 kHz PTS: substreams `0xa0..=0xa7`, 48 or 96 kHz,
+16/20/24 bits, one to eight channels, at most 6.144 Mbit/s. Output is
+interleaved S16LE for 16-bit input, S24LE for 20/24-bit input with four zero
+low bits for 20-bit samples. Each DVD audio frame spans 150 PTS ticks:
+80 samples at 48 kHz or 160 at 96 kHz.
 
 The [DVD-Book exception](PROVENANCE.md) applies to the unavailable DVD
 Specifications for Read-Only Disc, Part 3: Video Specifications, Version
@@ -75,22 +76,26 @@ Figure 51B; and [DVD-Audio Tools](https://dvd-audio.sourceforge.io/spec/aob.shtm
 | 4 | emphasis, mute, reserved zero, five-bit frame number |
 | 5 | two-bit width, two-bit rate, reserved zero, channels minus one |
 | 6 | dynamic-range value |
-| 7 onward | left high/low, right high/low samples |
+| 7 onward | packed channel samples |
+
+A 20/24-bit packing group holds two sample times: high 16-bit words,
+then low nibbles or bytes (US 6,112,170, Figures 1C–1D). The decoder keeps
+partial groups between PES packets.
 
 For nonzero count, `first_audio_frame_offset = 3 + pointer` and
-`continuation_bytes = pointer - 4`. The first packet starts at its pointed
-sample; later packets keep all audio. The next boundary is
-`320 - (retained_bytes mod 320)`, with zero phase at offset zero. A
-pointer/count conflict is reported while the derived boundary stays fixed.
-A packet with zero frame starts requires pointer zero as a project rule.
+`continuation_bytes = pointer - 4`. The first packet starts at the pointed
+sample; later packets keep all audio. The next boundary is frame byte length
+minus retained byte phase, or offset zero at zero phase. A pointer/count
+conflict reports the fixed derived boundary. Zero frame starts require
+pointer zero by project rule.
 
 The first PTS anchors the pointed or first completed sample:
 `time_720khz(sample) = unwrapped_pts_90khz*8 +
-(sample-anchor_sample)*15`. PTS must be below `2^33`, have backward modular
+floor((sample-anchor_sample)*720000/sample_rate)`. At 96 kHz, the 720 kHz
+clock rounds half-ticks down. PTS must be below `2^33`, have backward modular
 distance below `2^32`, and lie in its packet. `push_packet` checks header,
 PTS, arithmetic, and output capacity before writing; errors keep state and
-output. It buffers at most three bytes; `finish` rejects a partial sample.
-Zero-frame pointer and discontinuous-PTS rules keep one timeline.
+output. It buffers at most 47 bytes; `finish` rejects a partial packing group.
 
 ## AC-3
 

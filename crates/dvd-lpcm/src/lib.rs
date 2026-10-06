@@ -4,8 +4,9 @@
 //! Strict, allocation-free DVD-Video LPCM packet parsing and unpacking.
 //!
 //! The decoder accepts the complete payload of an MPEG-2 `private_stream_1`
-//! PES packet. It supports only 48 kHz, 16-bit, two-channel LPCM and emits
-//! canonical signed 16-bit little-endian, left/right-interleaved samples.
+//! PES packet. It accepts DVD-Video LPCM at 48 or 96 kHz, 16, 20, or 24 bits,
+//! and one to eight channels within the DVD-Video bit-rate limit. It emits
+//! interleaved signed 16-bit or signed 24-bit little-endian samples.
 //!
 //! Format fields are validated strictly. After the first packet establishes
 //! synchronization, audio-frame boundaries and timestamps are derived from the
@@ -20,19 +21,18 @@ extern crate std;
 pub const HEADER_LEN: usize = 7;
 /// Number of PCM sample frames in a 48 kHz DVD LPCM audio frame.
 pub const SAMPLES_PER_ACCESS_UNIT: u64 = 80;
-/// Number of input bytes in a supported stereo sample frame.
+/// Number of input bytes in the original 16-bit stereo sample frame.
 pub const BYTES_PER_SAMPLE_FRAME: usize = 4;
-/// Number of input bytes in a supported DVD LPCM audio frame.
+/// Number of input bytes in the original 16-bit stereo DVD audio frame.
 pub const BYTES_PER_ACCESS_UNIT: u64 = 320;
 /// DVD/MPEG presentation timestamp modulus.
 pub const PTS_MODULUS: u64 = 1_u64 << 33;
 const PTS_HALF_RANGE: u64 = PTS_MODULUS / 2;
 const EXACT_TICKS_PER_PTS_TICK: u64 = 8;
-const EXACT_TICKS_PER_SAMPLE: u64 = 15;
 const _: () =
     assert!(SAMPLES_PER_ACCESS_UNIT * BYTES_PER_SAMPLE_FRAME as u64 == BYTES_PER_ACCESS_UNIT);
 
-/// The only PCM format accepted by this crate's MVP decoder.
+/// DVD-Video LPCM format.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Format {
     /// Samples per second, per channel.
@@ -50,6 +50,41 @@ impl Format {
         bits_per_sample: 16,
         channels: 2,
     };
+
+    /// Number of input bytes in one complete packing group.
+    #[must_use]
+    pub const fn input_group_bytes(self) -> usize {
+        let channels = self.channels as usize;
+        match self.bits_per_sample {
+            16 => channels * 2,
+            20 => channels * 5,
+            24 => channels * 6,
+            _ => 0,
+        }
+    }
+
+    /// Number of sample frames in one packing group.
+    #[must_use]
+    pub const fn group_frames(self) -> usize {
+        if self.bits_per_sample == 16 { 1 } else { 2 }
+    }
+
+    /// Number of output bytes in one interleaved sample frame.
+    #[must_use]
+    pub const fn output_frame_bytes(self) -> usize {
+        self.channels as usize * if self.bits_per_sample == 16 { 2 } else { 3 }
+    }
+
+    /// Number of input bytes in one 150-tick DVD audio frame.
+    #[must_use]
+    pub const fn access_unit_bytes(self) -> u64 {
+        let frames = if self.sample_rate_hz == 96_000 {
+            160
+        } else {
+            80
+        };
+        frames * self.channels as u64 * self.bits_per_sample as u64 / 8
+    }
 }
 
 /// Parsed fields from the fixed seven-byte DVD LPCM substream header.
@@ -79,7 +114,7 @@ impl PacketHeader {
     /// # Errors
     ///
     /// Returns a typed error for truncation, a non-LPCM identifier, reserved
-    /// bits, or a format outside the supported MVP subset.
+    /// bits, or a format outside the DVD-Video bit-rate limit.
     pub fn parse(payload: &[u8]) -> Result<Self, Error> {
         let header = payload.get(..HEADER_LEN).ok_or(Error::TruncatedHeader {
             actual: payload.len(),
@@ -96,15 +131,31 @@ impl PacketHeader {
         let quantization_code = header[5] >> 6;
         let sample_rate_code = (header[5] >> 4) & 0x03;
         let channels = (header[5] & 0x07) + 1;
-        let format = match (quantization_code, sample_rate_code, channels) {
-            (0, 0, 2) => Format::MVP,
-            _ => {
-                return Err(Error::UnsupportedFormat {
-                    quantization_code,
-                    sample_rate_code,
-                    channels,
-                });
-            }
+        let bits_per_sample = match quantization_code {
+            0 => 16,
+            1 => 20,
+            2 => 24,
+            _ => 0,
+        };
+        let sample_rate_hz = match sample_rate_code {
+            0 => 48_000,
+            1 => 96_000,
+            _ => 0,
+        };
+        if bits_per_sample == 0
+            || sample_rate_hz == 0
+            || u32::from(bits_per_sample) * sample_rate_hz * u32::from(channels) > 6_144_000
+        {
+            return Err(Error::UnsupportedFormat {
+                quantization_code,
+                sample_rate_code,
+                channels,
+            });
+        }
+        let format = Format {
+            sample_rate_hz,
+            bits_per_sample,
+            channels,
         };
 
         Ok(Self {
@@ -123,7 +174,7 @@ impl PacketHeader {
 /// An unwrapped PTS association with a global decoded sample position.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PtsAnchor {
-    /// Zero-based stereo sample-frame position in decoder output.
+    /// Zero-based sample-frame position in decoder output.
     pub sample: u64,
     /// PTS extended beyond the 33-bit MPEG wrap.
     pub extended_pts_90khz: u64,
@@ -131,8 +182,8 @@ pub struct PtsAnchor {
 
 /// Exact presentation time in units of 1/720,000 second.
 ///
-/// This scale represents both 90 kHz PTS ticks and individual 48 kHz sample
-/// positions without rounding.
+/// This scale represents 90 kHz PTS and 48 kHz samples exactly. A 96 kHz
+/// half-tick is rounded down when converted to this scale.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub struct ExactTimestamp {
     ticks_720khz: u64,
@@ -162,10 +213,10 @@ impl ExactTimestamp {
 /// header disagrees with the byte-phase-derived audio-frame boundaries.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct HeaderDisagreement {
-    /// Pointer implied by the running 320-byte phase; zero when no audio frame
+    /// Pointer implied by the running DVD audio-frame phase; zero when no frame
     /// starts in the packet.
     pub expected_first_access_unit_pointer: u16,
-    /// Number of audio-frame starts implied by the running 320-byte phase.
+    /// Number of audio-frame starts implied by the running byte phase.
     pub expected_access_unit_count: u8,
 }
 
@@ -174,7 +225,7 @@ pub struct HeaderDisagreement {
 pub struct PacketOutput {
     /// Bytes initialized in the caller's output buffer.
     pub bytes_written: usize,
-    /// Complete stereo sample frames produced.
+    /// Complete interleaved sample frames produced.
     pub sample_frames: usize,
     /// Global sample position of the first produced frame.
     pub first_sample: u64,
@@ -202,7 +253,7 @@ pub enum Error {
     UnexpectedSubstream { expected: u8, actual: u8 },
     /// A reserved header bit was nonzero.
     ReservedHeaderBits,
-    /// The signaled format is outside the MVP subset.
+    /// The signaled format is reserved or exceeds the DVD-Video bit-rate limit.
     UnsupportedFormat {
         quantization_code: u8,
         sample_rate_code: u8,
@@ -233,7 +284,7 @@ pub enum Error {
     },
     /// The output slice cannot hold all complete samples in the packet.
     OutputTooSmall { required: usize, available: usize },
-    /// Stream finalization found part of a stereo sample frame.
+    /// Stream finalization found part of a PCM packing group.
     IncompleteSampleGroup { bytes: u8 },
     /// Checked integer arithmetic could not represent a result.
     ArithmeticOverflow,
@@ -263,7 +314,7 @@ pub struct Decoder {
     initialized: bool,
     format_code: Option<FormatCode>,
     stream_bytes: u64,
-    carry: [u8; BYTES_PER_SAMPLE_FRAME - 1],
+    carry: [u8; 47],
     carry_len: u8,
     timeline_anchor: Option<PtsAnchor>,
     last_pts_raw: Option<u64>,
@@ -285,7 +336,7 @@ impl Decoder {
             initialized: false,
             format_code: None,
             stream_bytes: 0,
-            carry: [0; BYTES_PER_SAMPLE_FRAME - 1],
+            carry: [0; 47],
             carry_len: 0,
             timeline_anchor: None,
             last_pts_raw: None,
@@ -317,21 +368,22 @@ impl Decoder {
     ) -> Result<PacketOutput, Error> {
         let mut next = *self;
         let plan = next.plan_packet(payload, pts_90khz, output.len())?;
+        let format = PacketHeader::parse(payload)?.format;
         write_samples(
             &self.carry[..usize::from(self.carry_len)],
             &payload[plan.audio_start..],
             &mut output[..plan.bytes_written],
+            format,
         );
         *self = next;
         Ok(plan.output)
     }
 
-    /// Verify that the byte stream ends on a complete stereo sample frame.
+    /// Verify that the byte stream ends on a complete PCM packing group.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::IncompleteSampleGroup`] when one to three input bytes
-    /// remain buffered.
+    /// Returns [`Error::IncompleteSampleGroup`] when a partial group remains.
     pub fn finish(&self) -> Result<(), Error> {
         if self.carry_len == 0 {
             Ok(())
@@ -350,6 +402,10 @@ impl Decoder {
     ) -> Result<PacketPlan, Error> {
         let (header, format_code) = self.parse_packet_header(payload)?;
         self.format_code = Some(format_code);
+        let format = header.format;
+        let group_bytes = format.input_group_bytes();
+        let group_frames = format.group_frames();
+        let output_group_bytes = group_frames * format.output_frame_bytes();
 
         if let Some(pts) = pts_90khz
             && pts >= PTS_MODULUS
@@ -370,7 +426,7 @@ impl Decoder {
         let kept_audio_u64 =
             u64::try_from(kept_audio_len).map_err(|_| Error::ArithmeticOverflow)?;
 
-        let first_sample = self.stream_bytes / BYTES_PER_SAMPLE_FRAME as u64;
+        let first_sample = self.stream_bytes / group_bytes as u64 * group_frames as u64;
         let end_bytes = self
             .stream_bytes
             .checked_add(kept_audio_u64)
@@ -380,9 +436,15 @@ impl Decoder {
             None => (None, 0),
             Some(_) if kept_audio_len == 0 => return Err(Error::PtsWithoutSamples),
             Some(raw) => {
-                let last_sample = (end_bytes - 1) / BYTES_PER_SAMPLE_FRAME as u64;
-                let (anchor, deviation) =
-                    self.attach_pts(raw, boundaries.pointed_sample, first_sample, last_sample)?;
+                let last_sample = (end_bytes - 1) / group_bytes as u64 * group_frames as u64
+                    + (group_frames as u64 - 1);
+                let (anchor, deviation) = self.attach_pts(
+                    raw,
+                    boundaries.pointed_sample,
+                    first_sample,
+                    last_sample,
+                    format,
+                )?;
                 (Some(anchor), deviation)
             }
         };
@@ -391,9 +453,10 @@ impl Decoder {
         let combined_len = carry_len
             .checked_add(kept_audio_len)
             .ok_or(Error::ArithmeticOverflow)?;
-        let sample_frames = combined_len / BYTES_PER_SAMPLE_FRAME;
-        let bytes_written = sample_frames
-            .checked_mul(BYTES_PER_SAMPLE_FRAME)
+        let complete_groups = combined_len / group_bytes;
+        let sample_frames = complete_groups * group_frames;
+        let bytes_written = complete_groups
+            .checked_mul(output_group_bytes)
             .ok_or(Error::ArithmeticOverflow)?;
         if output_len < bytes_written {
             return Err(Error::OutputTooSmall {
@@ -405,15 +468,15 @@ impl Decoder {
         let first_timestamp = if sample_frames == 0 {
             None
         } else {
-            self.timestamp_for(first_sample)?
+            self.timestamp_for(first_sample, format)?
         };
 
-        let remainder = combined_len % BYTES_PER_SAMPLE_FRAME;
+        let remainder = combined_len % group_bytes;
         for index in 0..remainder {
             self.carry[index] = concatenated_byte(
                 &self.carry[..carry_len],
                 &payload[audio_start..],
-                bytes_written + index,
+                complete_groups * group_bytes + index,
             );
         }
         self.carry_len = u8::try_from(remainder).map_err(|_| Error::ArithmeticOverflow)?;
@@ -482,7 +545,7 @@ impl Decoder {
         if lead >= audio.len() {
             return Err(invalid);
         }
-        let expected_count = count_from_lead(lead, audio.len())?;
+        let expected_count = count_from_lead(lead, audio.len(), header.format.access_unit_bytes())?;
         Ok(Boundaries {
             discarded: lead,
             pointed_sample: Some(0),
@@ -502,12 +565,9 @@ impl Decoder {
         header: PacketHeader,
         audio: &[u8],
     ) -> Result<Boundaries, Error> {
-        let phase = self.stream_bytes % BYTES_PER_ACCESS_UNIT;
-        let expected_lead = if phase == 0 {
-            0
-        } else {
-            BYTES_PER_ACCESS_UNIT - phase
-        };
+        let frame_bytes = header.format.access_unit_bytes();
+        let phase = self.stream_bytes % frame_bytes;
+        let expected_lead = if phase == 0 { 0 } else { frame_bytes - phase };
         let expected_lead =
             usize::try_from(expected_lead).map_err(|_| Error::ArithmeticOverflow)?;
         let (expected_pointer, expected_count) = if expected_lead >= audio.len() {
@@ -515,7 +575,10 @@ impl Decoder {
         } else {
             let pointer =
                 u16::try_from(expected_lead + 4).map_err(|_| Error::ArithmeticOverflow)?;
-            (pointer, count_from_lead(expected_lead, audio.len())?)
+            (
+                pointer,
+                count_from_lead(expected_lead, audio.len(), frame_bytes)?,
+            )
         };
         let disagreement = (header.first_access_unit_pointer != expected_pointer
             || header.access_unit_count != expected_count)
@@ -530,7 +593,10 @@ impl Decoder {
                     .stream_bytes
                     .checked_add(u64::try_from(lead).map_err(|_| Error::ArithmeticOverflow)?)
                     .ok_or(Error::ArithmeticOverflow)?;
-                Some(pointed_byte / BYTES_PER_SAMPLE_FRAME as u64)
+                Some(
+                    pointed_byte / header.format.input_group_bytes() as u64
+                        * header.format.group_frames() as u64,
+                )
             }
             _ => None,
         };
@@ -553,10 +619,11 @@ impl Decoder {
         pointed_sample: Option<u64>,
         first_sample: u64,
         last_sample: u64,
+        format: Format,
     ) -> Result<(PtsAnchor, i8), Error> {
         let extended = self.unwrap_pts(raw)?;
         let (anchor, deviation) = if let Some(timeline) = self.timeline_anchor {
-            let (sample, deviation) = resolve_pts(timeline, extended)?;
+            let (sample, deviation) = resolve_pts(timeline, extended, format.sample_rate_hz)?;
             if sample < first_sample || sample > last_sample {
                 return Err(Error::TimestampDiscontinuity {
                     extended_pts_90khz: extended,
@@ -603,7 +670,7 @@ impl Decoder {
         }
     }
 
-    fn timestamp_for(&self, sample: u64) -> Result<Option<ExactTimestamp>, Error> {
+    fn timestamp_for(&self, sample: u64, format: Format) -> Result<Option<ExactTimestamp>, Error> {
         let Some(anchor) = self.timeline_anchor else {
             return Ok(None);
         };
@@ -617,8 +684,9 @@ impl Decoder {
         let delta = sample
             .checked_sub(anchor.sample)
             .ok_or(Error::ArithmeticOverflow)?
-            .checked_mul(EXACT_TICKS_PER_SAMPLE)
+            .checked_mul(720_000)
             .ok_or(Error::ArithmeticOverflow)?;
+        let delta = delta / u64::from(format.sample_rate_hz);
         Ok(Some(ExactTimestamp {
             ticks_720khz: base.checked_add(delta).ok_or(Error::ArithmeticOverflow)?,
         }))
@@ -639,42 +707,44 @@ struct PacketPlan {
     output: PacketOutput,
 }
 
-/// Number of 320-byte boundaries at `lead`, `lead + 320`, ... below `audio_len`.
-fn count_from_lead(lead: usize, audio_len: usize) -> Result<u8, Error> {
+/// Number of audio-frame boundaries at `lead` and after it in `audio_len`.
+fn count_from_lead(lead: usize, audio_len: usize, frame_bytes: u64) -> Result<u8, Error> {
     let following = audio_len - lead - 1;
-    let count = 1 + following
-        / usize::try_from(BYTES_PER_ACCESS_UNIT).map_err(|_| Error::ArithmeticOverflow)?;
+    let count =
+        1 + following / usize::try_from(frame_bytes).map_err(|_| Error::ArithmeticOverflow)?;
     u8::try_from(count).map_err(|_| Error::ArithmeticOverflow)
 }
 
 /// Nearest timeline sample for an extended PTS, with the PTS's signed distance
 /// from that sample's exact time in 1/720,000-second units.
-fn resolve_pts(anchor: PtsAnchor, extended: u64) -> Result<(u64, i8), Error> {
+fn resolve_pts(anchor: PtsAnchor, extended: u64, sample_rate_hz: u32) -> Result<(u64, i8), Error> {
     let elapsed = extended
         .checked_sub(anchor.extended_pts_90khz)
         .ok_or(Error::ArithmeticOverflow)?
         .checked_mul(EXACT_TICKS_PER_PTS_TICK)
         .ok_or(Error::ArithmeticOverflow)?;
-    let position = anchor
+    // Multiply before dividing so 96 kHz half-ticks keep their precision.
+    let position = u128::from(elapsed)
+        .checked_mul(u128::from(sample_rate_hz))
+        .ok_or(Error::ArithmeticOverflow)?;
+    let sample_delta = position
+        .checked_add(360_000)
+        .ok_or(Error::ArithmeticOverflow)?
+        / 720_000;
+    let sample = anchor
         .sample
-        .checked_mul(EXACT_TICKS_PER_SAMPLE)
-        .ok_or(Error::ArithmeticOverflow)?
-        .checked_add(elapsed)
+        .checked_add(u64::try_from(sample_delta).map_err(|_| Error::ArithmeticOverflow)?)
         .ok_or(Error::ArithmeticOverflow)?;
-    let half = EXACT_TICKS_PER_SAMPLE / 2;
-    let sample = position
-        .checked_add(half)
-        .ok_or(Error::ArithmeticOverflow)?
-        / EXACT_TICKS_PER_SAMPLE;
-    let nearest = sample
-        .checked_mul(EXACT_TICKS_PER_SAMPLE)
+    let nearest = sample_delta
+        .checked_mul(720_000)
         .ok_or(Error::ArithmeticOverflow)?;
-    let deviation = if position >= nearest {
-        i8::try_from(position - nearest)
+    let difference = if position >= nearest {
+        i128::try_from((position - nearest) / u128::from(sample_rate_hz))
     } else {
-        i8::try_from(nearest - position).map(|value| -value)
+        i128::try_from((nearest - position) / u128::from(sample_rate_hz)).map(|value| -value)
     }
     .map_err(|_| Error::ArithmeticOverflow)?;
+    let deviation = i8::try_from(difference).map_err(|_| Error::ArithmeticOverflow)?;
     Ok((sample, deviation))
 }
 
@@ -686,15 +756,42 @@ fn concatenated_byte(prefix: &[u8], suffix: &[u8], index: usize) -> u8 {
     }
 }
 
-fn write_samples(prefix: &[u8], suffix: &[u8], output: &mut [u8]) {
-    let (targets, remainder) = output.as_chunks_mut::<BYTES_PER_SAMPLE_FRAME>();
-    debug_assert!(remainder.is_empty());
-    for (sample_index, target) in targets.iter_mut().enumerate() {
-        let source = sample_index * BYTES_PER_SAMPLE_FRAME;
-        target[0] = concatenated_byte(prefix, suffix, source + 1);
-        target[1] = concatenated_byte(prefix, suffix, source);
-        target[2] = concatenated_byte(prefix, suffix, source + 3);
-        target[3] = concatenated_byte(prefix, suffix, source + 2);
+fn write_samples(prefix: &[u8], suffix: &[u8], output: &mut [u8], format: Format) {
+    let channels = usize::from(format.channels);
+    let group_bytes = format.input_group_bytes();
+    let output_group = format.group_frames() * format.output_frame_bytes();
+    for (group, target) in output.chunks_exact_mut(output_group).enumerate() {
+        let source = group * group_bytes;
+        if format.bits_per_sample == 16 {
+            for channel in 0..channels {
+                let at = source + channel * 2;
+                target[channel * 2] = concatenated_byte(prefix, suffix, at + 1);
+                target[channel * 2 + 1] = concatenated_byte(prefix, suffix, at);
+            }
+            continue;
+        }
+        // DVD stores the high words for two sample times first. The low
+        // nibbles or bytes follow those words (US 6,112,170, Fig. 1C–1D).
+        for index in 0..channels * 2 {
+            let high = source + index * 2;
+            let low = match format.bits_per_sample {
+                20 => {
+                    let packed =
+                        concatenated_byte(prefix, suffix, source + channels * 4 + index / 2);
+                    if index & 1 == 0 {
+                        packed & 0xf0
+                    } else {
+                        packed << 4
+                    }
+                }
+                24 => concatenated_byte(prefix, suffix, source + channels * 4 + index),
+                _ => unreachable!(),
+            };
+            let at = index * 3;
+            target[at] = low;
+            target[at + 1] = concatenated_byte(prefix, suffix, high + 1);
+            target[at + 2] = concatenated_byte(prefix, suffix, high);
+        }
     }
 }
 
@@ -908,12 +1005,9 @@ mod tests {
 
     #[test]
     fn rejects_each_unsupported_format_axis() {
-        for (format, quantization, rate, channels) in [
-            (0x41, 1, 0, 2),
-            (0x11, 0, 1, 2),
-            (0x00, 0, 0, 1),
-            (0x02, 0, 0, 3),
-        ] {
+        for (format, quantization, rate, channels) in
+            [(0xc1, 3, 0, 2), (0x21, 0, 2, 2), (0x97, 2, 1, 8)]
+        {
             let payload = [0xa0, 1, 0, 4, 0, format, 0];
             assert_eq!(
                 PacketHeader::parse(&payload),
@@ -923,6 +1017,89 @@ mod tests {
                     channels,
                 })
             );
+        }
+    }
+
+    #[test]
+    fn unpacks_all_dvd_lpcm_widths_and_rates_across_packet_splits() {
+        for (format_byte, input, expected, frames) in [
+            (
+                0x01,
+                vec![0x12, 0x34, 0x56, 0x78],
+                vec![0x34, 0x12, 0x78, 0x56],
+                1,
+            ),
+            (
+                0x41,
+                vec![0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0, 0x13, 0x57],
+                vec![
+                    0x10, 0x34, 0x12, 0x30, 0x78, 0x56, 0x50, 0xbc, 0x9a, 0x70, 0xf0, 0xde,
+                ],
+                2,
+            ),
+            (
+                0x81,
+                vec![
+                    0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0, 0x11, 0x22, 0x33, 0x44,
+                ],
+                vec![
+                    0x11, 0x34, 0x12, 0x22, 0x78, 0x56, 0x33, 0xbc, 0x9a, 0x44, 0xf0, 0xde,
+                ],
+                2,
+            ),
+            (
+                0x11,
+                vec![0x12, 0x34, 0x56, 0x78],
+                vec![0x34, 0x12, 0x78, 0x56],
+                1,
+            ),
+            (
+                0x51,
+                vec![0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0, 0x13, 0x57],
+                vec![
+                    0x10, 0x34, 0x12, 0x30, 0x78, 0x56, 0x50, 0xbc, 0x9a, 0x70, 0xf0, 0xde,
+                ],
+                2,
+            ),
+            (
+                0x91,
+                vec![
+                    0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0, 0x11, 0x22, 0x33, 0x44,
+                ],
+                vec![
+                    0x11, 0x34, 0x12, 0x22, 0x78, 0x56, 0x33, 0xbc, 0x9a, 0x44, 0xf0, 0xde,
+                ],
+                2,
+            ),
+        ] {
+            let mut decoder = Decoder::new(0).unwrap();
+            let mut packet = vec![0xa0, 1, 0, 4, 0, format_byte, 0];
+            packet.extend_from_slice(&input);
+            let mut output = vec![0; expected.len()];
+            let produced = decoder
+                .push_packet(&packet, Some(90_000), &mut output)
+                .unwrap();
+            assert_eq!(produced.sample_frames, frames);
+            assert_eq!(output, expected);
+            decoder.finish().unwrap();
+
+            for split in 1..input.len() {
+                let mut decoder = Decoder::new(0).unwrap();
+                let mut first = packet[..HEADER_LEN].to_vec();
+                first.extend_from_slice(&input[..split]);
+                let mut second = vec![0xa0, 0, 0, 0, 0, format_byte, 0];
+                second.extend_from_slice(&input[split..]);
+                let mut joined = Vec::new();
+                let mut output = vec![0; expected.len()];
+                let a = decoder
+                    .push_packet(&first, Some(90_000), &mut output)
+                    .unwrap();
+                joined.extend_from_slice(&output[..a.bytes_written]);
+                let b = decoder.push_packet(&second, None, &mut output).unwrap();
+                joined.extend_from_slice(&output[..b.bytes_written]);
+                assert_eq!(joined, expected, "format={format_byte:#x} split={split}");
+                decoder.finish().unwrap();
+            }
         }
     }
 
