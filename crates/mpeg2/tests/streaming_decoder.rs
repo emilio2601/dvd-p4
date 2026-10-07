@@ -1333,7 +1333,6 @@ fn propagates_caller_allocation_failure_without_emission() {
     ));
 }
 
-
 #[test]
 fn container_boundary_releases_intra_without_eof_or_duplicate_and_keeps_p_references() {
     let bytes = fixture_bytes(PROGRESSIVE_P_MOTION_32_HEX);
@@ -1373,7 +1372,6 @@ fn container_boundary_releases_intra_without_eof_or_duplicate_and_keeps_p_refere
     assert_eq!(actual, expected);
 }
 
-
 #[test]
 fn container_hint_keeps_reordered_and_incomplete_pictures_on_the_normal_path() {
     let mut bytes = fixture_bytes(GRAY_16_HEX);
@@ -1410,7 +1408,6 @@ fn container_hint_keeps_reordered_and_incomplete_pictures_on_the_normal_path() {
     decoder.finish(|_| {}).unwrap();
 }
 
-
 #[test]
 fn container_boundary_also_releases_picture_before_pending_sequence_end_unit() {
     let bytes = fixture_bytes(GRAY_16_HEX);
@@ -1435,7 +1432,6 @@ fn container_boundary_also_releases_picture_before_pending_sequence_end_unit() {
         .unwrap();
     assert_eq!(frames, 1);
 }
-
 
 #[test]
 fn false_container_boundary_followed_by_more_slices_returns_an_error() {

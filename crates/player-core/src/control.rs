@@ -429,17 +429,22 @@ impl PlaybackControl {
         if timeline.is_finished_and_drained() && self.video_clock.is_some() {
             return Ok(());
         }
-        self.played_tick = Some(
-            position
-                .pts_90khz
-                .checked_mul(8)
-                .ok_or(PresentationError::TimelineOverflow)?,
-        );
+        let tick = position
+            .pts_90khz
+            .checked_mul(8)
+            .ok_or(PresentationError::TimelineOverflow)?;
+        // A provisional video clock can run during an empty PCM interval.
+        // Returning audio must catch up before it can move this playhead.
+        self.played_tick = Some(if self.video_clock.is_some() {
+            tick.max(self.played_tick.unwrap_or(tick))
+        } else {
+            tick
+        });
         Ok(())
     }
 
-    /// Updates silent-route position from the output's pause-aware clock.
-    /// Audio takes precedence once accepted PCM establishes its anchor.
+    /// Updates silent or empty-PCM position from the output's pause-aware clock.
+    /// Queued audio takes precedence. An empty interval does not declare EOF.
     /// # Errors
     /// Rejects stale epochs, regressing observations, and position overflow.
     pub fn observe_video_clock(
@@ -452,11 +457,12 @@ impl PlaybackControl {
                 actual: clock.epoch,
             });
         }
-        if self
-            .audio_timeline
-            .as_ref()
-            .is_some_and(|timeline| timeline.has_anchor() && !timeline.is_finished_and_drained())
-        {
+        if self.audio_timeline.as_ref().is_some_and(|timeline| {
+            timeline.has_anchor()
+                && timeline
+                    .last_clock
+                    .is_none_or(|clock| clock.queued_frames != 0)
+        }) {
             return Ok(());
         }
         if self.video_clock.is_some_and(|previous| {
@@ -469,7 +475,7 @@ impl PlaybackControl {
             .checked_mul(8)
             .ok_or(PresentationError::TimelineOverflow)?;
         self.video_clock = Some(clock);
-        self.played_tick = Some(tick);
+        self.played_tick = Some(tick.max(self.played_tick.unwrap_or(tick)));
         Ok(())
     }
 

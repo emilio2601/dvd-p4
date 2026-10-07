@@ -160,3 +160,198 @@ mod tests {
         assert_eq!(overflow, saved);
     }
 }
+
+// Shared platform policy for bounded video backpressure with absent PCM.
+use core::time::Duration;
+
+/// Audio-master handoff when video backpressure prevents forward demux.
+/// Platforms reset this state at each discontinuity and subtract user pause.
+#[derive(Debug, Default)]
+pub struct Handoff {
+    wall: Option<(Duration, u64)>,
+    last_pts: Option<u64>,
+}
+
+/// One output-queue and pause-adjusted monotonic observation.
+#[derive(Clone, Copy)]
+pub struct Input {
+    pub now: Duration,
+    pub audio_pts: Option<u64>,
+    pub video_pts: Option<u64>,
+    pub audio_empty: bool,
+    pub video_blocked: bool,
+    pub audio: AudioState,
+}
+
+/// The producer's audio completion state; an empty queue is not EOF.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum AudioState {
+    Running,
+    Ended,
+    Silent,
+}
+
+/// A change of presentation-clock source.
+#[derive(Debug, Eq, PartialEq)]
+pub enum Change {
+    None,
+    Video,
+    Audio,
+}
+
+/// A media position that never regresses when late PCM returns.
+pub struct Position {
+    pub pts: u64,
+    pub video_clock: bool,
+    pub change: Change,
+}
+
+impl Handoff {
+    /// Creates a clock with no media anchor.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            wall: None,
+            last_pts: None,
+        }
+    }
+    /// Whether provisional monotonic video timing is active.
+    #[must_use]
+    pub fn is_video_clock(&self) -> bool {
+        self.wall.is_some()
+    }
+
+    /// Advances on monotonic time when video blocks behind empty PCM.
+    /// Returns `None` until an audio or permitted video anchor is available.
+    pub fn observe(&mut self, input: Input) -> Option<Position> {
+        let video_clock = input.audio == AudioState::Silent
+            || input.audio_empty
+                && (input.audio == AudioState::Ended || self.wall.is_some() || input.video_blocked);
+        let base = input
+            .audio_pts
+            .or(input.video_pts.filter(|_| video_clock))
+            .or(self.last_pts.filter(|_| video_clock))?;
+        let mut pts = base.max(self.last_pts.unwrap_or(base));
+        let change;
+        if video_clock {
+            change = if self.wall.is_none() {
+                Change::Video
+            } else {
+                Change::None
+            };
+            let (start, origin) = *self.wall.get_or_insert((input.now, pts));
+            let elapsed = input.now.saturating_sub(start);
+            let ticks = u64::try_from(elapsed.as_micros())
+                .unwrap_or(u64::MAX)
+                .saturating_mul(90)
+                / 1000;
+            pts = origin.saturating_add(ticks).max(pts);
+        } else {
+            change = if self.wall.take().is_some() {
+                Change::Audio
+            } else {
+                Change::None
+            };
+            // PCM can return after an underrun. Hold the previous video position
+            // until audio catches up, so the handoff cannot move time backwards.
+        }
+        self.last_pts = Some(pts);
+        Some(Position {
+            pts,
+            video_clock,
+            change,
+        })
+    }
+}
+
+#[cfg(test)]
+mod handoff_tests {
+    use super::*;
+
+    fn input(seconds: u64, audio_pts: u64, empty: bool, blocked: bool) -> Input {
+        Input {
+            now: Duration::from_secs(seconds),
+            audio_pts: Some(audio_pts),
+            video_pts: Some(audio_pts + 3003),
+            audio_empty: empty,
+            video_blocked: blocked,
+            audio: AudioState::Running,
+        }
+    }
+
+    #[test]
+    fn full_video_queue_releases_without_guessing_audio_eof() {
+        let mut clock = Handoff::default();
+        assert!(
+            !clock
+                .observe(input(0, 90_000, false, true))
+                .unwrap()
+                .video_clock
+        );
+        let start = clock.observe(input(1, 180_000, true, true)).unwrap();
+        assert_eq!(start.change, Change::Video);
+        // The clock continues when the queue has space. EOF is still unknown.
+        let tail = clock.observe(input(21, 180_000, true, false)).unwrap();
+        assert_eq!(tail.pts, 1_980_000);
+        assert!(tail.video_clock);
+    }
+
+    #[test]
+    fn resumed_audio_holds_video_until_it_catches_up() {
+        let mut clock = Handoff::default();
+        clock.observe(input(0, 90_000, true, true)).unwrap();
+        assert_eq!(
+            clock.observe(input(2, 90_000, true, false)).unwrap().pts,
+            270_000
+        );
+        let resumed = clock.observe(input(3, 180_000, false, true)).unwrap();
+        assert_eq!(resumed.change, Change::Audio);
+        assert_eq!(resumed.pts, 270_000);
+        assert!(!resumed.video_clock);
+        assert_eq!(
+            clock.observe(input(4, 360_000, false, false)).unwrap().pts,
+            360_000
+        );
+        let restart = clock.observe(input(5, 360_000, true, true)).unwrap();
+        assert_eq!(restart.change, Change::Video);
+        assert_eq!(restart.pts, 360_000);
+    }
+
+    #[test]
+    fn pending_audio_and_short_video_queues_keep_the_audio_clock() {
+        let mut clock = Handoff::default();
+        for sample in [
+            input(0, 90_000, false, true),
+            input(15, 90_000, true, false),
+        ] {
+            let position = clock.observe(sample).unwrap();
+            assert_eq!(position.pts, 90_000);
+            assert!(!position.video_clock);
+        }
+        let mut startup = input(0, 0, true, false);
+        startup.audio_pts = None;
+        assert!(Handoff::default().observe(startup).is_none());
+    }
+
+    #[test]
+    fn video_only_start_and_tail_seek_need_no_audio_anchor() {
+        let mut clock = Handoff::default();
+        let mut sample = input(10, 0, true, true);
+        sample.audio_pts = None;
+        sample.video_pts = Some(900_000);
+        assert_eq!(clock.observe(sample).unwrap().pts, 900_000);
+        // The caller subtracts cumulative pause time from the host clock.
+        assert_eq!(
+            clock.observe(input(10, 0, true, false)).unwrap().pts,
+            900_000
+        );
+        assert_eq!(
+            clock.observe(input(11, 0, true, false)).unwrap().pts,
+            990_000
+        );
+        let resumed = clock.observe(input(12, 990_000, false, false)).unwrap();
+        assert_eq!(resumed.change, Change::Audio);
+        assert_eq!(resumed.pts, 990_000);
+        assert!(!resumed.video_clock);
+    }
+}

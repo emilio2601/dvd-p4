@@ -74,6 +74,24 @@ impl VideoTimeline {
         }
     }
 
+    /// Creates a timeline with a container-provided first presentation time.
+    ///
+    /// Use this when the first displayed pictures can lack PES PTS. An explicit
+    /// first picture PTS takes precedence over this hint.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the hint is outside the 33-bit PTS range.
+    pub const fn with_initial_pts(pts_90khz: u64) -> Result<Self, PresentationError> {
+        if pts_90khz >= PTS_MODULUS {
+            return Err(PresentationError::InvalidVideoPts);
+        }
+        Ok(Self {
+            last_pts: None,
+            next_pts: Some(pts_90khz),
+        })
+    }
+
     /// Resolves one presentation-ordered frame timestamp.
     ///
     /// An explicit raw PTS is unwrapped at the 33-bit boundary. A frame without
@@ -82,7 +100,7 @@ impl VideoTimeline {
     ///
     /// # Errors
     ///
-    /// Returns an error before the first explicit PTS, for a regressing or
+    /// Returns an error without an initial or explicit PTS, for a regressing or
     /// out-of-range timestamp, an invalid duration, or arithmetic overflow.
     pub fn resolve(
         &mut self,
@@ -933,6 +951,35 @@ mod tests {
                 pts_90khz: (1 << 33) + 3_003,
                 duration_90khz: 3_003,
             })
+        );
+    }
+
+    #[test]
+    fn video_timeline_initial_hint_yields_to_explicit_pts_and_accepts_wrap() {
+        let mut hinted = VideoTimeline::with_initial_pts(90_000).unwrap();
+        assert_eq!(hinted.resolve(None, 1, 25).unwrap().pts_90khz, 90_000);
+        assert_eq!(hinted.resolve(None, 1, 25).unwrap().pts_90khz, 93_600);
+        assert_eq!(
+            hinted.resolve(Some(97_201), 1, 25).unwrap().pts_90khz,
+            97_201
+        );
+        let mut explicit = VideoTimeline::with_initial_pts(90_000).unwrap();
+        assert_eq!(
+            explicit.resolve(Some(45_000), 1, 25).unwrap().pts_90khz,
+            45_000
+        );
+        let mut wrapping = VideoTimeline::with_initial_pts((1 << 33) - 3_003).unwrap();
+        assert_eq!(
+            wrapping.resolve(None, 1_001, 30_000).unwrap().pts_90khz,
+            (1 << 33) - 3_003
+        );
+        assert_eq!(
+            wrapping.resolve(Some(0), 1_001, 30_000).unwrap().pts_90khz,
+            1 << 33
+        );
+        assert_eq!(
+            VideoTimeline::with_initial_pts(1 << 33),
+            Err(PresentationError::InvalidVideoPts)
         );
     }
 

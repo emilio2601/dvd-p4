@@ -80,8 +80,9 @@ pub struct CpalAudioSink {
     stream: Stream,
     shared: Arc<Mutex<CallbackState>>,
     underrun_events: Arc<AtomicU32>,
-    started: AtomicBool,
-    monotonic_origin: StreamInstant,
+    started: Arc<AtomicBool>,
+    device_running: AtomicBool,
+    monotonic_origin: Instant,
     device_description: String,
     channels: u8,
     sample_rate: u32,
@@ -281,19 +282,23 @@ impl CpalAudioSink {
             map,
         )));
         let underrun_events = Arc::new(AtomicU32::new(0));
+        let monotonic_origin = Instant::now();
+        let started = Arc::new(AtomicBool::new(false));
         let stream = build_stream(
             device,
             stream_config,
             sample_format,
             Arc::clone(&shared),
             Arc::clone(&underrun_events),
+            monotonic_origin,
+            Arc::clone(&started),
         )?;
-        let monotonic_origin = stream.now();
         Ok(Self {
             stream,
             shared,
             underrun_events,
-            started: AtomicBool::new(false),
+            started,
+            device_running: AtomicBool::new(false),
             monotonic_origin,
             device_description,
             channels: config.channels,
@@ -319,10 +324,35 @@ impl CpalAudioSink {
         };
         if pending
             && !self.started.swap(true, Ordering::AcqRel)
-            && let Err(error) = self.stream.play()
+            && let Err(error) = self.start_device()
         {
             self.started.store(false, Ordering::Release);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn start_device(&self) -> Result<(), AudioSinkError> {
+        if !self.device_running.swap(true, Ordering::AcqRel)
+            && let Err(error) = self.stream.play()
+        {
+            self.device_running.store(false, Ordering::Release);
             return Err(AudioSinkError::Backend(error.to_string()));
+        }
+        Ok(())
+    }
+
+    fn pause_device(&self) -> Result<(), AudioSinkError> {
+        if self.device_running.load(Ordering::Acquire) {
+            match self.stream.pause() {
+                Ok(()) => self.device_running.store(false, Ordering::Release),
+                Err(error) if error.kind() == cpal::ErrorKind::UnsupportedOperation => {
+                    eprintln!(
+                        "audio hardware pause unavailable; callbacks hold media and output silence"
+                    );
+                }
+                Err(error) => return Err(AudioSinkError::Backend(error.to_string())),
+            }
         }
         Ok(())
     }
@@ -343,18 +373,14 @@ impl CpalAudioSink {
             return Ok(());
         }
         if paused {
+            lock_recover(&self.shared).paused_at = Some(self.stream_instant());
             if self.started.load(Ordering::Acquire) {
-                self.stream
-                    .pause()
-                    .map_err(|e| AudioSinkError::Backend(e.to_string()))?;
+                self.pause_device()?;
             }
-            lock_recover(&self.shared).paused_at = Some(self.stream.now());
         } else {
-            lock_recover(&self.shared).resume_clock(self.stream.now());
+            lock_recover(&self.shared).resume_clock(self.stream_instant());
             if self.started.load(Ordering::Acquire) {
-                self.stream
-                    .play()
-                    .map_err(|e| AudioSinkError::Backend(e.to_string()))?;
+                self.start_device()?;
             } else {
                 self.play_pending()?;
             }
@@ -376,9 +402,7 @@ impl CpalAudioSink {
             return Err(AudioSinkError::InvalidConfiguration);
         }
         if self.started.swap(false, Ordering::AcqRel) {
-            self.stream
-                .pause()
-                .map_err(|error| AudioSinkError::Backend(error.to_string()))?;
+            self.pause_device()?;
         }
         self.underrun_events.store(0, Ordering::Relaxed);
         lock_recover(&self.shared).start_epoch(config.epoch);
@@ -404,7 +428,7 @@ impl CpalAudioSink {
     #[must_use]
     pub fn pause_offset_ns(&self) -> u64 {
         let state = lock_recover(&self.shared);
-        state.pause_offset_ns(self.stream.now())
+        state.pause_offset_ns(self.stream_instant())
     }
 
     /// Samples output time and pause duration from one device-clock instant.
@@ -412,21 +436,19 @@ impl CpalAudioSink {
     #[must_use]
     pub fn clock_with_pause(&self) -> (Clock, u64) {
         let mut state = lock_recover(&self.shared);
-        let now = self.stream.now();
+        let now = self.stream_instant();
         let underruns = self.underrun_events.load(Ordering::Relaxed);
-        state.clock_with_pause(now, self.monotonic_origin, underruns)
+        state.clock_with_pause(now, StreamInstant::ZERO, underruns)
     }
 
     /// Reads the current time in the sink clock's monotonic domain.
     #[must_use]
     pub fn monotonic_now_ns(&self) -> u64 {
-        u64::try_from(
-            self.stream
-                .now()
-                .duration_since(self.monotonic_origin)
-                .as_nanos(),
-        )
-        .unwrap_or(u64::MAX)
+        u64::try_from(self.monotonic_origin.elapsed().as_nanos()).unwrap_or(u64::MAX)
+    }
+
+    fn stream_instant(&self) -> StreamInstant {
+        StreamInstant::ZERO + self.monotonic_origin.elapsed()
     }
 
     /// Converts a sink-clock deadline into a duration from the current host
@@ -484,7 +506,7 @@ impl AudioSink for CpalAudioSink {
                 .started
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
-            && let Err(error) = self.stream.play()
+            && let Err(error) = self.start_device()
         {
             self.started.store(false, Ordering::Release);
             lock_recover(&self.shared).reset();
@@ -506,7 +528,7 @@ impl AudioSink for CpalAudioSink {
 
     fn reset(&self) {
         if self.started.swap(false, Ordering::AcqRel) {
-            let _ = self.stream.pause();
+            let _ = self.pause_device();
         }
         self.underrun_events.store(0, Ordering::Relaxed);
         lock_recover(&self.shared).reset();
@@ -583,13 +605,50 @@ fn build_stream(
     format: SampleFormat,
     shared: Arc<Mutex<CallbackState>>,
     underrun_events: Arc<AtomicU32>,
+    monotonic_origin: Instant,
+    started: Arc<AtomicBool>,
 ) -> Result<Stream, AudioSinkError> {
     match format {
-        SampleFormat::I16 => build_typed_stream::<i16>(device, config, shared, underrun_events),
-        SampleFormat::F32 => build_typed_stream::<f32>(device, config, shared, underrun_events),
-        SampleFormat::F64 => build_typed_stream::<f64>(device, config, shared, underrun_events),
-        SampleFormat::I32 => build_typed_stream::<i32>(device, config, shared, underrun_events),
-        SampleFormat::U16 => build_typed_stream::<u16>(device, config, shared, underrun_events),
+        SampleFormat::I16 => build_typed_stream::<i16>(
+            device,
+            config,
+            shared,
+            underrun_events,
+            monotonic_origin,
+            started,
+        ),
+        SampleFormat::F32 => build_typed_stream::<f32>(
+            device,
+            config,
+            shared,
+            underrun_events,
+            monotonic_origin,
+            started,
+        ),
+        SampleFormat::F64 => build_typed_stream::<f64>(
+            device,
+            config,
+            shared,
+            underrun_events,
+            monotonic_origin,
+            started,
+        ),
+        SampleFormat::I32 => build_typed_stream::<i32>(
+            device,
+            config,
+            shared,
+            underrun_events,
+            monotonic_origin,
+            started,
+        ),
+        SampleFormat::U16 => build_typed_stream::<u16>(
+            device,
+            config,
+            shared,
+            underrun_events,
+            monotonic_origin,
+            started,
+        ),
         _ => Err(AudioSinkError::UnsupportedCanonicalFormat),
     }
 }
@@ -599,6 +658,8 @@ fn build_typed_stream<T>(
     config: StreamConfig,
     shared: Arc<Mutex<CallbackState>>,
     underrun_events: Arc<AtomicU32>,
+    monotonic_origin: Instant,
+    started: Arc<AtomicBool>,
 ) -> Result<Stream, AudioSinkError>
 where
     T: SizedSample + Sample + FromSample<i32>,
@@ -607,7 +668,7 @@ where
         .build_output_stream(
             config,
             move |output: &mut [T], info| {
-                write_callback(output, info, &shared);
+                write_callback(output, info, &shared, monotonic_origin.elapsed(), &started);
             },
             move |error| {
                 underrun_events.fetch_add(1, Ordering::Relaxed);
@@ -622,12 +683,56 @@ fn write_callback<T>(
     output: &mut [T],
     info: &OutputCallbackInfo,
     shared: &Arc<Mutex<CallbackState>>,
+    elapsed: Duration,
+    started: &AtomicBool,
 ) where
     T: Sample + FromSample<i32>,
 {
     let silence = T::from_sample(0_i32);
+    let timestamp = info.timestamp();
+    let playback = callback_playback_instant(elapsed, timestamp.callback, timestamp.playback);
     let mut state = lock_recover(shared);
-    state.write_output(output, info.timestamp().playback, silence);
+    write_callback_buffer(
+        &mut state,
+        output,
+        playback,
+        silence,
+        started.load(Ordering::Acquire),
+    );
+}
+
+// An unsupported hardware pause leaves callbacks active. This gate keeps a
+// new epoch's PCM queued until prefill starts, and reset emits only silence.
+fn write_callback_buffer<T>(
+    state: &mut CallbackState,
+    output: &mut [T],
+    playback: StreamInstant,
+    silence: T,
+    started: bool,
+) where
+    T: Sample + FromSample<i32>,
+{
+    if started {
+        state.write_output(output, playback, silence);
+    } else {
+        output.fill(silence);
+    }
+}
+
+// CPAL 0.18.2 OutputStreamTimestamp: callback is invocation time, playback is
+// predicted DAC time. Use their difference as latency in the host domain.
+// Absolute device timestamps can reset or be zero around play/pause on ALSA.
+fn callback_playback_instant(
+    elapsed: Duration,
+    callback: StreamInstant,
+    playback: StreamInstant,
+) -> StreamInstant {
+    let time = if playback >= callback {
+        elapsed.saturating_add(playback.duration_since(callback))
+    } else {
+        elapsed.saturating_sub(callback.duration_since(playback))
+    };
+    StreamInstant::ZERO + time
 }
 
 #[derive(Debug)]
@@ -1030,6 +1135,45 @@ mod tests {
             .iter()
             .map(|&sample| (sample >> 16) as i16)
             .collect()
+    }
+
+    #[test]
+    fn active_device_callbacks_preserve_pcm_until_prefill_starts() {
+        let mut state = CallbackState::new(1, 2, 4);
+        state
+            .enqueue(packet(1, 0, 2, &[1, 0, 2, 0, 3, 0, 4, 0]))
+            .unwrap();
+        let mut output = [99_i16; 4];
+        write_callback_buffer(&mut state, &mut output, StreamInstant::ZERO, 0, false);
+        assert_eq!(output, [0; 4]);
+        assert_eq!(state.samples.len(), 4);
+        assert_eq!(state.released_frames, 0);
+        write_callback_buffer(&mut state, &mut output, StreamInstant::ZERO, 0, true);
+        assert_eq!(output, [1, 2, 3, 4]);
+        assert!(state.samples.is_empty());
+        assert_eq!(state.released_frames, 2);
+    }
+
+    #[test]
+    fn callback_latency_survives_a_device_timestamp_reset() {
+        let device = StreamInstant::ZERO + Duration::from_secs(100);
+        let latency = Duration::from_millis(10);
+        assert_eq!(
+            callback_playback_instant(Duration::from_secs(1), device, device + latency),
+            StreamInstant::ZERO + Duration::from_millis(1010)
+        );
+        assert_eq!(
+            callback_playback_instant(
+                Duration::from_secs(3),
+                StreamInstant::ZERO,
+                StreamInstant::ZERO + latency
+            ),
+            StreamInstant::ZERO + Duration::from_millis(3010)
+        );
+        assert_eq!(
+            callback_playback_instant(Duration::from_secs(3), device + latency, device),
+            StreamInstant::ZERO + Duration::from_millis(2990)
+        );
     }
 
     #[test]
