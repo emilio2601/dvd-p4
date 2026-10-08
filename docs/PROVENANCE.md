@@ -45,6 +45,25 @@ tables follow the standard policy above.
 The Rust types fix the array sizes and value bounds. A unit test checks the
 published example in ETSI TS 102 114 V1.4.1, D.10.1.
 
+### CSS documentation exception
+
+Content Scramble System (CSS) algorithms have an exception for input
+documents. Permitted references are David S. Touretzky,
+[*The CSS Decryption Algorithm*, Version 2.1 (2000-07-09)](https://groups.csail.mit.edu/mac/users/hal/css/css.html);
+Frank A. Stevenson,
+[*Cryptanalysis of Contents Scrambling System* (1999-11-08, updated 1999-11-13)](https://www.cs.cmu.edu/~dst/DeCSS/FrankStevenson/analysis.html);
+helo2804,
+[*Content Scramble System – A Study*](https://github.com/helo2804/css_study);
+and Wikipedia,
+[*Content Scramble System*](https://en.wikipedia.org/wiki/Content_Scramble_System).
+This exception permits independent code and table derivation from the
+documented methods, formulas, and algorithms, even when a document derives
+from implementation source. Record the document revision or access date,
+sections used, and source lineage in the CSS design note. Agent summaries
+keep this lineage. Do not inspect or copy implementation source, embedded
+code, or tests. Do not use line-by-line code translations. Document reuse
+must follow its license. All other provenance and oracle rules apply.
+
 ## DVD-Video records
 
 - Before implementation, the format design note names specification, edition,
