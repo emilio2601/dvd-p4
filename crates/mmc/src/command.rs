@@ -162,6 +162,29 @@ impl SenseData {
         }
     }
 
+    /// Returns the sense key from fixed or descriptor format.
+    #[must_use]
+    pub fn sense_key(&self) -> Option<u8> {
+        let bytes = self.as_bytes();
+        match bytes.first().copied()? & 0x7f {
+            0x70 | 0x71 => self.fixed_sense_key(),
+            0x72 | 0x73 => bytes.get(1).map(|v| v & 15),
+            _ => None,
+        }
+    }
+
+    /// Returns ASC and ASCQ from fixed or descriptor sense format.
+    #[must_use]
+    pub fn additional_sense(&self) -> Option<(u8, u8)> {
+        let bytes = self.as_bytes();
+        let offset = match bytes.first().copied()? & 0x7f {
+            0x70 | 0x71 => 12,
+            0x72 | 0x73 => 2,
+            _ => return None,
+        };
+        Some((*bytes.get(offset)?, *bytes.get(offset + 1)?))
+    }
+
     /// Returns the number of significant sense bytes.
     #[must_use]
     pub const fn len(&self) -> u8 {
@@ -205,6 +228,11 @@ pub trait MmcTransport {
     /// Backend-specific transport failure.
     type Error;
 
+    /// Media/reset generation. Change this value on an out-of-band disc change.
+    fn css_media_generation(&self) -> u64 {
+        0
+    }
+
     /// Executes one request and its optional data phase.
     ///
     /// `data.len()` must equal `request.transfer_len`. For a drive-to-initiator
@@ -223,6 +251,10 @@ pub trait MmcTransport {
 
 impl<T: MmcTransport + ?Sized> MmcTransport for &mut T {
     type Error = T::Error;
+
+    fn css_media_generation(&self) -> u64 {
+        (**self).css_media_generation()
+    }
 
     fn execute(
         &mut self,

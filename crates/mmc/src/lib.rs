@@ -6,9 +6,10 @@ extern crate std;
 
 mod block;
 mod command;
+pub mod css;
 pub mod wire;
 
-pub use block::{DvdMmcDevice, MmcCommandFailure, MmcDeviceError};
+pub use block::{CssState, DvdMmcDevice, MmcCommandFailure, MmcDeviceError};
 pub use command::{
     Cdb, CdbError, DataDirection, InquiryData, MmcCompletion, MmcRequest, MmcTransport,
     ReadCapacity, SenseData, commands,

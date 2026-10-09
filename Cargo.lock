@@ -515,6 +515,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "dvd-p4-css"
+version = "0.1.0"
+
+[[package]]
 name = "dvd-p4-dts"
 version = "0.1.0"
 dependencies = [
@@ -580,7 +584,11 @@ dependencies = [
 name = "dvd-p4-linux-scsi"
 version = "0.1.0"
 dependencies = [
+ "dvd-p4-css",
+ "dvd-p4-media-io",
  "dvd-p4-mmc",
+ "dvd-p4-mpeg-ps",
+ "dvd-p4-udf",
  "libc",
 ]
 
@@ -600,7 +608,9 @@ version = "0.1.0"
 name = "dvd-p4-mmc"
 version = "0.1.0"
 dependencies = [
+ "dvd-p4-css",
  "dvd-p4-media-io",
+ "dvd-p4-mpeg-ps",
 ]
 
 [[package]]

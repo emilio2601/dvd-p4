@@ -8,6 +8,8 @@ publish = false
 cargo-fuzz = true
 
 [dependencies]
+dvd-p4-css = { path = "../crates/css" }
+dvd-p4-mmc = { path = "../crates/mmc" }
 dvd-p4-cea608 = { path = "../crates/cea608" }
 dvd-p4-dvd-ifo = { path = "../crates/dvd-ifo" }
 dvd-p4-dvd-menu = { path = "../crates/dvd-menu" }
@@ -66,6 +68,13 @@ bench = false
 [[bin]]
 name = "dts_headers"
 path = "fuzz_targets/dts_headers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "css"
+path = "fuzz_targets/css.rs"
 test = false
 doc = false
 bench = false

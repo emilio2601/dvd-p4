@@ -3,6 +3,7 @@ members = [
     "crates/ac3",
     "crates/cea608",
     "crates/companion-protocol",
+    "crates/css",
     "crates/dts",
     "crates/dvd-ifo",
     "crates/dvd-menu",

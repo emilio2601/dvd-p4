@@ -36,16 +36,16 @@ pub struct MmcCommandFailure {
 
 impl From<MmcCompletion> for MmcCommandFailure {
     fn from(completion: MmcCompletion) -> Self {
-        let sense = completion.sense.as_bytes();
+        let additional = completion.sense.additional_sense();
         Self {
             scsi_status: completion.scsi_status,
             host_status: completion.host_status,
             driver_status: completion.driver_status,
             residual: completion.residual,
             sense_len: completion.sense.len(),
-            sense_key: completion.sense.fixed_sense_key(),
-            asc: sense.get(12).copied(),
-            ascq: sense.get(13).copied(),
+            sense_key: completion.sense.sense_key(),
+            asc: additional.map(|v| v.0),
+            ascq: additional.map(|v| v.1),
         }
     }
 }
@@ -87,13 +87,68 @@ pub enum MmcDeviceError<E> {
     },
     /// Requested range is outside the probed medium or the 32-bit MMC LBA space.
     OutOfRange,
+    /// CSS response is malformed.
+    CssResponse,
+    /// Drive authentication did not succeed.
+    CssAuthentication,
+    /// Drive or disc region prevents key access.
+    CssRegion,
+    /// Content uses an unsupported protection mode.
+    CssProtection,
+    /// No supplied disc key or player key can unlock the disc.
+    CssDiscKey,
+    /// Sector-key validation or coverage failure.
+    CssKey(dvd_p4_css::KeyError),
 }
 
 /// A probed optical drive exposed as checked 2048-byte logical blocks.
-#[derive(Debug)]
 pub struct DvdMmcDevice<T> {
     transport: T,
     block_count: u64,
+    css_keys: dvd_p4_css::KeyCache<64>,
+    acquired_keys: dvd_p4_css::KeyCache<64>,
+    disc_key: Option<dvd_p4_css::Key>,
+    disc_key_verified: bool,
+    player_key: Option<dvd_p4_css::Key>,
+    css_scope: Option<CssScope>,
+    scoped_keys: [Option<dvd_p4_css::Key>; 100],
+}
+
+/// Disc-specific CSS state retained by a platform between device borrows.
+/// Reuse requires the same transport generation and medium capacity.
+/// Keys are private and omitted from diagnostics.
+pub struct CssState {
+    block_count: u64,
+    css_keys: dvd_p4_css::KeyCache<64>,
+    acquired_keys: dvd_p4_css::KeyCache<64>,
+    disc_key: Option<dvd_p4_css::Key>,
+    disc_key_verified: bool,
+    player_key: Option<dvd_p4_css::Key>,
+    css_scope: Option<CssScope>,
+    scoped_keys: [Option<dvd_p4_css::Key>; 100],
+}
+
+impl core::fmt::Debug for CssState {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("CssState")
+            .field("generation", &self.css_keys.generation())
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CssScope {
+    id: u8,
+    ranges: [Option<(u64, u64)>; 9],
+}
+
+impl<T> core::fmt::Debug for DvdMmcDevice<T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("DvdMmcDevice")
+            .field("block_count", &self.block_count)
+            .field("css_generation", &self.css_keys.generation())
+            .finish_non_exhaustive()
+    }
 }
 
 impl<T: MmcTransport> DvdMmcDevice<T> {
@@ -147,10 +202,308 @@ impl<T: MmcTransport> DvdMmcDevice<T> {
             });
         }
 
+        let generation = transport.css_media_generation();
         Ok(Self {
             transport,
             block_count: capacity.block_count,
+            css_keys: dvd_p4_css::KeyCache::new(generation),
+            acquired_keys: dvd_p4_css::KeyCache::new(generation),
+            disc_key: None,
+            disc_key_verified: false,
+            player_key: None,
+            css_scope: None,
+            scoped_keys: [None; 100],
         })
+    }
+
+    /// Supplies title keys, a clear disc key, or one player key.
+    /// Range syntax: `START-END:KEY`, comma separated, end exclusive.
+    /// Keys use ten hexadecimal digits in cipher byte order.
+    /// # Errors
+    /// Rejects invalid keys, empty or overlapping ranges, and excess ranges.
+    pub fn configure_css(
+        &mut self,
+        ranges: &str,
+        disc: Option<&str>,
+        player: Option<&str>,
+    ) -> Result<(), dvd_p4_css::KeyError> {
+        let disc_key = disc.map(dvd_p4_css::parse_key).transpose()?;
+        let player_key = player.map(dvd_p4_css::parse_key).transpose()?;
+        self.css_keys.supply(ranges)?;
+        self.disc_key = disc_key;
+        self.disc_key_verified = false;
+        self.acquired_keys.invalidate(self.css_keys.generation());
+        self.css_scope = None;
+        self.scoped_keys.fill(None);
+        self.player_key = player_key;
+        Ok(())
+    }
+
+    /// Invalidates all disc-specific keys after a media change or drive reset.
+    /// Supplied player credentials remain available for a new authentication.
+    pub fn invalidate_css(&mut self, generation: u64) {
+        self.css_keys.invalidate(generation);
+        self.acquired_keys.invalidate(generation);
+        self.disc_key = None;
+        self.disc_key_verified = false;
+        self.css_scope = None;
+        self.scoped_keys.fill(None);
+    }
+
+    /// Registers exact VOB extents for VMG (0) or a VTS (1–99).
+    /// The DVD caller establishes key scope; unregistered sectors retain
+    /// individual acquisition. Ranges end exclusively. No key is printed.
+    /// Sources: CSS Study §2.11; `docs/CSS.md`.
+    /// # Errors
+    /// Rejects invalid scope IDs, empty, overlapping, excess, or out-of-disc ranges.
+    pub fn set_css_scope(
+        &mut self,
+        id: u8,
+        ranges: &[(u64, u64)],
+    ) -> Result<(), dvd_p4_css::KeyError> {
+        use dvd_p4_css::KeyError;
+        let generation = self.transport.css_media_generation();
+        if generation != self.css_keys.generation() {
+            self.invalidate_css(generation);
+        }
+        if id > 99 || ranges.is_empty() || ranges.len() > 9 {
+            return Err(KeyError::Range);
+        }
+        let mut scope = CssScope {
+            id,
+            ranges: [None; 9],
+        };
+        for (index, &(start, end)) in ranges.iter().enumerate() {
+            if start >= end
+                || end > self.block_count
+                || ranges[..index].iter().any(|&(a, b)| start < b && a < end)
+            {
+                return Err(KeyError::Range);
+            }
+            scope.ranges[index] = Some((start, end));
+        }
+        self.css_scope = Some(scope);
+        Ok(())
+    }
+
+    fn scope_at(&self, address: u64) -> Option<usize> {
+        self.css_scope
+            .filter(|scope| {
+                scope
+                    .ranges
+                    .iter()
+                    .flatten()
+                    .any(|&(start, end)| start <= address && address < end)
+            })
+            .map(|scope| usize::from(scope.id))
+    }
+
+    fn acquire_css(
+        &mut self,
+        lba: Option<u32>,
+    ) -> Result<Option<dvd_p4_css::Key>, MmcDeviceError<T::Error>> {
+        let supplied = self.disc_key;
+        let player = self.player_key;
+        let nonce = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+        let result = (|| {
+            let disc = if self.disc_key_verified {
+                supplied
+            } else {
+                crate::css::with_session(&mut self.transport, &nonce, |_, _, _, block| {
+                    let verification: dvd_p4_css::Key = block[..5]
+                        .try_into()
+                        .map_err(|_| MmcDeviceError::CssResponse)?;
+                    Ok(supplied
+                        .filter(|key| dvd_p4_css::decrypt_disc_key(*key, verification) == *key)
+                        .or_else(|| player.and_then(|p| dvd_p4_css::unlock_disc_key(block, &[p]))))
+                })?
+            };
+            let title = lba
+                .map(|address| {
+                    crate::css::with_title_session(
+                        &mut self.transport,
+                        &nonce,
+                        disc.ok_or(MmcDeviceError::CssDiscKey)?,
+                        address,
+                    )
+                })
+                .transpose()?;
+            Ok((disc, title))
+        })();
+        let (disc, title) = match result {
+            Ok(value) => value,
+            Err(error) => {
+                self.invalidate_css(self.transport.css_media_generation());
+                return Err(error);
+            }
+        };
+        if self.transport.css_media_generation() != self.css_keys.generation() {
+            self.invalidate_css(self.transport.css_media_generation());
+            return Err(MmcDeviceError::CssAuthentication);
+        }
+        self.disc_key = disc;
+        self.disc_key_verified = disc.is_some();
+        Ok(title)
+    }
+
+    /// Checks an external READ completion and decrypts its sectors.
+    /// A locked read permits one authentication attempt and one read retry.
+    /// # Errors
+    /// Rejects invalid ranges, command failures, short reads, and CSS errors.
+    pub fn complete_read(
+        &mut self,
+        first_lba: u64,
+        data: &mut [u8],
+        completion: MmcCompletion,
+    ) -> Result<(), MmcDeviceError<T::Error>> {
+        let generation = self.transport.css_media_generation();
+        if generation != self.css_keys.generation() {
+            self.invalidate_css(generation);
+        }
+        if !data.len().is_multiple_of(DVD_SECTOR_BYTES) {
+            return Err(MmcDeviceError::UnalignedBuffer { len: data.len() });
+        }
+        let blocks =
+            u32::try_from(data.len() / DVD_SECTOR_BYTES).map_err(|_| MmcDeviceError::OutOfRange)?;
+        let address = u32::try_from(first_lba).map_err(|_| MmcDeviceError::OutOfRange)?;
+        let length = u32::try_from(data.len()).map_err(|_| MmcDeviceError::OutOfRange)?;
+        if first_lba + u64::from(blocks) > self.block_count {
+            return Err(MmcDeviceError::OutOfRange);
+        }
+        if let Err(error) = check_completion(&completion, length) {
+            if matches!(&error, MmcDeviceError::Command(f) if f.asc == Some(0x6f) && f.ascq == Some(3))
+            {
+                self.acquire_css(None)?;
+                let retry = execute_exact(
+                    &mut self.transport,
+                    MmcRequest::new(
+                        commands::read_12(address, blocks),
+                        DataDirection::FromDrive,
+                        length,
+                        READ_TIMEOUT_MS,
+                    ),
+                    data,
+                );
+                if let Err(error) = retry {
+                    self.invalidate_css(self.transport.css_media_generation());
+                    if matches!(&error, MmcDeviceError::Command(f) if f.asc == Some(0x6f) && f.ascq == Some(3))
+                    {
+                        return Err(MmcDeviceError::CssAuthentication);
+                    }
+                    return Err(error);
+                }
+            } else {
+                if matches!(&error, MmcDeviceError::Command(f) if f.sense_key == Some(6) || f.host_status != 0 || f.driver_status != 0)
+                {
+                    self.invalidate_css(self.transport.css_media_generation());
+                }
+                return Err(error);
+            }
+        }
+        self.descramble_blocks(first_lba, data)
+    }
+
+    /// Descrambles a successful external sector read before demuxing.
+    /// Used by the platform's asynchronous MMC path after checking completion.
+    /// # Errors
+    /// Reports missing keys, authentication, region, or response errors.
+    pub fn descramble_blocks(
+        &mut self,
+        first_lba: u64,
+        data: &mut [u8],
+    ) -> Result<(), MmcDeviceError<T::Error>> {
+        let generation = self.transport.css_media_generation();
+        if generation != self.css_keys.generation() {
+            self.invalidate_css(generation);
+        }
+        if !data.len().is_multiple_of(2048) {
+            return Err(MmcDeviceError::UnalignedBuffer { len: data.len() });
+        }
+        for (offset, sector) in data
+            .as_chunks_mut::<DVD_SECTOR_BYTES>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            let address = first_lba
+                .checked_add(u64::try_from(offset).map_err(|_| MmcDeviceError::OutOfRange)?)
+                .ok_or(MmcDeviceError::OutOfRange)?;
+            if dvd_p4_css::is_scrambled(sector) {
+                let scope = self.scope_at(address);
+                let key = if let Some(key) = self
+                    .css_keys
+                    .key(address)
+                    .or_else(|| scope.and_then(|id| self.scoped_keys[id]))
+                    .or_else(|| self.acquired_keys.key(address))
+                {
+                    key
+                } else {
+                    let key = self
+                        .acquire_css(Some(
+                            u32::try_from(address).map_err(|_| MmcDeviceError::OutOfRange)?,
+                        ))?
+                        .ok_or(MmcDeviceError::CssDiscKey)?;
+                    if let Some(id) = scope {
+                        self.scoped_keys[id] = Some(key);
+                    } else if self
+                        .acquired_keys
+                        .insert(dvd_p4_css::KeyRange {
+                            start: address,
+                            end: address + 1,
+                            key,
+                        })
+                        .is_err()
+                    {
+                        self.acquired_keys.invalidate(generation);
+                        self.acquired_keys
+                            .insert(dvd_p4_css::KeyRange {
+                                start: address,
+                                end: address + 1,
+                                key,
+                            })
+                            .map_err(MmcDeviceError::CssKey)?;
+                    }
+                    key
+                };
+                dvd_p4_css::descramble(sector, key);
+            }
+        }
+        Ok(())
+    }
+
+    /// Restores state only for this medium generation and capacity.
+    /// The caller must keep generation changes tied to disc changes and resets.
+    #[must_use]
+    pub fn restore_css_state(&mut self, state: CssState) -> bool {
+        if state.css_keys.generation() != self.transport.css_media_generation()
+            || state.block_count != self.block_count
+        {
+            return false;
+        }
+        self.css_keys = state.css_keys;
+        self.acquired_keys = state.acquired_keys;
+        self.disc_key = state.disc_key;
+        self.disc_key_verified = state.disc_key_verified;
+        self.player_key = state.player_key;
+        self.css_scope = state.css_scope;
+        self.scoped_keys = state.scoped_keys;
+        true
+    }
+
+    /// Returns the transport and its current disc-specific key state.
+    #[must_use]
+    pub fn into_css_parts(self) -> (T, CssState) {
+        let state = CssState {
+            block_count: self.block_count,
+            css_keys: self.css_keys,
+            acquired_keys: self.acquired_keys,
+            disc_key: self.disc_key,
+            disc_key_verified: self.disc_key_verified,
+            player_key: self.player_key,
+            css_scope: self.css_scope,
+            scoped_keys: self.scoped_keys,
+        };
+        (self.transport, state)
     }
 
     /// Returns the underlying transport.
@@ -182,6 +535,10 @@ impl<T: MmcTransport> BlockDevice for DvdMmcDevice<T> {
     }
 
     fn read_exact_blocks(&mut self, first_lba: u64, dst: &mut [u8]) -> Result<(), Self::Error> {
+        let generation = self.transport.css_media_generation();
+        if generation != self.css_keys.generation() {
+            self.invalidate_css(generation);
+        }
         if !dst.len().is_multiple_of(DVD_SECTOR_BYTES) {
             return Err(MmcDeviceError::UnalignedBuffer { len: dst.len() });
         }
@@ -213,7 +570,14 @@ impl<T: MmcTransport> BlockDevice for DvdMmcDevice<T> {
                 u32::try_from(chunk.len()).map_err(|_| MmcDeviceError::OutOfRange)?,
                 READ_TIMEOUT_MS,
             );
-            execute_exact(&mut self.transport, request, chunk)?;
+            let completion = match self.transport.execute(request, chunk) {
+                Ok(completion) => completion,
+                Err(error) => {
+                    self.invalidate_css(self.transport.css_media_generation());
+                    return Err(MmcDeviceError::Transport(error));
+                }
+            };
+            self.complete_read(lba, chunk, completion)?;
         }
         Ok(())
     }
@@ -239,7 +603,7 @@ fn clear_unit_attention<T: MmcTransport>(
         if completion.is_good() {
             return Ok(());
         }
-        if completion.sense.fixed_sense_key() != Some(UNIT_ATTENTION_KEY) {
+        if completion.sense.sense_key() != Some(UNIT_ATTENTION_KEY) {
             return Err(MmcDeviceError::Command(completion.into()));
         }
     }
@@ -261,7 +625,7 @@ fn clear_unit_attention<T: MmcTransport>(
     }
 }
 
-fn execute_exact<T: MmcTransport>(
+pub(crate) fn execute_exact<T: MmcTransport>(
     transport: &mut T,
     request: MmcRequest,
     data: &mut [u8],
@@ -270,12 +634,25 @@ fn execute_exact<T: MmcTransport>(
     let completion = transport
         .execute(request, data)
         .map_err(MmcDeviceError::Transport)?;
+    check_completion(&completion, request.transfer_len)
+}
+
+fn check_completion<E>(completion: &MmcCompletion, expected: u32) -> Result<(), MmcDeviceError<E>> {
     if !completion.is_good() {
-        return Err(MmcDeviceError::Command(completion.into()));
+        let failure: MmcCommandFailure = (*completion).into();
+        if failure.asc == Some(0x6f) {
+            if matches!(failure.ascq, Some(4 | 5)) {
+                return Err(MmcDeviceError::CssRegion);
+            }
+            if matches!(failure.ascq, Some(0..=2)) {
+                return Err(MmcDeviceError::CssAuthentication);
+            }
+        }
+        return Err(MmcDeviceError::Command(failure));
     }
     if completion.residual != 0 {
         return Err(MmcDeviceError::ShortTransfer {
-            expected: request.transfer_len,
+            expected,
             residual: completion.residual,
         });
     }

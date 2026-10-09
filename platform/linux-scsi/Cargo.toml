@@ -11,6 +11,12 @@ dvd-p4-mmc = { path = "../../crates/mmc" }
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2.189"
 
+[dev-dependencies]
+dvd-p4-css = { path = "../../crates/css" }
+dvd-p4-media-io = { path = "../../crates/media-io" }
+dvd-p4-mpeg-ps = { path = "../../crates/mpeg-ps" }
+dvd-p4-udf = { path = "../../crates/udf" }
+
 [lints.rust]
 unsafe_code = "warn"
 unsafe_op_in_unsafe_fn = "deny"
