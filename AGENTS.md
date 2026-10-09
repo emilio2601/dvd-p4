@@ -17,7 +17,25 @@ Read `docs/PROVENANCE.md` before media, codec, filesystem, or DVD work.
 - Conventional Commit subjects: `<type>(<scope>): <summary>` scoped, `<type>: <summary>` repo-wide. Imperative, max 72 chars. Types: `feat`, `fix`, `test`, `docs`, `refactor`, `perf`, `build`, `ci`, `chore`. Body only for non-obvious decisions, constraints, pins, provenance, limitations: why, not the diff.
 - Record manual checks CI does not cover in a `Test:` trailer.
 
+## Work economy
+
+- Choose the simplest solution that meets the requested behavior.
+  Do not add stronger guarantees without a concrete need.
+- Create records, tools, hashes, or memories only when they have
+  a concrete consumer and affect a decision. Do not create a
+  consumer merely to justify keeping an artifact.
+- Reuse existing build outputs and environments. Rebuild from
+  scratch only to investigate a specific suspected build problem.
+- Retry a failed or stalled operation only when something changed
+  or the retry tests a new hypothesis.
+- Document current behavior, commands, limits, and non-obvious
+  decisions. Remove duplicate explanations and project history.
+
 ## Checks
+
+Use focused checks during iteration. Run the listed full checks once at
+final handoff for code changes. Repeat only when later changes invalidate
+results or a failure needs investigation.
 
 Root:
 
