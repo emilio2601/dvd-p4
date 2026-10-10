@@ -1,4 +1,4 @@
-//! NAV presentation information. Native presentation only; no angle routing.
+//! NAV presentation and interleaved-unit addresses. Sources: `docs/DVD_NAVIGATION.md`.
 use crate::{Error, Result, dword, word};
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Rect {
@@ -31,6 +31,10 @@ pub struct Highlights {
     pub end: u32,
     pub selection_end: u32,
     pub count: u8,
+    /// Offset applied only to numbers entered by the user.
+    pub number_offset: u8,
+    /// Number of local buttons available to numeric selection.
+    pub numeric_count: u8,
     pub forced_select: u8,
     pub forced_action: u8,
     pub buttons: [Button; 36],
@@ -52,6 +56,8 @@ impl Highlights {
             end: dword(b, 0x66)?,
             selection_end: dword(b, 0x6a)?,
             count: b[0x71] & 63,
+            number_offset: b[0x70],
+            numeric_count: b[0x72] & 63,
             forced_select: b[0x74] & 63,
             forced_action: b[0x75] & 63,
             buttons: [Button::default(); 36],
@@ -60,10 +66,9 @@ impl Highlights {
         };
         if status == 0 {
             result.count = 0;
+            result.numeric_count = 0;
+            result.number_offset = 0;
             return Ok(result);
-        }
-        if b[0x70] != 0 {
-            return Err(Error::Unsupported);
         }
         let mode = word(b, 0x6e)?;
         let groups = usize::from((mode >> 12) & 3);
@@ -76,7 +81,10 @@ impl Highlights {
                 ty == 0 || ty & 1 != 0
             })
             .ok_or(Error::Unsupported)?;
-        if result.forced_select > result.count || result.forced_action > result.count {
+        if result.numeric_count > result.count
+            || result.forced_select > result.count
+            || result.forced_action > result.count
+        {
             return Err(Error::Value);
         }
         for (n, colours) in result.colours.iter_mut().enumerate() {
@@ -121,6 +129,12 @@ impl Highlights {
             self.buttons.get(usize::from(n - 1))
         }
     }
+    /// Converts user numeric input to a checked local button ID.
+    #[must_use]
+    pub fn numeric_button(&self, number: u16) -> Option<u8> {
+        let local = u8::try_from(number.checked_sub(u16::from(self.number_offset))?).ok()?;
+        (local <= self.numeric_count && self.button(local).is_some()).then_some(local)
+    }
     #[must_use]
     pub fn hit(&self, x: f64, y: f64) -> Option<u8> {
         (1..=self.count).find(|&n| self.button(n).is_some_and(|b| b.bounds.contains(x, y)))
@@ -141,11 +155,25 @@ pub struct Nav {
     pub start: u32,
     pub end: u32,
     pub highlights: Highlights,
+    /// Last sector of a VOBU's sole reference picture, when present.
+    pub single_reference_end: Option<u32>,
+    /// Same-angle interleaved unit metadata, when the DSI ILVU bit is set.
+    pub interleave: Option<Interleave>,
+}
+
+/// DSI `SML_PBI` fields. Addresses use the current NAV sector as their origin.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Interleave {
+    pub start: bool,
+    pub end: bool,
+    pub end_sector: u32,
+    /// None denotes the final interleaved unit.
+    pub next_sector: Option<u32>,
 }
 impl Nav {
     /// Recognizes a DVD NAV sector; other sectors return None.
     /// # Errors
-    /// Rejects malformed recognized NAV sectors and interleaved angle data.
+    /// Rejects malformed recognized NAV sectors and invalid ILVU pointers.
     pub fn sector(b: &[u8]) -> Result<Option<Self>> {
         if b.len() != 2048 {
             return Err(Error::Bounds);
@@ -159,23 +187,111 @@ impl Nav {
         let pci = &b[0x2d..0x400];
         let dsi = &b[0x407..];
         let sector = dword(pci, 0)?;
-        if sector != dword(dsi, 4)? || word(dsi, 0x20)? & 0x4000 != 0 {
-            return Err(Error::Unsupported);
+        if sector != dword(dsi, 4)? {
+            return Err(Error::Value);
         }
+        let flags = word(dsi, 0x20)?;
+        if flags & 0x0fff != 0 || flags & 0xc000 == 0xc000 {
+            return Err(Error::Value);
+        }
+        let interleave = if flags & 0x4000 != 0 {
+            let end_sector = sector.checked_add(dword(dsi, 0x22)?).ok_or(Error::Value)?;
+            let next = dword(dsi, 0x26)?;
+            let next_sector = if next == u32::MAX {
+                None
+            } else {
+                let next = sector.checked_add(next).ok_or(Error::Value)?;
+                if next <= end_sector {
+                    return Err(Error::Value);
+                }
+                Some(next)
+            };
+            Some(Interleave {
+                start: flags & 0x2000 != 0,
+                end: flags & 0x1000 != 0,
+                end_sector,
+                next_sector,
+            })
+        } else {
+            None
+        };
+        let end_sector = sector.checked_add(dword(dsi, 8)?).ok_or(Error::Value)?;
+        let refs = [dword(dsi, 12)?, dword(dsi, 16)?, dword(dsi, 20)?];
+        let mut previous = 0;
+        for offset in refs {
+            if offset != 0 {
+                if offset < previous || offset > end_sector - sector {
+                    return Err(Error::Value);
+                }
+                previous = offset;
+            }
+        }
+        let single_reference_end =
+            (refs[0] != 0 && refs[1] == 0 && refs[2] == 0).then(|| sector + refs[0]);
         Ok(Some(Self {
             sector,
-            end_sector: sector.checked_add(dword(dsi, 8)?).ok_or(Error::Value)?,
+            end_sector,
             vob: word(dsi, 0x18)?,
             cell: dsi[0x1b],
             start: dword(pci, 0xc)?,
             end: dword(pci, 0x10)?,
             highlights: Highlights::parse(pci)?,
+            single_reference_end,
+            interleave,
         }))
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn independent_reference_boundaries_reject_overflow_and_out_of_vobu_addresses() {
+        let data = include_bytes!("../../../testdata/generated/nav/stills.bin");
+        for (index, expected) in [Some(104), None, None].into_iter().enumerate() {
+            let nav = Nav::sector(&data[index * 2048..(index + 1) * 2048])
+                .unwrap()
+                .unwrap();
+            assert_eq!(nav.single_reference_end, expected);
+        }
+        for index in 3..6 {
+            assert!(Nav::sector(&data[index * 2048..(index + 1) * 2048]).is_err());
+        }
+    }
+    #[test]
+    fn independent_numeric_pages_keep_local_references_and_wide_numbers() {
+        let data = include_bytes!("../../../testdata/generated/nav/buttons.bin");
+        for (index, offset) in [5, 10, 255, 255].into_iter().enumerate() {
+            let nav = Nav::sector(&data[index * 2048..(index + 1) * 2048])
+                .unwrap()
+                .unwrap();
+            let h = nav.highlights;
+            assert_eq!(h.number_offset, offset);
+            assert_eq!(h.forced_select, 2);
+            assert_eq!(h.button(1).unwrap().neighbours[1], 2);
+            assert_eq!(h.hit(1.0, 51.0), Some(1));
+            assert_eq!(h.numeric_button(u16::from(offset) + 1), Some(1));
+            assert_eq!(h.numeric_button(u16::from(offset)), None);
+            assert_eq!(h.numeric_button(0), None);
+            assert_eq!(h.numeric_button(u16::MAX), None);
+            assert_eq!(
+                h.numeric_button(u16::from(offset) + u16::from(h.numeric_count) + 1),
+                None
+            );
+            if index == 3 {
+                assert_eq!(h.numeric_button(291), Some(36));
+            }
+        }
+        let mut pci = data[0x2d..0x400].to_vec();
+        pci[0x72] = 7;
+        assert_eq!(Highlights::parse(&pci), Err(Error::Value));
+        pci[0x72] = 0;
+        assert_eq!(Highlights::parse(&pci).unwrap().numeric_button(6), None);
+        pci[0x74] = 7;
+        assert_eq!(Highlights::parse(&pci), Err(Error::Value));
+        pci[0x74] = 2;
+        pci[0x8e + 7] = 7;
+        assert_eq!(Highlights::parse(&pci), Err(Error::Value));
+    }
     #[test]
     fn independent_button_bits_and_references() {
         let mut p = [0; 979];

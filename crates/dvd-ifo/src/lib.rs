@@ -194,6 +194,13 @@ impl<'a> VideoManager<'a> {
         self.title_sets
     }
 
+    /// Returns the VMG category byte that marks forbidden regions.
+    /// Source: `DVDInfo` IFO headers, VMG category at 0x22, byte 1.
+    #[must_use]
+    pub fn prohibited_regions(self) -> u8 {
+        self.file.bytes[0x23]
+    }
+
     /// Returns a title by its one-based disc number.
     ///
     /// # Errors

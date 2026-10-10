@@ -472,6 +472,8 @@ mod tests {
         highlight.buttons[0].colour = 1;
         highlight.colours[0] = [1, 2];
         let nav = Nav {
+            single_reference_end: None,
+            interleave: None,
             sector: 0,
             end_sector: 1,
             vob: 1,
@@ -548,6 +550,8 @@ mod tests {
         let h = Highlights::parse(&bytes).unwrap();
         let mut overlays = Overlays::default();
         overlays.nav.push_back(Nav {
+            single_reference_end: None,
+            interleave: None,
             sector: 0,
             end_sector: 1,
             vob: 1,
@@ -873,6 +877,8 @@ mod subtitle_pipeline_tests {
         assert!(SubtitlePipeline::with_nav_limit(None, MAX_BYTES, 65).is_err());
         let mut pipeline = SubtitlePipeline::with_nav_limit(None, MAX_BYTES, 2).unwrap();
         let nav = |start| Nav {
+            single_reference_end: None,
+            interleave: None,
             sector: start,
             end_sector: start,
             vob: 1,
@@ -1037,6 +1043,8 @@ mod menu_input_tests {
                 end: 1000,
                 selection_end: 900,
                 count: 2,
+                number_offset: 0,
+                numeric_count: 2,
                 forced_select: 0,
                 forced_action: 0,
                 buttons,

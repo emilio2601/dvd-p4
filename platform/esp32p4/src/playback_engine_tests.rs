@@ -536,6 +536,8 @@ fn menu_highlight_is_forced_output_without_forced_spu() {
         ..Button::default()
     };
     let nav = Nav {
+        single_reference_end: None,
+        interleave: None,
         sector: 0,
         end_sector: 1,
         vob: 1,
@@ -543,6 +545,8 @@ fn menu_highlight_is_forced_output_without_forced_spu() {
         start: 0,
         end: 1,
         highlights: Highlights {
+            number_offset: 0,
+            numeric_count: 1,
             status: 1,
             start: 0,
             end: 1,
