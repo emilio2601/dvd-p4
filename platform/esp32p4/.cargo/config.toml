@@ -23,3 +23,7 @@ build-std = ["std", "panic_abort"]
 MCU = "esp32p4"
 ESP_IDF_VERSION = "v6.1"
 ESP_IDF_TOOLS_INSTALL_DIR = "workspace"
+
+# esp-idf-sys builds CMake in OUT_DIR. Copy the tracked custom partition table.
+ESP_IDF_GLOB_PARTITIONS_BASE = { value = ".", relative = true }
+ESP_IDF_GLOB_PARTITIONS_FILE = "/partitions.csv"

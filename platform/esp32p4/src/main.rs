@@ -10,8 +10,11 @@ use dvd_p4_mpeg2::DecodeLimits;
 
 #[cfg(feature = "playback-proxy")]
 mod async_log;
+#[cfg(feature = "css-benchmark")]
+mod css_benchmark;
 #[cfg(any(
     feature = "usb-test",
+    feature = "css-benchmark",
     feature = "playback-profile",
     feature = "playback-proxy"
 ))]
@@ -84,6 +87,8 @@ fn main() {
         );
         print_memory();
     }
+    #[cfg(feature = "css-benchmark")]
+    css_benchmark::run();
     #[cfg(feature = "usb-test")]
     usb_stream::run_server();
     #[cfg(feature = "mmc-proxy")]

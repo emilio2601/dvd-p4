@@ -18,6 +18,7 @@ unsafe_code = "deny"
 [features]
 default = []
 usb-test = []
+css-benchmark = []
 mmc-proxy = []
 playback-proxy = []
 playback-profile = ["playback-proxy", "dvd-p4-mp2/profile"]
@@ -37,6 +38,7 @@ debug = true
 opt-level = 1
 
 [dependencies]
+dvd-p4-css = { path = "../../crates/css" }
 dvd-p4-cea608 = { path = "../../crates/cea608" }
 dvd-p4-ac3 = { path = "../../crates/ac3", features = ["f32-synthesis"] }
 dvd-p4-dts = { path = "../../crates/dts", features = ["f32-synthesis"] }

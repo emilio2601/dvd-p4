@@ -18,6 +18,7 @@ static INTERNAL_FREE_MIN: AtomicUsize = AtomicUsize::new(usize::MAX);
 static INTERNAL_LARGEST_MIN: AtomicUsize = AtomicUsize::new(usize::MAX);
 
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(not(feature = "playback-proxy"), allow(dead_code))]
 pub struct MemorySnapshot {
     pub internal_free: usize,
     pub internal_largest: usize,
@@ -61,10 +62,10 @@ pub fn record(stage: &'static str, current: MemorySnapshot) {
     INTERNAL_FREE_MIN.fetch_min(current.internal_free, Ordering::Relaxed);
     INTERNAL_LARGEST_MIN.fetch_min(current.internal_largest, Ordering::Relaxed);
     let mut pending = PENDING.lock().unwrap();
-    if let Some((pending_stage, pending_sample)) = pending.take() {
-        if !emit(pending_stage, pending_sample) {
-            *pending = Some((pending_stage, pending_sample));
-        }
+    if let Some((pending_stage, pending_sample)) = pending.take()
+        && !emit(pending_stage, pending_sample)
+    {
+        *pending = Some((pending_stage, pending_sample));
     }
     if pending.is_none() && !emit(stage, current) {
         *pending = Some((stage, current));

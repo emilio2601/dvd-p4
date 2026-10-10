@@ -19,18 +19,22 @@ CONFIG_ESP_MAIN_TASK_AFFINITY_CPU0=y
 # Hardware discovered on 2026-09-02 with espflash 4.5.0 and espefuse 4.12.0.
 # The attached rev-3.1 ESP32-P4 has 16 MiB SPI flash and a 32 MiB in-package
 # Hex PSRAM die. ESP-IDF exposes 250 MHz only for revision-3-or-newer P4s, so
-# this remains a supported, silicon-gated configuration. Keep general-purpose
-# malloc in internal RAM; platform-owned buffers opt into PSRAM explicitly
-# through the capability allocator.
+# this remains a supported, silicon-gated configuration. Small malloc requests
+# prefer internal RAM and can fall back to PSRAM. The navigation queue outgrew
+# fragmented internal RAM on an authored menu. Keep 32 KiB for internal/DMA
+# requests; large platform buffers use the PSRAM capability allocator.
 CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
 CONFIG_ESPTOOLPY_FLASHSIZE="16MB"
-# The proxy image exceeds the default 1 MiB app partition. The ESP-IDF
-# large-app layout provides 1500 KiB at the same 0x10000 app offset.
-CONFIG_PARTITION_TABLE_SINGLE_APP_LARGE=y
+# The playback image needs more than the 1500 KiB built-in layout.
+# Keep the app at 0x10000 and reserve 2 MiB of the 16 MiB flash.
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
 CONFIG_SPIRAM=y
 CONFIG_SPIRAM_MODE_HEX=y
 CONFIG_SPIRAM_SPEED_250M=y
-CONFIG_SPIRAM_USE_CAPS_ALLOC=y
+CONFIG_SPIRAM_USE_MALLOC=y
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=16384
+CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=32768
 CONFIG_SPIRAM_MEMTEST=y
 CONFIG_SPIRAM_XIP_FROM_PSRAM=y
 CONFIG_CACHE_L2_CACHE_256KB=y
