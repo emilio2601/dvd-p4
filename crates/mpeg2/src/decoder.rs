@@ -461,6 +461,67 @@ where
         Ok(DecodeProgress { consumed, status })
     }
 
+    /// Releases a complete frame I-picture at a container-confirmed picture end.
+    ///
+    /// The caller must supply the complete final slice and drain `step` events
+    /// first. Only temporal reference zero is eligible: no earlier picture in
+    /// its GOP can follow it in coded order (H.262 6.3.9, 7.12). Field pictures,
+    /// P/B pictures, incomplete prefixes, and pending events return `false`.
+    /// References and elementary-stream offsets remain valid for later input.
+    ///
+    /// # Errors
+    /// Returns a permanent slice or coverage error for an invalid boundary.
+    pub fn release_intra_picture(
+        &mut self,
+        mut emit: impl FnMut(VideoEvent<Store::SharedFrame>),
+    ) -> Result<bool, StreamingDecodeError<Store::Error>> {
+        if self.events.slots[0].is_some() {
+            return Ok(false);
+        }
+        if matches!(self.state.assembly, FrameAssembly::Idle) {
+            let released = self.state.anchors.release_intra(&mut emit);
+            if released {
+                self.state.header.close_frame_boundary();
+            }
+            return Ok(released);
+        }
+        let FrameAssembly::Decoding(active) = &self.state.assembly else {
+            return Ok(false);
+        };
+        if active.picture.coding_type != crate::PictureCodingType::I
+            || active.picture.temporal_reference != 0
+            || active.coding.picture_structure != PictureStructure::Frame
+        {
+            return Ok(false);
+        }
+        let Some(assembler) = self.assembler.as_mut().filter(|a| a.holds_slice()) else {
+            return Ok(false);
+        };
+        let position = assembler.position();
+        let mut result = Ok(());
+        assembler.finish_unit(|unit| {
+            result = self.state.process_unit(
+                unit,
+                None,
+                &mut self.profiler,
+                &mut self.quantizer,
+                &mut self.idct,
+                &mut self.motion_kernel,
+                &mut self.parallel_worker,
+                &mut emit,
+            );
+        })?;
+        result?;
+        self.state.complete_picture(
+            StreamPosition::byte(position),
+            &mut self.profiler,
+            &mut self.parallel_worker,
+            &mut emit,
+        )?;
+        self.state.header.close_frame_boundary();
+        Ok(self.state.anchors.release_intra(&mut emit))
+    }
+
     /// Advances clean-EOF processing by at most one event.
     ///
     /// # Errors

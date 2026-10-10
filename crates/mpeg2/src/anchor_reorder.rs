@@ -240,6 +240,31 @@ where
         Ok(())
     }
 
+    /// Publishes a caller-checked earliest I-picture while retaining references.
+    #[allow(
+        dead_code,
+        reason = "standalone state-machine tests include this module without decoder gating"
+    )]
+    pub(crate) fn release_intra(&mut self, emit: &mut impl FnMut(VideoEvent<Frame>)) -> bool {
+        if let Some(anchor) = self.future.as_mut()
+            && anchor.pending_output
+            && anchor.frame.syntax.kind() == Ok(CodedFrameKind::I)
+            && anchor.frame.syntax.second_picture().is_none()
+            && anchor
+                .frame
+                .syntax
+                .first_picture()
+                .header
+                .temporal_reference
+                == 0
+        {
+            emit(VideoEvent::Frame(anchor.frame.clone()));
+            anchor.pending_output = false;
+            return true;
+        }
+        false
+    }
+
     /// Flushes the last delayed anchor before the sequence-end event.
     pub(crate) fn end(
         &mut self,

@@ -1332,3 +1332,123 @@ fn propagates_caller_allocation_failure_without_emission() {
         })
     ));
 }
+
+
+#[test]
+fn container_boundary_releases_intra_without_eof_or_duplicate_and_keeps_p_references() {
+    let bytes = fixture_bytes(PROGRESSIVE_P_MOTION_32_HEX);
+    let second = start_code_offsets(&bytes)
+        .into_iter()
+        .filter(|&at| bytes[at + 3] == 0)
+        .nth(1)
+        .unwrap();
+    let expected = decode_events(&bytes);
+    let mut decoder = Mpeg2Decoder::new(DecodeLimits::default(), VecFrameStore);
+    let mut actual = Vec::new();
+    decoder
+        .push(&bytes[..second], |event| actual.push(event))
+        .unwrap();
+    assert!(!actual.iter().any(|e| matches!(e, VideoEvent::Frame(_))));
+    assert!(
+        decoder
+            .release_intra_picture(|event| actual.push(event))
+            .unwrap()
+    );
+    assert_eq!(
+        actual
+            .iter()
+            .filter(|e| matches!(e, VideoEvent::Frame(_)))
+            .count(),
+        1
+    );
+    assert!(
+        !decoder
+            .release_intra_picture(|event| actual.push(event))
+            .unwrap()
+    );
+    decoder
+        .push(&bytes[second..], |event| actual.push(event))
+        .unwrap();
+    decoder.finish(|event| actual.push(event)).unwrap();
+    assert_eq!(actual, expected);
+}
+
+
+#[test]
+fn container_hint_keeps_reordered_and_incomplete_pictures_on_the_normal_path() {
+    let mut bytes = fixture_bytes(GRAY_16_HEX);
+    bytes.truncate(bytes.len() - 4); // omit sequence end
+    let picture = start_code_offsets(&bytes)
+        .into_iter()
+        .find(|&at| bytes[at + 3] == 0)
+        .unwrap();
+    bytes[picture + 5] |= 0x40; // temporal_reference = 1, H.262 6.2.3
+    let mut decoder = Mpeg2Decoder::new(DecodeLimits::default(), VecFrameStore);
+    decoder.push(&bytes, |_| {}).unwrap();
+    assert!(
+        !decoder
+            .release_intra_picture(|_| panic!("no early output"))
+            .unwrap()
+    );
+    let mut frames = 0;
+    decoder
+        .finish(|event| frames += usize::from(matches!(event, VideoEvent::Frame(_))))
+        .unwrap();
+    assert_eq!(frames, 1);
+
+    let mut bytes = fixture_bytes(GRAY_16_HEX);
+    bytes.truncate(bytes.len() - 4);
+    bytes.extend([0, 0, 1]); // start code split across sectors
+    let mut decoder = Mpeg2Decoder::new(DecodeLimits::default(), VecFrameStore);
+    decoder.push(&bytes, |_| {}).unwrap();
+    assert!(
+        !decoder
+            .release_intra_picture(|_| panic!("no early output"))
+            .unwrap()
+    );
+    decoder.push(&[0xb7], |_| {}).unwrap();
+    decoder.finish(|_| {}).unwrap();
+}
+
+
+#[test]
+fn container_boundary_also_releases_picture_before_pending_sequence_end_unit() {
+    let bytes = fixture_bytes(GRAY_16_HEX);
+    let mut decoder = Mpeg2Decoder::new(DecodeLimits::default(), VecFrameStore);
+    let mut frames = 0;
+    decoder
+        .push(&bytes, |event| {
+            frames += usize::from(matches!(event, VideoEvent::Frame(_)));
+        })
+        .unwrap();
+    assert_eq!(frames, 0);
+    assert!(
+        decoder
+            .release_intra_picture(
+                |event| frames += usize::from(matches!(event, VideoEvent::Frame(_)))
+            )
+            .unwrap()
+    );
+    assert_eq!(frames, 1);
+    decoder
+        .finish(|event| frames += usize::from(matches!(event, VideoEvent::Frame(_))))
+        .unwrap();
+    assert_eq!(frames, 1);
+}
+
+
+#[test]
+fn false_container_boundary_followed_by_more_slices_returns_an_error() {
+    let mut bytes = fixture_bytes(GRAY_16_HEX);
+    bytes.truncate(bytes.len() - 4);
+    let slice = start_code_offsets(&bytes)
+        .into_iter()
+        .find(|&at| bytes[at + 3] == 1)
+        .unwrap();
+    let mut decoder = Mpeg2Decoder::new(DecodeLimits::default(), VecFrameStore);
+    decoder.push(&bytes, |_| {}).unwrap();
+    assert!(decoder.release_intra_picture(|_| {}).unwrap());
+    let mut continuation = bytes[slice..].to_vec();
+    continuation.extend([0, 0, 1, 0xb7]);
+    assert!(decoder.push(&continuation, |_| {}).is_err());
+}

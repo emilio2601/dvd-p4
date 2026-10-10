@@ -182,6 +182,7 @@ enum NextPicture {
     Any,
     Anchor,
     Intra,
+    ContainerFrameComplete,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -220,6 +221,13 @@ struct CurrentPicture {
 }
 
 impl HeaderState {
+    /// The container closed a fully reconstructed frame picture.
+    pub(crate) fn close_frame_boundary(&mut self) {
+        self.current_picture = None;
+        self.picture_coding = false;
+        self.saw_slice = false;
+        self.next_picture = NextPicture::ContainerFrameComplete;
+    }
     pub(crate) const fn new(limits: DecodeLimits) -> Self {
         Self {
             limits,
@@ -717,7 +725,10 @@ impl HeaderState {
             }
             .into());
         }
-        if !(self.ended || self.picture_coding && self.saw_slice) {
+        if !(self.ended
+            || self.next_picture == NextPicture::ContainerFrameComplete
+            || self.picture_coding && self.saw_slice)
+        {
             return Err(incomplete_stream(position, StreamExpectation::EndOfStream));
         }
         Ok(())

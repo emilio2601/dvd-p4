@@ -51,6 +51,13 @@ impl StartCodeUnitAssembler {
         self.absolute_offset
     }
 
+    pub(crate) fn holds_slice(&self) -> bool {
+        self.pending_prefix.is_none()
+            && self
+                .current_start_code
+                .is_some_and(|code| (1..=0xaf).contains(&code.code))
+    }
+
     /// Configured maximum payload bytes retained for one unit.
     #[must_use]
     pub const fn max_unit_bytes(&self) -> usize {
@@ -304,7 +311,15 @@ impl StartCodeUnitAssembler {
     /// Returns [`DecodeError::Incomplete`] if the stream ends after a complete
     /// `00 00 01` prefix but before its code byte, or [`DecodeError::Limit`] if
     /// trailing payload bytes exceed the configured maximum.
-    pub fn finish(mut self, mut emit: impl FnMut(StartCodeUnit<'_>)) -> Result<(), DecodeError> {
+    pub fn finish(mut self, emit: impl FnMut(StartCodeUnit<'_>)) -> Result<(), DecodeError> {
+        self.finish_unit(emit)
+    }
+
+    /// Closes a container-confirmed unit boundary without changing byte offsets.
+    pub(crate) fn finish_unit(
+        &mut self,
+        mut emit: impl FnMut(StartCodeUnit<'_>),
+    ) -> Result<(), DecodeError> {
         if let Some(prefix_offset) = self.pending_prefix {
             return Err(IncompleteError {
                 position: StreamPosition::byte(prefix_offset.saturating_add(3)),
@@ -322,12 +337,15 @@ impl StartCodeUnitAssembler {
             self.push_payload_byte(0, first_zero_offset.saturating_add(u64::from(index)))?;
         }
 
-        if let Some(start_code) = self.current_start_code {
+        self.zero_count = 0;
+        if let Some(start_code) = self.current_start_code.take() {
             emit(StartCodeUnit {
                 start_code,
                 payload: &self.payload,
             });
         }
+        self.payload.clear();
+        self.payload_len = 0;
         Ok(())
     }
 
