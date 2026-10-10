@@ -20,11 +20,9 @@ mod tests {
             b_pictures: usize,
         }
         impl Observer for Capture {
-            fn captions(&mut self, pairs: [Option<[u8; 2]>; 2]) {
-                for (field, pair) in pairs.into_iter().enumerate() {
-                    if let Some(pair) = pair {
-                        self.decoder.push(field, pair);
-                    }
+            fn captions(&mut self, fields: &[dvd_p4_cea608::Field]) {
+                for field in fields {
+                    self.decoder.push(usize::from(field.index), field.pair);
                 }
             }
             fn video(

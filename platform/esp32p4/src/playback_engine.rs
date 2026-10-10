@@ -4265,7 +4265,7 @@ fn emit_frame(
             let snapshot = match captions.picture_with(
                 frame.syntax.first_picture().header.position.byte_offset,
                 frame.syntax.first_picture().header.temporal_reference,
-                timestamp.duration_90khz,
+                frame.presentation,
                 PsramCaptionScreens::try_snapshot,
             ) {
                 Ok(snapshot) => snapshot,

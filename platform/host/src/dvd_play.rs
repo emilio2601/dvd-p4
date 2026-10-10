@@ -251,9 +251,9 @@ impl Observer for Output<'_> {
     fn reset_captions(&mut self) {
         self.captions = dvd_p4_cea608::Decoder::default();
     }
-    fn captions(&mut self, pairs: [Option<[u8; 2]>; 2]) {
-        for (field, pair) in pairs.into_iter().enumerate() {
-            self.captions.push(field, pair.unwrap_or([0x80; 2]));
+    fn captions(&mut self, fields: &[dvd_p4_cea608::Field]) {
+        for field in fields {
+            self.captions.push(usize::from(field.index), field.pair);
         }
     }
     fn nav(&mut self, nav: dvd_p4_dvd_menu::nav::Nav) -> io::Result<()> {
@@ -1617,11 +1617,23 @@ mod tests {
         };
         // Paint-on then hidden pop-on text, independently specified odd parity.
         for pair in [[0x94, 0x29], [0xc8, 0x49], [0x94, 0x20], [0xc8, 0x49]] {
-            output.captions([Some(pair), Some(pair)]);
+            output.captions(&[
+                dvd_p4_cea608::Field { index: 0, pair },
+                dvd_p4_cea608::Field { index: 1, pair },
+            ]);
         }
         assert!(output.captions.screens()[0].iter().any(|c| c.glyph == 'H'));
         output.reset_captions();
-        output.captions([Some([0x94, 0x2f]); 2]);
+        output.captions(&[
+            dvd_p4_cea608::Field {
+                index: 0,
+                pair: [0x94, 0x2f],
+            },
+            dvd_p4_cea608::Field {
+                index: 1,
+                pair: [0x94, 0x2f],
+            },
+        ]);
         assert_eq!(
             output.captions.screens(),
             [[dvd_p4_cea608::Cell::EMPTY; 480]; 4]

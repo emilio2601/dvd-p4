@@ -134,7 +134,7 @@ pub(crate) trait Observer {
         Ok(())
     }
     fn reset_captions(&mut self) {}
-    fn captions(&mut self, _pairs: [Option<[u8; 2]>; 2]) {}
+    fn captions(&mut self, _fields: &[dvd_p4_cea608::Field]) {}
     fn nav(&mut self, _nav: dvd_p4_dvd_menu::nav::Nav) -> io::Result<()> {
         Ok(())
     }
@@ -561,7 +561,7 @@ impl VideoOutput {
             match self.captions.picture(
                 frame.syntax.first_picture().header.position.byte_offset,
                 frame.syntax.first_picture().header.temporal_reference,
-                pts.duration_90khz,
+                frame.presentation,
             ) {
                 Ok(pairs) => observer.captions(pairs),
                 Err(error) => {

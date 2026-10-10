@@ -1,4 +1,4 @@
-//! DVD caption packets and fixed CEA-608 memories. Sources: docs/CEA608.md.
+//! DVD caption packets and fixed CEA-608 memories. Sources: `docs/DVD_NAVIGATION.md`.
 #![no_std]
 
 /// Invalid or unsupported DVD wrapper.
@@ -30,8 +30,15 @@ pub type Screen = [Cell; 480];
 /// One DVD GOP caption packet, without the MPEG start code.
 #[derive(Clone, Debug)]
 pub struct Packet {
-    pub frames: u8,
-    pairs: [[Option<[u8; 2]>; 2]; 15],
+    count: u8,
+    fields: [Field; 63],
+}
+/// One line-21 field entry in transmission order.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Field {
+    /// Field 1 is index 0; field 2 is index 1.
+    pub index: u8,
+    pub pair: [u8; 2],
 }
 impl Packet {
     /// # Errors
@@ -43,39 +50,43 @@ impl Packet {
         if bytes.len() < 5 {
             return Err(Error::Bounds);
         }
-        if bytes[..4] != [0x43, 0x43, 1, 0xf8] || bytes[4] & 0x60 != 0 {
+        if bytes[..4] != [0x43, 0x43, 1, 0xf8] || bytes[4] & 0x40 != 0 {
             return Err(Error::Packet);
         }
-        let frames = (bytes[4] >> 1) & 15;
-        let truncated = usize::from(bytes[4] & 1 != 0);
-        if frames == 0 && truncated != 0 {
-            return Err(Error::Packet);
-        }
-        let count = usize::from(frames) * 2 - truncated;
-        let end = 5 + count * 3;
+        // McPoodle's theneitherworld copy: five-bit pair count plus extra field.
+        let count = ((bytes[4] >> 1) & 31) * 2 + (bytes[4] & 1);
+        let end = 5 + usize::from(count) * 3;
         if bytes.len() < end {
             return Err(Error::Bounds);
         }
         if bytes[end..].iter().any(|b| *b != 0) {
             return Err(Error::Packet);
         }
-        let first = usize::from(bytes[4] & 128 == 0);
+        let first = u8::from(bytes[4] & 128 == 0);
+        let entries = bytes[5..end].as_chunks::<3>().0;
+        let identical_tags = entries.iter().all(|entry| entry[0] == 0xff);
         let mut result = Self {
-            frames,
-            pairs: [[None; 2]; 15],
+            count,
+            fields: [Field {
+                index: 0,
+                pair: [0x80; 2],
+            }; 63],
         };
-        for (n, p) in bytes[5..end].as_chunks::<3>().0.iter().enumerate() {
-            let field = (first + n) % 2;
-            if p[0] != if field == 0 { 0xff } else { 0xfe } {
+        for (n, (p, dst)) in entries.iter().zip(&mut result.fields).enumerate() {
+            let field = first ^ u8::from(n % 2 != 0);
+            if !identical_tags && p[0] != if field == 0 { 0xff } else { 0xfe } {
                 return Err(Error::Packet);
             }
-            result.pairs[n / 2][field] = Some([p[1], p[2]]);
+            *dst = Field {
+                index: field,
+                pair: [p[1], p[2]],
+            };
         }
         Ok(Some(result))
     }
     #[must_use]
-    pub fn frame(&self, n: u16) -> [Option<[u8; 2]>; 2] {
-        self.pairs.get(usize::from(n)).copied().unwrap_or([None; 2])
+    pub fn fields(&self) -> &[Field] {
+        &self.fields[..usize::from(self.count)]
     }
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -24,6 +24,9 @@ struct NullOutput {
     assembly: Assembly,
     overlays: Overlays,
     captions: dvd_p4_cea608::Decoder,
+    caption_fields: u64,
+    caption_resets: u64,
+    caption_visible_frames: u64,
     palette: [u32; 16],
     subpicture: Option<u8>,
     size: Option<(u16, u16)>,
@@ -68,9 +71,14 @@ impl NullOutput {
 }
 
 impl Observer for NullOutput {
-    fn captions(&mut self, pairs: [Option<[u8; 2]>; 2]) {
-        for (field, pair) in pairs.into_iter().enumerate() {
-            self.captions.push(field, pair.unwrap_or([0x80; 2]));
+    fn reset_captions(&mut self) {
+        self.caption_resets += 1;
+        self.captions = dvd_p4_cea608::Decoder::default();
+    }
+    fn captions(&mut self, fields: &[dvd_p4_cea608::Field]) {
+        for field in fields {
+            self.caption_fields += 1;
+            self.captions.push(usize::from(field.index), field.pair);
         }
     }
 
@@ -117,7 +125,15 @@ impl Observer for NullOutput {
             .size
             .ok_or_else(|| io::Error::other("frame before format"))?;
         write_visible_frame(&mut io::sink(), frame.layout, frame.frame.as_ref())?;
-        let _ = self.captions.screens();
+        if self
+            .captions
+            .screens()
+            .iter()
+            .flatten()
+            .any(|cell| cell.glyph != '\0')
+        {
+            self.caption_visible_frames += 1;
+        }
         self.overlays.update(pts.pts_90khz, 1);
         if self.overlays.render_into(
             pts.pts_90khz,
@@ -196,6 +212,9 @@ pub(crate) fn run(options: &Options, seconds: Option<u32>) -> Result<()> {
         assembly: Assembly::default(),
         overlays: Overlays::default(),
         captions: dvd_p4_cea608::Decoder::default(),
+        caption_fields: 0,
+        caption_resets: 0,
+        caption_visible_frames: 0,
         palette: route.palette,
         subpicture: route.subpicture,
         size: None,
@@ -234,6 +253,10 @@ pub(crate) fn run(options: &Options, seconds: Option<u32>) -> Result<()> {
     }
     let media_seconds = media_seconds(output.last_media_ticks);
     let decode_seconds = output.decode_started.elapsed().as_secs_f64();
+    println!(
+        "null captions fields={} resets={} visible_frames={}",
+        output.caption_fields, output.caption_resets, output.caption_visible_frames
+    );
     let headroom = (1.0 - decode_seconds / media_seconds) * 100.0;
     let worst_window = output
         .window_headroom

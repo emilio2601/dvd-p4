@@ -1,11 +1,16 @@
 //! DVD GOP user data associated with pictures before display-order delivery.
-use dvd_p4_cea608::Packet;
-use dvd_p4_mpeg2::{StartCode, StartCodeUnit, StartCodeUnitAssembler};
+use dvd_p4_cea608::{Field, Packet};
+use dvd_p4_mpeg2::{
+    PictureStructure, PresentationCadence, PresentationInfo, StartCode, StartCodeUnit,
+    StartCodeUnitAssembler, parse_picture_coding_extension, parse_picture_header,
+    parse_sequence_extension,
+};
 use std::{collections::VecDeque, io};
 pub struct Extractor {
     units: StartCodeUnitAssembler,
-    groups: VecDeque<(u64, Option<Packet>)>,
+    groups: VecDeque<Group>,
     before_picture: bool,
+    progressive_sequence: Option<bool>,
     disabled: bool,
 }
 impl Default for Extractor {
@@ -14,9 +19,17 @@ impl Default for Extractor {
             units: StartCodeUnitAssembler::new(4 * 1024 * 1024),
             groups: VecDeque::new(),
             before_picture: false,
+            progressive_sequence: None,
             disabled: false,
         }
     }
+}
+struct Group {
+    offset: u64,
+    packet: Option<Packet>,
+    fields: [u8; 1024],
+    reference: Option<u16>,
+    consumed: usize,
 }
 impl Extractor {
     /// Collects GOP caption packets from elementary video bytes.
@@ -40,23 +53,31 @@ impl Extractor {
         let mut result = Ok(());
         let groups = &mut self.groups;
         let before = &mut self.before_picture;
-        self.units
+        let progressive = &mut self.progressive_sequence;
+        let scan = self
+            .units
             .push_selected_with_start_codes(
                 bytes,
-                |code| code == 0xb2,
+                |code| matches!(code, 0x00 | 0xb2 | 0xb5),
                 |unit| {
                     if result.is_ok() {
-                        result = Self::unit(groups, before, unit);
+                        result = Self::unit(groups, before, progressive, unit);
                     }
                 },
                 start_code,
             )
-            .map_err(|e| io::Error::other(format!("CC elementary stream {e:?}")))?;
+            .map_err(|e| io::Error::other(format!("CC elementary stream {e:?}")));
+        let result = scan.and(result);
+        if result.is_err() {
+            self.disabled = true;
+            self.groups.clear();
+        }
         result
     }
     fn unit(
-        groups: &mut VecDeque<(u64, Option<Packet>)>,
+        groups: &mut VecDeque<Group>,
         before: &mut bool,
+        progressive: &mut Option<bool>,
         unit: StartCodeUnit<'_>,
     ) -> io::Result<()> {
         match unit.start_code.code {
@@ -64,10 +85,61 @@ impl Extractor {
                 if groups.len() >= 64 {
                     return Err(io::Error::other("CC GOP queue exceeds 64"));
                 }
-                groups.push_back((unit.start_code.prefix_offset, None));
+                groups.push_back(Group {
+                    offset: unit.start_code.prefix_offset,
+                    packet: None,
+                    fields: [0; 1024],
+                    reference: None,
+                    consumed: 0,
+                });
                 *before = true;
             }
-            0x00 => *before = false,
+            0x00 => {
+                *before = false;
+                if let Some(group) = groups.back_mut().filter(|group| group.packet.is_some()) {
+                    group.reference = Some(
+                        parse_picture_header(unit)
+                            .map_err(|error| {
+                                io::Error::other(format!("CC picture header {error:?}"))
+                            })?
+                            .temporal_reference,
+                    );
+                }
+            }
+            0xb5 if unit.payload.first().is_some_and(|byte| byte >> 4 == 1) => {
+                *progressive = Some(
+                    parse_sequence_extension(unit)
+                        .map_err(|error| {
+                            io::Error::other(format!("CC sequence extension {error:?}"))
+                        })?
+                        .progressive_sequence,
+                );
+            }
+            0xb5 if unit.payload.first().is_some_and(|byte| byte >> 4 == 8) => {
+                if let Some(group) = groups.back_mut().filter(|group| group.packet.is_some()) {
+                    let reference = group
+                        .reference
+                        .take()
+                        .ok_or_else(|| io::Error::other("CC coding extension without picture"))?;
+                    let coding = parse_picture_coding_extension(unit).map_err(|error| {
+                        io::Error::other(format!("CC picture coding {error:?}"))
+                    })?;
+                    let fields = if coding.picture_structure != PictureStructure::Frame {
+                        1
+                    } else if *progressive == Some(true) {
+                        2 * (1 + u8::from(coding.flags.repeat_first_field())
+                            * (1 + u8::from(coding.flags.top_field_first())))
+                    } else {
+                        2 + u8::from(coding.flags.repeat_first_field())
+                    };
+                    let slot = &mut group.fields[usize::from(reference)];
+                    // Opposite field pictures can share a temporal reference.
+                    if *slot != 0 && !(fields == 1 && *slot == 1) {
+                        return Err(io::Error::other("duplicate CC picture timing"));
+                    }
+                    *slot += fields;
+                }
+            }
             0xb2 if *before => {
                 if let Some(packet) = Packet::parse(unit.payload)
                     .map_err(|e| io::Error::other(format!("DVD CC packet {e:?}")))?
@@ -75,45 +147,65 @@ impl Extractor {
                     let group = groups
                         .back_mut()
                         .ok_or_else(|| io::Error::other("CC without GOP"))?;
-                    if group.1.is_some() {
+                    if group.packet.is_some() {
                         return Err(io::Error::other("duplicate CC GOP packet"));
                     }
-                    group.1 = Some(packet);
+                    group.packet = Some(packet);
                 }
             }
             _ => {}
         }
         Ok(())
     }
-    /// Selects caption pairs for a picture in display order.
+    /// Selects field entries for a picture in display order, including skipped
+    /// leading pictures. A partial seek GOP waits for the next complete GOP.
     /// # Errors
     /// Rejects unsupported picture timing and disables subsequent extraction.
     pub fn picture(
         &mut self,
         source: u64,
         temporal: u16,
-        duration: u32,
-    ) -> io::Result<[Option<[u8; 2]>; 2]> {
-        while self.groups.len() > 1 && self.groups[1].0 < source {
+        presentation: PresentationInfo,
+    ) -> io::Result<&[Field]> {
+        while self.groups.len() > 1 && self.groups[1].offset < source {
             self.groups.pop_front();
         }
-        let Some((offset, Some(packet))) = self.groups.front() else {
-            return Ok([None; 2]);
+        let Some(group) = self.groups.front_mut() else {
+            return Ok(&[]);
         };
-        if *offset >= source {
-            return Ok([None; 2]);
+        let Some(packet) = &group.packet else {
+            return Ok(&[]);
+        };
+        if group.offset >= source || self.disabled {
+            return Ok(&[]);
         }
-        if duration != 3003 {
+        let count = match presentation.cadence {
+            PresentationCadence::InterlacedFields { count, .. } => count,
+            PresentationCadence::ProgressiveFrames { count } => count.saturating_mul(2),
+        };
+        let duration = presentation.duration;
+        if count == 0
+            || count > 6
+            || u64::from(duration.numerator) * 60_000
+                != u64::from(duration.denominator) * 1001 * u64::from(count)
+        {
             self.disabled = true;
-            self.groups.clear();
             return Err(io::Error::other(
-                "DVD CC currently requires 29.97 fps without repeated fields",
+                "DVD CC requires the 59.94 Hz field timebase",
             ));
         }
-        if temporal >= u16::from(packet.frames) {
-            return Ok([None; 2]);
+        let preceding = group
+            .fields
+            .get(..usize::from(temporal))
+            .ok_or_else(|| io::Error::other("CC temporal reference exceeds 1023"))?;
+        if preceding.contains(&0) {
+            return Ok(&[]);
         }
-        Ok(packet.frame(temporal))
+        let start: usize = preceding.iter().map(|&count| usize::from(count)).sum();
+        let end = (start + usize::from(count)).min(packet.fields().len());
+        let consumed = group.consumed.min(end);
+        group.consumed = group.consumed.max(end);
+        Ok(&packet.fields()[consumed..end])
     }
 }
 
@@ -139,27 +231,169 @@ pub fn snapshot(decoder: &dvd_p4_cea608::Decoder) -> io::Result<CaptionScreens> 
 }
 
 #[cfg(test)]
+fn test_presentation(count: u8) -> PresentationInfo {
+    PresentationInfo {
+        cadence: PresentationCadence::InterlacedFields {
+            first: dvd_p4_mpeg2::FieldParity::Top,
+            count,
+            progressive_frame: true,
+        },
+        duration: match count {
+            2 => dvd_p4_mpeg2::PictureDuration {
+                numerator: 1001,
+                denominator: 30_000,
+            },
+            3 => dvd_p4_mpeg2::PictureDuration {
+                numerator: 1001,
+                denominator: 20_000,
+            },
+            _ => panic!("test cadence"),
+        },
+    }
+}
+#[cfg(test)]
 mod tests {
     use super::*;
+    const VIDEO: &[u8] = include_bytes!("../../../testdata/generated/captions/telecine.m2v");
+    const REQUESTS: [(u64, u16, u8); 6] = [
+        (55, 0, 3),
+        (99, 1, 2),
+        (121, 2, 3),
+        (77, 3, 2),
+        (179, 0, 2),
+        (201, 1, 3),
+    ];
+    const WORDS: [(u8, [u8; 2]); 15] = [
+        (0, [0x94, 0x29]),
+        (1, [0x94, 0x29]),
+        (0, [0xc8, 0x49]),
+        (1, [0xc2, 0x4f]),
+        (0, [0x94, 0x20]),
+        (1, [0x94, 0x2c]),
+        (0, [0xd9, 0x4f]),
+        (1, [0x80, 0x80]),
+        (0, [0x94, 0x2f]),
+        (1, [0xc7, 0x4f]),
+        (0, [0x94, 0x2c]),
+        (1, [0x94, 0x2c]),
+        (0, [0x94, 0x29]),
+        (1, [0x80, 0x80]),
+        (0, [0xd3, 0xd9]),
+    ];
     #[test]
-    fn extraction_survives_every_split_and_selects_display_index() {
-        let bytes = [
-            0, 0, 1, 0xb8, 0, 8, 0, 0x40, 0, 0, 1, 0xb2, 0x43, 0x43, 1, 0xf8, 0x84, 0xff, 0x94,
-            0x20, 0xfe, 0x80, 0x80, 0xff, 0xc8, 0x49, 0xfe, 0x80, 0x80, 0, 0, 1, 0, 0, 0, 0, 0, 0,
-            0, 1, 1,
-        ];
-        for split in 0..=bytes.len() {
-            let mut e = Extractor::default();
-            e.push(&bytes[..split]).unwrap();
-            e.push(&bytes[split..]).unwrap();
-            assert_eq!(e.picture(34, 1, 3003).unwrap()[0], Some([0xc8, 0x49]));
-            assert_eq!(e.picture(34, 0, 3003).unwrap()[0], Some([0x94, 0x20]));
-            assert!(e.picture(34, 0, 4504).is_err());
-            // A later ordinary picture cannot restart a partially decoded service.
-            e.push(&bytes).unwrap();
-            assert_eq!(e.picture(34, 0, 3003).unwrap(), [None; 2]);
-            assert_eq!(e.picture(34, 0, 4505).unwrap(), [None; 2]);
+    fn telecine_field_words_follow_display_order_at_every_byte_split() {
+        for split in 0..=VIDEO.len() {
+            let mut extractor = Extractor::default();
+            extractor.push(&VIDEO[..split]).unwrap();
+            extractor.push(&VIDEO[split..]).unwrap();
+            let mut at = 0;
+            for (source, reference, count) in REQUESTS {
+                let words: Vec<_> = extractor
+                    .picture(source, reference, test_presentation(count))
+                    .unwrap()
+                    .iter()
+                    .map(|field| (field.index, field.pair))
+                    .collect();
+                assert_eq!(words, WORDS[at..at + usize::from(count)], "split {split}");
+                at += usize::from(count);
+                assert!(
+                    extractor
+                        .picture(source, reference, test_presentation(count))
+                        .unwrap()
+                        .is_empty()
+                );
+            }
         }
+    }
+    #[test]
+    fn skipped_leading_pictures_replay_commands_and_partial_seek_gop_waits() {
+        let mut extractor = Extractor::default();
+        extractor.push(VIDEO).unwrap();
+        let words: Vec<_> = extractor
+            .picture(121, 2, test_presentation(3))
+            .unwrap()
+            .iter()
+            .map(|field| (field.index, field.pair))
+            .collect();
+        assert_eq!(words, WORDS[..8]);
+        // Remove the first coded picture, as at a partial open-GOP seek anchor.
+        let partial = [&VIDEO[..51], &VIDEO[73..]].concat();
+        let mut extractor = Extractor::default();
+        extractor.push(&partial).unwrap();
+        assert!(
+            extractor
+                .picture(77, 1, test_presentation(2))
+                .unwrap()
+                .is_empty()
+        );
+        let words: Vec<_> = extractor
+            .picture(157, 0, test_presentation(2))
+            .unwrap()
+            .iter()
+            .map(|field| (field.index, field.pair))
+            .collect();
+        assert_eq!(words, WORDS[10..12]);
+    }
+    #[test]
+    fn hidden_text_and_extra_field_restore_during_seek_preroll() {
+        let mut pipeline = Pipeline::default();
+        pipeline.push(VIDEO).unwrap();
+        let expected = [
+            ("HI", ""),
+            ("HI", "BO"),
+            ("HI", ""),
+            ("YO", "GO"),
+            ("", ""),
+            ("SY", ""),
+        ];
+        for ((source, reference, count), (cc1, cc3)) in REQUESTS.into_iter().zip(expected) {
+            // The engine calls this before the pre-roll presentation gate.
+            let screens = pipeline
+                .picture_with(source, reference, test_presentation(count), snapshot)
+                .unwrap();
+            let text = |channel: usize| {
+                screens.as_ref().map_or(String::new(), |screens| {
+                    screens[channel]
+                        .iter()
+                        .filter(|cell| cell.glyph != '\0')
+                        .map(|cell| cell.glyph)
+                        .collect::<String>()
+                })
+            };
+            assert_eq!(text(0), cc1);
+            assert_eq!(text(2), cc3);
+        }
+        let mut restart = Pipeline::default();
+        restart.push(&VIDEO[139..]).unwrap();
+        assert!(
+            restart
+                .picture_with(40, 0, test_presentation(2), snapshot)
+                .unwrap()
+                .is_none()
+        );
+        let restored = restart
+            .picture_with(62, 1, test_presentation(3), snapshot)
+            .unwrap()
+            .unwrap();
+        assert_eq!(restored[0][448].glyph, 'S');
+        assert_eq!(restored[0][449].glyph, 'Y');
+    }
+    #[test]
+    fn unsupported_field_timebase_disables_only_caption_extraction() {
+        let mut extractor = Extractor::default();
+        extractor.push(VIDEO).unwrap();
+        let mut pal = test_presentation(2);
+        pal.duration = dvd_p4_mpeg2::PictureDuration {
+            numerator: 1,
+            denominator: 25,
+        };
+        assert!(extractor.picture(55, 0, pal).is_err());
+        assert!(
+            extractor
+                .picture(55, 0, test_presentation(3))
+                .unwrap()
+                .is_empty()
+        );
     }
 }
 
@@ -265,28 +499,28 @@ impl<S: std::ops::DerefMut<Target = dvd_p4_cea608::Decoder>> Pipeline<S> {
         &mut self,
         source: u64,
         temporal: u16,
-        duration: u32,
+        presentation: PresentationInfo,
         capture: impl FnOnce(&dvd_p4_cea608::Decoder) -> io::Result<T>,
     ) -> io::Result<Option<T>> {
         if self.disabled {
             return Ok(None);
         }
-        let pairs = match self.extractor.picture(source, temporal, duration) {
-            Ok(pairs) => pairs,
+        let fields = match self.extractor.picture(source, temporal, presentation) {
+            Ok(fields) => fields,
             Err(error) => {
                 self.disabled = true;
                 self.decoder = None;
                 return Err(error);
             }
         };
-        if self.decoder.is_none() && pairs.iter().flatten().any(|pair| *pair != [0x80; 2]) {
+        if self.decoder.is_none() && fields.iter().any(|field| field.pair != [0x80; 2]) {
             self.decoder = Some((self.allocate)()?);
         }
         let Some(decoder) = &mut self.decoder else {
             return Ok(None);
         };
-        for (field, pair) in pairs.into_iter().enumerate() {
-            decoder.push(field, pair.unwrap_or([0x80; 2]));
+        for field in fields {
+            decoder.push(usize::from(field.index), field.pair);
         }
         if (0..4)
             .filter_map(|channel| decoder.screen(channel))
@@ -366,13 +600,12 @@ mod storage_tests {
             Err::<Box<dvd_p4_cea608::Decoder>, _>(io::Error::other("platform storage exhausted"))
         });
         pipeline
-            .push(&[
-                0, 0, 1, 0xb8, 0, 8, 0, 0x40, 0, 0, 1, 0xb2, 0x43, 0x43, 1, 0xf8, 0x82, 0xff, 0x94,
-                0x20, 0xfe, 0x80, 0x80, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 1,
-            ])
+            .push(include_bytes!(
+                "../../../testdata/generated/captions/telecine.m2v"
+            ))
             .unwrap();
         let error = pipeline
-            .picture_with(34, 0, 3003, |_| -> io::Result<()> {
+            .picture_with(55, 0, test_presentation(3), |_| -> io::Result<()> {
                 panic!("capture must not run without decoder storage")
             })
             .unwrap_err();
