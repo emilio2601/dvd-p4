@@ -219,6 +219,13 @@ impl<Frame: AsRef<[u8]>> ParallelSliceJob<Frame> {
 
 /// Caller-owned execution for one progressive slice at a time.
 pub trait ParallelSliceWorker<Frame> {
+    /// Selects rows with a repeating pattern instead of the default split.
+    /// True entries request worker rows. None or an empty pattern uses the
+    /// picture-dependent default. Pending work can still require a local row.
+    fn row_pattern(&self) -> Option<&[bool]> {
+        None
+    }
+
     /// Starts one slice in private frame storage.
     ///
     /// # Errors

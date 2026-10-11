@@ -1020,14 +1020,22 @@ where
 
         let width = active.layout.coded_width / 16;
         let row_start = slice.macroblock_row * width;
-        let worker_row = match active.picture.coding_type {
-            crate::PictureCodingType::I => {
-                matches!(slice.macroblock_row % 5, 0 | 2)
+        let worker_row = if let Some(pattern) = parallel_worker
+            .as_deref()
+            .and_then(|worker| worker.row_pattern())
+            .filter(|pattern| !pattern.is_empty())
+        {
+            pattern[usize::from(slice.macroblock_row) % pattern.len()]
+        } else {
+            match active.picture.coding_type {
+                crate::PictureCodingType::I => {
+                    matches!(slice.macroblock_row % 5, 0 | 2)
+                }
+                crate::PictureCodingType::P => {
+                    matches!(slice.macroblock_row % 5, 0 | 2)
+                }
+                crate::PictureCodingType::B => slice.macroblock_row.is_multiple_of(2),
             }
-            crate::PictureCodingType::P => {
-                matches!(slice.macroblock_row % 5, 0 | 2)
-            }
-            crate::PictureCodingType::B => slice.macroblock_row.is_multiple_of(2),
         };
         if active.coding.picture_structure == PictureStructure::Frame
             && worker_row
