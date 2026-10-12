@@ -485,7 +485,7 @@ dvd_p4_pie_copy_bytes:
     addi sp, sp, -16
     sw s11, 0(sp)
     esp.movx.r.cfg s11
-    /* Use the motion kernel's PIE mode for the aligned vector transfers. */
+    /* Preserve CFG; callers align source loads to 16 bytes. */
     andi t4, s11, -241
     ori t4, t4, 3
     esp.movx.w.cfg t4

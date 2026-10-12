@@ -18,10 +18,18 @@ function(dvd_p4_prepend_tinyusb_bindgen_compat)
             "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/include"
         )
     endif()
+    idf_component_get_property(tinyusb_lib espressif__tinyusb COMPONENT_LIB)
+    idf_component_get_property(tinyusb_dir espressif__tinyusb COMPONENT_DIR)
+    # Only the FIFO translation unit uses the platform copy function.
+    set_property(SOURCE "${tinyusb_dir}/src/common/tusb_fifo.c"
+        TARGET_DIRECTORY "${tinyusb_lib}" APPEND PROPERTY
+        COMPILE_DEFINITIONS "memcpy=dvd_p4_tinyusb_copy")
 endfunction()
 
 idf_component_register(
-    SRCS "tinyusb_shim.c"
+    # TinyUSB references the FIFO copy from an earlier static archive.
+    WHOLE_ARCHIVE
+    SRCS "tinyusb_shim.c" "tinyusb_copy.c"
     INCLUDE_DIRS "include"
     REQUIRES espressif__esp_tinyusb esp_timer freertos
 )

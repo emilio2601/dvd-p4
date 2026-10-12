@@ -5,6 +5,8 @@ fn main() {
     let compiler = find_compiler();
     compile_assembly(&compiler, "src/idct_pie.S", "dvd_p4_idct_pie");
     compile_assembly(&compiler, "src/motion_pie.S", "dvd_p4_motion_pie");
+    // The CDC FIFO also needs this symbol in builds with no video decoder.
+    println!("cargo:rustc-link-arg=-Wl,--undefined=dvd_p4_pie_copy_bytes");
 }
 
 fn find_compiler() -> PathBuf {

@@ -376,9 +376,20 @@ fn handle_benchmark(usb: &mut UsbTransport, request: BenchmarkRequest) {
 }
 
 fn handle_self_test(usb: &mut UsbTransport, version: u8) {
-    let response = match runner::validate_target_kernels() {
+    unsafe extern "C" {
+        fn dvd_p4_tinyusb_copy_self_test() -> i32;
+    }
+    // SAFETY: the self-test owns its separate RAM buffers and frees them
+    // before returning. It does not use the live USB FIFOs.
+    let copy_result = unsafe { dvd_p4_tinyusb_copy_self_test() };
+    let checked = if copy_result == 0 {
+        runner::validate_target_kernels()
+    } else {
+        Err(format!("FIFO copy self-test: {copy_result}"))
+    };
+    let response = match checked {
         Ok(report) => format!(
-            "DVDP4-SELFTEST-OK/{version} motion_cases={} idct_cases={} quantization_cases={} result=exact\n",
+            "DVDP4-SELFTEST-OK/{version} motion_cases={} idct_cases={} quantization_cases={} fifo_copy=exact result=exact\n",
             report.motion_cases, report.idct_cases, report.quantization_cases
         ),
         Err(error) => format!("DVDP4-ERR/{version} selftest={}\n", protocol_text(&error)),

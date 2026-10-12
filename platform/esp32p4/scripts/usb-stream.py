@@ -248,7 +248,7 @@ def main() -> int:
     parser.add_argument(
         "--self-test",
         action="store_true",
-        help="run the target motion, IDCT, and quantization oracles without streaming input",
+        help="run FIFO copy checks and target motion, IDCT, and quantization oracles",
     )
     args = parser.parse_args()
 
