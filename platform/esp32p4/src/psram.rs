@@ -56,6 +56,10 @@ impl PsramBuffer {
             .ok_or(PsramAllocationError { requested: len })
     }
 
+    #[cfg_attr(
+        not(any(feature = "usb-test", feature = "playback-proxy")),
+        allow(dead_code)
+    )]
     pub fn try_allocate(len: usize) -> Result<Self, PsramAllocationError> {
         // SAFETY: the capability allocator returns either null or an allocation
         // of `len` initialized bytes suitable for byte access.
@@ -88,6 +92,73 @@ impl Drop for PsramBuffer {
         // SAFETY: the pointer came from `heap_caps_calloc`, has not been freed,
         // and ownership reaches this destructor exactly once.
         unsafe { heap_caps_free(self.pointer.as_ptr().cast::<c_void>()) }
+    }
+}
+
+/// One initialized platform value owned in PSRAM.
+#[cfg(feature = "playback-proxy")]
+pub struct PsramBox<T> {
+    pointer: NonNull<T>,
+}
+// SAFETY: the unique allocation moves with its value and exposes only borrows.
+#[cfg(feature = "playback-proxy")]
+unsafe impl<T: Send> Send for PsramBox<T> {}
+// SAFETY: shared access has the same requirements as shared access to T.
+#[cfg(feature = "playback-proxy")]
+unsafe impl<T: Sync> Sync for PsramBox<T> {}
+#[cfg(feature = "playback-proxy")]
+impl<T> PsramBox<T> {
+    pub fn try_new(value: T) -> Result<Self, PsramAllocationError> {
+        let requested = std::mem::size_of::<T>().max(1);
+        // SAFETY: allocate uniquely owned, correctly aligned storage for T.
+        let raw = unsafe {
+            heap_caps_aligned_calloc(
+                std::mem::align_of::<T>(),
+                1,
+                requested,
+                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT,
+            )
+        };
+        let pointer = NonNull::new(raw.cast::<T>()).ok_or(PsramAllocationError { requested })?;
+        // SAFETY: the allocation has room and alignment for this moved value.
+        unsafe {
+            pointer.as_ptr().write(value);
+        }
+        Ok(Self { pointer })
+    }
+    pub fn into_inner(self) -> T {
+        let owner = std::mem::ManuallyDrop::new(self);
+        // SAFETY: consuming the sole owner moves T out before freeing storage.
+        unsafe {
+            let value = owner.pointer.as_ptr().read();
+            heap_caps_free(owner.pointer.as_ptr().cast());
+            value
+        }
+    }
+}
+#[cfg(feature = "playback-proxy")]
+impl<T> std::ops::Deref for PsramBox<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        // SAFETY: the initialized allocation is live for this shared borrow.
+        unsafe { self.pointer.as_ref() }
+    }
+}
+#[cfg(feature = "playback-proxy")]
+impl<T> std::ops::DerefMut for PsramBox<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        // SAFETY: the unique owner is exclusively borrowed.
+        unsafe { self.pointer.as_mut() }
+    }
+}
+#[cfg(feature = "playback-proxy")]
+impl<T> Drop for PsramBox<T> {
+    fn drop(&mut self) {
+        // SAFETY: drop the sole live value, then free its allocation once.
+        unsafe {
+            self.pointer.as_ptr().drop_in_place();
+            heap_caps_free(self.pointer.as_ptr().cast());
+        }
     }
 }
 
@@ -411,9 +482,17 @@ impl PsramCaptionDecoder {
     #[inline(never)]
     pub fn try_allocate() -> std::io::Result<Self> {
         let mut values = PsramArray::try_allocate(1).map_err(std::io::Error::other)?;
-        values
-            .push(dvd_p4_cea608::Decoder::default())
-            .map_err(|_| std::io::Error::other("caption decoder capacity"))?;
+        // SAFETY: the allocation has one aligned, uniquely owned slot. A
+        // MaybeUninit reference does not require an initialized Decoder.
+        let storage = unsafe {
+            &mut *values
+                .buffer
+                .pointer
+                .as_ptr()
+                .cast::<std::mem::MaybeUninit<dvd_p4_cea608::Decoder>>()
+        };
+        dvd_p4_cea608::Decoder::initialize(storage);
+        values.len = 1;
         Ok(Self(values))
     }
 }
