@@ -10,7 +10,32 @@ fn parity(b: u8) -> u8 {
 fn pair(d: &mut Decoder, field: usize, a: u8, b: u8) {
     d.push(field, [parity(a), parity(b)]);
 }
-
+#[test]
+fn pop_on_duplicate_commands_and_channel_isolation() {
+    let mut storage = core::mem::MaybeUninit::uninit();
+    let d = Decoder::initialize(&mut storage);
+    pair(d, 0, 0x14, 0x20);
+    pair(d, 0, 0x14, 0x20);
+    pair(d, 0, 0x14, 0x70);
+    pair(d, 0, b'H', b'i');
+    assert!(d.screens()[0].iter().all(|c| c.glyph == '\0'));
+    pair(d, 0, 0x14, 0x2f);
+    pair(d, 0, 0x14, 0x2f);
+    assert_eq!(d.screens()[0][448].glyph, 'H');
+    assert_eq!(d.screens()[0][449].glyph, 'i');
+    pair(d, 0, 0x1c, 0x29);
+    pair(d, 0, b'C', b'2');
+    pair(d, 1, 0x14, 0x29);
+    pair(d, 1, b'C', b'3');
+    pair(d, 1, 0x1c, 0x29);
+    pair(d, 1, b'C', b'4');
+    for n in 1..4 {
+        assert_eq!(d.screens()[n][448].glyph, 'C');
+    }
+    assert_eq!(d.screens()[0][448].glyph, 'H');
+    pair(d, 0, 0x14, 0x2c);
+    assert_eq!(d.screens()[0], [Cell::EMPTY; 480]);
+}
 #[test]
 fn paint_roll_move_indent_and_erase() {
     let mut d = Decoder::default();

@@ -246,6 +246,24 @@ pub struct Decoder {
     xds: bool,
 }
 impl Decoder {
+    /// Initializes caller-owned storage without a complete decoder temporary.
+    #[inline(never)]
+    #[allow(unsafe_code)]
+    pub fn initialize(storage: &mut core::mem::MaybeUninit<Self>) -> &mut Self {
+        let decoder = storage.as_mut_ptr();
+        // SAFETY: storage is aligned, uniquely borrowed, and large enough for
+        // Self. Initialize each field before exposing the complete value.
+        unsafe {
+            let channels = core::ptr::addr_of_mut!((*decoder).channels).cast::<Channel>();
+            for index in 0..4 {
+                channels.add(index).write(Channel::default());
+            }
+            core::ptr::addr_of_mut!((*decoder).active).write([0; 2]);
+            core::ptr::addr_of_mut!((*decoder).previous).write([None; 2]);
+            core::ptr::addr_of_mut!((*decoder).xds).write(false);
+            storage.assume_init_mut()
+        }
+    }
     #[must_use]
     pub fn screens(&self) -> [Screen; 4] {
         core::array::from_fn(|n| self.channels[n].shown)
