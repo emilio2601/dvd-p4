@@ -110,6 +110,13 @@ struct LogicalVolume {
     file_set: LongAd,
 }
 
+/// One validated directory identifier. Resolve it on the same mounted volume.
+#[derive(Clone, Copy, Debug)]
+pub struct DirectoryEntry {
+    icb: LongAd,
+    directory: bool,
+}
+
 /// Mounted single-partition UDF 1.02 volume.
 #[derive(Debug)]
 pub struct UdfReader<D> {
@@ -118,7 +125,46 @@ pub struct UdfReader<D> {
     root_icb: LongAd,
 }
 
+/// Validated volume addresses, without sector data. The platform must discard
+/// this record when the medium changes, even if its capacity stays the same.
+#[derive(Clone, Copy, Debug)]
+pub struct MountMetadata {
+    partition: Partition,
+    root_icb: LongAd,
+    block_count: Option<u64>,
+}
+
 impl<D: BlockDevice> UdfReader<D> {
+    /// Retains the parsed volume addresses for another borrow of this medium.
+    pub fn mount_metadata(&self) -> MountMetadata {
+        MountMetadata {
+            partition: self.partition,
+            root_icb: self.root_icb,
+            block_count: self.device.block_count(),
+        }
+    }
+
+    /// Reuses validated addresses on the same medium without reading sectors.
+    /// The platform must first check its media generation.
+    /// # Errors
+    /// Rejects a changed block size or capacity.
+    pub fn from_mount_metadata(
+        device: D,
+        metadata: MountMetadata,
+    ) -> Result<Self, UdfError<D::Error>> {
+        if device.block_size() != DVD_SECTOR_SIZE {
+            return Err(UdfError::InvalidBlockSize(device.block_size()));
+        }
+        if device.block_count() != metadata.block_count {
+            return Err(UdfError::OutOfRange);
+        }
+        Ok(Self {
+            device,
+            partition: metadata.partition,
+            root_icb: metadata.root_icb,
+        })
+    }
+
     /// Mounts the constrained DVD-Video UDF profile from physical LBA 256.
     ///
     /// # Errors
@@ -237,6 +283,41 @@ impl<D: BlockDevice> UdfReader<D> {
         Err(UdfError::NotFound)
     }
 
+    /// Resolves several ASCII child names in one directory scan. Missing
+    /// children have no entry. Storage is bounded by the requested name count.
+    /// # Errors
+    /// Returns a descriptor, directory, path, device, or address error.
+    pub fn find_children<const N: usize>(
+        &mut self,
+        directory: UdfFile,
+        names: &[&str; N],
+    ) -> Result<[Option<UdfFile>; N], UdfError<D::Error>> {
+        if !directory.is_directory() {
+            return Err(UdfError::NotDirectory);
+        }
+        for name in names {
+            if name.is_empty() || name.as_bytes().contains(&b'/') || !name.is_ascii() {
+                return Err(UdfError::Unsupported("path component"));
+            }
+        }
+        let mut entries = [None; N];
+        self.walk_directory(directory, |encoded, bytes| {
+            for (slot, name) in entries.iter_mut().zip(names) {
+                if slot.is_none() && compressed_name_eq(encoded, name.as_bytes())? {
+                    *slot = Some(directory_entry(bytes)?);
+                }
+            }
+            Ok(entries.iter().any(Option::is_none))
+        })?;
+        let mut files = [None; N];
+        for (slot, entry) in files.iter_mut().zip(entries) {
+            if let Some(entry) = entry {
+                *slot = Some(self.resolve_entry(entry)?);
+            }
+        }
+        Ok(files)
+    }
+
     /// Reads whole sectors from a resolved contiguous file extent.
     ///
     /// # Errors
@@ -345,14 +426,61 @@ impl<D: BlockDevice> UdfReader<D> {
         })
     }
 
-    /// Scans a directory of at most [`MAX_DIRECTORY_BLOCKS`] blocks through a
-    /// two-block window, so a File Identifier Descriptor may straddle a block
-    /// boundary.
+    /// Visits live child identifiers in a bounded directory. Names use the raw
+    /// ECMA-167 compressed Unicode representation. Parent/deleted entries are omitted.
+    /// # Errors
+    /// Rejects invalid descriptors, unsupported directory extents, or device errors.
+    pub fn visit_directory(
+        &mut self,
+        directory: UdfFile,
+        mut emit: impl FnMut(&[u8], DirectoryEntry),
+    ) -> Result<(), UdfError<D::Error>> {
+        if !directory.is_directory() {
+            return Err(UdfError::NotDirectory);
+        }
+        self.walk_directory(directory, |name, bytes| {
+            emit(name, directory_entry(bytes)?);
+            Ok(true)
+        })
+    }
+
+    /// Resolves a child obtained from this mounted volume's directory visitor.
+    /// # Errors
+    /// Rejects invalid file descriptors, allocation bounds, or type disagreements.
+    pub fn resolve_entry(&mut self, entry: DirectoryEntry) -> Result<UdfFile, UdfError<D::Error>> {
+        let file = self.read_file_entry(entry.icb)?;
+        if entry.directory != file.is_directory() {
+            return Err(UdfError::Unsupported("directory characteristic mismatch"));
+        }
+        Ok(file)
+    }
+
     fn find_in_directory(
         &mut self,
         directory: UdfFile,
         wanted: &[u8],
     ) -> Result<(LongAd, bool), UdfError<D::Error>> {
+        let mut found = None;
+        self.walk_directory(directory, |name, bytes| {
+            if compressed_name_eq(name, wanted)? {
+                let entry = directory_entry(bytes)?;
+                found = Some((entry.icb, entry.directory));
+                Ok(false)
+            } else {
+                Ok(true)
+            }
+        })?;
+        found.ok_or(UdfError::NotFound)
+    }
+
+    /// Scans a directory of at most [`MAX_DIRECTORY_BLOCKS`] blocks through a
+    /// two-block window, so a File Identifier Descriptor may straddle a block
+    /// boundary.
+    fn walk_directory(
+        &mut self,
+        directory: UdfFile,
+        mut emit: impl FnMut(&[u8], &[u8]) -> Result<bool, UdfError<D::Error>>,
+    ) -> Result<(), UdfError<D::Error>> {
         let blocks = directory.extent_blocks();
         if blocks == 0
             || blocks > MAX_DIRECTORY_BLOCKS
@@ -421,18 +549,14 @@ impl<D: BlockDevice> UdfReader<D> {
             let name = &remaining[name_offset..unpadded];
             let is_parent = characteristics & FID_PARENT != 0;
             let is_deleted = characteristics & FID_DELETED != 0;
-            if !is_parent && !is_deleted && compressed_name_eq(name, wanted)? {
-                let icb = parse_long_ad(remaining, 20)?;
-                if icb.partition_reference != 0 {
-                    return Err(UdfError::Unsupported("child ICB partition reference"));
-                }
-                return Ok((icb, characteristics & FID_DIRECTORY != 0));
+            if !is_parent && !is_deleted && !emit(name, remaining)? {
+                return Ok(());
             }
             offset = offset
                 .checked_add(record_length)
                 .ok_or(UdfError::InvalidLength)?;
         }
-        Err(UdfError::NotFound)
+        Ok(())
     }
 
     /// Fills the window from `first_block` and returns how many blocks it holds.
@@ -524,6 +648,17 @@ fn parse_long_ad<E>(bytes: &[u8], offset: usize) -> Result<LongAd, UdfError<E>> 
         extent_length,
         lbn: PartitionLbn(le_u32(bytes, offset + 4)?),
         partition_reference: le_u16(bytes, offset + 8)?,
+    })
+}
+
+fn directory_entry<E>(bytes: &[u8]) -> Result<DirectoryEntry, UdfError<E>> {
+    let icb = parse_long_ad(bytes, 20)?;
+    if icb.partition_reference != 0 {
+        return Err(UdfError::Unsupported("child ICB partition reference"));
+    }
+    Ok(DirectoryEntry {
+        icb,
+        directory: bytes[18] & FID_DIRECTORY != 0,
     })
 }
 
@@ -694,6 +829,7 @@ mod tests {
     #[derive(Clone, Debug)]
     struct MemoryDisc {
         bytes: Vec<u8>,
+        reads: Vec<u64>,
     }
 
     impl BlockDevice for MemoryDisc {
@@ -708,6 +844,7 @@ mod tests {
         }
 
         fn read_exact_blocks(&mut self, first_lba: u64, dst: &mut [u8]) -> Result<(), Self::Error> {
+            self.reads.push(first_lba);
             if !dst.len().is_multiple_of(SECTOR_BYTES) {
                 return Err(());
             }
@@ -724,6 +861,7 @@ mod tests {
     fn fixture() -> MemoryDisc {
         let mut disc = MemoryDisc {
             bytes: vec![0; IMAGE_BLOCKS * SECTOR_BYTES],
+            reads: Vec::new(),
         };
 
         {
@@ -831,9 +969,77 @@ mod tests {
         assert_eq!(straddling.first_lba, DiscLba(340));
         let second_block = reader.find(&["VIDEO_TS", "VTS_01_0.IFO"]).unwrap();
         assert_eq!(second_block.first_lba, DiscLba(340));
+        let directory = reader.find(&["VIDEO_TS"]).unwrap();
+        reader.device_mut().reads.clear();
+        let children = reader
+            .find_children(directory, &["VTS_01_0.IFO", "MISSING.BIN", "VIDEO_TS.IFO"])
+            .unwrap();
+        assert_eq!(children, [Some(second_block), None, Some(straddling)]);
+        for lba in [331, 332] {
+            assert_eq!(
+                reader
+                    .device_mut()
+                    .reads
+                    .iter()
+                    .filter(|&&read| read == lba)
+                    .count(),
+                1,
+                "each directory sector is read once for all names"
+            );
+        }
+        let mut entries = Vec::new();
+        reader
+            .visit_directory(directory, |name, entry| {
+                entries.push((name.to_vec(), entry));
+            })
+            .unwrap();
+        assert_eq!(entries.len(), 41);
+        assert_eq!(entries[39].0, b"\x08VIDEO_TS.IFO");
+        assert_eq!(reader.resolve_entry(entries[39].1).unwrap(), straddling);
+        assert_eq!(reader.resolve_entry(entries[40].1).unwrap(), second_block);
+        assert_eq!(
+            reader.visit_directory(straddling, |_, _| {}),
+            Err(UdfError::NotDirectory)
+        );
         assert_eq!(
             reader.find(&["VIDEO_TS", "MISSING.BIN"]),
             Err(UdfError::NotFound)
+        );
+    }
+
+    #[test]
+    fn directory_visitor_omits_dead_entries_and_checks_resolved_type() {
+        let mut disc = fixture();
+        put_file_entry(
+            &mut disc,
+            21,
+            FILE_TYPE_DIRECTORY,
+            3 * 52,
+            DVD_SECTOR_SIZE,
+            31,
+        );
+        for (n, name) in ["PARENT0.BIN", "DELETED.BIN", "MISMATCH.BI"]
+            .iter()
+            .enumerate()
+        {
+            put_fid(&mut disc, 31, n * 52, name, 22, n == 2);
+        }
+        for (n, flag) in [FID_PARENT, FID_DELETED].iter().enumerate() {
+            let start = (PARTITION_START as usize + 31) * SECTOR_BYTES + n * 52;
+            let record = &mut disc.bytes[start..start + 52];
+            record[18] |= flag;
+            finish_tag(record, TAG_FILE_IDENTIFIER, 31, 50);
+        }
+        let mut reader = UdfReader::mount(disc).unwrap();
+        let directory = reader.find(&["VIDEO_TS"]).unwrap();
+        let mut entries = Vec::new();
+        reader
+            .visit_directory(directory, |_, entry| entries.push(entry))
+            .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            reader.resolve_entry(entries[0]),
+            Err(UdfError::Unsupported("directory characteristic mismatch"))
         );
     }
 
@@ -853,6 +1059,27 @@ mod tests {
             reader.find(&["VIDEO_TS", "VIDEO_TS.IFO"]),
             Err(UdfError::Unsupported("directory extent"))
         );
+    }
+
+    #[test]
+    fn retained_mount_avoids_reads_and_rejects_changed_capacity() {
+        let mut reader = UdfReader::mount(fixture()).unwrap();
+        let expected = reader.find(&["VIDEO_TS", "VIDEO_TS.IFO"]).unwrap();
+        let mount = reader.mount_metadata();
+        let mut disc = reader.into_inner();
+        disc.reads.clear();
+        let mut reader = UdfReader::from_mount_metadata(disc, mount).unwrap();
+        assert!(reader.device_mut().reads.is_empty());
+        assert_eq!(
+            reader.find(&["VIDEO_TS", "VIDEO_TS.IFO"]).unwrap(),
+            expected
+        );
+        let mut disc = reader.into_inner();
+        disc.bytes.truncate(disc.bytes.len() - SECTOR_BYTES);
+        assert!(matches!(
+            UdfReader::from_mount_metadata(disc, mount),
+            Err(UdfError::OutOfRange)
+        ));
     }
 
     #[test]
