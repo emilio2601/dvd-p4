@@ -38,6 +38,12 @@ fn check_nav(bytes: &[u8], sector: u32, cell: Cell, end: u64) -> io::Result<bool
     let Some(nav) = Nav::sector(bytes).map_err(|e| invalid(format!("NAV {e:?}")))? else {
         return Ok(false);
     };
+    if nav.sector != sector {
+        return Err(invalid("NAV address mismatch"));
+    }
+    if cell.category & 0x0400 != 0 && (nav.vob != cell.vob_id || nav.cell != cell.cell_id) {
+        return Ok(false);
+    }
     if nav.sector != sector
         || u64::from(nav.end_sector) >= end
         || nav.vob != cell.vob_id
@@ -49,7 +55,8 @@ fn check_nav(bytes: &[u8], sector: u32, cell: Cell, end: u64) -> io::Result<bool
 }
 
 /// Finds the byte immediately after the final selected audio PES.
-/// The offset counts the selected cells in playback order, including repeats.
+/// The offset counts physical cell ranges in playback order, including repeats
+/// and gaps occupied by other angles. Readers use the same physical offsets.
 /// Starts at the final IFO VOBU and walks backwards only while audio is absent.
 /// Each candidate interval must be a complete program stream fragment beginning
 /// at a validated NAV sector. No decoded audio or video is retained.
@@ -87,13 +94,22 @@ pub fn locate(
         let mut end = u64::from(cell.last_sector.0) + 1;
         let mut start = cell.last_vobu_start.0;
         loop {
+            read_exact(&mut read, start, &mut input[..2048])?;
+            if !check_nav(&input[..2048], start, cell, end)? {
+                return Err(invalid("missing NAV at VOBU start"));
+            }
+            let nav = Nav::sector(&input[..2048])
+                .map_err(|error| invalid(format!("NAV {error:?}")))?
+                .ok_or_else(|| invalid("missing NAV at VOBU start"))?;
+            let fragment_end = u64::from(nav.end_sector) + 1;
             let mut parser = ProgramStreamParser::new(parser_storage);
             let mut position = u64::from(start);
             let mut found = None;
-            while position < end {
-                let count = usize::try_from((end - position).min((input.len() / 2048) as u64))
-                    .map_err(invalid)?
-                    * 2048;
+            while position < fragment_end {
+                let count =
+                    usize::try_from((fragment_end - position).min((input.len() / 2048) as u64))
+                        .map_err(invalid)?
+                        * 2048;
                 let block = u32::try_from(position).map_err(invalid)?;
                 read_exact(&mut read, block, &mut input[..count])?;
                 if position == u64::from(start) && !check_nav(&input[..2048], start, cell, end)? {
@@ -250,6 +266,30 @@ mod tests {
             assert!(reads.iter().all(|&sector| sector >= 2));
         }
     }
+    #[test]
+    fn interleaved_tail_skips_foreign_angle_payload_and_keeps_physical_offsets() {
+        let mut foreign = nav(2);
+        foreign[0x41f..0x421].copy_from_slice(&2_u16.to_be_bytes());
+        let sectors = [
+            nav(0),
+            packet(0x80),
+            foreign,
+            packet(0x80),
+            nav(4),
+            packet(0x81),
+        ];
+        let mut selected = cell();
+        selected.category = 0x5c00;
+        selected.last_vobu_start = VobSector(4);
+        selected.last_sector = VobSector(5);
+        assert_eq!(run(&sectors, &[selected], 0x80, 4).unwrap().0, Some(2058));
+        assert_eq!(run(&sectors, &[selected], 0x81, 4).unwrap().0, Some(10250));
+        assert_eq!(
+            run(&sectors, &[selected, selected], 0x80, 4).unwrap().0,
+            Some(14346)
+        );
+    }
+
     #[test]
     fn mpeg_audio_tail_uses_the_selected_pes_stream() {
         let sectors = [nav(0), mpeg_packet(0xc0), nav(2), mpeg_packet(0xc3)];

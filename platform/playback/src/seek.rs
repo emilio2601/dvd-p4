@@ -252,6 +252,12 @@ fn nav_at(cell: &Cell, sector: u32, block: &[u8; 2048]) -> io::Result<Option<Nav
     let Some(nav) = Nav::sector(block).map_err(invalid)? else {
         return Ok(None);
     };
+    if nav.sector != sector {
+        return Err(invalid("NAV address mismatch"));
+    }
+    if cell.category & 0x0400 != 0 && (nav.vob != cell.vob_id || nav.cell != cell.cell_id) {
+        return Ok(None);
+    }
     if nav.sector != sector
         || nav.end_sector > cell.last_sector.0
         || nav.vob != cell.vob_id
@@ -640,6 +646,7 @@ pub fn nav_window(cells: &[Cell], first: NavPoint, last: NavPoint) -> io::Result
                 return Err(invalid("reversed NAV window"));
             }
             part.last_sector.0 = last.end_sector;
+            part.last_vobu_start.0 = last.sector;
             result.push(part);
             return Ok(result);
         }
@@ -1154,6 +1161,23 @@ mod tests {
         bytes[0x41f..0x421].copy_from_slice(&1u16.to_be_bytes());
         bytes[0x422] = 1;
         bytes
+    }
+
+    #[test]
+    fn interleaved_probes_ignore_other_angles_but_validate_addresses() {
+        let mut selected = cell();
+        selected.category = 0x5c00;
+        let mut foreign = nav_sector(11, 90_000, 180_000);
+        foreign[0x422] = 2;
+        assert!(nav_at(&selected, 11, &foreign).unwrap().is_none());
+        assert!(nav_at(&cell(), 11, &foreign).is_err());
+        assert!(nav_at(&selected, 12, &foreign).is_err());
+        let first = nav_at(&selected, 10, &nav_sector(10, 0, 90_000))
+            .unwrap()
+            .unwrap();
+        let window = nav_window(&[selected], first, first).unwrap();
+        assert_eq!(window[0].last_vobu_start.0, 10);
+        assert_eq!(window[0].last_sector.0, 10);
     }
 
     #[test]

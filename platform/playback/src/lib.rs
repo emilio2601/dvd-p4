@@ -1,5 +1,6 @@
 //! Shared platform playback services. Platforms own allocation and I/O policy;
 //! format and codec implementations remain in the portable `no_std` crates.
+pub mod angle;
 pub mod audio;
 pub mod audio_end;
 pub mod caption_render;
