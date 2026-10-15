@@ -42,9 +42,8 @@ fn inverse_reference(
 // the default and the independent direct-sum oracle remains below cfg(test).
 macro_rules! synthesis_kernel {
     ($scalar:ty) => {
-        // Unnormalized radix-2 inverse DFT. The positive-angle roots match the
-        // reference sum above. Bit reversal gives natural-order output after the
-        // iterative butterflies. Counts are 128 (long) and 64 (short).
+        // Unnormalized radix-2 inverse DFT with positive-angle roots.
+        // Long blocks use 128 points; each short-block half uses 64 points.
         pub(super) fn inverse(
             coeff: &[$scalar; 256],
             stride: usize,
@@ -52,48 +51,87 @@ macro_rules! synthesis_kernel {
             re: &mut [$scalar; 128],
             im: &mut [$scalar; 128],
         ) {
-            let count = 128 / stride;
-            let (cos, sin): (&[$scalar], &[$scalar]) = if stride == 1 {
-                (&LONG_COS, &LONG_SIN)
+            if stride == 1 {
+                inverse_size::<128, 1, 0>(coeff, re, im, &LONG_COS, &LONG_SIN);
+            } else if offset == 0 {
+                inverse_size::<64, 2, 0>(coeff, re, im, &SHORT_COS, &SHORT_SIN);
             } else {
-                (&SHORT_COS, &SHORT_SIN)
-            };
-            for k in 0..count {
-                let a = coeff[(2 * count - 2 * k - 1) * stride + offset];
-                let b = coeff[2 * k * stride + offset];
-                re[k] = a * cos[k] - b * sin[k];
-                im[k] = b * cos[k] + a * sin[k];
+                inverse_size::<64, 2, 1>(coeff, re, im, &SHORT_COS, &SHORT_SIN);
             }
-            let bits = count.trailing_zeros();
-            for i in 0..count {
-                let reversed = i.reverse_bits() >> (usize::BITS - bits);
-                if i < reversed {
-                    re.swap(i, reversed);
-                    im.swap(i, reversed);
+        }
+
+        fn inverse_size<const N: usize, const STRIDE: usize, const OFFSET: usize>(
+            coeff: &[$scalar; 256],
+            re: &mut [$scalar; 128],
+            im: &mut [$scalar; 128],
+            cos: &[$scalar; N],
+            sin: &[$scalar; N],
+        ) {
+            // Scatter the initial rotation directly into bit-reversed order.
+            // Increment the reversed index from its most significant bit; this
+            // replaces a full machine-word reversal and a separate swap pass.
+            let mut reversed = 0;
+            for k in 0..N {
+                let a = coeff[(2 * N - 2 * k - 1) * STRIDE + OFFSET];
+                let b = coeff[2 * k * STRIDE + OFFSET];
+                let index = reversed & (N - 1);
+                re[index] = a * cos[k] - b * sin[k];
+                im[index] = b * cos[k] + a * sin[k];
+                let mut bit = N / 2;
+                while reversed & bit != 0 {
+                    reversed ^= bit;
+                    bit >>= 1;
                 }
+                reversed ^= bit;
             }
-            let mut width = 2;
-            while width <= count {
-                let half = width / 2;
-                for base in (0..count).step_by(width) {
-                    for j in 0..half {
-                        let phase = j * (128 / width);
-                        let odd = base + j + half;
-                        let even = base + j;
-                        let real = re[odd] * ROOT_COS[phase] - im[odd] * ROOT_SIN[phase];
-                        let imaginary = im[odd] * ROOT_COS[phase] + re[odd] * ROOT_SIN[phase];
-                        re[odd] = re[even] - real;
-                        im[odd] = im[even] - imaginary;
-                        re[even] += real;
-                        im[even] += imaginary;
-                    }
-                }
-                width *= 2;
-            }
-            for n in 0..count {
+            fft::<N>(re, im);
+            for n in 0..N {
                 let real = re[n] * cos[n] - im[n] * sin[n];
                 im[n] = im[n] * cos[n] + re[n] * sin[n];
                 re[n] = real;
+            }
+        }
+
+        fn fft<const N: usize>(re: &mut [$scalar; 128], im: &mut [$scalar; 128]) {
+            // The first stage has only the root 1 + 0i.
+            for base in (0..N).step_by(2) {
+                let real = re[base + 1];
+                let imaginary = im[base + 1];
+                re[base + 1] = re[base] - real;
+                im[base + 1] = im[base] - imaginary;
+                re[base] += real;
+                im[base] += imaginary;
+            }
+            stage::<4, N>(re, im);
+            stage::<8, N>(re, im);
+            stage::<16, N>(re, im);
+            stage::<32, N>(re, im);
+            stage::<64, N>(re, im);
+            if N == 128 {
+                stage::<128, N>(re, im);
+            }
+        }
+
+        #[inline(always)]
+        fn stage<const WIDTH: usize, const N: usize>(
+            re: &mut [$scalar; 128],
+            im: &mut [$scalar; 128],
+        ) {
+            for (real, imaginary) in re[..N]
+                .chunks_exact_mut(WIDTH)
+                .zip(im[..N].chunks_exact_mut(WIDTH))
+            {
+                let (even_re, odd_re) = real.split_at_mut(WIDTH / 2);
+                let (even_im, odd_im) = imaginary.split_at_mut(WIDTH / 2);
+                for j in 0..WIDTH / 2 {
+                    let phase = j * (128 / WIDTH);
+                    let real = odd_re[j] * ROOT_COS[phase] - odd_im[j] * ROOT_SIN[phase];
+                    let imaginary = odd_im[j] * ROOT_COS[phase] + odd_re[j] * ROOT_SIN[phase];
+                    odd_re[j] = even_re[j] - real;
+                    odd_im[j] = even_im[j] - imaginary;
+                    even_re[j] += real;
+                    even_im[j] += imaginary;
+                }
             }
         }
 
