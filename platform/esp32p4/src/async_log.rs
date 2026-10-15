@@ -105,6 +105,8 @@ impl Log for AsyncLogger {
 }
 
 impl AsyncLogger {
+    // Return the fixed record without allocating on the logging path.
+    #[allow(clippy::result_large_err)]
     fn try_enqueue(&self, line: LogLine) -> Result<(), LogLine> {
         let Some(sender) = self.sender.get() else {
             return Err(line);
@@ -124,6 +126,7 @@ impl AsyncLogger {
 }
 
 /// A full queue returns the owned record. The caller decides when to retry.
+#[allow(clippy::result_large_err)]
 pub(crate) fn try_enqueue(line: LogLine) -> Result<(), LogLine> {
     LOGGER.try_enqueue(line)
 }

@@ -277,13 +277,12 @@ impl DecodeProfiler for PlaybackProfiler {
             self.slice_first_address.set(address);
         }
         self.slice_last_address.set(address);
-        if address >= esp_idf_svc::sys::SOC_EXTRAM_LOW
-            && address < esp_idf_svc::sys::SOC_EXTRAM_HIGH
+        if (esp_idf_svc::sys::SOC_EXTRAM_LOW..esp_idf_svc::sys::SOC_EXTRAM_HIGH).contains(&address)
         {
             self.slices_external
                 .set(self.slices_external.get().wrapping_add(1));
         }
-        if address >= esp_idf_svc::sys::SOC_DRAM_LOW && address < esp_idf_svc::sys::SOC_DRAM_HIGH {
+        if (esp_idf_svc::sys::SOC_DRAM_LOW..esp_idf_svc::sys::SOC_DRAM_HIGH).contains(&address) {
             self.slices_internal
                 .set(self.slices_internal.get().wrapping_add(1));
         }
