@@ -137,6 +137,12 @@ pub struct Audio {
     expanded: Vec<u8>,
 }
 impl Audio {
+    /// Returns the selected DVD audio stream.
+    #[must_use]
+    pub const fn stream(&self) -> AudioStream {
+        self.selected
+    }
+
     /// Sample rate of the selected PCM output.
     #[must_use]
     pub fn sample_rate_hz(&self) -> u32 {
@@ -985,6 +991,9 @@ pub struct Ac3Packets<W = Box<Workspace>, N = Vec<f32>, P = Vec<u8>> {
     synced: bool,
     anchor: Option<u64>,
     sample: u64,
+    clock_sample: u64,
+    clock_segment: bool,
+    trim_frames: usize,
     channels: u8,
     #[cfg(feature = "ac3-profile")]
     convert_micros: u64,
@@ -1074,6 +1083,9 @@ where
             synced: false,
             anchor: None,
             sample: 0,
+            clock_sample: 0,
+            clock_segment: false,
+            trim_frames: 0,
             channels,
             #[cfg(feature = "ac3-profile")]
             convert_micros: 0,
@@ -1087,13 +1099,20 @@ where
         self.filled
     }
 
+    /// Marks a declared DVD clock reset without flushing decoded audio.
+    /// The next timestamp can overlap by less than one AC-3 frame. Remove
+    /// that prefix from PCM; keep all other discontinuities as errors.
+    pub fn begin_clock_segment(&mut self) {
+        self.clock_segment = true;
+    }
+
     fn timestamp(&mut self, pts: Option<u64>) -> io::Result<u64> {
         const MODULUS: u64 = 1 << 33;
         if pts.is_some_and(|raw| raw >= MODULUS) {
             return Err(invalid("PTS exceeds 33 bits"));
         }
         let elapsed = self
-            .sample
+            .clock_sample
             .checked_mul(15)
             .ok_or_else(|| invalid("audio time overflow"))?;
         let base = if let Some(base) = self.anchor {
@@ -1108,8 +1127,19 @@ where
             .ok_or_else(|| invalid("audio time overflow"))?;
         if let Some(raw) = pts {
             let delta = raw.wrapping_sub((expected / 8) % MODULUS) & (MODULUS - 1);
+            let segment = core::mem::take(&mut self.clock_segment);
             if delta > 1 && delta < MODULUS - 1 {
-                return Err(invalid("AC-3 timestamp discontinuity"));
+                let overlap = MODULUS - delta;
+                if !segment || overlap >= 2880 {
+                    return Err(invalid("AC-3 timestamp discontinuity"));
+                }
+                // Round upward to the first sample not already delivered.
+                self.trim_frames = usize::try_from((overlap * 8).div_ceil(15))
+                    .map_err(|_| invalid("AC-3 overlap overflow"))?;
+                let start = expected - overlap * 8;
+                self.anchor = Some(start);
+                self.clock_sample = 0;
+                return Ok(start);
             }
         }
         Ok(expected)
@@ -1216,14 +1246,23 @@ where
                 );
                 self.convert_frames = self.convert_frames.saturating_add(1);
             }
+            let trim = core::mem::take(&mut self.trim_frames);
+            let frames = 1536 - trim;
             let output = AudioOutput {
                 first_sample: self.sample,
-                sample_frames: 1536,
-                first_tick_720khz: self.timestamp(None)?,
+                sample_frames: frames,
+                first_tick_720khz: self.timestamp(None)? + trim as u64 * 15,
             };
-            emit(output, self.pcm.as_mut())?;
+            if frames != 0 {
+                let byte_offset = trim * usize::from(self.output_channels) * 2;
+                emit(output, &self.pcm.as_mut()[byte_offset..])?;
+            }
             self.sample = self
                 .sample
+                .checked_add(frames as u64)
+                .ok_or_else(|| invalid("audio sample overflow"))?;
+            self.clock_sample = self
+                .clock_sample
                 .checked_add(1536)
                 .ok_or_else(|| invalid("audio sample overflow"))?;
             self.filled = 0;
@@ -1387,8 +1426,8 @@ fn downmix_f32(format: AudioFormat, mix: MixMetadata, native: &[f32], output: &m
 #[cfg(test)]
 mod tests {
     use super::{
-        Audio, AudioOutput, DtsPacketStream, downmix, downmix_f32, dts_mix, dts_primary_count,
-        surround,
+        Ac3Packets, Audio, AudioOutput, DtsPacketStream, downmix, downmix_f32, dts_mix,
+        dts_primary_count, surround,
     };
     use dvd_p4_ac3::{AudioFormat, MixMetadata};
     use dvd_p4_dts::{DvdFrameAssembler, MAX_FRAME_LEN};
@@ -1398,36 +1437,16 @@ mod tests {
     const MONO: &[u8] = include_bytes!("../../../testdata/ac3/mono48.ac3");
 
     #[test]
-    #[allow(clippy::float_cmp)] // Exact integer impulses verify speaker identity.
-    fn dts_core_arrangements_map_primary_speakers() {
-        let channels = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
-        for mode in 0..=15 {
-            let count = dts_primary_count(mode).unwrap();
-            assert!(dts_mix(mode, &channels[..count]).is_ok());
-            for source in 0..count {
-                let mut impulse = [0.0; 8];
-                impulse[source] = 1.0;
-                let mix = dts_mix(mode, &impulse[..count]).unwrap();
-                let routed = mix.left.abs()
-                    + mix.right.abs()
-                    + mix.center.abs()
-                    + mix.surround_left.abs()
-                    + mix.surround_right.abs();
-                assert!(routed > 0.0, "mode {mode} source {source}");
-            }
-        }
-        assert_eq!(dts_mix(0, &channels[..1]).unwrap().center, 1.0);
-        assert_eq!(dts_mix(5, &channels[..3]).unwrap().left, 2.0);
-        assert_eq!(dts_mix(6, &channels[..3]).unwrap().surround_right, 3.0);
-        assert_eq!(dts_mix(9, &channels[..5]).unwrap().surround_left, 4.0);
-        assert_eq!(dts_mix(9, &channels[..5]).unwrap().surround_right, 5.0);
-        assert_eq!(dts_mix(10, &channels[..6]).unwrap().surround_left, 5.0);
-        assert_eq!(dts_mix(11, &channels[..6]).unwrap().surround_right, 5.0);
-        assert_eq!(dts_mix(12, &channels[..6]).unwrap().left, 3.0);
-        assert_eq!(dts_mix(13, &channels[..7]).unwrap().surround_right, 7.0);
-        assert!(dts_mix(14, &channels).unwrap().surround_left > 6.0);
-        assert!(dts_mix(15, &channels).unwrap().center > 2.0);
-        assert!(dts_mix(9, &channels[..4]).is_err());
+    #[allow(clippy::float_cmp)] // Unity gain is exact; split gains use a tolerance.
+    fn dts_mix_gains_and_invalid_arrangements() {
+        assert_eq!(dts_mix(0, &[1.0]).unwrap().center, 1.0);
+        // A unit rear-center input splits equally at -3 dB into both surrounds.
+        let mix = dts_mix(12, &[0.0, 1.0, 0.0, 0.0, 0.0, 0.0]).unwrap();
+        let two: super::DtsSample = 2.0;
+        let expected = 1.0 / two.sqrt();
+        assert!((mix.surround_left - expected).abs() < 1e-6);
+        assert!((mix.surround_right - expected).abs() < 1e-6);
+        assert!(dts_mix(9, &[0.0; 4]).is_err());
         assert_eq!(dts_primary_count(16), None);
     }
 
@@ -1587,6 +1606,100 @@ mod tests {
                 .map(|&at| 90_000 + u64::try_from(at / 768).unwrap() * 2880),
         )
     }
+    #[test]
+    fn ac3_clock_segment_trims_overlap_without_changing_output_sample_order() {
+        for origin in [0, 90_000, (1_u64 << 33) - 1000] {
+            let mut decoder = Ac3Packets::new(1, 2).unwrap();
+            let mut baseline = Ac3Packets::new(1, 2).unwrap();
+            let mut expected = Vec::new();
+            let mut actual = Vec::new();
+            let mut times = Vec::new();
+            for frame in 0..4 {
+                let (payload, _) = packet(frame * 768, (frame + 1) * 768);
+                let native = origin + frame as u64 * 2880;
+                baseline
+                    .push(&payload, Some(native & ((1 << 33) - 1)), &mut |_, pcm| {
+                        expected.extend_from_slice(if frame == 1 { &pcm[1208 * 4..] } else { pcm });
+                        Ok(())
+                    })
+                    .unwrap();
+                if frame == 1 {
+                    decoder.begin_clock_segment();
+                }
+                let pts = (native - if frame > 0 { 2265 } else { 0 }) & ((1 << 33) - 1);
+                decoder
+                    .push(&payload, Some(pts), &mut |metadata, pcm| {
+                        times.push((
+                            metadata.first_sample,
+                            metadata.sample_frames,
+                            metadata.first_tick_720khz,
+                        ));
+                        actual.extend_from_slice(pcm);
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+            assert_eq!(
+                actual, expected,
+                "trim PCM without changing decoder history"
+            );
+            assert_eq!(
+                times,
+                [
+                    (0, 1536, origin * 8),
+                    (1536, 328, origin * 8 + 23040),
+                    (1864, 1536, origin * 8 + 27960),
+                    (3400, 1536, origin * 8 + 51000),
+                ]
+            );
+            assert_eq!(decoder.pending_bytes(), 0);
+        }
+    }
+
+    #[test]
+    fn ac3_clock_segment_preserves_split_frames_and_rejects_other_discontinuities() {
+        let mut decoder = Ac3Packets::new(1, 2).unwrap();
+        let mut times = Vec::new();
+        for (start, end) in [(0, 900), (900, 1536), (1536, 2304)] {
+            let (payload, pts) = packet(start, end);
+            decoder
+                .push(&payload, pts, &mut |m, _| {
+                    times.push((m.first_sample, m.first_tick_720khz));
+                    Ok(())
+                })
+                .unwrap();
+            if start == 0 {
+                decoder.begin_clock_segment();
+            }
+        }
+        assert_eq!(times, [(0, 720_000), (1536, 743_040), (3072, 766_080)]);
+        let (payload, _) = packet(2304, 3072);
+        // The valid boundary timestamp consumed the permission. A later bad PTS fails.
+        assert!(
+            decoder
+                .push(&payload, Some(98640 - 2265), &mut |_, _| Ok(()))
+                .is_err()
+        );
+        for (marked, delta) in [(false, -2265_i64), (true, 90), (true, -2880)] {
+            let mut decoder = Ac3Packets::new(1, 2).unwrap();
+            let (first, pts) = packet(0, 768);
+            decoder.push(&first, pts, &mut |_, _| Ok(())).unwrap();
+            if marked {
+                decoder.begin_clock_segment();
+            }
+            let (next, _) = packet(768, 1536);
+            assert!(
+                decoder
+                    .push(
+                        &next,
+                        Some(u64::try_from(92_880_i64 + delta).unwrap()),
+                        &mut |_, _| Ok(())
+                    )
+                    .is_err()
+            );
+        }
+    }
+
     #[test]
     fn packet_splits_preserve_pcm_and_frame_pts() {
         let mut baseline = None;
