@@ -83,6 +83,7 @@ pub struct CpalAudioSink {
     started: Arc<AtomicBool>,
     device_running: AtomicBool,
     monotonic_origin: Instant,
+    presentation: Mutex<Option<crate::presentation_clock::AudioPresentationReference>>,
     device_description: String,
     channels: u8,
     sample_rate: u32,
@@ -150,7 +151,9 @@ impl CpalAudioSink {
         } else {
             None
         };
-        Self::open_device(&device, config, capacity_frames, map)
+        let sink = Self::open_device(&device, config, capacity_frames, map)?;
+        lock_recover(&sink.shared).use_proxy_prefill();
+        Ok(sink)
     }
 
     /// Opens the default output device for the requested PCM stream.
@@ -283,6 +286,7 @@ impl CpalAudioSink {
         )));
         let underrun_events = Arc::new(AtomicU32::new(0));
         let monotonic_origin = Instant::now();
+        lock_recover(&shared).prefill_at = Some(StreamInstant::ZERO);
         let started = Arc::new(AtomicBool::new(false));
         let stream = build_stream(
             device,
@@ -300,6 +304,7 @@ impl CpalAudioSink {
             started,
             device_running: AtomicBool::new(false),
             monotonic_origin,
+            presentation: Mutex::new(None),
             device_description,
             channels: config.channels,
             sample_rate: config.sample_rate,
@@ -319,7 +324,12 @@ impl CpalAudioSink {
     /// Returns a backend error if the device cannot start.
     pub fn play_pending(&self) -> Result<(), AudioSinkError> {
         let pending = {
-            let state = lock_recover(&self.shared);
+            let mut state = lock_recover(&self.shared);
+            if state.paused_at.is_none() && state.samples.is_empty() {
+                // EOF or exhausted video credit can require silent video to
+                // advance before any PCM exists in this epoch.
+                state.finish_prefill(self.stream_instant());
+            }
             state.paused_at.is_none() && !state.samples.is_empty()
         };
         if pending
@@ -360,7 +370,7 @@ impl CpalAudioSink {
     /// Marks the last media sample of this epoch. Device silence after it is
     /// not a media underrun.
     pub fn finish_at(&self, end_sample: u64) {
-        lock_recover(&self.shared).end_sample = Some(end_sample);
+        lock_recover(&self.shared).finish_at(end_sample);
     }
 
     /// Holds queued samples and the media clock during a local user pause.
@@ -405,7 +415,20 @@ impl CpalAudioSink {
             self.pause_device()?;
         }
         self.underrun_events.store(0, Ordering::Relaxed);
-        lock_recover(&self.shared).start_epoch(config.epoch);
+        let mut state = lock_recover(&self.shared);
+        let (clock, _) = state.clock_with_pause(self.stream_instant(), StreamInstant::ZERO, 0);
+        eprintln!(
+            "audio epoch end epoch={} queued={} media={} silence={} stalls={}",
+            state.epoch,
+            clock.queued_frames,
+            state.diagnostics.media_frames,
+            state.diagnostics.silence_frames,
+            state.diagnostics.stalls
+        );
+        state.start_epoch(config.epoch);
+        state.prefill_at = Some(self.stream_instant());
+        drop(state);
+        *lock_recover(&self.presentation) = None;
         Ok(())
     }
 
@@ -423,7 +446,7 @@ impl CpalAudioSink {
         lock_recover(&self.shared).paused_at.is_some()
     }
 
-    /// Total pause time in this epoch, including an active pause. Presentation
+    /// Total pause and prefill time in this epoch, including an active hold. Presentation
     /// queues use the difference from their scheduling snapshot to shift deadlines.
     #[must_use]
     pub fn pause_offset_ns(&self) -> u64 {
@@ -431,7 +454,7 @@ impl CpalAudioSink {
         state.pause_offset_ns(self.stream_instant())
     }
 
-    /// Samples output time and pause duration from one device-clock instant.
+    /// Samples output time and pause duration from one host-clock instant.
     /// This keeps silent-video position fixed during an active pause.
     #[must_use]
     pub fn clock_with_pause(&self) -> (Clock, u64) {
@@ -439,6 +462,19 @@ impl CpalAudioSink {
         let now = self.stream_instant();
         let underruns = self.underrun_events.load(Ordering::Relaxed);
         state.clock_with_pause(now, StreamInstant::ZERO, underruns)
+    }
+
+    pub(crate) fn publish_presentation_clock(
+        &self,
+        mut reference: crate::presentation_clock::AudioPresentationReference,
+    ) {
+        let mut current = lock_recover(&self.presentation);
+        if let Some(previous) = *current
+            && previous.position.epoch == reference.position.epoch
+        {
+            reference.last_pts = reference.last_pts.max(previous.last_pts);
+        }
+        *current = Some(reference);
     }
 
     /// Reads the current time in the sink clock's monotonic domain.
@@ -510,6 +546,7 @@ impl AudioSink for CpalAudioSink {
         {
             self.started.store(false, Ordering::Release);
             lock_recover(&self.shared).reset();
+            *lock_recover(&self.presentation) = None;
             return Err(AudioSinkError::Backend(error.to_string()));
         }
         Ok(())
@@ -721,7 +758,8 @@ fn write_callback_buffer<T>(
 
 // CPAL 0.18.2 OutputStreamTimestamp: callback is invocation time, playback is
 // predicted DAC time. Use their difference as latency in the host domain.
-// Absolute device timestamps can reset or be zero around play/pause on ALSA.
+// The Pi ALSA stream clock reports zero just after resume. It is not the host
+// presentation clock. The timeline still rejects regressed sample counters.
 fn callback_playback_instant(
     elapsed: Duration,
     callback: StreamInstant,
@@ -737,6 +775,8 @@ fn callback_playback_instant(
 
 #[derive(Debug)]
 struct CallbackState {
+    // Video waits for the first PCM callback, including its device latency.
+    prefill_at: Option<StreamInstant>,
     paused_at: Option<StreamInstant>,
     paused_total_ns: u64,
     channels: usize,
@@ -745,6 +785,7 @@ struct CallbackState {
     map: Option<SurroundMap>,
     epoch: u32,
     capacity_frames: u32,
+    prefill_frames: u32,
     samples: VecDeque<i32>,
     next_enqueue_sample: Option<u64>,
     next_output_sample: Option<u64>,
@@ -754,6 +795,15 @@ struct CallbackState {
     underruns: u32,
     diagnostics: AudioDiagnostics,
     stalled_since: Option<Instant>,
+    pending_silence: Option<PendingSilence>,
+}
+
+#[derive(Debug)]
+struct PendingSilence {
+    first_sample: u64,
+    frames: u64,
+    callbacks: u32,
+    stall: bool,
 }
 
 impl CallbackState {
@@ -789,6 +839,7 @@ impl CallbackState {
         map: Option<SurroundMap>,
     ) -> Self {
         Self {
+            prefill_at: None,
             paused_at: None,
             paused_total_ns: 0,
             channels: usize::from(config.channels),
@@ -797,6 +848,7 @@ impl CallbackState {
             map,
             epoch: config.epoch,
             capacity_frames,
+            prefill_frames: config.sample_rate.min(48_000),
             samples: VecDeque::with_capacity(sample_capacity),
             next_enqueue_sample: None,
             next_output_sample: None,
@@ -806,6 +858,7 @@ impl CallbackState {
             underruns: 0,
             diagnostics: AudioDiagnostics::default(),
             stalled_since: None,
+            pending_silence: None,
         }
     }
 
@@ -878,7 +931,35 @@ impl CallbackState {
             }
         }
         self.next_enqueue_sample = Some(next_enqueue_sample);
+        // Returning PCM proves the previous empty interval was an underrun.
+        self.pending_silence = None;
         Ok(())
+    }
+
+    fn finish_at(&mut self, end_sample: u64) {
+        self.end_sample = Some(end_sample);
+        if let Some(pending) = self.pending_silence.take()
+            && pending.first_sample == end_sample
+        {
+            // EOF can arrive after a long video tail. Only now can these
+            // callbacks be classified as device silence after the final PCM.
+            self.diagnostics.silence_frames = self
+                .diagnostics
+                .silence_frames
+                .saturating_sub(pending.frames);
+            self.underruns = self.underruns.saturating_sub(pending.callbacks);
+            self.diagnostics.stalls = self
+                .diagnostics
+                .stalls
+                .saturating_sub(u64::from(pending.stall));
+            self.stalled_since = None;
+        }
+    }
+
+    fn use_proxy_prefill(&mut self) {
+        // Keep startup reserve separate from the receive queue capacity.
+        // Exhausted video credit can start playback before this half second.
+        self.prefill_frames = self.sample_rate / 2;
     }
 
     fn ready_to_start(&self) -> bool {
@@ -887,12 +968,8 @@ impl CallbackState {
         }
         let queued_frames = self.samples.len() / self.channels;
         let capacity_frames = usize::try_from(self.capacity_frames).unwrap_or(usize::MAX);
-        // Keep high-rate PCM from waiting behind video credit for more than
-        // 48,000 audio frames. This is one second at 48 kHz and half a second
-        // at 96 kHz.
-        let threshold = capacity_frames
-            .min(usize::try_from(self.sample_rate).unwrap_or(usize::MAX))
-            .min(48_000);
+        let threshold =
+            capacity_frames.min(usize::try_from(self.prefill_frames).unwrap_or(usize::MAX));
         queued_frames >= threshold
     }
 
@@ -908,6 +985,7 @@ impl CallbackState {
         if self.paused_at.is_some() {
             return;
         }
+        self.finish_prefill(starts_at);
         let output_frames = output.len() / self.channels;
         let queued_frames = self.samples.len() / self.channels;
         let queue_first = self
@@ -980,6 +1058,18 @@ impl CallbackState {
         });
         if covered_frames < active_frames {
             self.underruns = self.underruns.saturating_add(1);
+            let pending = self.pending_silence.get_or_insert(PendingSilence {
+                first_sample: first_sample
+                    .saturating_add(u64::try_from(covered_frames).unwrap_or(u64::MAX)),
+                frames: 0,
+                callbacks: 0,
+                stall: false,
+            });
+            pending.frames = pending
+                .frames
+                .saturating_add(u64::try_from(active_frames - covered_frames).unwrap_or(u64::MAX));
+            pending.callbacks = pending.callbacks.saturating_add(1);
+            pending.stall |= self.stalled_since.is_some();
         }
     }
 
@@ -1033,18 +1123,42 @@ impl CallbackState {
         (self.clock(now, monotonic_ns, underruns), paused_ns)
     }
 
+    fn is_buffering(&self, now: StreamInstant) -> bool {
+        // A callback submits PCM ahead of its device playback time. Keep the
+        // first picture held until that time, as later pictures use consumed
+        // samples too. A user pause still permits one preview.
+        self.paused_at.is_none()
+            && (self.prefill_at.is_some()
+                || self
+                    .segments
+                    .front()
+                    .is_some_and(|segment| now < segment.starts_at))
+    }
+
+    fn finish_prefill(&mut self, now: StreamInstant) {
+        if let Some(prefill) = self.prefill_at.take() {
+            self.paused_total_ns = self.paused_total_ns.saturating_add(
+                u64::try_from(now.duration_since(prefill).as_nanos()).unwrap_or(u64::MAX),
+            );
+        }
+    }
+
     fn pause_offset_ns(&self, now: StreamInstant) -> u64 {
-        self.paused_total_ns
-            .saturating_add(self.paused_at.map_or(0, |paused| {
+        self.paused_total_ns.saturating_add(
+            self.prefill_at.or(self.paused_at).map_or(0, |paused| {
                 u64::try_from(now.duration_since(paused).as_nanos()).unwrap_or(u64::MAX)
-            }))
+            }),
+        )
     }
 
     fn resume_clock(&mut self, now: StreamInstant) {
         if let Some(paused) = self.paused_at.take() {
-            self.paused_total_ns = self.paused_total_ns.saturating_add(
-                u64::try_from(now.duration_since(paused).as_nanos()).unwrap_or(u64::MAX),
-            );
+            // A user pause during prefill is already included in that hold.
+            if self.prefill_at.is_none() {
+                self.paused_total_ns = self.paused_total_ns.saturating_add(
+                    u64::try_from(now.duration_since(paused).as_nanos()).unwrap_or(u64::MAX),
+                );
+            }
             let elapsed = now.duration_since(paused);
             for segment in &mut self.segments {
                 segment.starts_at += elapsed;
@@ -1056,6 +1170,7 @@ impl CallbackState {
     }
 
     fn reset(&mut self) {
+        self.prefill_at = None;
         self.paused_at = None;
         self.paused_total_ns = 0;
         self.samples.clear();
@@ -1067,6 +1182,7 @@ impl CallbackState {
         self.underruns = 0;
         self.diagnostics = AudioDiagnostics::default();
         self.stalled_since = None;
+        self.pending_silence = None;
     }
 
     fn start_epoch(&mut self, epoch: u32) {
@@ -1101,8 +1217,22 @@ fn lock_recover<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl dvd_p4_player_core::output::VideoTiming for CpalAudioSink {
+    fn presentation_clock(&self) -> Option<dvd_p4_player_core::PresentationClock> {
+        // Sample the device after selecting the reference. A newer published
+        // reference must not be paired with an older device observation.
+        let mut reference = lock_recover(&self.presentation);
+        let reference = reference.as_mut()?;
+        let (clock, paused) = self.clock_with_pause();
+        reference.observe(clock, paused)
+    }
+
+    fn is_buffering(&self) -> bool {
+        let state = lock_recover(&self.shared);
+        state.is_buffering(self.stream_instant())
+    }
     fn is_paused(&self) -> bool {
-        self.is_paused()
+        let state = lock_recover(&self.shared);
+        state.prefill_at.is_some() || state.paused_at.is_some()
     }
     fn pause_offset_ns(&self) -> u64 {
         self.pause_offset_ns()
@@ -1129,6 +1259,36 @@ mod tests {
         }
     }
 
+    #[test]
+    fn delayed_audio_eof_reclassifies_only_the_final_empty_interval() {
+        let mut state = CallbackState::new(1, 100, 200);
+        state.enqueue(packet(1, 0, 2, &[0; 8])).unwrap();
+        let mut output = [0_i16; 8];
+        state.write_output(&mut output, StreamInstant::ZERO, 0);
+        state.write_output(&mut output, StreamInstant::ZERO, 0);
+        assert_eq!(state.diagnostics.silence_frames, 6);
+        assert_eq!(state.diagnostics.stalls, 1);
+        state.finish_at(2);
+        assert_eq!(state.diagnostics.media_frames, 2);
+        assert_eq!(state.diagnostics.silence_frames, 0);
+        assert_eq!(state.diagnostics.stalls, 0);
+        assert_eq!(state.underruns, 0);
+        assert!(state.stalled_since.is_none());
+
+        // New PCM makes an earlier empty interval a real underrun.
+        let mut state = CallbackState::new(1, 100, 200);
+        state.enqueue(packet(1, 0, 2, &[0; 8])).unwrap();
+        state.write_output(&mut output, StreamInstant::ZERO, 0);
+        state.write_output(&mut output, StreamInstant::ZERO, 0);
+        state.enqueue(packet(1, 2, 4, &[0; 16])).unwrap();
+        state.write_output(&mut output, StreamInstant::ZERO, 0);
+        state.write_output(&mut output, StreamInstant::ZERO, 0);
+        state.finish_at(6);
+        assert_eq!(state.diagnostics.silence_frames, 6);
+        assert_eq!(state.diagnostics.stalls, 1);
+        assert_eq!(state.underruns, 2);
+    }
+
     fn queued_i16(state: &CallbackState) -> Vec<i16> {
         state
             .samples
@@ -1152,6 +1312,65 @@ mod tests {
         assert_eq!(output, [1, 2, 3, 4]);
         assert!(state.samples.is_empty());
         assert_eq!(state.released_frames, 2);
+    }
+
+    #[test]
+    fn prefill_shifts_video_deadlines_until_first_pcm_playback() {
+        let time = |seconds| StreamInstant::ZERO + Duration::from_secs(seconds);
+        let mut state = CallbackState::new(1, 2, 4);
+        state.prefill_at = Some(time(1));
+        state
+            .enqueue(packet(1, 0, 2, &[1, 0, 2, 0, 3, 0, 4, 0]))
+            .unwrap();
+        let first_offset = state.pause_offset_ns(time(3));
+        let later_offset = state.pause_offset_ns(time(5));
+        let mut output = [0_i16; 4];
+        write_callback_buffer(&mut state, &mut output, time(8), 0, false);
+        assert!(state.prefill_at.is_some());
+        assert_eq!(state.released_frames, 0);
+        write_callback_buffer(&mut state, &mut output, time(11), 0, true);
+        assert!(state.prefill_at.is_none());
+        // The callback ran at 10 s but submitted PCM for playback at 11 s.
+        // Sample zero is not yet playing, even though prefill has finished.
+        assert!(state.is_buffering(time(10)));
+        assert_eq!(state.clock(time(10), 0, 0).rendered_frames, 0);
+        assert!(!state.is_buffering(time(11)));
+        assert!(!state.is_buffering(time(12)));
+        state.paused_at = Some(time(10));
+        assert!(!state.is_buffering(time(10))); // allow the paused preview
+        state.paused_at = None;
+        let final_offset = state.pause_offset_ns(time(20));
+        assert_eq!(final_offset, 10_000_000_000);
+        // Pictures scheduled at different prefill times retain their media
+        // spacing and use the first PCM playback instant as their origin.
+        assert_eq!(3_000_000_000 + final_offset - first_offset, 11_000_000_000);
+        assert_eq!(
+            5_000_000_000 + 1_000_000_000 + final_offset - later_offset,
+            12_000_000_000
+        );
+        assert_eq!(output, [1, 2, 3, 4]);
+        assert_eq!(state.diagnostics.stalls, 0);
+        // Silent startup can release prefill without a device segment.
+        state.start_epoch(2);
+        state.prefill_at = Some(time(20));
+        state.finish_prefill(time(21));
+        assert!(!state.is_buffering(time(21)));
+    }
+
+    #[test]
+    fn user_pause_during_prefill_is_counted_once() {
+        let time = |seconds| StreamInstant::ZERO + Duration::from_secs(seconds);
+        let mut state = CallbackState::new(1, 2, 4);
+        state.prefill_at = Some(time(1));
+        state.paused_at = Some(time(2));
+        state.resume_clock(time(4));
+        assert_eq!(state.pause_offset_ns(time(4)), 3_000_000_000);
+        state.enqueue(packet(1, 0, 2, &[0; 8])).unwrap();
+        state.write_output(&mut [0_i16; 4], time(5), 0);
+        assert_eq!(state.pause_offset_ns(time(6)), 4_000_000_000);
+        state.start_epoch(2);
+        state.prefill_at = Some(time(8));
+        assert_eq!(state.pause_offset_ns(time(9)), 1_000_000_000);
     }
 
     #[test]
@@ -1516,6 +1735,38 @@ mod tests {
         assert!(!state.ready_to_start());
         state.enqueue(packet(1, 47_999, 1, &[0; 4])).unwrap();
         assert!(state.ready_to_start());
+    }
+
+    #[test]
+    fn proxy_prefill_respects_rate_capacity_and_epoch_reset() {
+        for (rate, capacity, expected) in [
+            (48_000, 72_000, 24_000),
+            (96_000, 72_000, 48_000),
+            (44_100, 72_000, 22_050),
+            (48_000, 3_000, 3_000),
+        ] {
+            let config = AudioConfig {
+                epoch: 1,
+                sample_rate: rate,
+                channels: 2,
+                format: WireSampleFormat::Signed16LittleEndian,
+            };
+            let mut state =
+                CallbackState::with_config(config, capacity, capacity as usize * 2, None);
+            state.use_proxy_prefill();
+            for epoch in [1, 2] {
+                state.start_epoch(epoch);
+                let frames = expected - 1;
+                state
+                    .enqueue(packet(epoch, 0, frames, &vec![0; frames as usize * 4]))
+                    .unwrap();
+                assert!(!state.ready_to_start());
+                state
+                    .enqueue(packet(epoch, u64::from(frames), 1, &[0; 4]))
+                    .unwrap();
+                assert!(state.ready_to_start());
+            }
+        }
     }
 
     #[test]

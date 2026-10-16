@@ -137,7 +137,18 @@ impl VideoGate {
 /// Clock controls required by a queued video presenter.
 /// The platform supplies these controls with or without an audio device.
 pub trait VideoTiming: Send + Sync {
+    /// Live media position when the platform has an audio-master mapping.
+    /// None retains fixed deadlines for silent or unanchored presentation.
+    fn presentation_clock(&self) -> Option<crate::PresentationClock> {
+        None
+    }
+
     fn is_paused(&self) -> bool;
+    /// Holds all pictures during automatic startup buffering. An explicit
+    /// user pause can still permit the usual single-picture preview.
+    fn is_buffering(&self) -> bool {
+        false
+    }
     fn pause_offset_ns(&self) -> u64;
     /// Current time in the same monotonic domain as presentation deadlines.
     fn monotonic_now_ns(&self) -> u64;
