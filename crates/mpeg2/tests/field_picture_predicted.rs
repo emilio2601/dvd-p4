@@ -519,3 +519,157 @@ fn assert_dual_prime_fields(
         }
     }
 }
+
+mod selected_kernels {
+    use super::*;
+    use dvd_p4_mpeg2::{
+        IntraBlock, IntraQuantizationSettings, InverseDctKernel, InverseQuantizationError,
+        InverseQuantizationKernel, InverseQuantizedIntraBlock, InverseQuantizedNonIntraBlock,
+        MotionCompensationKernel, NonIntraBlock, NonIntraQuantizerMatrix, NoopDecodeProfiler,
+        PredictionBlock, QuantizerScaleType, ScalarInverseDct, ScalarInverseQuantization,
+        ScalarMotionCompensation, SpatialBlock,
+    };
+
+    #[derive(Clone, Default)]
+    struct Calls {
+        quant: Rc<Cell<usize>>,
+        intra: Rc<Cell<usize>>,
+        inter: Rc<Cell<usize>>,
+        predict: Rc<Cell<usize>>,
+        blend: Rc<Cell<usize>>,
+        residual: Rc<Cell<usize>>,
+    }
+    struct Quant(Calls);
+    impl InverseQuantizationKernel for Quant {
+        fn inverse_quantize_intra(
+            &mut self,
+            block: &IntraBlock,
+            scale: u8,
+            settings: IntraQuantizationSettings<'_>,
+        ) -> Result<InverseQuantizedIntraBlock, InverseQuantizationError> {
+            ScalarInverseQuantization.inverse_quantize_intra(block, scale, settings)
+        }
+        fn inverse_quantize_non_intra(
+            &mut self,
+            block: &NonIntraBlock,
+            scale: u8,
+            matrix: &NonIntraQuantizerMatrix,
+            scale_type: QuantizerScaleType,
+        ) -> Result<InverseQuantizedNonIntraBlock, InverseQuantizationError> {
+            self.0.quant.set(self.0.quant.get() + 1);
+            ScalarInverseQuantization.inverse_quantize_non_intra(block, scale, matrix, scale_type)
+        }
+    }
+    struct Idct(Calls);
+    impl InverseDctKernel for Idct {
+        fn transform_intra(&mut self, block: &InverseQuantizedIntraBlock) -> SpatialBlock {
+            self.0.intra.set(self.0.intra.get() + 1);
+            ScalarInverseDct.transform_intra(block)
+        }
+        fn transform_non_intra(&mut self, block: &InverseQuantizedNonIntraBlock) -> SpatialBlock {
+            // Literal fixture: scale code 8 -> linear scale 16, weight 16.
+            // H.262 (02/2000), 7.4.2.3: levels +1/-2 reconstruct +24/-40;
+            // mismatch control toggles the final coefficient to make the sum odd.
+            let mut expected = [0; 64];
+            expected[0] = 24;
+            expected[1] = -40;
+            expected[63] = 1;
+            assert_eq!(block.coefficients, expected);
+            self.0.inter.set(self.0.inter.get() + 1);
+            ScalarInverseDct.transform_non_intra(block)
+        }
+    }
+    struct Motion(Calls);
+    impl MotionCompensationKernel for Motion {
+        fn predict(&mut self, _: &mut [u8], _: &[u8], _: PredictionBlock) {
+            panic!("field picture must use independently strided scratch");
+        }
+        fn average(
+            &mut self,
+            _: &mut [u8],
+            _: &[u8],
+            _: PredictionBlock,
+            _: &[u8],
+            _: PredictionBlock,
+        ) {
+            panic!("field picture must blend in existing scratch");
+        }
+        fn predict_strided(
+            &mut self,
+            dst: &mut [u8],
+            stride: usize,
+            src: &[u8],
+            block: PredictionBlock,
+            average: bool,
+        ) {
+            self.0.predict.set(self.0.predict.get() + 1);
+            self.0.blend.set(self.0.blend.get() + usize::from(average));
+            assert_eq!(dst.len(), 384);
+            assert!(block.stride > stride);
+            ScalarMotionCompensation.predict_strided(dst, stride, src, block, average);
+        }
+        fn add_residual_block(
+            &mut self,
+            dst: &mut [u8],
+            origin: usize,
+            stride: usize,
+            block: &SpatialBlock,
+        ) {
+            self.0.residual.set(self.0.residual.get() + 1);
+            ScalarMotionCompensation.add_residual_block(dst, origin, stride, block);
+        }
+    }
+    #[test]
+    fn field_pictures_use_selected_kernels_without_additional_frame_allocations() {
+        for parity in [LiteralFieldParity::Top, LiteralFieldParity::Bottom] {
+            let bytes = field_picture_fixture_support::kernel_field_stream(parity, 32, 32);
+            let (expected, expected_store) = decode_success(&bytes, bytes.len());
+            let calls = Calls::default();
+            let store = StoreCounts::default();
+            let mut decoder = Mpeg2Decoder::new_profiled_with_all_kernels(
+                DecodeLimits::default(),
+                CountingStore(store.clone()),
+                NoopDecodeProfiler,
+                Idct(calls.clone()),
+                Quant(calls.clone()),
+                Motion(calls.clone()),
+            );
+            let mut frames = Vec::new();
+            decoder
+                .push(&bytes, |e| {
+                    if let VideoEvent::Frame(f) = e {
+                        frames.push(f);
+                    }
+                })
+                .unwrap();
+            decoder
+                .finish(|e| {
+                    if let VideoEvent::Frame(f) = e {
+                        frames.push(f);
+                    }
+                })
+                .unwrap();
+            assert_eq!(store.allocations.get(), 3);
+            assert_eq!(store.allocations.get(), expected_store.allocations.get());
+            assert_eq!(store.freezes.get(), 3);
+            assert_eq!(frames.len(), expected.len());
+            for (actual, expected) in frames.iter().zip(&expected) {
+                assert_eq!(actual.frame.as_ref(), expected.frame.as_ref());
+            }
+            // Fused coefficient placement already applies inverse quantization.
+            assert_eq!(
+                calls.quant.get(),
+                if cfg!(feature = "fused-coefficients") {
+                    0
+                } else {
+                    24
+                }
+            );
+            assert_eq!(calls.inter.get(), 24);
+            assert_eq!(calls.intra.get(), 48); // I fields plus intra macroblocks in P/B fields
+            assert_eq!(calls.predict.get(), 30); // 6 P blocks + 24 B half-block predictions
+            assert_eq!(calls.blend.get(), 12);
+            assert_eq!(calls.residual.get(), 24);
+        }
+    }
+}

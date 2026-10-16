@@ -311,6 +311,21 @@ pub trait MotionCompensationKernel {
         backward: PredictionBlock,
     );
 
+    /// Samples a prediction into a destination with an independent row stride.
+    /// `block.stride` describes the source; `stride` describes the destination.
+    /// When `average` is true, combines the prediction with the existing destination,
+    /// rounding upward. The caller validates both regions before this call.
+    fn predict_strided(
+        &mut self,
+        destination: &mut [u8],
+        stride: usize,
+        reference: &[u8],
+        block: PredictionBlock,
+        average: bool,
+    ) {
+        predict_strided_block(reference, block, destination, stride, average);
+    }
+
     /// Writes the luma, Cb, and Cr prediction blocks for one macroblock.
     fn predict_macroblock(
         &mut self,
@@ -938,6 +953,7 @@ fn profile_prediction_phases<Profiler: DecodeProfiler>(
 /// is divided by two with truncation toward zero. A doubled plane stride keeps
 /// vertical integer and half-sample taps within the selected field. All plans
 /// for all active directions are validated before the destination is changed.
+#[cfg(test)]
 pub(crate) fn reconstruct_field_predicted_frame_macroblock(
     layout: FrameLayout,
     frame: &mut [u8],
@@ -946,7 +962,7 @@ pub(crate) fn reconstruct_field_predicted_frame_macroblock(
     residuals: &[SpatialBlock; BLOCKS_PER_MACROBLOCK],
     dct_type: LumaDctType,
 ) -> Result<(), FramePredictionReconstructionError> {
-    reconstruct_field_predicted_frame_macroblock_with_residuals(
+    reconstruct_field_predicted_frame_macroblock_with_kernel(
         layout,
         frame,
         prediction,
@@ -956,35 +972,21 @@ pub(crate) fn reconstruct_field_predicted_frame_macroblock(
             coded_block_pattern: None,
         },
         dct_type,
-    )
-}
-
-pub(crate) fn reconstruct_field_predicted_frame_macroblock_coded(
-    layout: FrameLayout,
-    frame: &mut [u8],
-    prediction: FieldBasedFramePrediction<'_>,
-    address: u16,
-    residuals: &CodedResiduals,
-    dct_type: LumaDctType,
-) -> Result<(), FramePredictionReconstructionError> {
-    reconstruct_field_predicted_frame_macroblock_with_residuals(
-        layout,
-        frame,
-        prediction,
-        address,
-        ResidualBlocks::Coded(residuals),
-        dct_type,
+        &mut ScalarMotionCompensation,
     )
 }
 
 #[allow(clippy::too_many_lines)]
-fn reconstruct_field_predicted_frame_macroblock_with_residuals(
+pub(crate) fn reconstruct_field_predicted_frame_macroblock_with_kernel<
+    Kernel: MotionCompensationKernel,
+>(
     layout: FrameLayout,
     frame: &mut [u8],
     prediction: FieldBasedFramePrediction<'_>,
     address: u16,
     residuals: ResidualBlocks<'_>,
     dct_type: LumaDctType,
+    kernel: &mut Kernel,
 ) -> Result<(), FramePredictionReconstructionError> {
     if frame.len() < layout.allocation_len() {
         return Err(FramePredictionReconstructionError {
@@ -1017,7 +1019,7 @@ fn reconstruct_field_predicted_frame_macroblock_with_residuals(
                 address_index,
                 MotionDirection::Forward,
             )?;
-            predict_field_macroblock(frame, prediction.reference, &plans);
+            predict_field_macroblock(frame, prediction.reference, &plans, kernel);
         }
         FieldBasedFramePrediction::Backward(prediction) => {
             let plans = checked_field_macroblock_prediction(
@@ -1026,7 +1028,7 @@ fn reconstruct_field_predicted_frame_macroblock_with_residuals(
                 address_index,
                 MotionDirection::Backward,
             )?;
-            predict_field_macroblock(frame, prediction.reference, &plans);
+            predict_field_macroblock(frame, prediction.reference, &plans, kernel);
         }
         FieldBasedFramePrediction::Bidirectional { forward, backward } => {
             let forward_plans = checked_field_macroblock_prediction(
@@ -1047,6 +1049,7 @@ fn reconstruct_field_predicted_frame_macroblock_with_residuals(
                 &forward_plans,
                 backward.reference,
                 &backward_plans,
+                kernel,
             );
         }
         FieldBasedFramePrediction::DualPrime { same, opposite } => {
@@ -1068,6 +1071,7 @@ fn reconstruct_field_predicted_frame_macroblock_with_residuals(
                 &same_plans,
                 opposite.reference,
                 &opposite_plans,
+                kernel,
             );
         }
     }
@@ -1082,16 +1086,11 @@ fn reconstruct_field_predicted_frame_macroblock_with_residuals(
             blocks,
             dct_type,
             coded_block_pattern,
-            &mut ScalarMotionCompensation,
+            kernel,
         ),
-        ResidualBlocks::Coded(blocks) => add_coded_residual_blocks(
-            layout,
-            frame,
-            address_index,
-            blocks,
-            dct_type,
-            &mut ScalarMotionCompensation,
-        ),
+        ResidualBlocks::Coded(blocks) => {
+            add_coded_residual_blocks(layout, frame, address_index, blocks, dct_type, kernel);
+        }
     }
     Ok(())
 }
@@ -1100,13 +1099,14 @@ fn reconstruct_field_predicted_frame_macroblock_with_residuals(
 /// into a fixed 384-byte macroblock scratch, so a second field may safely read
 /// the current frame's already reconstructed first field without aliasing the
 /// mutable destination.
-pub(crate) fn reconstruct_field_picture_macroblock(
+pub(crate) fn reconstruct_field_picture_macroblock<Kernel: MotionCompensationKernel>(
     layout: FrameLayout,
     frame: &mut [u8],
     destination: FieldParity,
     prediction: FieldPicturePrediction<'_>,
     address: u16,
     residuals: &[SpatialBlock; BLOCKS_PER_MACROBLOCK],
+    kernel: &mut Kernel,
 ) -> Result<(), FramePredictionReconstructionError> {
     validate_frame_len(layout, frame.len()).map_err(|error| {
         FramePredictionReconstructionError {
@@ -1142,6 +1142,7 @@ pub(crate) fn reconstruct_field_picture_macroblock(
             MotionDirection::Forward,
             &mut scratch,
             false,
+            kernel,
         )?,
         FieldPicturePrediction::Backward(direction) => sample_field_picture_direction(
             layout,
@@ -1152,6 +1153,7 @@ pub(crate) fn reconstruct_field_picture_macroblock(
             MotionDirection::Backward,
             &mut scratch,
             false,
+            kernel,
         )?,
         FieldPicturePrediction::Bidirectional { forward, backward } => {
             sample_field_picture_direction(
@@ -1163,6 +1165,7 @@ pub(crate) fn reconstruct_field_picture_macroblock(
                 MotionDirection::Forward,
                 &mut scratch,
                 false,
+                kernel,
             )?;
             sample_field_picture_direction(
                 layout,
@@ -1173,6 +1176,7 @@ pub(crate) fn reconstruct_field_picture_macroblock(
                 MotionDirection::Backward,
                 &mut scratch,
                 true,
+                kernel,
             )?;
         }
         FieldPicturePrediction::DualPrime { same, opposite } => {
@@ -1185,6 +1189,7 @@ pub(crate) fn reconstruct_field_picture_macroblock(
                 MotionDirection::Forward,
                 &mut scratch,
                 false,
+                kernel,
             )?;
             sample_field_picture_direction(
                 layout,
@@ -1195,16 +1200,17 @@ pub(crate) fn reconstruct_field_picture_macroblock(
                 MotionDirection::Forward,
                 &mut scratch,
                 true,
+                kernel,
             )?;
         }
     }
     write_field_picture_scratch(layout, frame, destination, address_index, &scratch);
-    add_field_picture_residuals(layout, frame, destination, address_index, residuals);
+    add_field_picture_residuals(layout, frame, destination, address_index, residuals, kernel);
     Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
-fn sample_field_picture_direction(
+fn sample_field_picture_direction<Kernel: MotionCompensationKernel>(
     layout: FrameLayout,
     current: &[u8],
     destination: FieldParity,
@@ -1213,6 +1219,7 @@ fn sample_field_picture_direction(
     motion_direction: MotionDirection,
     scratch: &mut [u8; 384],
     average: bool,
+    kernel: &mut Kernel,
 ) -> Result<(), FramePredictionReconstructionError> {
     match direction {
         FieldPictureDirection::Field(motion) => sample_field_picture_region(
@@ -1226,6 +1233,7 @@ fn sample_field_picture_direction(
             motion_direction,
             scratch,
             average,
+            kernel,
         ),
         FieldPictureDirection::SixteenByEight(motions) => {
             for (region, motion) in motions.into_iter().enumerate() {
@@ -1240,6 +1248,7 @@ fn sample_field_picture_direction(
                     motion_direction,
                     scratch,
                     average,
+                    kernel,
                 )?;
             }
             Ok(())
@@ -1248,7 +1257,7 @@ fn sample_field_picture_direction(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn sample_field_picture_region(
+fn sample_field_picture_region<Kernel: MotionCompensationKernel>(
     layout: FrameLayout,
     current: &[u8],
     destination: FieldParity,
@@ -1259,6 +1268,7 @@ fn sample_field_picture_region(
     direction: MotionDirection,
     scratch: &mut [u8; 384],
     average: bool,
+    kernel: &mut Kernel,
 ) -> Result<(), FramePredictionReconstructionError> {
     let reference = match motion.reference {
         FieldPictureReference::External(reference) => reference,
@@ -1276,7 +1286,7 @@ fn sample_field_picture_region(
     let width = usize::from(layout.coded_width) / 16;
     let row = address / width;
     let column = address % width;
-    let luma = checked_strided_prediction(
+    let mut luma = checked_strided_prediction(
         0,
         column * 16,
         row * 16 + region_y,
@@ -1299,7 +1309,7 @@ fn sample_field_picture_region(
     };
     let chroma_y = row * 8 + region_y / 2;
     let chroma_height = region_height / 2;
-    let cb = checked_strided_prediction(
+    let mut cb = checked_strided_prediction(
         1,
         column * 8,
         chroma_y,
@@ -1316,7 +1326,7 @@ fn sample_field_picture_region(
         direction: Some(direction),
         error,
     })?;
-    let cr = checked_strided_prediction(
+    let mut cr = checked_strided_prediction(
         2,
         column * 8,
         chroma_y,
@@ -1333,17 +1343,19 @@ fn sample_field_picture_region(
         direction: Some(direction),
         error,
     })?;
-    sample_block_to_scratch(reference, luma, scratch, region_y * 16, 16, average);
-    sample_block_to_scratch(reference, cb, scratch, 256 + (region_y / 2) * 8, 8, average);
-    sample_block_to_scratch(reference, cr, scratch, 320 + (region_y / 2) * 8, 8, average);
+    luma.destination_origin = region_y * 16;
+    cb.destination_origin = 256 + (region_y / 2) * 8;
+    cr.destination_origin = 320 + (region_y / 2) * 8;
+    kernel.predict_strided(scratch, 16, reference, luma, average);
+    kernel.predict_strided(scratch, 8, reference, cb, average);
+    kernel.predict_strided(scratch, 8, reference, cr, average);
     Ok(())
 }
 
-fn sample_block_to_scratch(
+fn predict_strided_block(
     reference: &[u8],
     block: PredictionBlock,
-    scratch: &mut [u8; 384],
-    origin: usize,
+    scratch: &mut [u8],
     stride: usize,
     average: bool,
 ) {
@@ -1351,7 +1363,7 @@ fn sample_block_to_scratch(
         for column in 0..block.width {
             let sample =
                 u8::try_from(prediction_sample(reference, block, row, column)).unwrap_or(u8::MAX);
-            let destination = &mut scratch[origin + row * stride + column];
+            let destination = &mut scratch[block.destination_origin + row * stride + column];
             *destination = if average {
                 u8::try_from((u16::from(*destination) + u16::from(sample) + 1) >> 1)
                     .unwrap_or(u8::MAX)
@@ -1388,12 +1400,13 @@ fn write_field_picture_scratch(
     }
 }
 
-fn add_field_picture_residuals(
+fn add_field_picture_residuals<Kernel: MotionCompensationKernel>(
     layout: FrameLayout,
     frame: &mut [u8],
     parity: FieldParity,
     address: usize,
     residuals: &[SpatialBlock; BLOCKS_PER_MACROBLOCK],
+    kernel: &mut Kernel,
 ) {
     let width = usize::from(layout.coded_width) / 16;
     let row = address / width;
@@ -1402,20 +1415,24 @@ fn add_field_picture_residuals(
     let luma_origin = (row * 32 + parity_offset) * layout.y_stride + column * 16;
     for (index, block) in residuals[..4].iter().enumerate() {
         let origin = luma_origin + (index / 2) * 16 * layout.y_stride + (index % 2) * BLOCK_WIDTH;
-        add_residual_block(frame, origin, 2 * layout.y_stride, block);
+        add_known_residual_block(frame, origin, 2 * layout.y_stride, block, false, kernel);
     }
     let chroma_origin = (row * 16 + parity_offset) * layout.chroma_stride + column * BLOCK_WIDTH;
-    add_residual_block(
+    add_known_residual_block(
         frame,
         layout.cb_offset + chroma_origin,
         2 * layout.chroma_stride,
         &residuals[4],
+        false,
+        kernel,
     );
-    add_residual_block(
+    add_known_residual_block(
         frame,
         layout.cr_offset + chroma_origin,
         2 * layout.chroma_stride,
         &residuals[5],
+        false,
+        kernel,
     );
 }
 
@@ -1778,15 +1795,6 @@ fn predict_halfpel_block_reference(
     }
 }
 
-fn predict_macroblock(destination: &mut [u8], reference: &[u8], prediction: MacroblockPrediction) {
-    predict_macroblock_with_kernel(
-        destination,
-        reference,
-        prediction,
-        &mut ScalarMotionCompensation,
-    );
-}
-
 fn predict_macroblock_with_kernel<Kernel: MotionCompensationKernel>(
     destination: &mut [u8],
     reference: &[u8],
@@ -1800,30 +1808,14 @@ fn predict_macroblock_with_kernel<Kernel: MotionCompensationKernel>(
     );
 }
 
-fn predict_field_macroblock(
+fn predict_field_macroblock<Kernel: MotionCompensationKernel>(
     destination: &mut [u8],
     reference: &[u8],
     prediction: &FieldMacroblockPrediction,
+    kernel: &mut Kernel,
 ) {
-    predict_macroblock(destination, reference, prediction.top);
-    predict_macroblock(destination, reference, prediction.bottom);
-}
-
-fn average_macroblock(
-    destination: &mut [u8],
-    forward_reference: &[u8],
-    forward: MacroblockPrediction,
-    backward_reference: &[u8],
-    backward: MacroblockPrediction,
-) {
-    average_macroblock_with_kernel(
-        destination,
-        forward_reference,
-        forward,
-        backward_reference,
-        backward,
-        &mut ScalarMotionCompensation,
-    );
+    predict_macroblock_with_kernel(destination, reference, prediction.top, kernel);
+    predict_macroblock_with_kernel(destination, reference, prediction.bottom, kernel);
 }
 
 fn average_macroblock_with_kernel<Kernel: MotionCompensationKernel>(
@@ -1952,26 +1944,29 @@ fn prediction_row(reference: &[u8], block: PredictionBlock, row: usize, output: 
     }
 }
 
-fn average_field_macroblock(
+fn average_field_macroblock<Kernel: MotionCompensationKernel>(
     destination: &mut [u8],
     forward_reference: &[u8],
     forward: &FieldMacroblockPrediction,
     backward_reference: &[u8],
     backward: &FieldMacroblockPrediction,
+    kernel: &mut Kernel,
 ) {
-    average_macroblock(
+    average_macroblock_with_kernel(
         destination,
         forward_reference,
         forward.top,
         backward_reference,
         backward.top,
+        kernel,
     );
-    average_macroblock(
+    average_macroblock_with_kernel(
         destination,
         forward_reference,
         forward.bottom,
         backward_reference,
         backward.bottom,
+        kernel,
     );
 }
 
@@ -2074,13 +2069,6 @@ fn add_coded_residual_blocks<Kernel: MotionCompensationKernel>(
     }
 }
 
-fn add_residual_block(frame: &mut [u8], origin: usize, stride: usize, block: &SpatialBlock) {
-    if block.samples.iter().all(|&residual| residual == 0) {
-        return;
-    }
-    add_residual_block_samples(frame, origin, stride, block);
-}
-
 fn add_known_residual_block<Kernel: MotionCompensationKernel>(
     frame: &mut [u8],
     origin: usize,
@@ -2152,7 +2140,7 @@ mod motion_tests {
     use super::{
         FieldBasedFramePrediction, FieldMotion, FieldPrediction, FramePrediction,
         FramePredictionReconstructionError, InterMacroblockReconstructionError, PredictionBlock,
-        add_residual_block, add_residual_block_reference, average_prediction_block,
+        add_known_residual_block, add_residual_block_reference, average_prediction_block,
         average_prediction_block_reference, predict_halfpel_block, predict_halfpel_block_reference,
         reconstruct_field_predicted_frame_macroblock, reconstruct_frame_predicted_macroblock,
         reconstruct_inter_macroblock,
@@ -2305,7 +2293,14 @@ mod motion_tests {
             let mut expected = frame.clone();
             let mut actual = frame;
             add_residual_block_reference(&mut expected, 5, 32, &block);
-            add_residual_block(&mut actual, 5, 32, &block);
+            add_known_residual_block(
+                &mut actual,
+                5,
+                32,
+                &block,
+                false,
+                &mut super::ScalarMotionCompensation,
+            );
             assert_eq!(actual, expected);
         }
     }

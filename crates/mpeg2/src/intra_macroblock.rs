@@ -9,10 +9,9 @@ use crate::block::decode_quantized_intra_block_from_reader_profiled;
 use crate::{
     BitReader, DecodeError, FrameLayout, IntraDcComponent, IntraMacroblockReconstructionError,
     IntraQuantizerMatrix, InverseDctKernel, InverseQuantizationError, InverseQuantizationKernel,
-    PictureBlockCodingOptions, PictureStructure, QuantizerScaleType, ScalarInverseDct,
-    ScalarInverseQuantization, SpatialBlock, StartCodeUnit,
+    PictureBlockCodingOptions, PictureStructure, QuantizerScaleType, SpatialBlock, StartCodeUnit,
     predicted_slice::reader_at,
-    profile::{DecodeProfileStage, DecodeProfiler, NoopDecodeProfiler},
+    profile::{DecodeProfileStage, DecodeProfiler},
     reconstruction::{
         LumaDctType, reconstruct_intra_field_macroblock_with_kernel,
         reconstruct_intra_macroblock_with_kernel,
@@ -61,36 +60,6 @@ pub(crate) struct IntraMacroblockContext<'a> {
     pub scale_type: QuantizerScaleType,
     pub options: PictureBlockCodingOptions,
     pub picture_structure: PictureStructure,
-}
-
-/// Decodes all six blocks before reconstructing one intra macroblock.
-///
-/// The caller owns slice-specific predictor reset, concealment-vector, address,
-/// and completion policy. No destination sample is changed unless every block
-/// decodes, inverse-quantizes, and transforms successfully.
-/// Decodes all six intra blocks transactionally and places luma samples using
-/// the frame picture's selected DCT organisation.
-pub(crate) fn decode_and_reconstruct_intra_macroblock_with_dct_type(
-    context: IntraMacroblockContext<'_>,
-    unit: StartCodeUnit<'_>,
-    bit_offset: usize,
-    address: u16,
-    dc_predictors: &mut [i16; 3],
-    frame: &mut [u8],
-    dct_type: LumaDctType,
-) -> Result<usize, IntraMacroblockDecodeError> {
-    decode_and_reconstruct_intra_macroblock_profiled(
-        context,
-        unit,
-        bit_offset,
-        address,
-        dc_predictors,
-        frame,
-        dct_type,
-        &mut NoopDecodeProfiler,
-        &mut ScalarInverseQuantization,
-        &mut ScalarInverseDct,
-    )
 }
 
 #[allow(clippy::too_many_arguments)]

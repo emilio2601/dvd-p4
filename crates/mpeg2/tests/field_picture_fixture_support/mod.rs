@@ -1269,3 +1269,74 @@ fn overwrite_bits(bytes: &mut [u8], bit_offset: usize, value: u32, width: usize)
         }
     }
 }
+
+/// Builds I/I, P/P, and B/B fields with intra and residual-bearing macroblocks.
+/// The first macroblock of each row is intra. The remaining P macroblocks use
+/// field prediction; B macroblocks use bidirectional 16x8 prediction. All six
+/// residual blocks contain two coefficients, from H.262 Tables B.3, B.4, B.9,
+/// and B.14. Dimensions also permit the same fixture to exercise DVD-size rows
+/// in a hardware measurement, without external media.
+pub fn kernel_field_stream(first: LiteralFieldParity, width: u16, height: u16) -> Vec<u8> {
+    assert!(width >= 32 && width.is_multiple_of(16));
+    assert!(height >= 32 && height.is_multiple_of(32));
+    let mut bytes = sequence_prefix();
+    overwrite_bits(&mut bytes, 32, u32::from(width), 12);
+    overwrite_bits(&mut bytes, 44, u32::from(height), 12);
+    for (kind, temporal) in [
+        (LiteralCodingType::I, 0),
+        (LiteralCodingType::P, 2),
+        (LiteralCodingType::B, 1),
+    ] {
+        for parity in [first, first.opposite()] {
+            append_unit(&mut bytes, 0x00, &picture_header(temporal, kind));
+            append_unit(
+                &mut bytes,
+                0xb5,
+                &field_coding_extension(kind, parity, FieldFlags::default()),
+            );
+            for row in 0..height / 32 {
+                let mut bits = LiteralBits::default();
+                bits.push(8, 5);
+                bits.push(0, 1);
+                for column in 0..width / 16 {
+                    bits.push(1, 1); // macroblock_address_increment = 1
+                    if kind == LiteralCodingType::I || column == 0 {
+                        if kind == LiteralCodingType::I {
+                            bits.push(1, 1); // intra, Table B.2
+                        } else {
+                            bits.push(0b00011, 5); // intra, Tables B.3/B.4
+                        }
+                        push_solid_intra_blocks(&mut bits, 128);
+                    } else {
+                        match kind {
+                            LiteralCodingType::P => {
+                                bits.push(1, 1); // forward + pattern, Table B.3
+                                bits.push(0b01, 2); // field prediction
+                                push_zero_selected_field_motion(&mut bits, parity);
+                            }
+                            LiteralCodingType::B => {
+                                bits.push(0b11, 2); // bidirectional + pattern, Table B.4
+                                bits.push(0b10, 2); // 16x8 prediction
+                                for _ in 0..4 {
+                                    push_zero_selected_field_motion(&mut bits, parity);
+                                }
+                            }
+                            LiteralCodingType::I => unreachable!(),
+                        }
+                        bits.push(0b00_1100, 6); // coded_block_pattern = 63, Table B.9
+                        for _ in 0..6 {
+                            bits.push(0b10, 2); // first coefficient: run 0, level +1
+                            bits.push(0b00_0001, 6); // escape, Table B.14
+                            bits.push(0, 6); // run 0
+                            bits.push(0xffe, 12); // signed level -2
+                            bits.push(0b10, 2); // end_of_block
+                        }
+                    }
+                }
+                append_unit(&mut bytes, u8::try_from(row + 1).unwrap(), &bits.finish());
+            }
+        }
+    }
+    append_unit(&mut bytes, 0xb7, &[]);
+    bytes
+}

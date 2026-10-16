@@ -3,7 +3,8 @@
 //! 7.6.2.1, 7.6.3.5, 7.6.3.6, 7.6.6, 7.6.7.3, and 7.6.7.4.
 
 use crate::{
-    BitReader, DecodeError, FieldParity, FrameLayout, MalformedError, MalformedKind,
+    BitReader, DecodeError, DecodeProfiler, FieldParity, FrameLayout, InverseDctKernel,
+    InverseQuantizationKernel, MalformedError, MalformedKind, MotionCompensationKernel,
     PictureBlockCodingOptions, PictureCodingExtension, PictureStructure, QuantizerScaleType,
     SliceHeader, SpatialBlock, StartCodeUnit, StreamPosition, SyntaxContext, SyntaxField,
     b_slice::{
@@ -11,11 +12,7 @@ use crate::{
         required_f_code, uses_direction,
     },
     dc::intra_dc_predictor_reset_value,
-    decode_non_intra_block,
-    intra_macroblock::{
-        IntraMacroblockContext, decode_and_reconstruct_intra_macroblock_with_dct_type,
-    },
-    inverse_dct_non_intra, inverse_quantize_non_intra_block,
+    intra_macroblock::{IntraMacroblockContext, decode_and_reconstruct_intra_macroblock_profiled},
     macroblock::{
         address_range_error, read_address_increment, read_vlc_lookup, skip_to_macroblock,
     },
@@ -36,6 +33,8 @@ use crate::{
     },
     sequence::read_u8,
 };
+
+use crate::decode_non_intra_block;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FieldPredictedSliceContext<'a> {
@@ -101,14 +100,23 @@ pub(crate) fn parse_field_predicted_slice_start(
     })
 }
 
-#[allow(clippy::too_many_lines)]
-pub(crate) fn decode_prepared_p_field_slice(
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+pub(crate) fn decode_prepared_p_field_slice<
+    Profiler: DecodeProfiler,
+    Quantizer: InverseQuantizationKernel,
+    Idct: InverseDctKernel,
+    Motion: MotionCompensationKernel,
+>(
     unit: StartCodeUnit<'_>,
     slice: SliceHeader,
     start: PredictedSliceStart,
     context: FieldPredictedSliceContext<'_>,
     frame: &mut [u8],
     references: PFieldReferences<'_>,
+    profiler: &mut Profiler,
+    quantizer: &mut Quantizer,
+    idct: &mut Idct,
+    motion_kernel: &mut Motion,
 ) -> Result<DecodedPredictedSlice, PredictedSliceDecodeError> {
     validate_frame_len(context.layout, frame.len())?;
     let base_offset = unit.start_code.payload_offset;
@@ -170,7 +178,7 @@ pub(crate) fn decode_prepared_p_field_slice(
             } else {
                 draft_pmv.reset();
             }
-            let next = decode_and_reconstruct_intra_macroblock_with_dct_type(
+            let next = decode_and_reconstruct_intra_macroblock_profiled(
                 IntraMacroblockContext {
                     layout: context.layout,
                     matrix: context.intra_matrix,
@@ -185,6 +193,9 @@ pub(crate) fn decode_prepared_p_field_slice(
                 &mut draft_dc,
                 frame,
                 LumaDctType::Frame,
+                profiler,
+                quantizer,
+                idct,
             )?;
             reader = reader_at(unit, next)?;
         } else {
@@ -262,8 +273,15 @@ pub(crate) fn decode_prepared_p_field_slice(
                     vector: MotionVector::default(),
                 }))
             };
-            let residuals =
-                decode_residuals(unit, &mut reader, mode.pattern, draft_scale, &context)?;
+            let residuals = decode_residuals(
+                unit,
+                &mut reader,
+                mode.pattern,
+                draft_scale,
+                &context,
+                quantizer,
+                idct,
+            )?;
             reconstruct_field_picture_macroblock(
                 context.layout,
                 frame,
@@ -271,6 +289,7 @@ pub(crate) fn decode_prepared_p_field_slice(
                 prediction,
                 address,
                 &residuals,
+                motion_kernel,
             )
             .map_err(|error| map_prediction_error(error, mode_position))?;
         }
@@ -325,6 +344,7 @@ pub(crate) fn decode_prepared_p_field_slice(
                     )),
                     u16::try_from(skipped).expect("field row address fits u16"),
                     &zero_residuals,
+                    motion_kernel,
                 )
                 .map_err(|error| map_prediction_error(error, increment_position))?;
                 count = count.saturating_add(1);
@@ -336,14 +356,23 @@ pub(crate) fn decode_prepared_p_field_slice(
     }
 }
 
-#[allow(clippy::too_many_lines)]
-pub(crate) fn decode_prepared_b_field_slice(
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+pub(crate) fn decode_prepared_b_field_slice<
+    Profiler: DecodeProfiler,
+    Quantizer: InverseQuantizationKernel,
+    Idct: InverseDctKernel,
+    Motion: MotionCompensationKernel,
+>(
     unit: StartCodeUnit<'_>,
     slice: SliceHeader,
     start: PredictedSliceStart,
     context: FieldPredictedSliceContext<'_>,
     frame: &mut [u8],
     references: BidirectionalReferences<'_>,
+    profiler: &mut Profiler,
+    quantizer: &mut Quantizer,
+    idct: &mut Idct,
+    motion_kernel: &mut Motion,
 ) -> Result<DecodedPredictedSlice, PredictedSliceDecodeError> {
     validate_frame_len(context.layout, frame.len())?;
     let base_offset = unit.start_code.payload_offset;
@@ -410,7 +439,7 @@ pub(crate) fn decode_prepared_b_field_slice(
                 } else {
                     draft_pmv.reset();
                 }
-                let next = decode_and_reconstruct_intra_macroblock_with_dct_type(
+                let next = decode_and_reconstruct_intra_macroblock_profiled(
                     IntraMacroblockContext {
                         layout: context.layout,
                         matrix: context.intra_matrix,
@@ -425,6 +454,9 @@ pub(crate) fn decode_prepared_b_field_slice(
                     &mut draft_dc,
                     frame,
                     LumaDctType::Frame,
+                    profiler,
+                    quantizer,
+                    idct,
                 )?;
                 reader = reader_at(unit, next)?;
                 None
@@ -469,8 +501,15 @@ pub(crate) fn decode_prepared_b_field_slice(
                     None
                 };
                 let prediction = make_b_prediction(prediction, forward, backward);
-                let residuals =
-                    decode_residuals(unit, &mut reader, pattern, draft_scale, &context)?;
+                let residuals = decode_residuals(
+                    unit,
+                    &mut reader,
+                    pattern,
+                    draft_scale,
+                    &context,
+                    quantizer,
+                    idct,
+                )?;
                 reconstruct_field_picture_macroblock(
                     context.layout,
                     frame,
@@ -478,6 +517,7 @@ pub(crate) fn decode_prepared_b_field_slice(
                     prediction,
                     address,
                     &residuals,
+                    motion_kernel,
                 )
                 .map_err(|error| map_prediction_error(error, mode_position))?;
                 Some(prediction)
@@ -522,6 +562,7 @@ pub(crate) fn decode_prepared_b_field_slice(
                     prediction,
                     u16::try_from(skipped).expect("field row address fits u16"),
                     &zero_residuals,
+                    motion_kernel,
                 )
                 .map_err(|error| map_prediction_error(error, increment_position))?;
                 count = count.saturating_add(1);
@@ -669,12 +710,14 @@ fn make_b_prediction<'a>(
     }
 }
 
-fn decode_residuals<'a>(
+fn decode_residuals<'a, Quantizer: InverseQuantizationKernel, Idct: InverseDctKernel>(
     unit: StartCodeUnit<'a>,
     reader: &mut BitReader<'a>,
     pattern_present: bool,
     quantizer_scale_code: u8,
     context: &FieldPredictedSliceContext<'_>,
+    quantizer: &mut Quantizer,
+    idct: &mut Idct,
 ) -> Result<[SpatialBlock; 6], PredictedSliceDecodeError> {
     let pattern = if pattern_present {
         read_vlc_lookup(
@@ -689,15 +732,17 @@ fn decode_residuals<'a>(
     let mut residuals = [SpatialBlock { samples: [0; 64] }; 6];
     for (index, residual) in residuals.iter_mut().enumerate() {
         if pattern & (1 << (5 - index)) != 0 {
-            let block = decode_non_intra_block(unit, reader.position(), context.options.scan)?;
-            *reader = reader_at(unit, block.next_bit_offset)?;
-            let coefficients = inverse_quantize_non_intra_block(
-                &block,
-                quantizer_scale_code,
-                context.non_intra_matrix,
-                context.scale_type,
-            )?;
-            *residual = inverse_dct_non_intra(&coefficients);
+            let coefficients = {
+                let block = decode_non_intra_block(unit, reader.position(), context.options.scan)?;
+                *reader = reader_at(unit, block.next_bit_offset)?;
+                quantizer.inverse_quantize_non_intra(
+                    &block,
+                    quantizer_scale_code,
+                    context.non_intra_matrix,
+                    context.scale_type,
+                )?
+            };
+            *residual = idct.transform_non_intra(&coefficients);
         }
     }
     Ok(residuals)

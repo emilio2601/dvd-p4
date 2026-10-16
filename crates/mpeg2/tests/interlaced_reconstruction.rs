@@ -348,3 +348,107 @@ fn invalid_second_direction_field_plan_is_transactional() {
     ));
     assert_eq!(frame, original);
 }
+
+#[test]
+fn selected_kernel_receives_both_fields_and_residuals() {
+    use reconstruction::{
+        MotionCompensationKernel, PredictionBlock, ResidualBlocks, ScalarMotionCompensation,
+        reconstruct_field_predicted_frame_macroblock_with_kernel,
+    };
+    #[derive(Default)]
+    struct CheckedKernel {
+        predicted: usize,
+        averaged: usize,
+        residuals: usize,
+    }
+    impl MotionCompensationKernel for CheckedKernel {
+        fn predict(&mut self, dst: &mut [u8], src: &[u8], block: PredictionBlock) {
+            assert!(matches!((block.width, block.height), (16, 8) | (8, 4)));
+            self.predicted += 1;
+            ScalarMotionCompensation.predict(dst, src, block);
+        }
+        fn average(
+            &mut self,
+            dst: &mut [u8],
+            a: &[u8],
+            ap: PredictionBlock,
+            b: &[u8],
+            bp: PredictionBlock,
+        ) {
+            assert!(matches!((ap.width, ap.height), (16, 8) | (8, 4)));
+            self.averaged += 1;
+            ScalarMotionCompensation.average(dst, a, ap, b, bp);
+        }
+        fn add_residual_block(
+            &mut self,
+            dst: &mut [u8],
+            origin: usize,
+            stride: usize,
+            block: &SpatialBlock,
+        ) {
+            self.residuals += 1;
+            ScalarMotionCompensation.add_residual_block(dst, origin, stride, block);
+        }
+    }
+    let layout = layout();
+    let mut reference = vec![0; layout.allocation_len()];
+    fill_field_gradient(&mut reference, layout, 20, 100);
+    let direction = FieldPrediction {
+        reference: &reference,
+        top: FieldMotion {
+            source: FieldParity::Bottom,
+            vector: MotionVector {
+                horizontal: 1,
+                vertical: 1,
+            },
+        },
+        bottom: FieldMotion {
+            source: FieldParity::Top,
+            vector: MotionVector::default(),
+        },
+    };
+    let residuals = [constant_block(1); 6];
+    for prediction in [
+        FieldBasedFramePrediction::Forward(direction),
+        FieldBasedFramePrediction::Backward(direction),
+        FieldBasedFramePrediction::Bidirectional {
+            forward: direction,
+            backward: direction,
+        },
+        FieldBasedFramePrediction::DualPrime {
+            same: direction,
+            opposite: direction,
+        },
+    ] {
+        for dct in [LumaDctType::Frame, LumaDctType::Field] {
+            let mut expected = vec![0xa5; layout.allocation_len()];
+            let mut actual = expected.clone();
+            reconstruct_field_predicted_frame_macroblock(
+                layout,
+                &mut expected,
+                prediction,
+                0,
+                &residuals,
+                dct,
+            )
+            .unwrap();
+            let mut kernel = CheckedKernel::default();
+            reconstruct_field_predicted_frame_macroblock_with_kernel(
+                layout,
+                &mut actual,
+                prediction,
+                0,
+                ResidualBlocks::Dense {
+                    blocks: &residuals,
+                    coded_block_pattern: None,
+                },
+                dct,
+                &mut kernel,
+            )
+            .unwrap();
+            assert_eq!(actual, expected);
+            assert_eq!(kernel.predicted + kernel.averaged, 6);
+            assert_eq!(kernel.residuals, 6);
+        }
+    }
+}

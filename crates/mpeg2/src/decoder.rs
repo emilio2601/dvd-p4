@@ -1172,6 +1172,10 @@ where
                             current_first,
                             intra_first_pair,
                         },
+                        profiler,
+                        quantizer,
+                        idct,
+                        motion_kernel,
                     )
                 };
                 profiler.end(DecodeProfileStage::PredictedSliceDecode);
@@ -1226,6 +1230,10 @@ where
                         },
                         active.frame.as_mut(),
                         references,
+                        profiler,
+                        quantizer,
+                        idct,
+                        motion_kernel,
                     )
                 };
                 profiler.end(DecodeProfileStage::PredictedSliceDecode);

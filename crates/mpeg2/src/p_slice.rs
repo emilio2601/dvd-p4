@@ -25,8 +25,7 @@ use crate::{
     },
     reconstruction::{
         CodedResiduals, FieldBasedFramePrediction, FieldMotion, FieldPrediction, FramePrediction,
-        LumaDctType, ResidualBlocks, reconstruct_field_predicted_frame_macroblock,
-        reconstruct_field_predicted_frame_macroblock_coded,
+        LumaDctType, ResidualBlocks, reconstruct_field_predicted_frame_macroblock_with_kernel,
         reconstruct_frame_predicted_macroblock_profiled, validate_frame_len,
     },
     sequence::read_u8,
@@ -721,6 +720,7 @@ fn reconstruct_p_macroblock<Kernel: MotionCompensationKernel, Profiler: DecodePr
                 address,
                 residuals,
                 dct_type,
+                motion_kernel,
             )
         }
         PFramePictureMotion::DualPrime(motion) => reconstruct_p_field_macroblock(
@@ -753,26 +753,23 @@ fn reconstruct_p_macroblock<Kernel: MotionCompensationKernel, Profiler: DecodePr
             address,
             residuals,
             dct_type,
+            motion_kernel,
         ),
     }
 }
 
-fn reconstruct_p_field_macroblock(
+fn reconstruct_p_field_macroblock<Kernel: MotionCompensationKernel>(
     layout: FrameLayout,
     frame: &mut [u8],
     prediction: FieldBasedFramePrediction<'_>,
     address: u16,
     residuals: ResidualBlocks<'_>,
     dct_type: LumaDctType,
+    kernel: &mut Kernel,
 ) -> Result<(), crate::reconstruction::FramePredictionReconstructionError> {
-    match residuals {
-        ResidualBlocks::Dense { blocks, .. } => reconstruct_field_predicted_frame_macroblock(
-            layout, frame, prediction, address, blocks, dct_type,
-        ),
-        ResidualBlocks::Coded(blocks) => reconstruct_field_predicted_frame_macroblock_coded(
-            layout, frame, prediction, address, blocks, dct_type,
-        ),
-    }
+    reconstruct_field_predicted_frame_macroblock_with_kernel(
+        layout, frame, prediction, address, residuals, dct_type, kernel,
+    )
 }
 
 #[cfg(test)]

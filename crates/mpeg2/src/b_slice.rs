@@ -30,7 +30,7 @@ use crate::{
     reconstruction::{
         CodedResiduals, FieldBasedFramePrediction, FieldMotion, FieldPrediction, FramePrediction,
         FramePredictionReconstructionError, LumaDctType, ResidualBlocks,
-        reconstruct_field_predicted_frame_macroblock_coded,
+        reconstruct_field_predicted_frame_macroblock_with_kernel,
         reconstruct_frame_predicted_macroblock_profiled, validate_frame_len,
     },
     sequence::{position_from, read_u8},
@@ -694,7 +694,7 @@ fn reconstruct_b_macroblock<Kernel: MotionCompensationKernel, Profiler: DecodePr
                 profiler,
             ),
             FramePictureMotion::Field(fields) => {
-                reconstruct_field_predicted_frame_macroblock_coded(
+                reconstruct_field_predicted_frame_macroblock_with_kernel(
                     layout,
                     frame,
                     FieldBasedFramePrediction::Forward(make_field_prediction(
@@ -704,8 +704,9 @@ fn reconstruct_b_macroblock<Kernel: MotionCompensationKernel, Profiler: DecodePr
                         fields,
                     )),
                     address,
-                    residuals,
+                    ResidualBlocks::Coded(residuals),
                     dct_type,
+                    motion_kernel,
                 )
             }
         },
@@ -727,7 +728,7 @@ fn reconstruct_b_macroblock<Kernel: MotionCompensationKernel, Profiler: DecodePr
                 profiler,
             ),
             FramePictureMotion::Field(fields) => {
-                reconstruct_field_predicted_frame_macroblock_coded(
+                reconstruct_field_predicted_frame_macroblock_with_kernel(
                     layout,
                     frame,
                     FieldBasedFramePrediction::Backward(make_field_prediction(
@@ -735,8 +736,9 @@ fn reconstruct_b_macroblock<Kernel: MotionCompensationKernel, Profiler: DecodePr
                         fields,
                     )),
                     address,
-                    residuals,
+                    ResidualBlocks::Coded(residuals),
                     dct_type,
+                    motion_kernel,
                 )
             }
         },
@@ -769,7 +771,7 @@ fn reconstruct_b_macroblock<Kernel: MotionCompensationKernel, Profiler: DecodePr
                     profiler,
                 ),
                 (FramePictureMotion::Field(forward), FramePictureMotion::Field(backward)) => {
-                    reconstruct_field_predicted_frame_macroblock_coded(
+                    reconstruct_field_predicted_frame_macroblock_with_kernel(
                         layout,
                         frame,
                         FieldBasedFramePrediction::Bidirectional {
@@ -782,8 +784,9 @@ fn reconstruct_b_macroblock<Kernel: MotionCompensationKernel, Profiler: DecodePr
                             backward: make_field_prediction(references.backward, backward),
                         },
                         address,
-                        residuals,
+                        ResidualBlocks::Coded(residuals),
                         dct_type,
+                        motion_kernel,
                     )
                 }
                 _ => unreachable!("one macroblock has one common frame_motion_type"),
