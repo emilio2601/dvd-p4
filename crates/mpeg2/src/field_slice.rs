@@ -34,7 +34,16 @@ use crate::{
     sequence::read_u8,
 };
 
+#[cfg(not(any(target_os = "espidf", feature = "fused-coefficients")))]
 use crate::decode_non_intra_block;
+#[cfg(any(target_os = "espidf", feature = "fused-coefficients"))]
+use crate::{
+    InverseQuantizedNonIntraBlock, NonIntraBlock, NonIntraQuantizerMatrix,
+    block::{
+        decode_quantized_default_matrix_non_intra_block_into_from_reader,
+        decode_quantized_non_intra_block_into_from_reader,
+    },
+};
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FieldPredictedSliceContext<'a> {
@@ -729,9 +738,53 @@ fn decode_residuals<'a, Quantizer: InverseQuantizationKernel, Idct: InverseDctKe
     } else {
         0
     };
+    #[cfg(any(target_os = "espidf", feature = "fused-coefficients"))]
+    let default_matrix = *context.non_intra_matrix == NonIntraQuantizerMatrix::DEFAULT;
+    #[cfg(any(target_os = "espidf", feature = "fused-coefficients"))]
+    let _ = quantizer;
     let mut residuals = [SpatialBlock { samples: [0; 64] }; 6];
     for (index, residual) in residuals.iter_mut().enumerate() {
         if pattern & (1 << (5 - index)) != 0 {
+            // Use the frame-slice fused path on P4. Keep the scalar path as
+            // the reference and preserve the existing six-block scratch.
+            #[cfg(any(target_os = "espidf", feature = "fused-coefficients"))]
+            let coefficients = {
+                let mut block = NonIntraBlock::empty();
+                let scale = context.scale_type.resolve(quantizer_scale_code)?;
+                if default_matrix && context.scale_type == QuantizerScaleType::Linear {
+                    decode_quantized_non_intra_block_into_from_reader::<true>(
+                        reader,
+                        context.options.scan,
+                        unit.start_code.payload_offset,
+                        &mut block,
+                        scale,
+                        quantizer_scale_code,
+                        context.non_intra_matrix.raster_order(),
+                    )?;
+                } else if default_matrix {
+                    decode_quantized_default_matrix_non_intra_block_into_from_reader(
+                        reader,
+                        context.options.scan,
+                        unit.start_code.payload_offset,
+                        &mut block,
+                        scale,
+                    )?;
+                } else {
+                    decode_quantized_non_intra_block_into_from_reader::<false>(
+                        reader,
+                        context.options.scan,
+                        unit.start_code.payload_offset,
+                        &mut block,
+                        scale,
+                        quantizer_scale_code,
+                        context.non_intra_matrix.raster_order(),
+                    )?;
+                }
+                InverseQuantizedNonIntraBlock {
+                    coefficients: block.coefficients,
+                }
+            };
+            #[cfg(not(any(target_os = "espidf", feature = "fused-coefficients")))]
             let coefficients = {
                 let block = decode_non_intra_block(unit, reader.position(), context.options.scan)?;
                 *reader = reader_at(unit, block.next_bit_offset)?;
