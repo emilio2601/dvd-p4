@@ -30,7 +30,7 @@ unsafe extern "C" {
     );
 }
 
-/// Exact ESP32-P4 PIE implementation of frame-picture half-sample prediction.
+/// Exact ESP32-P4 PIE implementation of frame- and field-picture half-sample prediction.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct PieMotionCompensation;
 
@@ -59,6 +59,39 @@ impl MotionCompensationKernel for PieMotionCompensation {
         // checked by the portable layer, and the assembly writes only the
         // described eight- or sixteen-byte destination rows.
         unsafe { dvd_p4_pie_motion_block(&arguments) };
+    }
+
+    fn predict_strided(
+        &mut self,
+        destination: &mut [u8],
+        stride: usize,
+        reference: &[u8],
+        block: PredictionBlock,
+        average: bool,
+    ) {
+        debug_assert!(matches!(block.width, 8 | 16));
+        debug_assert!(block.height > 0);
+        // SAFETY: the portable layer validates the source footprint and the
+        // packed destination rows. Each assembly row reads both predictions
+        // before writing the result, so the integer backward input may be the
+        // destination itself. It never reads the next destination row as a tap.
+        unsafe {
+            let target = destination.as_mut_ptr().add(block.destination_origin);
+            let arguments = PieMotionBlock {
+                destination: target,
+                forward: reference.as_ptr().add(block.source_origin),
+                backward: target.cast_const(),
+                destination_stride: stride as u32,
+                forward_stride: block.stride as u32,
+                backward_stride: stride as u32,
+                width: block.width as u32,
+                height: block.height as u32,
+                forward_phase: phase(block),
+                backward_phase: 0,
+                average: u32::from(average),
+            };
+            dvd_p4_pie_motion_block(&arguments);
+        }
     }
 
     fn average(
@@ -193,9 +226,10 @@ pub fn validate_against_scalar() -> Result<u32, String> {
         fill_reference(&mut forward_reference, seed, false);
         fill_reference(&mut backward_reference, seed, true);
 
-        for width in [8, 16] {
+        for (width, height, stride) in [(8, 16, 40), (16, 16, 40), (8, 4, 80), (16, 8, 80)] {
             for forward_phase in 0_u8..4 {
-                let forward = validation_block(width, FORWARD_ORIGIN, forward_phase);
+                let forward =
+                    validation_block(width, height, stride, FORWARD_ORIGIN, forward_phase);
                 let mut scalar_destination = vec![0xa5; ALLOCATION_LEN];
                 let mut pie_destination = scalar_destination.clone();
                 ScalarMotionCompensation.predict(
@@ -216,7 +250,8 @@ pub fn validate_against_scalar() -> Result<u32, String> {
                 cases += 1;
 
                 for backward_phase in 0_u8..4 {
-                    let backward = validation_block(width, BACKWARD_ORIGIN, backward_phase);
+                    let backward =
+                        validation_block(width, height, stride, BACKWARD_ORIGIN, backward_phase);
                     scalar_destination.fill(0x5a);
                     pie_destination.fill(0x5a);
                     ScalarMotionCompensation.average(
@@ -247,6 +282,38 @@ pub fn validate_against_scalar() -> Result<u32, String> {
             }
         }
 
+        // Field pictures read alternating frame rows into the existing packed
+        // macroblock scratch. Check both halves, every phase, and in-place blend.
+        for (width, height, origin) in [(16, 16, 0), (16, 8, 128), (8, 8, 256), (8, 4, 352)] {
+            for phase in 0..4 {
+                for average in [false, true] {
+                    let block = PredictionBlock {
+                        destination_origin: origin,
+                        ..validation_block(width, height, 40, FORWARD_ORIGIN, phase)
+                    };
+                    let mut scalar = [0x5a; 384];
+                    fill_reference(&mut scalar, seed, true);
+                    let mut pie = scalar;
+                    ScalarMotionCompensation.predict_strided(
+                        &mut scalar,
+                        width,
+                        &forward_reference,
+                        block,
+                        average,
+                    );
+                    PieMotionCompensation.predict_strided(
+                        &mut pie,
+                        width,
+                        &forward_reference,
+                        block,
+                        average,
+                    );
+                    compare_case(&scalar, &pie, "packed", width, phase, 0, seed)?;
+                    cases += 1;
+                }
+            }
+        }
+
         let residual = SpatialBlock {
             samples: core::array::from_fn(|index| match seed {
                 0 => (index as i16 * 17).rem_euclid(512) - 256,
@@ -262,40 +329,50 @@ pub fn validate_against_scalar() -> Result<u32, String> {
         };
         let mut scalar_destination = forward_reference.clone();
         let mut pie_destination = scalar_destination.clone();
-        ScalarMotionCompensation.add_residual_block(
-            &mut scalar_destination,
-            FORWARD_ORIGIN,
-            STRIDE,
-            &residual,
-        );
-        PieMotionCompensation.add_residual_block(
-            &mut pie_destination,
-            FORWARD_ORIGIN,
-            STRIDE,
-            &residual,
-        );
-        compare_case(
-            &scalar_destination,
-            &pie_destination,
-            "residual",
-            8,
-            0,
-            0,
-            seed,
-        )?;
-        cases += 1;
+        for stride in [STRIDE, STRIDE * 2] {
+            scalar_destination.copy_from_slice(&forward_reference);
+            pie_destination.copy_from_slice(&forward_reference);
+            ScalarMotionCompensation.add_residual_block(
+                &mut scalar_destination,
+                FORWARD_ORIGIN,
+                stride,
+                &residual,
+            );
+            PieMotionCompensation.add_residual_block(
+                &mut pie_destination,
+                FORWARD_ORIGIN,
+                stride,
+                &residual,
+            );
+            compare_case(
+                &scalar_destination,
+                &pie_destination,
+                "residual",
+                8,
+                0,
+                0,
+                seed,
+            )?;
+            cases += 1;
+        }
     }
     Ok(cases)
 }
 
 #[cfg(feature = "usb-test")]
-const fn validation_block(width: usize, source_origin: usize, phase: u8) -> PredictionBlock {
+const fn validation_block(
+    width: usize,
+    height: usize,
+    stride: usize,
+    source_origin: usize,
+    phase: u8,
+) -> PredictionBlock {
     PredictionBlock {
         destination_origin: 85,
         source_origin,
-        stride: 40,
+        stride,
         width,
-        height: 16,
+        height,
         half_horizontal: phase & 1 != 0,
         half_vertical: phase & 2 != 0,
     }
