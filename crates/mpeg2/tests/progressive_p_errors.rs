@@ -1,3 +1,7 @@
+#[path = "support/fixture_bits.rs"]
+mod fixture_bits;
+use fixture_bits::FixtureBits;
+
 mod support;
 
 use core::convert::Infallible;
@@ -14,33 +18,6 @@ use support::PullDecoderTestExt;
 const GRAY_16_HEX: &str = include_str!("../../../testdata/generated/streams/intra-16x16-gray.hex");
 const MULTISLICE_32_HEX: &str =
     include_str!("../../../testdata/generated/streams/intra-32x32-multislice.hex");
-
-#[derive(Default)]
-struct FixtureBits {
-    bytes: Vec<u8>,
-    bit_len: usize,
-}
-
-impl FixtureBits {
-    fn push(&mut self, value: u32, width: u8) {
-        for shift in (0..width).rev() {
-            if self.bit_len.is_multiple_of(8) {
-                self.bytes.push(0);
-            }
-            if value & (1 << shift) != 0 {
-                self.bytes[self.bit_len / 8] |= 1 << (7 - self.bit_len % 8);
-            }
-            self.bit_len += 1;
-        }
-    }
-
-    fn finish(mut self) -> Vec<u8> {
-        while !self.bit_len.is_multiple_of(8) {
-            self.push(0, 1);
-        }
-        self.bytes
-    }
-}
 
 #[derive(Clone, Debug)]
 struct SharedFrame(Rc<Vec<u8>>);
@@ -143,7 +120,7 @@ fn append_p_picture_header(bytes: &mut Vec<u8>, f_code: u8) {
     picture.push(0, 1); // full_pel_forward_vector
     picture.push(7, 3); // MPEG-1 compatibility forward_f_code
     picture.push(0, 1); // extra_bit_picture
-    append_start_code(bytes, 0x00, &picture.finish());
+    append_start_code(bytes, 0x00, &picture.finish_padded());
 
     let mut coding = FixtureBits::default();
     coding.push(8, 4); // picture_coding_extension_id
@@ -163,7 +140,7 @@ fn append_p_picture_header(bytes: &mut Vec<u8>, f_code: u8) {
     coding.push(1, 1); // chroma_420_type
     coding.push(1, 1); // progressive_frame
     coding.push(0, 1); // composite_display_flag
-    append_start_code(bytes, 0xb5, &coding.finish());
+    append_start_code(bytes, 0xb5, &coding.finish_padded());
 }
 
 fn push_simple_slice_header(bits: &mut FixtureBits) {
@@ -202,7 +179,7 @@ fn truncated_motion_residual_reports_the_first_missing_bit() {
     slice.push(0b01, 2); // horizontal motion_code magnitude one
     slice.push(0, 1); // positive sign; required f_code residual is absent
     assert_eq!(slice.bit_len, 40);
-    let payload_offset = append_start_code(&mut bytes, 0x01, &slice.finish());
+    let payload_offset = append_start_code(&mut bytes, 0x01, &slice.finish_padded());
     let observation = decode_until_error(&finish_stream(bytes));
 
     assert!(observation.pictures.is_empty());
@@ -231,7 +208,7 @@ fn malformed_coded_block_pattern_reports_its_vlc_start() {
     slice.push(1, 1); // macroblock_address_increment one
     slice.push(0b01, 2); // implicit zero motion with coded_block_pattern
     slice.push(0, 9); // no Table B.9 value has this prefix
-    let payload_offset = append_start_code(&mut bytes, 0x01, &slice.finish());
+    let payload_offset = append_start_code(&mut bytes, 0x01, &slice.finish_padded());
     let observation = decode_until_error(&finish_stream(bytes));
 
     assert!(observation.pictures.is_empty());
@@ -264,7 +241,7 @@ fn truncated_non_intra_block_reports_missing_end_of_block() {
     slice.push(0b1010, 4); // Table B.9 pattern 32: first luma block
     slice.push(0b10, 2); // dct_coeff_first run zero, level +1
     assert_eq!(slice.bit_len, 24);
-    let payload_offset = append_start_code(&mut bytes, 0x01, &slice.finish());
+    let payload_offset = append_start_code(&mut bytes, 0x01, &slice.finish_padded());
     let observation = decode_until_error(&finish_stream(bytes));
 
     assert!(observation.pictures.is_empty());
@@ -294,7 +271,7 @@ fn out_of_bounds_prediction_reports_the_motion_syntax_position() {
     slice.push(0b01, 2); // horizontal motion_code magnitude one
     slice.push(0, 1); // positive sign: horizontal half sample +1
     slice.push(1, 1); // vertical motion_code zero
-    let payload_offset = append_start_code(&mut bytes, 0x01, &slice.finish());
+    let payload_offset = append_start_code(&mut bytes, 0x01, &slice.finish_padded());
     let observation = decode_until_error(&finish_stream(bytes));
 
     assert!(observation.pictures.is_empty());
@@ -329,14 +306,14 @@ fn later_slice_failure_never_freezes_or_emits_the_partial_p_picture() {
     first_slice.push(0b001, 3); // explicit zero motion, no pattern
     first_slice.push(1, 1); // horizontal motion_code zero
     first_slice.push(1, 1); // vertical motion_code zero
-    append_start_code(&mut bytes, 0x01, &first_slice.finish());
+    append_start_code(&mut bytes, 0x01, &first_slice.finish_padded());
 
     let mut second_slice = FixtureBits::default();
     push_simple_slice_header(&mut second_slice);
     second_slice.push(1, 1); // first macroblock_address_increment one
     second_slice.push(0b01, 2); // implicit zero motion with coded_block_pattern
     second_slice.push(0, 9); // malformed Table B.9 prefix
-    let second_payload = append_start_code(&mut bytes, 0x02, &second_slice.finish());
+    let second_payload = append_start_code(&mut bytes, 0x02, &second_slice.finish_padded());
     let observation = decode_until_error(&finish_stream(bytes));
 
     assert!(observation.pictures.is_empty());

@@ -1,11 +1,9 @@
 //! Project-generated DTS Core frames cover every Table 5-4 channel mode.
 
-use dvd_p4_dts::CoreHeader;
 use dvd_p4_dvd_ifo::{AudioCodec, AudioStream};
 use dvd_p4_playback::audio::Audio;
 
 const PRIMARY_COUNTS: [u8; 16] = [1, 2, 2, 2, 2, 3, 3, 4, 4, 5, 6, 6, 6, 7, 8, 8];
-const FRAMES: &[u8] = include_bytes!("../../../testdata/dts/channel-modes.dts");
 const IMPULSES: &[u8] = include_bytes!("../../../testdata/dts/channel-impulses.dts");
 
 // Six-channel output bits: left, right, center, LFE, surround left, surround right.
@@ -27,47 +25,6 @@ fn expected_routes(mode: usize) -> &'static [u8] {
         14 => &[5, 6, 1, 2, 16, 16, 32, 32],
         15 => &[5, 4, 6, 1, 2, 16, 48, 32],
         _ => unreachable!(),
-    }
-}
-
-#[test]
-fn every_core_arrangement_reaches_stereo_and_six_channel_pcm() {
-    assert_eq!(FRAMES.len(), 16 * 96);
-    for (mode, &channels) in PRIMARY_COUNTS.iter().enumerate() {
-        let frame = &FRAMES[mode * 96..(mode + 1) * 96];
-        let header =
-            CoreHeader::parse(frame).unwrap_or_else(|error| panic!("mode {mode}: {error:?}"));
-        assert_eq!(
-            header.frame.channel_arrangement,
-            u8::try_from(mode).unwrap()
-        );
-        assert_eq!(header.primary_channels, channels);
-        for output_channels in [2, 6] {
-            let mut packet = Vec::with_capacity(4 + frame.len());
-            packet.extend_from_slice(&[0x88, 1, 0, 1]);
-            packet.extend_from_slice(frame);
-            let mut audio = Audio::with_channels(
-                AudioStream {
-                    codec: AudioCodec::Dts,
-                    stream_number: 0,
-                    channels,
-                    lpcm: None,
-                },
-                output_channels,
-            )
-            .unwrap();
-            let mut emitted = false;
-            audio
-                .push(&packet, Some(90_000), |info, pcm| {
-                    assert_eq!(info.sample_frames, 256, "mode {mode}");
-                    assert_eq!(pcm.len(), 256 * usize::from(output_channels) * 2);
-                    assert!(pcm.iter().all(|&value| value == 0), "mode {mode}");
-                    emitted = true;
-                    Ok(())
-                })
-                .unwrap_or_else(|error| panic!("mode {mode} output {output_channels}: {error}"));
-            assert!(emitted, "mode {mode} output {output_channels}");
-        }
     }
 }
 

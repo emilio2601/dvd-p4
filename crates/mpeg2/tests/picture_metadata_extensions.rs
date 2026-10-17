@@ -1,3 +1,7 @@
+#[path = "support/fixture_bits.rs"]
+mod fixture_bits;
+use fixture_bits::FixtureBits;
+
 mod support;
 
 use core::convert::Infallible;
@@ -16,34 +20,6 @@ const FIXTURE_HEX: &str =
 const DECODER_FIXTURE_HEX: &str =
     include_str!("../../../testdata/generated/streams/intra-16x16-gray.hex");
 const PAYLOAD_OFFSET: u64 = 100;
-
-#[derive(Debug, Default)]
-struct FixtureBits {
-    bytes: Vec<u8>,
-    bit_len: usize,
-}
-
-impl FixtureBits {
-    fn push(&mut self, value: u32, width: u8) {
-        assert!(width <= 32);
-        if width < 32 {
-            assert!(value < (1_u32 << width));
-        }
-        for shift in (0..width).rev() {
-            if self.bit_len.is_multiple_of(8) {
-                self.bytes.push(0);
-            }
-            if ((value >> shift) & 1) != 0 {
-                self.bytes[self.bit_len / 8] |= 1 << (7 - self.bit_len % 8);
-            }
-            self.bit_len += 1;
-        }
-    }
-
-    fn finish(self) -> Vec<u8> {
-        self.bytes
-    }
-}
 
 fn direct_unit(payload: &[u8]) -> StartCodeUnit<'_> {
     StartCodeUnit {
@@ -67,12 +43,12 @@ fn picture_coding(
     repeat_first_field: bool,
 ) -> PictureCodingExtension {
     let mut bits = FixtureBits::default();
-    bits.push(8, 4);
+    bits.push_checked(8, 4);
     for _ in 0..4 {
-        bits.push(15, 4);
+        bits.push_checked(15, 4);
     }
-    bits.push(0, 2);
-    bits.push(
+    bits.push_checked(0, 2);
+    bits.push_checked(
         match structure {
             PictureStructure::TopField => 1,
             PictureStructure::BottomField => 2,
@@ -80,14 +56,14 @@ fn picture_coding(
         },
         2,
     );
-    bits.push(u32::from(top_field_first), 1);
-    bits.push(u32::from(structure == PictureStructure::Frame), 1);
-    bits.push(0, 4);
-    bits.push(u32::from(repeat_first_field), 1);
-    bits.push(1, 1);
-    bits.push(1, 1);
-    bits.push(0, 1);
-    parse_picture_coding_extension(direct_unit(&bits.finish()))
+    bits.push_checked(u32::from(top_field_first), 1);
+    bits.push_checked(u32::from(structure == PictureStructure::Frame), 1);
+    bits.push_checked(0, 4);
+    bits.push_checked(u32::from(repeat_first_field), 1);
+    bits.push_checked(1, 1);
+    bits.push_checked(1, 1);
+    bits.push_checked(0, 1);
+    parse_picture_coding_extension(direct_unit(&bits.finish_padded()))
         .expect("literal picture-coding syntax is valid")
 }
 
@@ -98,14 +74,14 @@ fn raw_offset(value: i16) -> u32 {
 fn display_payload(offsets: &[FrameCentreOffset], markers: &[bool]) -> Vec<u8> {
     assert_eq!(markers.len(), offsets.len() * 2);
     let mut bits = FixtureBits::default();
-    bits.push(7, 4);
+    bits.push_checked(7, 4);
     for (index, offset) in offsets.iter().enumerate() {
-        bits.push(raw_offset(offset.horizontal), 16);
-        bits.push(u32::from(markers[index * 2]), 1);
-        bits.push(raw_offset(offset.vertical), 16);
-        bits.push(u32::from(markers[index * 2 + 1]), 1);
+        bits.push_checked(raw_offset(offset.horizontal), 16);
+        bits.push_checked(u32::from(markers[index * 2]), 1);
+        bits.push_checked(raw_offset(offset.vertical), 16);
+        bits.push_checked(u32::from(markers[index * 2 + 1]), 1);
     }
-    bits.finish()
+    bits.finish_padded()
 }
 
 fn copyright_payload(
@@ -117,29 +93,29 @@ fn copyright_payload(
     copyright_number: u64,
 ) -> Vec<u8> {
     let mut bits = FixtureBits::default();
-    bits.push(4, 4);
-    bits.push(u32::from(copyright_flag), 1);
-    bits.push(u32::from(copyright_identifier), 8);
-    bits.push(u32::from(original), 1);
-    bits.push(u32::from(reserved), 7);
-    bits.push(u32::from(markers[0]), 1);
-    bits.push((copyright_number >> 44) as u32, 20);
-    bits.push(u32::from(markers[1]), 1);
-    bits.push(((copyright_number >> 22) & 0x3f_ffff) as u32, 22);
-    bits.push(u32::from(markers[2]), 1);
-    bits.push((copyright_number & 0x3f_ffff) as u32, 22);
-    bits.finish()
+    bits.push_checked(4, 4);
+    bits.push_checked(u32::from(copyright_flag), 1);
+    bits.push_checked(u32::from(copyright_identifier), 8);
+    bits.push_checked(u32::from(original), 1);
+    bits.push_checked(u32::from(reserved), 7);
+    bits.push_checked(u32::from(markers[0]), 1);
+    bits.push_checked((copyright_number >> 44) as u32, 20);
+    bits.push_checked(u32::from(markers[1]), 1);
+    bits.push_checked(((copyright_number >> 22) & 0x3f_ffff) as u32, 22);
+    bits.push_checked(u32::from(markers[2]), 1);
+    bits.push_checked((copyright_number & 0x3f_ffff) as u32, 22);
+    bits.finish_padded()
 }
 
 fn sequence_display_payload() -> Vec<u8> {
     let mut bits = FixtureBits::default();
-    bits.push(2, 4);
-    bits.push(5, 3);
-    bits.push(0, 1);
-    bits.push(720, 14);
-    bits.push(1, 1);
-    bits.push(576, 14);
-    bits.finish()
+    bits.push_checked(2, 4);
+    bits.push_checked(5, 3);
+    bits.push_checked(0, 1);
+    bits.push_checked(720, 14);
+    bits.push_checked(1, 1);
+    bits.push_checked(576, 14);
+    bits.finish_padded()
 }
 
 fn fixture_bytes() -> Vec<u8> {

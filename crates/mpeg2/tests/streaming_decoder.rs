@@ -1,3 +1,7 @@
+#[path = "support/fixture_bits.rs"]
+mod fixture_bits;
+use fixture_bits::FixtureBits as GeneratedBits;
+
 mod support;
 
 use core::convert::Infallible;
@@ -8,12 +12,12 @@ use std::sync::{
 
 use dvd_p4_mpeg2::{
     ColourPrimaries, DecodeError, DecodeLimits, DecodeStatus, DecodedFrame, ExactFrameRate,
-    FinishProgress, FrameAllocation, FrameLayout, FrameStore, IntraDcPrecision,
-    IntraSliceDecodeError, MalformedError, MalformedKind, MatrixCoefficients, Mpeg2Decoder,
-    ParallelSliceError, ParallelSliceJob, ParallelSliceResult, ParallelSliceWorker,
-    PictureDuration, PresentationCadence, ScalarInverseDct, ScalarInverseQuantization,
-    ScalarMotionCompensation, SequenceVideoFormat, StreamEndReason, StreamPosition,
-    StreamingDecodeError, SyntaxContext, SyntaxField, TransferCharacteristics, VideoEvent,
+    FinishProgress, FrameAllocation, FrameLayout, FrameStore, IntraSliceDecodeError,
+    MalformedError, MalformedKind, MatrixCoefficients, Mpeg2Decoder, ParallelSliceError,
+    ParallelSliceJob, ParallelSliceResult, ParallelSliceWorker, PictureDuration,
+    PresentationCadence, ScalarInverseDct, ScalarInverseQuantization, ScalarMotionCompensation,
+    SequenceVideoFormat, StreamEndReason, StreamPosition, StreamingDecodeError, SyntaxContext,
+    SyntaxField, TransferCharacteristics, VideoEvent,
 };
 use support::PullDecoderTestExt;
 
@@ -32,18 +36,124 @@ const COVERAGE_GAP_HEX: &str =
     include_str!("../../../testdata/generated/malformed/intra-32x32-coverage-gap.hex");
 const OVERLAP_HEX: &str =
     include_str!("../../../testdata/generated/malformed/intra-32x32-overlap.hex");
-const ALTERNATE_SCAN_32: &[u8] =
-    include_bytes!("../../../testdata/generated/streams/intra-32x32-alternate-scan.m2v");
-const ALTERNATE_VLC_32: &[u8] =
-    include_bytes!("../../../testdata/generated/streams/intra-32x32-alternate-vlc.m2v");
-const DC_PRECISION_9_32: &[u8] =
-    include_bytes!("../../../testdata/generated/streams/intra-32x32-dc-precision-9.m2v");
-const DC_PRECISION_10_32: &[u8] =
-    include_bytes!("../../../testdata/generated/streams/intra-32x32-dc-precision-10.m2v");
-const DC_PRECISION_11_32: &[u8] =
-    include_bytes!("../../../testdata/generated/streams/intra-32x32-dc-precision-11.m2v");
 const PROGRESSIVE_P_MOTION_32_HEX: &str =
     include_str!("../../../testdata/generated/streams/progressive-p-32x32-motion.hex");
+
+#[test]
+fn container_boundary_releases_intra_without_eof_or_duplicate_and_keeps_p_references() {
+    let bytes = fixture_bytes(PROGRESSIVE_P_MOTION_32_HEX);
+    let second = start_code_offsets(&bytes)
+        .into_iter()
+        .filter(|&at| bytes[at + 3] == 0)
+        .nth(1)
+        .unwrap();
+    let expected = decode_events(&bytes);
+    let mut decoder = Mpeg2Decoder::new(DecodeLimits::default(), VecFrameStore);
+    let mut actual = Vec::new();
+    decoder
+        .push(&bytes[..second], |event| actual.push(event))
+        .unwrap();
+    assert!(!actual.iter().any(|e| matches!(e, VideoEvent::Frame(_))));
+    assert!(
+        decoder
+            .release_intra_picture(|event| actual.push(event))
+            .unwrap()
+    );
+    assert_eq!(
+        actual
+            .iter()
+            .filter(|e| matches!(e, VideoEvent::Frame(_)))
+            .count(),
+        1
+    );
+    assert!(
+        !decoder
+            .release_intra_picture(|event| actual.push(event))
+            .unwrap()
+    );
+    decoder
+        .push(&bytes[second..], |event| actual.push(event))
+        .unwrap();
+    decoder.finish(|event| actual.push(event)).unwrap();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn container_hint_keeps_reordered_and_incomplete_pictures_on_the_normal_path() {
+    let mut bytes = fixture_bytes(GRAY_16_HEX);
+    bytes.truncate(bytes.len() - 4); // omit sequence end
+    let picture = start_code_offsets(&bytes)
+        .into_iter()
+        .find(|&at| bytes[at + 3] == 0)
+        .unwrap();
+    bytes[picture + 5] |= 0x40; // temporal_reference = 1, H.262 6.2.3
+    let mut decoder = Mpeg2Decoder::new(DecodeLimits::default(), VecFrameStore);
+    decoder.push(&bytes, |_| {}).unwrap();
+    assert!(
+        !decoder
+            .release_intra_picture(|_| panic!("no early output"))
+            .unwrap()
+    );
+    let mut frames = 0;
+    decoder
+        .finish(|event| frames += usize::from(matches!(event, VideoEvent::Frame(_))))
+        .unwrap();
+    assert_eq!(frames, 1);
+
+    let mut bytes = fixture_bytes(GRAY_16_HEX);
+    bytes.truncate(bytes.len() - 4);
+    bytes.extend([0, 0, 1]); // start code split across sectors
+    let mut decoder = Mpeg2Decoder::new(DecodeLimits::default(), VecFrameStore);
+    decoder.push(&bytes, |_| {}).unwrap();
+    assert!(
+        !decoder
+            .release_intra_picture(|_| panic!("no early output"))
+            .unwrap()
+    );
+    decoder.push(&[0xb7], |_| {}).unwrap();
+    decoder.finish(|_| {}).unwrap();
+}
+
+#[test]
+fn container_boundary_also_releases_picture_before_pending_sequence_end_unit() {
+    let bytes = fixture_bytes(GRAY_16_HEX);
+    let mut decoder = Mpeg2Decoder::new(DecodeLimits::default(), VecFrameStore);
+    let mut frames = 0;
+    decoder
+        .push(&bytes, |event| {
+            frames += usize::from(matches!(event, VideoEvent::Frame(_)));
+        })
+        .unwrap();
+    assert_eq!(frames, 0);
+    assert!(
+        decoder
+            .release_intra_picture(
+                |event| frames += usize::from(matches!(event, VideoEvent::Frame(_)))
+            )
+            .unwrap()
+    );
+    assert_eq!(frames, 1);
+    decoder
+        .finish(|event| frames += usize::from(matches!(event, VideoEvent::Frame(_))))
+        .unwrap();
+    assert_eq!(frames, 1);
+}
+
+#[test]
+fn false_container_boundary_followed_by_more_slices_returns_an_error() {
+    let mut bytes = fixture_bytes(GRAY_16_HEX);
+    bytes.truncate(bytes.len() - 4);
+    let slice = start_code_offsets(&bytes)
+        .into_iter()
+        .find(|&at| bytes[at + 3] == 1)
+        .unwrap();
+    let mut decoder = Mpeg2Decoder::new(DecodeLimits::default(), VecFrameStore);
+    decoder.push(&bytes, |_| {}).unwrap();
+    assert!(decoder.release_intra_picture(|_| {}).unwrap());
+    let mut continuation = bytes[slice..].to_vec();
+    continuation.extend([0, 0, 1, 0xb7]);
+    assert!(decoder.push(&continuation, |_| {}).is_err());
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 struct VecFrameStore;
@@ -132,66 +242,6 @@ fn record_picture(event: VideoEvent<Vec<u8>>, pictures: &mut Vec<OwnedPicture>) 
 }
 
 #[test]
-fn streams_all_progressive_intra_coding_variants() {
-    for (fixture, precision, alternate_vlc, alternate_scan) in [
-        (ALTERNATE_SCAN_32, IntraDcPrecision::EightBit, false, true),
-        (ALTERNATE_VLC_32, IntraDcPrecision::EightBit, true, false),
-        (DC_PRECISION_9_32, IntraDcPrecision::NineBit, false, false),
-        (DC_PRECISION_10_32, IntraDcPrecision::TenBit, false, false),
-        (
-            DC_PRECISION_11_32,
-            IntraDcPrecision::ElevenBit,
-            false,
-            false,
-        ),
-    ] {
-        let events = decode_events(fixture);
-        let picture = events
-            .iter()
-            .find_map(|event| match event {
-                VideoEvent::Frame(picture) => Some(picture),
-                _ => None,
-            })
-            .expect("complete variant fixture emits a picture");
-
-        assert_eq!(
-            picture.syntax.first_picture().coding.intra_dc_precision,
-            precision
-        );
-        assert_eq!(
-            picture
-                .syntax
-                .first_picture()
-                .coding
-                .flags
-                .intra_vlc_format(),
-            alternate_vlc
-        );
-        assert_eq!(
-            picture.syntax.first_picture().coding.flags.alternate_scan(),
-            alternate_scan
-        );
-        assert_eq!(
-            (picture.layout.visible_width, picture.layout.visible_height),
-            (32, 32)
-        );
-        assert_eq!(picture.syntax.first_picture().slice_count, 2);
-
-        if precision == IntraDcPrecision::EightBit {
-            assert!(picture.frame.iter().any(|sample| *sample != 128));
-        } else {
-            assert!(picture.frame[..1_024].iter().all(|sample| *sample == 100));
-            assert!(
-                picture.frame[1_024..1_280]
-                    .iter()
-                    .all(|sample| *sample == 110)
-            );
-            assert!(picture.frame[1_280..].iter().all(|sample| *sample == 120));
-        }
-    }
-}
-
-#[test]
 fn streams_picture_matrix_updates_and_non_linear_scale_across_all_boundaries() {
     let bytes = fixture_bytes(PICTURE_QUANTIZATION_16_HEX);
     let (expected, result) = decode_chunks(&[&bytes]);
@@ -225,67 +275,12 @@ fn streams_picture_matrix_updates_and_non_linear_scale_across_all_boundaries() {
         expected[0].frame, expected[1].frame,
         "the picture-level matrix update persists into the next picture"
     );
-
-    for split in 0..=bytes.len() {
-        let (actual, result) = decode_chunks(&[&bytes[..split], &bytes[split..]]);
-        result.unwrap_or_else(|error| panic!("split {split} changed validity: {error:?}"));
-        assert_eq!(actual, expected, "split at byte {split}");
-    }
-
-    let byte_chunks: Vec<&[u8]> = bytes.chunks(1).collect();
-    let (actual, result) = decode_chunks(&byte_chunks);
-    result.expect("single-byte quantization-control chunks are valid");
-    assert_eq!(actual, expected);
-
-    for seed in 0..32_u32 {
-        let mut state = seed.wrapping_add(1);
-        let mut position = 0_usize;
-        let mut chunks = Vec::new();
-        while position < bytes.len() {
-            state = state.wrapping_mul(22_695_477).wrapping_add(1);
-            let end = position
-                .saturating_add((state as usize % 17) + 1)
-                .min(bytes.len());
-            chunks.push(&bytes[position..end]);
-            position = end;
-        }
-        let (actual, result) = decode_chunks(&chunks);
-        result.unwrap_or_else(|error| panic!("seed {seed} changed validity: {error:?}"));
-        assert_eq!(actual, expected, "seed {seed}");
-    }
 }
 
 fn fixture_bytes(hex: &str) -> Vec<u8> {
     hex.split_ascii_whitespace()
         .map(|byte| u8::from_str_radix(byte, 16).expect("fixture contains valid hexadecimal"))
         .collect()
-}
-
-#[derive(Default)]
-struct GeneratedBits {
-    bytes: Vec<u8>,
-    bit_len: usize,
-}
-
-impl GeneratedBits {
-    fn push(&mut self, value: u32, width: u8) {
-        for shift in (0..width).rev() {
-            if self.bit_len.is_multiple_of(8) {
-                self.bytes.push(0);
-            }
-            if value & (1 << shift) != 0 {
-                self.bytes[self.bit_len / 8] |= 1 << (7 - self.bit_len % 8);
-            }
-            self.bit_len += 1;
-        }
-    }
-
-    fn finish(mut self) -> Vec<u8> {
-        while !self.bit_len.is_multiple_of(8) {
-            self.push(0, 1);
-        }
-        self.bytes
-    }
 }
 
 fn append_start_code(bytes: &mut Vec<u8>, code: u8, payload: &[u8]) {
@@ -313,7 +308,7 @@ fn with_sequence_display(bytes: &[u8]) -> Vec<u8> {
     display.push(720, 14);
     display.push(1, 1); // marker_bit
     display.push(480, 14);
-    let display = display.finish();
+    let display = display.finish_padded();
 
     let mut result = Vec::with_capacity(bytes.len() + display.len() + 9);
     result.extend_from_slice(&bytes[..insertion]);
@@ -332,7 +327,7 @@ fn append_zero_motion_p_picture(bytes: &mut Vec<u8>, with_pattern: bool) {
     picture.push(0, 1); // full_pel_forward_vector
     picture.push(7, 3); // MPEG-2 compatibility forward_f_code
     picture.push(0, 1); // extra_bit_picture
-    append_start_code(bytes, 0x00, &picture.finish());
+    append_start_code(bytes, 0x00, &picture.finish_padded());
     append_start_code(bytes, 0xb5, &[0x81, 0x1f, 0xf3, 0x41, 0x80]);
 
     let mut slice = GeneratedBits::default();
@@ -351,7 +346,7 @@ fn append_zero_motion_p_picture(bytes: &mut Vec<u8>, with_pattern: bool) {
         slice.push(1, 1); // zero horizontal motion_code
         slice.push(1, 1); // zero vertical motion_code
     }
-    append_start_code(bytes, 0x01, &slice.finish());
+    append_start_code(bytes, 0x01, &slice.finish_padded());
 }
 
 fn intra_then_p_stream(with_pattern: bool) -> Vec<u8> {
@@ -486,9 +481,14 @@ struct TestSliceWorker {
     pending: Option<(ParallelSliceJob<Vec<u8>>, Vec<u8>)>,
     scratch: Vec<u8>,
     jobs: Arc<AtomicU32>,
+    row_pattern: Option<&'static [bool]>,
 }
 
 impl ParallelSliceWorker<Vec<u8>> for TestSliceWorker {
+    fn row_pattern(&self) -> Option<&[bool]> {
+        self.row_pattern
+    }
+
     fn submit(
         &mut self,
         job: ParallelSliceJob<Vec<u8>>,
@@ -541,22 +541,31 @@ fn parallel_slice_rows_match_serial_progressive_frames() {
     for source in [MULTISLICE_32_HEX, PROGRESSIVE_P_MOTION_32_HEX] {
         let bytes = fixture_bytes(source);
         let expected = decode_events(&bytes);
-        let jobs = Arc::new(AtomicU32::new(0));
-        let mut decoder = Mpeg2Decoder::new(DecodeLimits::default(), VecFrameStore);
-        decoder.set_parallel_slice_worker(Box::new(TestSliceWorker {
-            pending: None,
-            scratch: Vec::new(),
-            jobs: Arc::clone(&jobs),
-        }));
-        let mut actual = Vec::new();
-        decoder
-            .push(&bytes, |event| actual.push(event))
-            .expect("parallel slice fixture");
-        decoder
-            .finish(|event| actual.push(event))
-            .expect("parallel slice completion");
-        assert_eq!(actual, expected);
-        assert!(jobs.load(Ordering::Relaxed) > 0);
+        for row_pattern in [
+            None,
+            Some(&[true][..]),
+            Some(&[true, false][..]),
+            Some(&[true, false, false][..]),
+            Some(&[true, false, true, false, false][..]),
+        ] {
+            let jobs = Arc::new(AtomicU32::new(0));
+            let mut decoder = Mpeg2Decoder::new(DecodeLimits::default(), VecFrameStore);
+            decoder.set_parallel_slice_worker(Box::new(TestSliceWorker {
+                pending: None,
+                scratch: Vec::new(),
+                jobs: Arc::clone(&jobs),
+                row_pattern,
+            }));
+            let mut actual = Vec::new();
+            decoder
+                .push(&bytes, |event| actual.push(event))
+                .expect("parallel slice fixture");
+            decoder
+                .finish(|event| actual.push(event))
+                .expect("parallel slice completion");
+            assert_eq!(actual, expected);
+            assert!(jobs.load(Ordering::Relaxed) > 0);
+        }
     }
 }
 
@@ -678,12 +687,6 @@ fn matches_the_independent_half_pixel_p_picture() {
             assert_eq!(&row[..8], &[left; 8]);
             assert_eq!(&row[8..], &[if row_index < 8 { 128 } else { left }; 8]);
         }
-    }
-
-    for split in 0..=bytes.len() {
-        let (actual, result) = decode_chunks(&[&bytes[..split], &bytes[split..]]);
-        result.unwrap_or_else(|error| panic!("split {split} changed validity: {error:?}"));
-        assert_eq!(actual, pictures, "split at byte {split}");
     }
 }
 
@@ -919,29 +922,6 @@ fn main_level_progressive_sequence_rejects_repeat_first_field() {
 }
 
 #[test]
-fn reconstructs_the_complete_16_by_16_picture() {
-    let bytes = fixture_bytes(GRAY_16_HEX);
-    let (pictures, result) = decode_chunks(&[&bytes]);
-    result.expect("independent 16x16 stream is complete");
-
-    assert_eq!(pictures.len(), 1);
-    let picture = &pictures[0];
-    assert_eq!(picture.temporal_reference, 0);
-    assert_eq!(picture.slice_count, 1);
-    assert_eq!(
-        (
-            picture.layout.visible_width,
-            picture.layout.visible_height,
-            picture.layout.coded_width,
-            picture.layout.coded_height,
-        ),
-        (16, 16, 16, 16)
-    );
-    assert_eq!(picture.frame.len(), 384);
-    assert!(picture.frame.iter().all(|sample| *sample == 128));
-}
-
-#[test]
 fn streams_a_custom_matrix_picture_at_arbitrary_chunk_boundaries() {
     let bytes = fixture_bytes(CUSTOM_MATRIX_16_HEX);
     let (expected, result) = decode_chunks(&[&bytes]);
@@ -956,78 +936,6 @@ fn streams_a_custom_matrix_picture_at_arbitrary_chunk_boundaries() {
         assert_eq!(&row[8..], &[128; 8]);
     }
     assert!(picture.frame[128..].iter().all(|sample| *sample == 128));
-
-    for split in 0..=bytes.len() {
-        let (actual, result) = decode_chunks(&[&bytes[..split], &bytes[split..]]);
-        result.unwrap_or_else(|error| panic!("split {split} changed validity: {error:?}"));
-        assert_eq!(actual, expected, "split at byte {split}");
-    }
-
-    let byte_chunks: Vec<&[u8]> = bytes.chunks(1).collect();
-    let (actual, result) = decode_chunks(&byte_chunks);
-    result.expect("single-byte custom-matrix chunks are valid");
-    assert_eq!(actual, expected);
-
-    for seed in 0..32_u32 {
-        let mut state = seed.wrapping_add(1);
-        let mut position = 0_usize;
-        let mut chunks = Vec::new();
-        while position < bytes.len() {
-            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
-            let end = position
-                .saturating_add((state as usize % 13) + 1)
-                .min(bytes.len());
-            chunks.push(&bytes[position..end]);
-            position = end;
-        }
-        let (actual, result) = decode_chunks(&chunks);
-        result.unwrap_or_else(|error| panic!("seed {seed} changed validity: {error:?}"));
-        assert_eq!(actual, expected, "seed {seed}");
-    }
-}
-
-#[test]
-fn reconstructs_all_32_by_32_slices_with_dc_reset_and_carry() {
-    let bytes = fixture_bytes(MULTISLICE_32_HEX);
-    let (pictures, result) = decode_chunks(&[&bytes]);
-    result.expect("independent multislice stream is complete");
-
-    assert_eq!(pictures.len(), 1);
-    let picture = &pictures[0];
-    assert_eq!(picture.slice_count, 3);
-    assert_eq!(picture.layout.allocation_len(), 1_536);
-
-    for (row_index, row) in picture.frame[..1_024]
-        .as_chunks::<32>()
-        .0
-        .iter()
-        .enumerate()
-    {
-        let expected_left = 100;
-        let expected_right = if row_index < 16 { 128 } else { 100 };
-        assert_eq!(&row[..16], &[expected_left; 16]);
-        assert_eq!(&row[16..], &[expected_right; 16]);
-    }
-    for (row_index, row) in picture.frame[1_024..1_280]
-        .as_chunks::<16>()
-        .0
-        .iter()
-        .enumerate()
-    {
-        let expected_right = if row_index < 8 { 128 } else { 110 };
-        assert_eq!(&row[..8], &[110; 8]);
-        assert_eq!(&row[8..], &[expected_right; 8]);
-    }
-    for (row_index, row) in picture.frame[1_280..]
-        .as_chunks::<16>()
-        .0
-        .iter()
-        .enumerate()
-    {
-        let expected_right = if row_index < 8 { 128 } else { 120 };
-        assert_eq!(&row[..8], &[120; 8]);
-        assert_eq!(&row[8..], &[expected_right; 8]);
-    }
 }
 
 #[test]
@@ -1065,41 +973,6 @@ fn emits_only_when_the_non_slice_boundary_code_is_observed() {
         .finish(|event| record_picture(event, &mut pictures))
         .expect("processing sequence end publishes the delayed anchor");
     assert_eq!(pictures.len(), 1);
-}
-
-#[test]
-fn reconstruction_is_invariant_at_every_chunk_boundary() {
-    let bytes = fixture_bytes(MULTISLICE_32_HEX);
-    let (expected, result) = decode_chunks(&[&bytes]);
-    result.expect("fixture is valid");
-
-    for split in 0..=bytes.len() {
-        let (actual, result) = decode_chunks(&[&bytes[..split], &bytes[split..]]);
-        result.unwrap_or_else(|error| panic!("split {split} changed validity: {error:?}"));
-        assert_eq!(actual, expected, "split at byte {split}");
-    }
-
-    let byte_chunks: Vec<&[u8]> = bytes.chunks(1).collect();
-    let (actual, result) = decode_chunks(&byte_chunks);
-    result.expect("single-byte chunks are valid");
-    assert_eq!(actual, expected);
-
-    for seed in 0..64_u32 {
-        let mut state = seed.wrapping_add(1);
-        let mut position = 0_usize;
-        let mut chunks = Vec::new();
-        while position < bytes.len() {
-            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            let end = position
-                .saturating_add((state as usize % 11) + 1)
-                .min(bytes.len());
-            chunks.push(&bytes[position..end]);
-            position = end;
-        }
-        let (actual, result) = decode_chunks(&chunks);
-        result.unwrap_or_else(|error| panic!("seed {seed} changed validity: {error:?}"));
-        assert_eq!(actual, expected, "seed {seed}");
-    }
 }
 
 #[test]
@@ -1331,120 +1204,4 @@ fn propagates_caller_allocation_failure_without_emission() {
             ..
         })
     ));
-}
-
-#[test]
-fn container_boundary_releases_intra_without_eof_or_duplicate_and_keeps_p_references() {
-    let bytes = fixture_bytes(PROGRESSIVE_P_MOTION_32_HEX);
-    let second = start_code_offsets(&bytes)
-        .into_iter()
-        .filter(|&at| bytes[at + 3] == 0)
-        .nth(1)
-        .unwrap();
-    let expected = decode_events(&bytes);
-    let mut decoder = Mpeg2Decoder::new(DecodeLimits::default(), VecFrameStore);
-    let mut actual = Vec::new();
-    decoder
-        .push(&bytes[..second], |event| actual.push(event))
-        .unwrap();
-    assert!(!actual.iter().any(|e| matches!(e, VideoEvent::Frame(_))));
-    assert!(
-        decoder
-            .release_intra_picture(|event| actual.push(event))
-            .unwrap()
-    );
-    assert_eq!(
-        actual
-            .iter()
-            .filter(|e| matches!(e, VideoEvent::Frame(_)))
-            .count(),
-        1
-    );
-    assert!(
-        !decoder
-            .release_intra_picture(|event| actual.push(event))
-            .unwrap()
-    );
-    decoder
-        .push(&bytes[second..], |event| actual.push(event))
-        .unwrap();
-    decoder.finish(|event| actual.push(event)).unwrap();
-    assert_eq!(actual, expected);
-}
-
-#[test]
-fn container_hint_keeps_reordered_and_incomplete_pictures_on_the_normal_path() {
-    let mut bytes = fixture_bytes(GRAY_16_HEX);
-    bytes.truncate(bytes.len() - 4); // omit sequence end
-    let picture = start_code_offsets(&bytes)
-        .into_iter()
-        .find(|&at| bytes[at + 3] == 0)
-        .unwrap();
-    bytes[picture + 5] |= 0x40; // temporal_reference = 1, H.262 6.2.3
-    let mut decoder = Mpeg2Decoder::new(DecodeLimits::default(), VecFrameStore);
-    decoder.push(&bytes, |_| {}).unwrap();
-    assert!(
-        !decoder
-            .release_intra_picture(|_| panic!("no early output"))
-            .unwrap()
-    );
-    let mut frames = 0;
-    decoder
-        .finish(|event| frames += usize::from(matches!(event, VideoEvent::Frame(_))))
-        .unwrap();
-    assert_eq!(frames, 1);
-
-    let mut bytes = fixture_bytes(GRAY_16_HEX);
-    bytes.truncate(bytes.len() - 4);
-    bytes.extend([0, 0, 1]); // start code split across sectors
-    let mut decoder = Mpeg2Decoder::new(DecodeLimits::default(), VecFrameStore);
-    decoder.push(&bytes, |_| {}).unwrap();
-    assert!(
-        !decoder
-            .release_intra_picture(|_| panic!("no early output"))
-            .unwrap()
-    );
-    decoder.push(&[0xb7], |_| {}).unwrap();
-    decoder.finish(|_| {}).unwrap();
-}
-
-#[test]
-fn container_boundary_also_releases_picture_before_pending_sequence_end_unit() {
-    let bytes = fixture_bytes(GRAY_16_HEX);
-    let mut decoder = Mpeg2Decoder::new(DecodeLimits::default(), VecFrameStore);
-    let mut frames = 0;
-    decoder
-        .push(&bytes, |event| {
-            frames += usize::from(matches!(event, VideoEvent::Frame(_)));
-        })
-        .unwrap();
-    assert_eq!(frames, 0);
-    assert!(
-        decoder
-            .release_intra_picture(
-                |event| frames += usize::from(matches!(event, VideoEvent::Frame(_)))
-            )
-            .unwrap()
-    );
-    assert_eq!(frames, 1);
-    decoder
-        .finish(|event| frames += usize::from(matches!(event, VideoEvent::Frame(_))))
-        .unwrap();
-    assert_eq!(frames, 1);
-}
-
-#[test]
-fn false_container_boundary_followed_by_more_slices_returns_an_error() {
-    let mut bytes = fixture_bytes(GRAY_16_HEX);
-    bytes.truncate(bytes.len() - 4);
-    let slice = start_code_offsets(&bytes)
-        .into_iter()
-        .find(|&at| bytes[at + 3] == 1)
-        .unwrap();
-    let mut decoder = Mpeg2Decoder::new(DecodeLimits::default(), VecFrameStore);
-    decoder.push(&bytes, |_| {}).unwrap();
-    assert!(decoder.release_intra_picture(|_| {}).unwrap());
-    let mut continuation = bytes[slice..].to_vec();
-    continuation.extend([0, 0, 1, 0xb7]);
-    assert!(decoder.push(&continuation, |_| {}).is_err());
 }

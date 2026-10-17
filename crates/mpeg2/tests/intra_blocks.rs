@@ -1,15 +1,13 @@
+#[path = "support/fixture_bits.rs"]
+mod fixture_bits;
+use fixture_bits::FixtureBits;
+
 use dvd_p4_mpeg2::{
     CoefficientScan, DecodeError, IncompleteError, IntraDcComponent, IntraVlcFormat,
     MalformedError, MalformedKind, PictureBlockCodingOptions, StartCode, StartCodeUnit,
     StreamPosition, SyntaxContext, SyntaxField, decode_intra_block,
     decode_intra_block_with_options, decode_non_intra_block,
 };
-
-#[derive(Debug, Default)]
-struct FixtureBits {
-    bytes: Vec<u8>,
-    bit_len: usize,
-}
 
 #[test]
 fn decodes_non_intra_first_coefficient_and_following_eob() {
@@ -23,27 +21,6 @@ fn decodes_non_intra_first_coefficient_and_following_eob() {
     assert!(block.coefficients[1..].iter().all(|value| *value == 0));
     assert_eq!(block.non_zero_count, 1);
     assert_eq!(block.next_bit_offset, 4);
-}
-
-impl FixtureBits {
-    fn push(&mut self, value: u32, width: u8) {
-        for shift in (0..width).rev() {
-            if self.bit_len.is_multiple_of(8) {
-                self.bytes.push(0);
-            }
-            if ((value >> shift) & 1) != 0 {
-                self.bytes[self.bit_len / 8] |= 1 << (7 - self.bit_len % 8);
-            }
-            self.bit_len += 1;
-        }
-    }
-
-    fn finish_padded(mut self) -> Vec<u8> {
-        while !self.bit_len.is_multiple_of(8) {
-            self.push(0, 1);
-        }
-        self.bytes
-    }
 }
 
 fn direct_unit(payload: &[u8]) -> StartCodeUnit<'_> {
@@ -308,8 +285,12 @@ const ALTERNATE_SCAN_AT_RASTER_FIXTURE: [usize; 64] = [
 fn matches_every_independently_transcribed_normal_ac_code_and_sign() {
     assert_eq!(NORMAL_AC_FIXTURES.len(), 111);
     for &(code, code_len, run, level) in NORMAL_AC_FIXTURES {
-        for sign in [0_u32, 1] {
+        for (sign, alignment) in [0_u32, 1]
+            .into_iter()
+            .flat_map(|sign| (0..8).map(move |alignment| (sign, alignment)))
+        {
             let mut bits = FixtureBits::default();
+            bits.push(0, alignment);
             bits.push(0b100, 3); // Luma DC size 0.
             bits.push(code, code_len);
             bits.push(sign, 1);
@@ -318,7 +299,7 @@ fn matches_every_independently_transcribed_normal_ac_code_and_sign() {
             let mut predictors = [128; 3];
             let block = decode_intra_block(
                 direct_unit(&payload),
-                0,
+                usize::from(alignment),
                 IntraDcComponent::Luma,
                 &mut predictors,
             )
@@ -330,7 +311,10 @@ fn matches_every_independently_transcribed_normal_ac_code_and_sign() {
             assert_eq!(block.coefficients[0], 128);
             assert_eq!(block.coefficients[raster_index], expected_level);
             assert_eq!(block.non_zero_count, 2);
-            assert_eq!(block.next_bit_offset, 3 + usize::from(code_len) + 1 + 2);
+            assert_eq!(
+                block.next_bit_offset,
+                usize::from(alignment) + 3 + usize::from(code_len) + 1 + 2
+            );
             assert!(
                 block
                     .coefficients
@@ -350,8 +334,12 @@ fn matches_every_independently_transcribed_alternate_ac_code_and_sign() {
         ..PictureBlockCodingOptions::DEFAULT
     };
     for &(code, code_len, run, level) in ALTERNATE_AC_FIXTURES {
-        for sign in [0_u32, 1] {
+        for (sign, alignment) in [0_u32, 1]
+            .into_iter()
+            .flat_map(|sign| (0..8).map(move |alignment| (sign, alignment)))
+        {
             let mut bits = FixtureBits::default();
+            bits.push(0, alignment);
             bits.push(0b100, 3); // Luma DC size 0.
             bits.push(code, code_len);
             bits.push(sign, 1);
@@ -360,7 +348,7 @@ fn matches_every_independently_transcribed_alternate_ac_code_and_sign() {
             let mut predictors = [128; 3];
             let block = decode_intra_block_with_options(
                 direct_unit(&payload),
-                0,
+                usize::from(alignment),
                 IntraDcComponent::Luma,
                 &mut predictors,
                 options,
@@ -373,7 +361,10 @@ fn matches_every_independently_transcribed_alternate_ac_code_and_sign() {
             assert_eq!(block.coefficients[0], 128);
             assert_eq!(block.coefficients[raster_index], expected_level);
             assert_eq!(block.non_zero_count, 2);
-            assert_eq!(block.next_bit_offset, 3 + usize::from(code_len) + 1 + 4);
+            assert_eq!(
+                block.next_bit_offset,
+                usize::from(alignment) + 3 + usize::from(code_len) + 1 + 4
+            );
             assert!(
                 block
                     .coefficients

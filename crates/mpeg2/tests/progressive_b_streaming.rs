@@ -1,3 +1,7 @@
+#[path = "support/fixture_bits.rs"]
+mod fixture_bits;
+use fixture_bits::FixtureBits as Bits;
+
 mod support;
 
 use std::{
@@ -15,33 +19,6 @@ use dvd_p4_mpeg2::{
 use support::PullDecoderTestExt;
 
 const GRAY_16_HEX: &str = include_str!("../../../testdata/generated/streams/intra-16x16-gray.hex");
-
-#[derive(Default)]
-struct Bits {
-    bytes: Vec<u8>,
-    bit_len: usize,
-}
-
-impl Bits {
-    fn push(&mut self, value: u32, width: u8) {
-        for shift in (0..width).rev() {
-            if self.bit_len.is_multiple_of(8) {
-                self.bytes.push(0);
-            }
-            if value & (1 << shift) != 0 {
-                self.bytes[self.bit_len / 8] |= 1 << (7 - self.bit_len % 8);
-            }
-            self.bit_len += 1;
-        }
-    }
-
-    fn finish(mut self) -> Vec<u8> {
-        while !self.bit_len.is_multiple_of(8) {
-            self.push(0, 1);
-        }
-        self.bytes
-    }
-}
 
 fn append_unit(bytes: &mut Vec<u8>, code: u8, payload: &[u8]) {
     bytes.extend_from_slice(&[0, 0, 1, code]);
@@ -71,7 +48,7 @@ fn append_picture_header(
         bits.push(7, 3);
     }
     bits.push(0, 1);
-    append_unit(bytes, 0x00, &bits.finish());
+    append_unit(bytes, 0x00, &bits.finish_padded());
 }
 
 fn append_picture_coding_extension(bytes: &mut Vec<u8>, coding_type: PictureCodingType) {
@@ -97,7 +74,7 @@ fn append_picture_coding_extension(bytes: &mut Vec<u8>, coding_type: PictureCodi
     bits.push(1, 1); // chroma_420_type
     bits.push(1, 1); // progressive_frame
     bits.push(0, 1); // composite_display_flag
-    append_unit(bytes, 0xb5, &bits.finish());
+    append_unit(bytes, 0xb5, &bits.finish_padded());
 }
 
 fn append_p_picture(bytes: &mut Vec<u8>, temporal_reference: u16) {
@@ -110,7 +87,7 @@ fn append_p_picture(bytes: &mut Vec<u8>, temporal_reference: u16) {
     slice.push(0b001, 3); // P: forward motion, no pattern
     slice.push(1, 1); // zero horizontal motion_code
     slice.push(1, 1); // zero vertical motion_code
-    append_unit(bytes, 0x01, &slice.finish());
+    append_unit(bytes, 0x01, &slice.finish_padded());
 }
 
 fn append_b_picture(bytes: &mut Vec<u8>, temporal_reference: u16, backward_only: bool) {
@@ -131,7 +108,7 @@ fn append_b_picture(bytes: &mut Vec<u8>, temporal_reference: u16, backward_only:
         slice.push(1, 1);
         slice.push(1, 1);
     }
-    append_unit(bytes, 0x01, &slice.finish());
+    append_unit(bytes, 0x01, &slice.finish_padded());
 }
 
 fn append_malformed_b_picture(bytes: &mut Vec<u8>, temporal_reference: u16) {
@@ -142,7 +119,7 @@ fn append_malformed_b_picture(bytes: &mut Vec<u8>, temporal_reference: u16) {
     slice.push(0, 1);
     slice.push(1, 1);
     slice.push(0, 9); // no Table B.4 macroblock type has this prefix
-    append_unit(bytes, 0x01, &slice.finish());
+    append_unit(bytes, 0x01, &slice.finish_padded());
 }
 
 fn coded_i_p_b_b() -> Vec<u8> {
@@ -198,7 +175,7 @@ fn coded_open_i_b_p() -> Vec<u8> {
     group.push(0, 1); // open GOP
     group.push(0, 1); // no broken link
     let mut header = Vec::new();
-    append_unit(&mut header, 0xb8, &group.finish());
+    append_unit(&mut header, 0xb8, &group.finish_padded());
     bytes.splice(picture..picture, header);
     let sequence_end = bytes
         .windows(4)

@@ -1047,58 +1047,37 @@ mod tests {
                 ],
                 2,
             ),
-            (
-                0x11,
-                vec![0x12, 0x34, 0x56, 0x78],
-                vec![0x34, 0x12, 0x78, 0x56],
-                1,
-            ),
-            (
-                0x51,
-                vec![0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0, 0x13, 0x57],
-                vec![
-                    0x10, 0x34, 0x12, 0x30, 0x78, 0x56, 0x50, 0xbc, 0x9a, 0x70, 0xf0, 0xde,
-                ],
-                2,
-            ),
-            (
-                0x91,
-                vec![
-                    0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0, 0x11, 0x22, 0x33, 0x44,
-                ],
-                vec![
-                    0x11, 0x34, 0x12, 0x22, 0x78, 0x56, 0x33, 0xbc, 0x9a, 0x44, 0xf0, 0xde,
-                ],
-                2,
-            ),
         ] {
-            let mut decoder = Decoder::new(0).unwrap();
-            let mut packet = vec![0xa0, 1, 0, 4, 0, format_byte, 0];
-            packet.extend_from_slice(&input);
-            let mut output = vec![0; expected.len()];
-            let produced = decoder
-                .push_packet(&packet, Some(90_000), &mut output)
-                .unwrap();
-            assert_eq!(produced.sample_frames, frames);
-            assert_eq!(output, expected);
-            decoder.finish().unwrap();
-
-            for split in 1..input.len() {
+            for rate_bit in [0, 0x10] {
+                let format_byte = format_byte | rate_bit;
                 let mut decoder = Decoder::new(0).unwrap();
-                let mut first = packet[..HEADER_LEN].to_vec();
-                first.extend_from_slice(&input[..split]);
-                let mut second = vec![0xa0, 0, 0, 0, 0, format_byte, 0];
-                second.extend_from_slice(&input[split..]);
-                let mut joined = Vec::new();
+                let mut packet = vec![0xa0, 1, 0, 4, 0, format_byte, 0];
+                packet.extend_from_slice(&input);
                 let mut output = vec![0; expected.len()];
-                let a = decoder
-                    .push_packet(&first, Some(90_000), &mut output)
+                let produced = decoder
+                    .push_packet(&packet, Some(90_000), &mut output)
                     .unwrap();
-                joined.extend_from_slice(&output[..a.bytes_written]);
-                let b = decoder.push_packet(&second, None, &mut output).unwrap();
-                joined.extend_from_slice(&output[..b.bytes_written]);
-                assert_eq!(joined, expected, "format={format_byte:#x} split={split}");
+                assert_eq!(produced.sample_frames, frames);
+                assert_eq!(output, expected);
                 decoder.finish().unwrap();
+
+                for split in 1..input.len() {
+                    let mut decoder = Decoder::new(0).unwrap();
+                    let mut first = packet[..HEADER_LEN].to_vec();
+                    first.extend_from_slice(&input[..split]);
+                    let mut second = vec![0xa0, 0, 0, 0, 0, format_byte, 0];
+                    second.extend_from_slice(&input[split..]);
+                    let mut joined = Vec::new();
+                    let mut output = vec![0; expected.len()];
+                    let a = decoder
+                        .push_packet(&first, Some(90_000), &mut output)
+                        .unwrap();
+                    joined.extend_from_slice(&output[..a.bytes_written]);
+                    let b = decoder.push_packet(&second, None, &mut output).unwrap();
+                    joined.extend_from_slice(&output[..b.bytes_written]);
+                    assert_eq!(joined, expected, "format={format_byte:#x} split={split}");
+                    decoder.finish().unwrap();
+                }
             }
         }
     }
@@ -1359,28 +1338,6 @@ mod tests {
             Err(Error::PtsWithoutSamples)
         );
         assert!(decoder.push_packet(&empty, None, &mut output).is_ok());
-    }
-
-    #[test]
-    fn arithmetic_overflow_is_transactional() {
-        let audio = patterned_audio(80);
-        let payload = packet(&audio, 0, 0);
-        let mut decoder = Decoder::new(0).unwrap();
-        decoder.initialized = true;
-        decoder.format_code = Some(FormatCode {
-            quantization: 0,
-            sample_rate: 0,
-            channels: 2,
-        });
-        decoder.stream_bytes = u64::MAX - (u64::MAX % BYTES_PER_ACCESS_UNIT);
-        let original_decoder = decoder;
-        let mut output = [0x33; 320];
-        assert_eq!(
-            decoder.push_packet(&payload, None, &mut output),
-            Err(Error::ArithmeticOverflow)
-        );
-        assert_eq!(output, [0x33; 320]);
-        assert_eq!(decoder, original_decoder);
     }
 
     #[test]

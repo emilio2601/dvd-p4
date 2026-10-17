@@ -123,9 +123,6 @@ def main() -> None:
         ("termination", "termination-mono.dts"),
     ]:
         (output / name).write_bytes(frame(kind, 8 if kind == "surround-sumdiff" else None))
-    (output / "channel-modes.dts").write_bytes(
-        b"".join(frame("mode", arrangement) for arrangement in range(16))
-    )
     (output / "channel-impulses.dts").write_bytes(
         b"".join(
             frame("impulse", arrangement, channel)

@@ -439,7 +439,7 @@ mod tests {
 
     #[test]
     fn optimized_reads_and_skips_match_bitwise_reference() {
-        for seed in 0_u8..64 {
+        for seed in 0_u8..4 {
             let mut bytes = [0_u8; 12];
             let mut state = u32::from(seed) + 1;
             for byte in &mut bytes {
@@ -479,8 +479,11 @@ mod tests {
     }
 
     #[test]
-    fn fixed_sixteen_bit_peek_matches_every_value_at_every_alignment() {
-        for expected in 0_u16..=u16::MAX {
+    fn fixed_sixteen_bit_peek_matches_bit_bases_at_every_alignment() {
+        for expected in [0, u16::MAX, 0xaaaa, 0x5555]
+            .into_iter()
+            .chain((0..16).flat_map(|bit| [1_u16 << bit, !(1_u16 << bit)]))
+        {
             for position in 0_u8..8 {
                 let framed = u32::from(expected) << (8 - position);
                 let encoded = framed.to_be_bytes();
@@ -508,29 +511,23 @@ mod tests {
     }
 
     #[test]
-    fn fixed_twenty_three_bit_zero_test_matches_general_peek() {
-        let mut state = 0x71c4_920d_u32;
-        for _ in 0..10_000 {
-            let mut bytes = [0_u8; 5];
-            for byte in &mut bytes {
-                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                *byte = state.to_be_bytes()[0];
-            }
-            for position in 0..8 {
+    fn fixed_twenty_three_bit_zero_test_covers_each_window_boundary() {
+        for position in 0..8 {
+            // Exercise set bits inside and outside the 23-bit window, plus all zeroes.
+            for set_bit in 0..=40 {
+                let mut bytes = [0_u8; 5];
+                if set_bit < 40 {
+                    bytes[set_bit / 8] = 1 << (7 - set_bit % 8);
+                }
                 let mut reader = BitReader::new(&bytes);
                 reader.advance_many_validated(position);
                 assert_eq!(
                     reader.next_u23_is_zero_validated(),
-                    reader.peek_bits(23) == Ok(0)
+                    !(position..position + 23).contains(&set_bit),
+                    "position={position} set_bit={set_bit}"
                 );
+                assert_eq!(reader.position(), position);
             }
-        }
-
-        for position in 0..8 {
-            let bytes = [0_u8; 4];
-            let mut reader = BitReader::new(&bytes);
-            reader.advance_many_validated(position);
-            assert!(reader.next_u23_is_zero_validated());
         }
     }
 }

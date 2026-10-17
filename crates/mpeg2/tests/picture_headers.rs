@@ -1,3 +1,7 @@
+#[path = "support/fixture_bits.rs"]
+mod fixture_bits;
+use fixture_bits::FixtureBits;
+
 use dvd_p4_mpeg2::{
     AspectRatio, DecodeError, FrameRate, IntraQuantizerMatrix, MalformedError, MalformedKind,
     NonIntraQuantizerMatrix, PictureCodingExtension, PictureCodingType, PictureHeader,
@@ -6,37 +10,6 @@ use dvd_p4_mpeg2::{
     parse_slice_header, validate_group_header,
     validate_picture_subset as validate_picture_subset_with_sequence,
 };
-
-#[derive(Debug, Default)]
-struct FixtureBits {
-    bytes: Vec<u8>,
-    bit_len: usize,
-}
-
-impl FixtureBits {
-    fn push(&mut self, value: u32, width: u8) {
-        assert!(width <= 32);
-        if width < 32 {
-            assert!(value < (1_u32 << width));
-        }
-        for shift in (0..width).rev() {
-            if self.bit_len.is_multiple_of(8) {
-                self.bytes.push(0);
-            }
-            if ((value >> shift) & 1) != 0 {
-                self.bytes[self.bit_len / 8] |= 1_u8 << (7 - self.bit_len % 8);
-            }
-            self.bit_len += 1;
-        }
-    }
-
-    fn finish_padded(mut self) -> Vec<u8> {
-        while !self.bit_len.is_multiple_of(8) {
-            self.push(0, 1);
-        }
-        self.bytes
-    }
-}
 
 fn direct_unit(code: u8, payload_offset: u64, payload: &[u8]) -> StartCodeUnit<'_> {
     StartCodeUnit {
@@ -76,31 +49,31 @@ fn validate_picture_subset(
 
 fn group_payload(drop_frame: bool, hours: u8) -> Vec<u8> {
     let mut bits = FixtureBits::default();
-    bits.push(u32::from(drop_frame), 1);
-    bits.push(u32::from(hours), 5);
-    bits.push(34, 6);
-    bits.push(1, 1);
-    bits.push(56, 6);
-    bits.push(20, 6);
-    bits.push(1, 1);
-    bits.push(0, 1);
+    bits.push_checked(u32::from(drop_frame), 1);
+    bits.push_checked(u32::from(hours), 5);
+    bits.push_checked(34, 6);
+    bits.push_checked(1, 1);
+    bits.push_checked(56, 6);
+    bits.push_checked(20, 6);
+    bits.push_checked(1, 1);
+    bits.push_checked(0, 1);
     bits.finish_padded()
 }
 
 fn picture_payload(coding_type: u8) -> Vec<u8> {
     let mut bits = FixtureBits::default();
-    bits.push(7, 10);
-    bits.push(u32::from(coding_type), 3);
-    bits.push(0xffff, 16);
+    bits.push_checked(7, 10);
+    bits.push_checked(u32::from(coding_type), 3);
+    bits.push_checked(0xffff, 16);
     if matches!(coding_type, 2 | 3) {
-        bits.push(0, 1);
-        bits.push(7, 3);
+        bits.push_checked(0, 1);
+        bits.push_checked(7, 3);
     }
     if coding_type == 3 {
-        bits.push(0, 1);
-        bits.push(7, 3);
+        bits.push_checked(0, 1);
+        bits.push_checked(7, 3);
     }
-    bits.push(0, 1);
+    bits.push_checked(0, 1);
     bits.finish_padded()
 }
 
@@ -165,12 +138,12 @@ fn coding_payload_with_options(first_f_code: u8, options: CodingOptions) -> Vec<
 
 fn coding_payload_with_f_codes_and_options(f_codes: [u8; 4], options: CodingOptions) -> Vec<u8> {
     let mut bits = FixtureBits::default();
-    bits.push(8, 4);
+    bits.push_checked(8, 4);
     for value in f_codes {
-        bits.push(u32::from(value), 4);
+        bits.push_checked(u32::from(value), 4);
     }
-    bits.push(0, 2);
-    bits.push(3, 2);
+    bits.push_checked(0, 2);
+    bits.push_checked(3, 2);
     for flag in [
         u32::from(options.contains(CodingOptions::TOP_FIELD_FIRST)),
         1,
@@ -182,15 +155,15 @@ fn coding_payload_with_f_codes_and_options(f_codes: [u8; 4], options: CodingOpti
         1,
         1,
     ] {
-        bits.push(flag, 1);
+        bits.push_checked(flag, 1);
     }
-    bits.push(u32::from(options.contains(CodingOptions::COMPOSITE)), 1);
+    bits.push_checked(u32::from(options.contains(CodingOptions::COMPOSITE)), 1);
     if options.contains(CodingOptions::COMPOSITE) {
-        bits.push(1, 1);
-        bits.push(5, 3);
-        bits.push(1, 1);
-        bits.push(73, 7);
-        bits.push(201, 8);
+        bits.push_checked(1, 1);
+        bits.push_checked(5, 3);
+        bits.push_checked(1, 1);
+        bits.push_checked(73, 7);
+        bits.push_checked(201, 8);
     }
     bits.finish_padded()
 }
@@ -344,17 +317,17 @@ fn accepts_all_intra_coefficient_coding_controls() {
 
 fn slice_payload(quantizer_scale_code: u8, with_extension: bool) -> Vec<u8> {
     let mut bits = FixtureBits::default();
-    bits.push(u32::from(quantizer_scale_code), 5);
-    bits.push(u32::from(with_extension), 1);
+    bits.push_checked(u32::from(quantizer_scale_code), 5);
+    bits.push_checked(u32::from(with_extension), 1);
     if with_extension {
-        bits.push(1, 1);
-        bits.push(1, 1);
-        bits.push(42, 6);
-        bits.push(1, 1);
-        bits.push(0xaa, 8);
-        bits.push(0, 1);
+        bits.push_checked(1, 1);
+        bits.push_checked(1, 1);
+        bits.push_checked(42, 6);
+        bits.push_checked(1, 1);
+        bits.push_checked(0xaa, 8);
+        bits.push_checked(0, 1);
     }
-    bits.push(1, 1);
+    bits.push_checked(1, 1);
     bits.finish_padded()
 }
 

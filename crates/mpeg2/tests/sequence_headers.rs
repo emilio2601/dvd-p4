@@ -1,3 +1,7 @@
+#[path = "support/fixture_bits.rs"]
+mod fixture_bits;
+use fixture_bits::FixtureBits;
+
 use dvd_p4_mpeg2::{
     AspectRatio, ChromaFormat, ColourDescription, ColourPrimaries, DecodeError, DecodeLimits,
     FrameRate, IncompleteError, LimitError, LimitKind, MalformedError, MalformedKind,
@@ -19,37 +23,6 @@ enum TraceEvent {
         code: u8,
         payload_offset: u64,
     },
-}
-
-#[derive(Debug, Default)]
-struct FixtureBits {
-    bytes: Vec<u8>,
-    bit_len: usize,
-}
-
-impl FixtureBits {
-    fn push(&mut self, value: u32, width: u8) {
-        assert!(width <= 32);
-        if width < 32 {
-            assert!(value < (1_u32 << width));
-        }
-        for shift in (0..width).rev() {
-            if self.bit_len.is_multiple_of(8) {
-                self.bytes.push(0);
-            }
-            if ((value >> shift) & 1) != 0 {
-                let byte_index = self.bit_len / 8;
-                let bit_index = self.bit_len % 8;
-                self.bytes[byte_index] |= 1_u8 << (7 - bit_index);
-            }
-            self.bit_len += 1;
-        }
-    }
-
-    fn finish(self) -> Vec<u8> {
-        assert!(self.bit_len.is_multiple_of(8));
-        self.bytes
-    }
 }
 
 fn fixture_bytes() -> Vec<u8> {
@@ -106,27 +79,27 @@ fn parsed_fixture() -> (SequenceHeader, SequenceExtension) {
 
 fn matrix_header_payload(intra: Option<[u8; 64]>, non_intra: Option<[u8; 64]>) -> Vec<u8> {
     let mut bits = FixtureBits::default();
-    bits.push(720, 12);
-    bits.push(576, 12);
-    bits.push(3, 4);
-    bits.push(3, 4);
-    bits.push(15_000, 18);
-    bits.push(1, 1);
-    bits.push(112, 10);
-    bits.push(0, 1);
-    bits.push(u32::from(intra.is_some()), 1);
+    bits.push_checked(720, 12);
+    bits.push_checked(576, 12);
+    bits.push_checked(3, 4);
+    bits.push_checked(3, 4);
+    bits.push_checked(15_000, 18);
+    bits.push_checked(1, 1);
+    bits.push_checked(112, 10);
+    bits.push_checked(0, 1);
+    bits.push_checked(u32::from(intra.is_some()), 1);
     if let Some(matrix) = intra {
         for value in matrix {
-            bits.push(u32::from(value), 8);
+            bits.push_checked(u32::from(value), 8);
         }
     }
-    bits.push(u32::from(non_intra.is_some()), 1);
+    bits.push_checked(u32::from(non_intra.is_some()), 1);
     if let Some(matrix) = non_intra {
         for value in matrix {
-            bits.push(u32::from(value), 8);
+            bits.push_checked(u32::from(value), 8);
         }
     }
-    bits.finish()
+    bits.finish_aligned()
 }
 
 fn ordered_intra_matrix() -> [u8; 64] {
@@ -145,19 +118,19 @@ fn sequence_display_payload(
     vertical_size: u16,
 ) -> Vec<u8> {
     let mut bits = FixtureBits::default();
-    bits.push(2, 4);
-    bits.push(u32::from(video_format), 3);
-    bits.push(u32::from(colour.is_some()), 1);
+    bits.push_checked(2, 4);
+    bits.push_checked(u32::from(video_format), 3);
+    bits.push_checked(u32::from(colour.is_some()), 1);
     if let Some((primaries, transfer, matrix)) = colour {
-        bits.push(u32::from(primaries), 8);
-        bits.push(u32::from(transfer), 8);
-        bits.push(u32::from(matrix), 8);
+        bits.push_checked(u32::from(primaries), 8);
+        bits.push_checked(u32::from(transfer), 8);
+        bits.push_checked(u32::from(matrix), 8);
     }
-    bits.push(u32::from(horizontal_size), 14);
-    bits.push(1, 1);
-    bits.push(u32::from(vertical_size), 14);
-    bits.push(0, 3);
-    bits.finish()
+    bits.push_checked(u32::from(horizontal_size), 14);
+    bits.push_checked(1, 1);
+    bits.push_checked(u32::from(vertical_size), 14);
+    bits.push_checked(0, 3);
+    bits.finish_aligned()
 }
 
 #[test]

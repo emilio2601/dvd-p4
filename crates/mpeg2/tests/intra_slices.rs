@@ -1,3 +1,7 @@
+#[path = "support/fixture_bits.rs"]
+mod fixture_bits;
+use fixture_bits::FixtureBits;
+
 use dvd_p4_mpeg2::{
     AspectRatio, CoefficientScan, DecodeError, DecodeLimits, FrameLayout, FrameRate,
     FrameStorageError, IntraDcPrecision, IntraQuantizerMatrix, IntraSliceContext,
@@ -5,33 +9,6 @@ use dvd_p4_mpeg2::{
     PictureBlockCodingOptions, QuantizerScaleType, SequenceParameters, StartCode, StartCodeUnit,
     StreamPosition, SyntaxContext, SyntaxField, decode_intra_slice, parse_slice_header,
 };
-
-#[derive(Debug, Default)]
-struct FixtureBits {
-    bytes: Vec<u8>,
-    bit_len: usize,
-}
-
-impl FixtureBits {
-    fn push(&mut self, value: u32, width: u8) {
-        for shift in (0..width).rev() {
-            if self.bit_len.is_multiple_of(8) {
-                self.bytes.push(0);
-            }
-            if ((value >> shift) & 1) != 0 {
-                self.bytes[self.bit_len / 8] |= 1 << (7 - self.bit_len % 8);
-            }
-            self.bit_len += 1;
-        }
-    }
-
-    fn into_padded_bytes(mut self) -> Vec<u8> {
-        while !self.bit_len.is_multiple_of(8) {
-            self.push(0, 1);
-        }
-        self.bytes
-    }
-}
 
 fn unit(code: u8, payload: &[u8]) -> StartCodeUnit<'_> {
     StartCodeUnit {
@@ -145,7 +122,7 @@ fn decodes_two_macroblocks_with_predictor_and_quantizer_continuation() {
     push_intra_quant_header(&mut bits, 1, 1, 1);
     push_carried_blocks_with_horizontal_ac(&mut bits);
     let expected_next_bit_offset = bits.bit_len;
-    let payload = bits.into_padded_bytes();
+    let payload = bits.finish_padded();
     let unit = unit(0x01, &payload);
     let slice = parse_slice_header(unit, 16).expect("independent slice header is valid");
     let layout = layout(32, 16);
@@ -182,7 +159,7 @@ fn applies_a_custom_matrix_through_slice_reconstruction() {
     push_first_macroblock_with_component_differentials(&mut bits);
     push_intra_quant_header(&mut bits, 1, 1, 1);
     push_carried_blocks_with_horizontal_ac(&mut bits);
-    let payload = bits.into_padded_bytes();
+    let payload = bits.finish_padded();
     let unit = unit(0x01, &payload);
     let slice = parse_slice_header(unit, 16).expect("independent slice header is valid");
     let layout = layout(32, 16);
@@ -238,7 +215,7 @@ fn applies_all_picture_signalled_intra_options_through_slice_reconstruction() {
         bits.push(0b0110, 4);
     }
 
-    let payload = bits.into_padded_bytes();
+    let payload = bits.finish_padded();
     let unit = unit(0x01, &payload);
     let slice = parse_slice_header(unit, 16).expect("independent slice header is valid");
     let layout = layout(16, 16);
@@ -282,7 +259,7 @@ fn permits_a_partial_row_slice_and_extra_zero_bytes() {
     push_intra_header(&mut bits, 0b011, 3); // First address increment two.
     push_neutral_blocks(&mut bits);
     bits.push(0, 16); // Legal zero_byte stuffing before the next start code.
-    let payload = bits.into_padded_bytes();
+    let payload = bits.finish_padded();
     let unit = unit(0x01, &payload);
     let slice = parse_slice_header(unit, 16).expect("independent slice header is valid");
     let layout = layout(32, 16);
@@ -322,7 +299,7 @@ fn resets_dc_predictors_for_each_slice() {
     push_slice_header(&mut first_bits, 8);
     push_intra_header(&mut first_bits, 1, 1);
     push_first_macroblock_with_component_differentials(&mut first_bits);
-    let first_payload = first_bits.into_padded_bytes();
+    let first_payload = first_bits.finish_padded();
     let first_unit = unit(0x01, &first_payload);
     let first_slice = parse_slice_header(first_unit, 16).expect("first slice header is valid");
     decode_intra_slice(
@@ -337,7 +314,7 @@ fn resets_dc_predictors_for_each_slice() {
     push_slice_header(&mut second_bits, 8);
     push_intra_header(&mut second_bits, 0b011, 3);
     push_neutral_blocks(&mut second_bits);
-    let second_payload = second_bits.into_padded_bytes();
+    let second_payload = second_bits.finish_padded();
     let second_unit = unit(0x01, &second_payload);
     let second_slice = parse_slice_header(second_unit, 16).expect("second slice header is valid");
     decode_intra_slice(
@@ -363,7 +340,7 @@ fn rejects_a_skipped_intra_macroblock_before_writing_its_region() {
     push_intra_header(&mut bits, 1, 1);
     push_neutral_blocks(&mut bits);
     push_intra_header(&mut bits, 0b011, 3); // Later increment two is forbidden.
-    let payload = bits.into_padded_bytes();
+    let payload = bits.finish_padded();
     let unit = unit(0x01, &payload);
     let slice = parse_slice_header(unit, 16).expect("independent slice header is valid");
     let layout = layout(32, 16);
@@ -398,7 +375,7 @@ fn leaves_a_truncated_later_macroblock_unwritten() {
     push_intra_header(&mut bits, 1, 1);
     bits.push(0b100, 3); // Luma DC size zero.
     bits.push(0, 1); // Truncated AC VLC prefix.
-    let payload = bits.into_padded_bytes();
+    let payload = bits.finish_padded();
     let unit = unit(0x01, &payload);
     let slice = parse_slice_header(unit, 16).expect("independent slice header is valid");
     let layout = layout(32, 16);
@@ -423,7 +400,7 @@ fn rejects_nonzero_start_code_padding_after_the_completed_macroblock() {
     push_neutral_blocks(&mut bits);
     bits.push(0, 23);
     bits.push(1, 1);
-    let payload = bits.into_padded_bytes();
+    let payload = bits.finish_padded();
     let unit = unit(0x01, &payload);
     let slice = parse_slice_header(unit, 16).expect("independent slice header is valid");
     let layout = layout(16, 16);
@@ -448,7 +425,7 @@ fn rejects_a_short_frame_before_mutating_it() {
     push_slice_header(&mut bits, 8);
     push_intra_header(&mut bits, 1, 1);
     push_neutral_blocks(&mut bits);
-    let payload = bits.into_padded_bytes();
+    let payload = bits.finish_padded();
     let unit = unit(0x01, &payload);
     let slice = parse_slice_header(unit, 16).expect("independent slice header is valid");
     let layout = layout(16, 16);

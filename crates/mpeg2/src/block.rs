@@ -1753,42 +1753,11 @@ mod packed_non_intra_tests {
 
 #[cfg(test)]
 mod lookup_tests {
-    use super::{
-        ALTERNATE_AC_LOOKUP, ALTERNATE_AC_TABLE, AcCode, DEFAULT_AC_LOOKUP, DEFAULT_AC_TABLE,
-        PACKED_AC_ESCAPE, lookup_packed_ac_window,
-    };
+    use super::{ALTERNATE_AC_LOOKUP, ALTERNATE_AC_TABLE, DEFAULT_AC_LOOKUP, DEFAULT_AC_TABLE};
     use crate::BitReader;
 
     use super::read_packed_ac_match;
     use crate::IntraVlcFormat;
-
-    #[test]
-    fn default_codes_after_short_prefix_have_nonzero_level_or_escape() {
-        for prefix in 0_u16..=0x7fff {
-            if let Some(packed) = lookup_packed_ac_window(prefix, IntraVlcFormat::Default) {
-                assert!(packed & PACKED_AC_ESCAPE != 0 || packed & (0x3f << 9) != 0);
-            }
-        }
-    }
-
-    #[test]
-    fn direct_01_codes_match_scalar_table_for_every_prefix() {
-        for prefix in 0x4000_u16..=0x7fff {
-            let bytes = prefix.to_be_bytes();
-            let mut reader = BitReader::new(&bytes);
-            let code = DEFAULT_AC_TABLE.read(&mut reader).unwrap();
-            let (expected, bits, sign) = if prefix & 0x2000 != 0 {
-                (AcCode::RunLevel { run: 1, level: 1 }, 3, 0x1000)
-            } else if prefix & 0x1000 == 0 {
-                (AcCode::RunLevel { run: 0, level: 2 }, 4, 0x0800)
-            } else {
-                (AcCode::RunLevel { run: 2, level: 1 }, 4, 0x0800)
-            };
-            assert_eq!(code, expected);
-            assert_eq!(reader.position(), bits);
-            assert_eq!(prefix & sign != 0, prefix & (0x8000 >> bits) != 0);
-        }
-    }
 
     #[test]
     fn packed_ac_lookups_match_scalar_tables_for_every_sixteen_bit_prefix() {
@@ -1832,41 +1801,34 @@ mod lookup_tests {
     }
 
     #[test]
-    fn single_window_ac_lookups_match_scalar_at_every_alignment() {
-        for prefix in 0_u16..=u16::MAX {
-            for position in 0_u8..8 {
-                let framed = u32::from(prefix) << (8 - position);
-                let encoded = framed.to_be_bytes();
-                let bytes = &encoded[1..];
-
-                for (lookup, table) in [
-                    (&DEFAULT_AC_LOOKUP, DEFAULT_AC_TABLE),
-                    (&ALTERNATE_AC_LOOKUP, ALTERNATE_AC_TABLE),
-                ] {
-                    let mut scalar = BitReader::new(bytes);
-                    let mut compact = scalar;
-                    scalar.skip_bits(position).expect("alignment fits");
-                    compact.skip_bits(position).expect("alignment fits");
-
-                    assert_eq!(lookup.read_10_6(&mut compact), table.read(&mut scalar));
-                    assert_eq!(compact.position(), scalar.position());
-                }
+    fn single_window_ac_lookups_match_prefixes_suffixes_and_alignments() {
+        let check = |bytes: &[u8], position| {
+            for (lookup, table) in [
+                (&DEFAULT_AC_LOOKUP, DEFAULT_AC_TABLE),
+                (&ALTERNATE_AC_LOOKUP, ALTERNATE_AC_TABLE),
+            ] {
+                let mut scalar = BitReader::new(bytes);
+                scalar.skip_bits(position).unwrap();
+                let mut compact = scalar;
+                assert_eq!(lookup.read_10_6(&mut compact), table.read(&mut scalar));
+                assert_eq!(compact.position(), scalar.position());
             }
-
-            let bytes = prefix.to_be_bytes();
-            for position in 1_u8..=16 {
-                for (lookup, table) in [
-                    (&DEFAULT_AC_LOOKUP, DEFAULT_AC_TABLE),
-                    (&ALTERNATE_AC_LOOKUP, ALTERNATE_AC_TABLE),
-                ] {
-                    let mut scalar = BitReader::new(&bytes);
-                    let mut compact = scalar;
-                    scalar.skip_bits(position).expect("position fits");
-                    compact.skip_bits(position).expect("position fits");
-
-                    assert_eq!(lookup.read_10_6(&mut compact), table.read(&mut scalar));
-                    assert_eq!(compact.position(), scalar.position());
-                }
+        };
+        for prefix in 0_u16..=u16::MAX {
+            check(&prefix.to_be_bytes(), 0);
+        }
+        // Leading skipped bits cannot change a short input's remaining suffix.
+        for remaining in 0..16_u8 {
+            for suffix in 0..(1_u16 << remaining) {
+                check(&suffix.to_be_bytes(), 16 - remaining);
+            }
+        }
+        // Invalid, EOB, escape and mixed prefixes at each nonzero alignment.
+        // intra_blocks.rs also checks every independent literal VLC and sign.
+        for prefix in [0_u16, 0xffff, 0xaaaa, 0x5555, 0x8000, 0x6000, 0x0400] {
+            for position in 1..8_u8 {
+                let bytes = (u32::from(prefix) << (8 - position)).to_be_bytes();
+                check(&bytes[1..], position);
             }
         }
     }

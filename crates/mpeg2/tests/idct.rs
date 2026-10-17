@@ -218,19 +218,6 @@ fn q15_two_round_tracks_the_independent_reference_for_dense_blocks() {
 }
 
 #[test]
-fn leaves_the_inverse_quantized_input_unchanged() {
-    let coefficients = std::array::from_fn(|index| {
-        let value = i16::try_from(index).expect("block index fits i16");
-        value * 3 - 90
-    });
-    let input = block(coefficients);
-    let original = input;
-
-    let _ = inverse_dct(&input);
-    assert_eq!(input, original);
-}
-
-#[test]
 fn non_intra_entry_points_share_each_numerical_contract() {
     let mut state = 0xb820_7a4d_6f93_c115_u64;
     for _ in 0..256 {

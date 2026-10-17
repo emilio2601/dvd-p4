@@ -275,9 +275,7 @@ impl<'a> Frame<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        CoreHeader, DvdPacketError, DvdPacketHeader, Error, Frame, FrameHeader, SubframeSideInfo,
-    };
+    use super::{DvdPacketError, DvdPacketHeader, Error, Frame, FrameHeader};
 
     #[test]
     fn parses_project_generated_stereo_prefix() {
@@ -327,67 +325,6 @@ mod tests {
         assert_eq!(termination.coded_samples_per_channel, 512);
         assert_eq!(termination.samples_per_channel, 507);
         assert_eq!(termination.termination_deficit, 5);
-    }
-
-    #[test]
-    fn walks_project_generated_core_frames() {
-        for (bytes, arrangement, frame_len) in [
-            (
-                &include_bytes!("../../../testdata/dts/stereo48.dts")[..],
-                2,
-                1024,
-            ),
-            (
-                &include_bytes!("../../../testdata/dts/surround51.dts")[..],
-                9,
-                2048,
-            ),
-        ] {
-            let mut offset = 0;
-            let mut frames = 0;
-            while offset < bytes.len() {
-                let frame = Frame::parse(&bytes[offset..]).unwrap();
-                assert_eq!(frame.header.sample_rate_hz, 48_000);
-                assert_eq!(frame.header.channel_arrangement, arrangement);
-                assert_eq!(frame.bytes.len(), frame_len);
-                offset += frame.bytes.len();
-                frames += 1;
-            }
-            assert_eq!(frames, 24);
-        }
-    }
-
-    #[test]
-    fn parses_generated_core_coding_headers() {
-        for (bytes, channels, lfe) in [
-            (
-                &include_bytes!("../../../testdata/dts/stereo48.dts")[..],
-                2,
-                0,
-            ),
-            (
-                &include_bytes!("../../../testdata/dts/surround51.dts")[..],
-                5,
-                2,
-            ),
-        ] {
-            let mut offset = 0;
-            while offset < bytes.len() {
-                let frame = Frame::parse(&bytes[offset..]).unwrap();
-                let coding = CoreHeader::parse(frame.bytes).unwrap();
-                assert_eq!(coding.primary_channels, channels);
-                assert_eq!(coding.lfe_interpolation, lfe);
-                assert!(coding.subframe_bit_offset < frame.bytes.len() * 8);
-                assert!(coding.subframes > 0);
-                for channel in &coding.channels[..usize::from(channels)] {
-                    assert!((2..=32).contains(&channel.active_subbands));
-                }
-                let side = SubframeSideInfo::parse_first(frame.bytes, &coding).unwrap();
-                assert!(side.audio_bit_offset < frame.bytes.len() * 8);
-                assert_eq!(side.subsubframes, 2);
-                offset += frame.bytes.len();
-            }
-        }
     }
 
     #[test]

@@ -5,9 +5,21 @@ use dvd_p4_dts::{CodedSubframe, CoreHeader, Sample, SubframeSideInfo, Synthesis}
 #[test]
 #[allow(clippy::large_stack_arrays)] // The scalar Core workspaces are fixed-size arrays.
 fn generated_stereo_and_surround_frames_reach_subframe_sync() {
-    for bytes in [
-        &include_bytes!("../../../testdata/dts/stereo48.dts")[..],
-        &include_bytes!("../../../testdata/dts/surround51.dts")[..],
+    for (bytes, arrangement, frame_len, channels, lfe) in [
+        (
+            &include_bytes!("../../../testdata/dts/stereo48.dts")[..],
+            2,
+            1024,
+            2,
+            0,
+        ),
+        (
+            &include_bytes!("../../../testdata/dts/surround51.dts")[..],
+            9,
+            2048,
+            5,
+            2,
+        ),
     ] {
         let mut offset = 0;
         let mut frames = 0;
@@ -17,8 +29,14 @@ fn generated_stereo_and_surround_frames_reach_subframe_sync() {
         let mut peak = 0.0 as Sample;
         while offset < bytes.len() {
             let header = CoreHeader::parse(&bytes[offset..]).unwrap();
+            assert_eq!(header.frame.sample_rate_hz, 48_000);
+            assert_eq!(header.frame.channel_arrangement, arrangement);
+            assert_eq!(header.frame.frame_len, frame_len);
+            assert_eq!(header.primary_channels, channels);
+            assert_eq!(header.lfe_interpolation, lfe);
             let frame = &bytes[offset..offset + header.frame.frame_len];
             let side = SubframeSideInfo::parse_first(frame, &header).unwrap();
+            assert_eq!(side.subsubframes, 2);
             let coded = CodedSubframe::parse_first(frame, &header, &side).unwrap();
             let mut subbands = [[[0.0; 32]; 32]; dvd_p4_dts::MAX_PRIMARY_CHANNELS];
             coded.dequantize(&header, &side, &mut subbands).unwrap();
@@ -55,7 +73,7 @@ fn generated_stereo_and_surround_frames_reach_subframe_sync() {
             offset += header.frame.frame_len;
             frames += 1;
         }
-        assert!(frames > 10);
+        assert_eq!(frames, 24);
         assert!(nonzero);
         assert!(square_sum > 0.0);
         assert!(peak > 1000.0);

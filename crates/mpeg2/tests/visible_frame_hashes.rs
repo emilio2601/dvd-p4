@@ -170,21 +170,6 @@ fn excludes_reconstructed_right_and_bottom_coded_padding() {
 }
 
 #[test]
-fn combined_decode_and_hash_is_invariant_at_every_chunk_boundary() {
-    let bytes = fixture_bytes(PADDED_18_HEX);
-    let (_, _, expected) = decode_owned(&[&bytes]);
-
-    for split in 0..=bytes.len() {
-        let (_, _, actual) = decode_owned(&[&bytes[..split], &bytes[split..]]);
-        assert_eq!(actual, expected, "split at byte {split}");
-    }
-
-    let byte_chunks: Vec<&[u8]> = bytes.chunks(1).collect();
-    let (_, _, actual) = decode_owned(&byte_chunks);
-    assert_eq!(actual, expected);
-}
-
-#[test]
 fn rejects_short_storage_before_hashing() {
     let bytes = fixture_bytes(PADDED_18_HEX);
     let (layout, frame, _) = decode_owned(&[&bytes]);

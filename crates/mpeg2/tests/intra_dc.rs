@@ -1,36 +1,13 @@
+#[path = "support/fixture_bits.rs"]
+mod fixture_bits;
+use fixture_bits::FixtureBits;
+
 use dvd_p4_mpeg2::{
     AspectRatio, DecodeError, FrameRate, IncompleteError, IntraDcComponent, IntraDcPrecision,
     MalformedError, MalformedKind, SequenceParameters, StartCode, StartCodeUnit, StreamPosition,
     SyntaxContext, SyntaxField, decode_intra_dc_block, decode_intra_dc_block_with_precision,
     intra_dc_predictor_reset_value, parse_intra_slice_start, parse_slice_header,
 };
-
-#[derive(Debug, Default)]
-struct FixtureBits {
-    bytes: Vec<u8>,
-    bit_len: usize,
-}
-
-impl FixtureBits {
-    fn push(&mut self, value: u32, width: u8) {
-        for shift in (0..width).rev() {
-            if self.bit_len.is_multiple_of(8) {
-                self.bytes.push(0);
-            }
-            if ((value >> shift) & 1) != 0 {
-                self.bytes[self.bit_len / 8] |= 1 << (7 - self.bit_len % 8);
-            }
-            self.bit_len += 1;
-        }
-    }
-
-    fn finish_padded(mut self) -> Vec<u8> {
-        while !self.bit_len.is_multiple_of(8) {
-            self.push(0, 1);
-        }
-        self.bytes
-    }
-}
 
 fn direct_unit(payload: &[u8]) -> StartCodeUnit<'_> {
     StartCodeUnit {
@@ -298,61 +275,6 @@ fn reports_truncated_luma_and_chroma_vlcs_at_their_start_bits() {
 }
 
 #[test]
-fn reports_a_truncated_differential_at_its_first_bit() {
-    let payload = [0b1110_0000]; // Luma size 5 followed by only four bits.
-    let mut predictors = [128; 3];
-    assert_eq!(
-        decode_intra_dc_block(
-            direct_unit(&payload),
-            0,
-            IntraDcComponent::Luma,
-            &mut predictors,
-        ),
-        Err(DecodeError::Incomplete(IncompleteError {
-            position: StreamPosition {
-                byte_offset: 100,
-                bit_offset: 4,
-            },
-            context: SyntaxContext::Block,
-            needed_bits: 5,
-            remaining_bits: 4,
-        }))
-    );
-    assert_eq!(predictors, [128; 3]);
-}
-
-#[test]
-fn rejects_out_of_range_dc_values_without_updating_predictors() {
-    for (raw, actual) in [(0_u32, -127_i32), (128, 256)] {
-        let mut bits = FixtureBits::default();
-        bits.push(0b111_1110, 7); // Luma size 8.
-        bits.push(raw, 8);
-        let payload = bits.finish_padded();
-        let mut predictors = [128; 3];
-
-        assert_eq!(
-            decode_intra_dc_block(
-                direct_unit(&payload),
-                0,
-                IntraDcComponent::Luma,
-                &mut predictors,
-            ),
-            Err(DecodeError::Malformed(MalformedError {
-                position: StreamPosition::byte(100),
-                context: SyntaxContext::Block,
-                kind: MalformedKind::SignedValueOutOfRange {
-                    field: SyntaxField::IntraDcCoefficient,
-                    minimum: 0,
-                    maximum: 255,
-                    actual,
-                },
-            }))
-        );
-        assert_eq!(predictors, [128; 3]);
-    }
-}
-
-#[test]
 fn reconstructs_both_legal_boundaries_at_every_precision() {
     let fixtures = [
         (IntraDcPrecision::EightBit, 128_i16, 255_i16, 8_u8),
@@ -443,7 +365,7 @@ fn preserves_all_precision_predictors_when_a_differential_is_truncated() {
         let reset = intra_dc_predictor_reset_value(precision);
         let mut predictors = [reset, reset + 1, reset + 2];
         let original = predictors;
-        assert!(matches!(
+        assert_eq!(
             decode_intra_dc_block_with_precision(
                 direct_unit(&payload),
                 0,
@@ -451,8 +373,16 @@ fn preserves_all_precision_predictors_when_a_differential_is_truncated() {
                 &mut predictors,
                 precision,
             ),
-            Err(DecodeError::Incomplete(_))
-        ));
+            Err(DecodeError::Incomplete(IncompleteError {
+                position: StreamPosition {
+                    byte_offset: 100,
+                    bit_offset: 4
+                },
+                context: SyntaxContext::Block,
+                needed_bits: 5,
+                remaining_bits: 4,
+            }))
+        );
         assert_eq!(predictors, original);
     }
 }

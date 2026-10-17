@@ -6,6 +6,10 @@
 //! B.10, and B.12 through B.14. It does not call production encoders or
 //! production VLC tables.
 
+#[path = "support/fixture_bits.rs"]
+mod fixture_bits;
+use fixture_bits::FixtureBits;
+
 mod support;
 
 use core::convert::Infallible;
@@ -58,33 +62,6 @@ impl OwnedPicture {
     }
 }
 
-#[derive(Default)]
-struct FixtureBits {
-    bytes: Vec<u8>,
-    bit_len: usize,
-}
-
-impl FixtureBits {
-    fn push(&mut self, value: u32, width: u8) {
-        for shift in (0..width).rev() {
-            if self.bit_len.is_multiple_of(8) {
-                self.bytes.push(0);
-            }
-            if value & (1 << shift) != 0 {
-                self.bytes[self.bit_len / 8] |= 1 << (7 - self.bit_len % 8);
-            }
-            self.bit_len += 1;
-        }
-    }
-
-    fn finish(mut self) -> Vec<u8> {
-        while !self.bit_len.is_multiple_of(8) {
-            self.push(0, 1);
-        }
-        self.bytes
-    }
-}
-
 fn append_start_code(bytes: &mut Vec<u8>, code: u8, payload: &[u8]) {
     bytes.extend_from_slice(&[0, 0, 1, code]);
     bytes.extend_from_slice(payload);
@@ -102,7 +79,7 @@ fn append_sequence(bytes: &mut Vec<u8>, width: u16, height: u16) {
     header.push(0, 1); // constrained_parameters_flag
     header.push(0, 1); // load_intra_quantiser_matrix
     header.push(0, 1); // load_non_intra_quantiser_matrix
-    append_start_code(bytes, 0xb3, &header.finish());
+    append_start_code(bytes, 0xb3, &header.finish_padded());
 
     let mut extension = FixtureBits::default();
     extension.push(1, 4); // sequence_extension_id
@@ -117,7 +94,7 @@ fn append_sequence(bytes: &mut Vec<u8>, width: u16, height: u16) {
     extension.push(0, 1); // low_delay
     extension.push(0, 2); // frame_rate_extension_n
     extension.push(0, 5); // frame_rate_extension_d
-    append_start_code(bytes, 0xb5, &extension.finish());
+    append_start_code(bytes, 0xb5, &extension.finish_padded());
 }
 
 fn append_picture_header(bytes: &mut Vec<u8>, temporal_reference: u16, coding_type: u8) {
@@ -130,7 +107,7 @@ fn append_picture_header(bytes: &mut Vec<u8>, temporal_reference: u16, coding_ty
         picture.push(7, 3); // MPEG-1 compatibility forward_f_code
     }
     picture.push(0, 1); // extra_bit_picture
-    append_start_code(bytes, 0x00, &picture.finish());
+    append_start_code(bytes, 0x00, &picture.finish_padded());
 }
 
 fn append_picture_coding_extension(bytes: &mut Vec<u8>, forward_f_code: u8) {
@@ -152,7 +129,7 @@ fn append_picture_coding_extension(bytes: &mut Vec<u8>, forward_f_code: u8) {
     extension.push(1, 1); // chroma_420_type
     extension.push(1, 1); // progressive_frame
     extension.push(0, 1); // composite_display_flag
-    append_start_code(bytes, 0xb5, &extension.finish());
+    append_start_code(bytes, 0xb5, &extension.finish_padded());
 }
 
 fn append_quant_matrix_extension(bytes: &mut Vec<u8>, non_intra_weight: u8) {
@@ -165,7 +142,7 @@ fn append_quant_matrix_extension(bytes: &mut Vec<u8>, non_intra_weight: u8) {
     }
     extension.push(0, 1); // load_chroma_intra_quantiser_matrix
     extension.push(0, 1); // load_chroma_non_intra_quantiser_matrix
-    append_start_code(bytes, 0xb5, &extension.finish());
+    append_start_code(bytes, 0xb5, &extension.finish_padded());
 }
 
 // Literal H.262 Annex B Tables B.12 and B.13 entries indexed by dct_dc_size.
@@ -257,7 +234,7 @@ fn append_i_picture<const WIDTH: usize>(bytes: &mut Vec<u8>, rows: &[[([u8; 4], 
         append_start_code(
             bytes,
             u8::try_from(row_index + 1).expect("fixture slice row fits a start-code byte"),
-            &slice.finish(),
+            &slice.finish_padded(),
         );
     }
 }
@@ -315,7 +292,7 @@ fn matrix_persistence_stream(load_custom_matrix: bool) -> Vec<u8> {
         slice.push(0b1010, 4); // Table B.9 coded_block_pattern 32: luma block zero
         slice.push(0b10, 2); // dct_coeff_first run zero, level +1
         slice.push(0b10, 2); // dct_coeff_next end_of_block
-        append_start_code(&mut bytes, 0x01, &slice.finish());
+        append_start_code(&mut bytes, 0x01, &slice.finish_padded());
     }
     append_start_code(&mut bytes, 0xb7, &[]);
     bytes
@@ -348,7 +325,7 @@ fn reconstructs_residual_motion_boundary_skip_and_intra_transitions() {
             &mut predictors,
         );
     }
-    append_start_code(&mut bytes, 0x01, &i_slice.finish());
+    append_start_code(&mut bytes, 0x01, &i_slice.finish_padded());
 
     append_picture_header(&mut bytes, 1, 2);
     append_picture_coding_extension(&mut bytes, 4);
@@ -396,7 +373,7 @@ fn reconstructs_residual_motion_boundary_skip_and_intra_transitions() {
     p_slice.push(1, 1);
     p_slice.push(7, 3);
     p_slice.push(1, 1); // zero vertical motion_code
-    append_start_code(&mut bytes, 0x01, &p_slice.finish());
+    append_start_code(&mut bytes, 0x01, &p_slice.finish_padded());
     append_start_code(&mut bytes, 0xb7, &[]);
 
     let pictures = decode(&bytes);
@@ -464,7 +441,7 @@ fn resets_dc_and_pmv_at_each_slice_boundary() {
             &mut predictors,
         );
     }
-    append_start_code(&mut bytes, 0x01, &first.finish());
+    append_start_code(&mut bytes, 0x01, &first.finish_padded());
 
     let mut second = FixtureBits::default();
     second.push(8, 5);
@@ -486,7 +463,7 @@ fn resets_dc_and_pmv_at_each_slice_boundary() {
     second.push(1, 1); // negative
     second.push(1, 3); // residual one -> -2
     second.push(1, 1); // vertical zero
-    append_start_code(&mut bytes, 0x02, &second.finish());
+    append_start_code(&mut bytes, 0x02, &second.finish_padded());
 
     let mut third = FixtureBits::default();
     third.push(8, 5);
@@ -497,7 +474,7 @@ fn resets_dc_and_pmv_at_each_slice_boundary() {
         third.push(1, 1); // zero horizontal differential and, after reset, PMV
         third.push(1, 1); // zero vertical differential
     }
-    append_start_code(&mut bytes, 0x03, &third.finish());
+    append_start_code(&mut bytes, 0x03, &third.finish_padded());
     append_start_code(&mut bytes, 0xb7, &[]);
 
     let pictures = decode(&bytes);
