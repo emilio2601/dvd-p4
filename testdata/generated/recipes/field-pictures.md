@@ -22,7 +22,7 @@ production parsers, tables, or reconstruction helpers.
   and one frame event; neither coded field is independently published.
 
 The integration fixture builder in
-`crates/mpeg2/tests/field_picture_fixture_support/mod.rs` uses the same literal
+`crates/mpeg2/tests/support/field.rs` uses the same literal
 recipe to exercise both parity orders, all legal and illegal pair types,
 field-only flags, pair boundaries, temporal-reference policy, simple predicted
 fields, current-first-field self-reference, 16x8 prediction, multiple field

@@ -5,9 +5,26 @@ This parser-only fixture is independently hand-assembled from ITU-T H.262
 It is not generator or decoder output and does not use production packing code,
 tables, or algorithms.
 
-The sequence header and sequence extension are the same Main Profile/Main
-Level, progressive 720x576, 25 fps fields documented by
-`sequence-main-progressive.md`. They are followed by:
+The sequence header has these independently specified fields:
+
+```text
+horizontal_size_value          0010 1101 0000  (720)
+vertical_size_value            0010 0100 0000  (576)
+aspect_ratio_information       0011             (16:9)
+frame_rate_code                0011             (25 fps)
+bit_rate_value                 000011101010011000 (15000)
+marker_bit                     1
+vbv_buffer_size_value          0001110000       (112)
+constrained_parameters_flag    0
+load_intra_quantiser_matrix    0
+load_non_intra_quantiser_matrix 0
+```
+
+The following sequence extension contains identifier 1, indication `0x48`
+(Main Profile/Main Level), `progressive_sequence` 1, `chroma_format` 1 (4:2:0),
+zero size/rate extensions, marker bit 1, and zero VBV/frame-rate extensions.
+
+The picture headers follow:
 
 ```text
 group_header

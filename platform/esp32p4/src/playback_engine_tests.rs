@@ -114,7 +114,7 @@ fn unsupported_navigation_holds_the_session_but_other_errors_remain_errors() {
 
 // Independently packed PES header from ISO/IEC 13818-1:2000, 2.4.3.6.
 // The manual MPEG-2 fixture and expected pixel values are recorded in
-// testdata/manifests/intra-16x16-gray.txt. No production encoder is used.
+// testdata/mpeg2_catalog.rs (intra-16x16-gray). No production encoder is used.
 fn gray_program_stream() -> Vec<u8> {
     let hex = include_str!("../../../testdata/generated/streams/intra-16x16-gray.hex");
     let digits: String = hex.chars().filter(|c| !c.is_whitespace()).collect();

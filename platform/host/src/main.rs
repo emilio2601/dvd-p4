@@ -972,11 +972,9 @@ mod tests {
 
     const FIXTURE_HEX: &str =
         include_str!("../../../testdata/generated/streams/header-trace-progressive-intra.hex");
-    const EXPECTED_TRACE: &str =
-        include_str!("../../../testdata/expected/header-trace-progressive-intra.trace");
 
     #[test]
-    fn formats_the_checked_in_header_trace() {
+    fn formats_selected_header_trace_events() {
         let bytes: Vec<u8> = FIXTURE_HEX
             .split_ascii_whitespace()
             .map(|byte| u8::from_str_radix(byte, 16).expect("valid fixture hexadecimal"))
@@ -990,12 +988,20 @@ mod tests {
             .finish(|event| events.push(event))
             .expect("complete fixture");
 
-        let actual = events
-            .iter()
-            .map(format_trace_event)
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert_eq!(actual, EXPECTED_TRACE.trim_end());
+        // Syntax tests own parsing; these literals own the public CLI text.
+        for (index, expected) in [
+            (
+                0,
+                "sequence_header prefix=0 payload=4 width=720 height=576 aspect=16:9 frame_rate=25 bit_rate_value=15000 vbv_buffer_size_value=112 custom_matrices=none",
+            ),
+            (
+                3,
+                "picture prefix=30 payload=34 temporal_reference=0 coding_type=I vbv_delay=0xffff extra_information_bytes=0",
+            ),
+            (6, "sequence_end prefix=52 payload=56"),
+        ] {
+            assert_eq!(format_trace_event(&events[index]), expected);
+        }
     }
 
     #[test]

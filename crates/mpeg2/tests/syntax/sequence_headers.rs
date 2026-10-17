@@ -13,7 +13,7 @@ use dvd_p4_mpeg2::{
 };
 
 const FIXTURE_HEX: &str =
-    include_str!("../../../../testdata/generated/streams/sequence-main-progressive.hex");
+    include_str!("../../../../testdata/generated/streams/header-trace-progressive-intra.hex");
 
 fn fixture_bytes() -> Vec<u8> {
     support::fixture_bytes(FIXTURE_HEX)

@@ -47,7 +47,7 @@ fn parse(extension: bool, payload: &[u8]) -> Result<QuantizerMatrixUpdates, Deco
     } else {
         let header = parse_sequence_header(direct_unit(0xb3, 100, payload))?;
         let bytes = support::fixture_bytes(include_str!(
-            "../../../../testdata/generated/streams/sequence-main-progressive.hex"
+            "../../../../testdata/generated/streams/header-trace-progressive-intra.hex"
         ));
         let extension = parse_sequence_extension(direct_unit(0xb5, 16, &bytes[16..22])).unwrap();
         let parameters = validate_sequence_subset(&header, &extension, DecodeLimits::default())?;

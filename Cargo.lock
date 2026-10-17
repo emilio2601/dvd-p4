@@ -523,6 +523,7 @@ name = "dvd-p4-dts"
 version = "0.1.0"
 dependencies = [
  "dvd-p4-mpeg-ps",
+ "sha2",
 ]
 
 [[package]]

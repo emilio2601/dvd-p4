@@ -10,5 +10,20 @@
     "testdata/dts/surround51.dts",
     "testdata/dts/stereo48.vob"
   ],
-  "description": "Project-generated 48 kHz stereo and 5.1 DTS Core sine streams and a DVD-style VOB for frame and packet parsing."
+  "description": "Project-generated 48 kHz stereo and 5.1 DTS Core sine streams and a DVD-style VOB for frame and packet parsing.",
+  "numerical_oracle": {
+    "source": "tool-generated; FFmpeg binary only",
+    "generator": "tools/dts/pcm-oracle.py",
+    "required_tool_versions": {
+      "ffmpeg": "9.0.2",
+      "python": "3"
+    },
+    "command": "python3 tools/dts/pcm-oracle.py --write",
+    "verify": "python3 tools/dts/pcm-oracle.py",
+    "outputs": [
+      "testdata/dts/asymmetric51.dts",
+      "testdata/dts/pcm-oracle.f32le"
+    ],
+    "description": "All-channel PCM samples at stride 31 for stereo48, surround51, and asymmetric51. The asymmetric stream has six distinct tones, LFE, and ADPCM enabled. Expected samples are independent FFmpeg F32LE output; Rust tests verify all input and expected-output SHA-256 digests."
+  }
 }

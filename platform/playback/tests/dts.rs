@@ -1,7 +1,27 @@
-//! Project-generated DTS Core frames cover every Table 5-4 channel mode.
+//! DTS playback routing and sample-clock contracts. Codec numerical oracles live in the DTS crate.
 
 use dvd_p4_dvd_ifo::{AudioCodec, AudioStream};
 use dvd_p4_playback::audio::Audio;
+
+fn packet(frame: &[u8]) -> Vec<u8> {
+    let mut packet = Vec::with_capacity(4 + frame.len());
+    packet.extend_from_slice(&[0x88, 1, 0, 1]);
+    packet.extend_from_slice(frame);
+    packet
+}
+
+fn audio(channels: u8, output_channels: u8) -> Audio {
+    Audio::with_channels(
+        AudioStream {
+            codec: AudioCodec::Dts,
+            stream_number: 0,
+            channels,
+            lpcm: None,
+        },
+        output_channels,
+    )
+    .unwrap()
+}
 
 const PRIMARY_COUNTS: [u8; 16] = [1, 2, 2, 2, 2, 3, 3, 4, 4, 5, 6, 6, 6, 7, 8, 8];
 const IMPULSES: &[u8] = include_bytes!("../../../testdata/dts/channel-impulses.dts");
@@ -43,20 +63,9 @@ fn each_primary_channel_reaches_its_output_speakers() {
         for (source, &expected) in expected_routes(mode).iter().enumerate() {
             let frame = &IMPULSES[frame_index * 96..(frame_index + 1) * 96];
             frame_index += 1;
-            let mut packet = Vec::with_capacity(4 + frame.len());
-            packet.extend_from_slice(&[0x88, 1, 0, 1]);
-            packet.extend_from_slice(frame);
+            let packet = packet(frame);
             for output_channels in [2_u8, 6] {
-                let mut audio = Audio::with_channels(
-                    AudioStream {
-                        codec: AudioCodec::Dts,
-                        stream_number: 0,
-                        channels,
-                        lpcm: None,
-                    },
-                    output_channels,
-                )
-                .unwrap();
+                let mut audio = audio(channels, output_channels);
                 let mut observed = 0_u8;
                 audio
                     .push(&packet, Some(90_000), |info, pcm| {
@@ -104,19 +113,8 @@ fn flagged_sum_difference_routes_restored_speakers() {
             1 | 2 | 16,
         ),
     ] {
-        let mut packet = Vec::with_capacity(4 + frame.len());
-        packet.extend_from_slice(&[0x88, 1, 0, 1]);
-        packet.extend_from_slice(frame);
-        let mut audio = Audio::with_channels(
-            AudioStream {
-                codec: AudioCodec::Dts,
-                stream_number: 0,
-                channels,
-                lpcm: None,
-            },
-            output_channels,
-        )
-        .unwrap();
+        let packet = packet(frame);
+        let mut audio = audio(channels, output_channels);
         let mut observed = 0_u8;
         audio
             .push(&packet, Some(90_000), |_, pcm| {
@@ -132,4 +130,54 @@ fn flagged_sum_difference_routes_restored_speakers() {
             .unwrap();
         assert_eq!(observed, expected_mask);
     }
+}
+
+#[test]
+fn partial_subsubframe_emits_six_blocks_less_deficit() {
+    let frame = include_bytes!("../../../testdata/dts/termination-mono.dts");
+    let packet = packet(frame);
+    let mut audio = audio(1, 2);
+    let mut emitted = false;
+    audio
+        .push(&packet, Some(90_000), |info, pcm| {
+            assert_eq!(info.sample_frames, 187);
+            assert_eq!(pcm.len(), 187 * 4);
+            assert!(pcm.iter().all(|&sample| sample == 0));
+            emitted = true;
+            Ok(())
+        })
+        .unwrap();
+    assert!(emitted);
+}
+
+#[test]
+fn termination_frame_follows_normal_frame_without_clock_gap() {
+    let source = include_bytes!("../../../testdata/dts/stereo48.dts");
+    let normal = packet(&source[..1024]);
+    let mut termination = normal.clone();
+    termination[8] = 0x10; // FTYPE=0, SHORT=4: five fewer valid samples.
+    let mut audio = audio(2, 2);
+    let mut outputs = Vec::new();
+    audio
+        .push(&normal, Some(90_000), |info, pcm| {
+            assert_eq!(pcm.len(), 512 * 4);
+            outputs.push(info);
+            Ok(())
+        })
+        .unwrap();
+    audio
+        .push(&termination, None, |info, pcm| {
+            assert_eq!(pcm.len(), 507 * 4);
+            outputs.push(info);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(outputs.len(), 2);
+    assert_eq!(outputs[0].first_sample, 0);
+    assert_eq!(outputs[0].sample_frames, 512);
+    assert_eq!(outputs[0].first_tick_720khz, 720_000);
+    assert_eq!(outputs[1].first_sample, 512);
+    assert_eq!(outputs[1].sample_frames, 507);
+    assert_eq!(outputs[1].first_tick_720khz, 720_000 + 512 * 15);
+    assert_eq!(audio.finish(false).unwrap(), 0);
 }
