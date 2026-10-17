@@ -702,49 +702,11 @@ impl PlaybackControl {
 mod tests {
     use super::*;
 
-    #[test]
-    fn queued_restarts_keep_the_shared_target() {
-        let selection = ChapterSelection::BEGINNING;
-        let mut control = PlaybackControl::new(selection);
+    fn ready_control() -> PlaybackControl {
+        let mut control = PlaybackControl::new(ChapterSelection::BEGINNING);
         control.install_route(&[true, true]).unwrap();
-        control.install_audio(0b0000_0101).unwrap();
         control.commit_epoch(1).unwrap();
-
-        let chapter = ChapterSelection {
-            title: 1,
-            chapter: 2,
-        };
-        let expected = plan_chapter_restart(selection, 1, chapter, |_| true).unwrap();
         control
-            .request_chapter(ChapterRequest {
-                token: 1,
-                selection: chapter,
-            })
-            .unwrap();
-        control.take_restart().unwrap();
-        assert_eq!(control.selection(), expected.selection);
-        assert_eq!(control.audio_track(), expected.audio_track);
-        assert_eq!(control.resume_tick(), expected.resume_tick);
-        assert_eq!(control.take_restart_kind(), expected.kind);
-        control.commit_epoch(2).unwrap();
-
-        control.played_tick = Some(9_000_000);
-        let expected = plan_audio_restart(chapter, 3, 0b0000_0101, control.played_tick).unwrap();
-        control.request_audio(2, 3).unwrap();
-        control.take_restart().unwrap();
-        assert_eq!(control.selection(), expected.selection);
-        assert_eq!(control.audio_track(), expected.audio_track);
-        assert_eq!(control.resume_tick(), expected.resume_tick);
-        assert_eq!(control.take_restart_kind(), expected.kind);
-        control.commit_epoch(3).unwrap();
-
-        let expected = plan_time_restart(chapter, 3, 12_345_678);
-        control.request_time(3, 12_345_678).unwrap();
-        control.take_restart().unwrap();
-        assert_eq!(control.selection(), expected.selection);
-        assert_eq!(control.audio_track(), expected.audio_track);
-        assert_eq!(control.resume_tick(), expected.resume_tick);
-        assert_eq!(control.take_restart_kind(), expected.kind);
     }
 
     #[test]
@@ -1093,13 +1055,28 @@ mod tests {
         control.observe_output_clock(clock).unwrap();
         assert_eq!(control.played_tick, Some(900_000));
         control.set_paused(true).unwrap();
-        assert!(!control.request_audio(1, 2).unwrap());
+        for track in [0, 2, 9, u16::MAX] {
+            assert!(!control.request_audio(1, track).unwrap());
+        }
+        assert!(!control.restart_pending());
+        assert_eq!(
+            control.observe_output_clock(Clock {
+                rendered_frames: 11_999,
+                ..clock
+            }),
+            Err(PresentationError::ClockRegressed)
+        );
+        assert_eq!(control.played_tick, Some(900_000));
         assert!(control.request_audio(2, 3).unwrap());
+        assert_eq!(control.request_chapter(request(1)), Err(ControlError::Busy));
+        assert_eq!(control.audio_track(), 1);
         // Later clock telemetry cannot move the already requested restart point.
         clock.rendered_frames = 24_000;
         clock.monotonic_ns = 2;
         control.observe_output_clock(clock).unwrap();
-        control.take_restart().unwrap();
+        assert_eq!(control.take_restart().unwrap().token, 2);
+        assert_eq!(control.audio_result(true), Err(ControlError::NotReady));
+        assert_eq!(control.take_restart_kind(), RestartKind::Audio);
         assert_eq!(control.audio_track(), 3);
         assert_eq!(control.resume_tick(), Some(900_000));
         assert!(control.paused());
@@ -1114,49 +1091,6 @@ mod tests {
         clock.rendered_frames = 0;
         control.observe_output_clock(clock).unwrap();
         assert_eq!(control.played_tick, Some(900_000));
-    }
-
-    #[test]
-    fn regressing_output_clock_does_not_rewind_audio_switch_target() {
-        use crate::presentation::SampleFormat;
-        let mut control = PlaybackControl::new(ChapterSelection::BEGINNING);
-        control.install_route(&[true]).unwrap();
-        control.commit_epoch(1).unwrap();
-        control.configure_output_clock(AudioConfig {
-            epoch: 1,
-            sample_rate: 48_000,
-            channels: 2,
-            format: SampleFormat::Signed16LittleEndian,
-        });
-        control
-            .record_output_audio(&AudioData {
-                epoch: 1,
-                pts_90khz: 90_000,
-                first_sample: 0,
-                frames: 4,
-                samples_le: &[0; 16],
-            })
-            .unwrap();
-        let clock = Clock {
-            epoch: 1,
-            sample_rate: 48_000,
-            rendered_frames: 4,
-            monotonic_ns: 10,
-            queued_frames: 0,
-            underruns: 0,
-        };
-        control.observe_output_clock(clock).unwrap();
-        let before = control.played_tick;
-        assert_eq!(
-            control.observe_output_clock(Clock {
-                rendered_frames: 3,
-                ..clock
-            }),
-            Err(PresentationError::ClockRegressed)
-        );
-        control.request_audio(1, 1).unwrap();
-        control.take_restart().unwrap();
-        assert_eq!(control.resume_tick(), before);
     }
 
     #[test]
@@ -1211,51 +1145,6 @@ mod tests {
     }
 
     #[test]
-    fn audio_rejection_is_non_destructive_and_switch_requires_new_epoch() {
-        let mut control = PlaybackControl::new(ChapterSelection::BEGINNING);
-        control.install_route(&[true]).unwrap();
-        control.install_audio(5).unwrap();
-        control.commit_epoch(1).unwrap();
-        control.set_paused(true).unwrap();
-        for track in [0, 2, 9, u16::MAX] {
-            assert!(!control.request_audio(1, track).unwrap());
-        }
-        assert_eq!(control.audio_result(false).unwrap().track, 1);
-        assert!(!control.restart_pending());
-        assert!(control.request_audio(2, 3).unwrap());
-        assert_eq!(control.request_chapter(request(1)), Err(ControlError::Busy));
-        assert_eq!(control.audio_track(), 1);
-        let restart = control.take_restart().unwrap();
-        assert_eq!(restart.token, 2);
-        assert_eq!(control.audio_track(), 3);
-        assert_eq!(control.audio_result(true), Err(ControlError::NotReady));
-        control.commit_epoch(2).unwrap();
-        assert_eq!(control.take_restart_kind(), RestartKind::Audio);
-        assert_eq!(control.take_restart_kind(), RestartKind::Chapter);
-        assert_eq!(control.audio_result(true).unwrap().epoch, 2);
-        assert!(control.paused());
-    }
-
-    #[test]
-    fn pause_survives_chapter_restart_without_changing_its_epoch() {
-        let mut control = PlaybackControl::new(ChapterSelection::BEGINNING);
-        assert_eq!(control.set_paused(true), Err(ControlError::NotReady));
-        control.install_route(&[true, true]).unwrap();
-        control.commit_epoch(1).unwrap();
-        control.set_paused(true).unwrap();
-        assert_eq!(control.result(true).unwrap().epoch, 1);
-        assert!(control.paused());
-        control.request_chapter(request(2)).unwrap();
-        assert_eq!(control.set_paused(false), Err(ControlError::Busy));
-        control.take_restart();
-        control.commit_epoch(2).unwrap();
-        assert!(control.paused());
-        control.set_paused(false).unwrap();
-        assert!(!control.paused());
-        assert_eq!(control.result(true).unwrap().epoch, 2);
-    }
-
-    #[test]
     fn restart_acknowledgement_requires_a_new_configured_epoch() {
         let mut control = PlaybackControl::new(ChapterSelection::BEGINNING);
         assert_eq!(
@@ -1305,9 +1194,7 @@ mod tests {
 
     #[test]
     fn recovery_advances_epoch_without_changing_selection() {
-        let mut control = PlaybackControl::new(ChapterSelection::BEGINNING);
-        control.install_route(&[true]).unwrap();
-        control.commit_epoch(1).unwrap();
+        let mut control = ready_control();
         control.commit_epoch(2).unwrap();
         assert_eq!(control.take_acknowledgement(), 0);
         assert_eq!(

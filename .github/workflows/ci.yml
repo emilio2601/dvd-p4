@@ -23,6 +23,11 @@ jobs:
           sudo apt-get install --yes --no-install-recommends libasound2-dev
       - name: Test
         run: cargo test --workspace --all-targets --locked
+      - name: DTS numerical configurations
+        # The host dev-dependency enables f32 in workspace tests. Check both paths explicitly.
+        run: |
+          cargo test -p dvd-p4-dts --all-targets --locked
+          cargo test -p dvd-p4-dts --all-targets --features f32-synthesis --locked
       - name: Fused MPEG oracle
         run: cargo test -p dvd-p4-host --test oracle_vectors --features dvd-p4-mpeg2/fused-coefficients --locked
       - name: Clippy

@@ -1596,8 +1596,6 @@ mod tests {
                 output: dvd_p4_host::audio::OutputPreference::Stereo,
             };
             let control = Arc::new(Control::new(1));
-            let (sender, receiver) = mpsc::sync_channel(CHANNEL_CAPACITY);
-            let worker_control = Arc::clone(&control);
             if navigation {
                 control.seek(Request {
                     route: Some(Arc::clone(&route)),
@@ -1607,16 +1605,7 @@ mod tests {
                     resume_tick: None,
                 });
             }
-            let decode = thread::spawn(move || {
-                super::worker(
-                    options,
-                    &worker_control,
-                    &sender,
-                    &AtomicU8::new(2),
-                    Instant::now(),
-                    None,
-                );
-            });
+            let (receiver, decode) = spawn_worker(options, &control, 2);
             for (epoch, target) in [(1, None), (2, Some(10 * 720_000))] {
                 if epoch != 1 {
                     control.seek(Request {
@@ -1686,17 +1675,8 @@ mod tests {
         assert_eq!(direct_chapter_restart(1, 1, 3, 3, 2), None);
     }
 
-    #[test]
-    #[ignore = "requires a local DVD image: DVDP4_LOCAL_SEEK_ISO"]
-    fn local_seek_reports_first_audio_and_video_timestamps() {
-        let source = image_from_env("DVDP4_LOCAL_SEEK_ISO");
-        let mut nav = crate::dvd_navigation::Navigator::open_source(&source).unwrap();
-        nav.start().unwrap();
-        nav.activate([0x30, 2, 0, 0, 0, 1, 0, 0]).unwrap().unwrap();
-        let target: u64 = std::env::var("DVDP4_SEEK_TARGET").unwrap().parse().unwrap();
-        let subtitles = std::env::var("DVDP4_SEEK_SUBTITLES").is_ok();
-        let route = nav.subtitles(subtitles, target).unwrap().unwrap();
-        let options = Options {
+    fn worker_options(source: dvd_p4_host::drive::DriveSpec) -> Options {
+        Options {
             source,
             first_play: false,
             title: 1,
@@ -1704,58 +1684,27 @@ mod tests {
             end_chapter: None,
             audio: 1,
             output: dvd_p4_host::audio::OutputPreference::Stereo,
-        };
-        let control = Arc::new(Control::new(1));
-        control.seek(Request {
-            epoch: 1,
-            route: Some(Arc::new(route)),
-            chapter: 1,
-            audio: 1,
-            resume_tick: Some(target),
-        });
-        let (sender, receiver) = mpsc::sync_channel(64);
-        let worker_control = Arc::clone(&control);
+        }
+    }
+
+    fn spawn_worker(
+        options: Options,
+        control: &Arc<Control>,
+        channels: u8,
+    ) -> (mpsc::Receiver<Envelope>, thread::JoinHandle<()>) {
+        let (sender, receiver) = mpsc::sync_channel(CHANNEL_CAPACITY);
+        let control = Arc::clone(control);
         let worker = thread::spawn(move || {
             super::worker(
                 options,
-                &worker_control,
+                &control,
                 &sender,
-                &AtomicU8::new(2),
+                &AtomicU8::new(channels),
                 Instant::now(),
                 None,
             );
         });
-        let started = Instant::now();
-        let mut video = Vec::new();
-        let mut audio = Vec::new();
-        loop {
-            let envelope = receiver.recv_timeout(Duration::from_secs(20)).unwrap();
-            match envelope.media {
-                Media::Video(picture) => {
-                    if video.len() < 10 {
-                        video.push(picture.frame.pts_90khz);
-                    }
-                }
-                Media::Audio { output, .. } => {
-                    if audio.len() < 10 {
-                        audio.push((output.first_tick_720khz / 8, output.sample_frames));
-                    }
-                }
-                Media::Failed(error) => panic!("{error}"),
-                _ => (),
-            }
-            if video.len() >= 10 && audio.len() >= 10 {
-                break;
-            }
-        }
-        eprintln!(
-            "seek timing elapsed={:?} target={} video={video:?} audio={audio:?}",
-            started.elapsed(),
-            target / 8
-        );
-        control.stop();
-        worker.join().unwrap();
-        assert!(video[0].abs_diff(audio[0].0) < 90_000);
+        (receiver, worker)
     }
 
     fn image_from_env(name: &str) -> dvd_p4_host::drive::DriveSpec {
@@ -1882,19 +1831,7 @@ mod tests {
         };
         for output_channels in [2, 6] {
             let control = Arc::new(Control::new(1));
-            let (sender, receiver) = mpsc::sync_channel(16);
-            let worker_control = Arc::clone(&control);
-            let worker_options = options.clone();
-            let worker = thread::spawn(move || {
-                super::worker(
-                    worker_options,
-                    &worker_control,
-                    &sender,
-                    &AtomicU8::new(output_channels),
-                    Instant::now(),
-                    None,
-                );
-            });
+            let (receiver, worker) = spawn_worker(options.clone(), &control, output_channels);
             for (epoch, audio, tick) in [(1, 1, None), (2, 2, Some(800_003)), (3, 1, Some(800_003))]
             {
                 if epoch != 1 {
@@ -1956,15 +1893,7 @@ mod tests {
     #[ignore = "requires generated subtitle disc: DVDP4_SUBTITLE_ISO"]
     #[allow(clippy::too_many_lines)] // Exercise the full route and caption state in one worker.
     fn generated_subtitle_worker_resumes_with_active_caption() {
-        let options = Options {
-            source: image_from_env("DVDP4_SUBTITLE_ISO"),
-            first_play: false,
-            title: 1,
-            chapter: 1,
-            end_chapter: None,
-            audio: 1,
-            output: dvd_p4_host::audio::OutputPreference::Stereo,
-        };
+        let options = worker_options(image_from_env("DVDP4_SUBTITLE_ISO"));
         let mut nav = crate::dvd_navigation::Navigator::open_source(&options.source).unwrap();
         nav.start().unwrap();
         let title = nav.activate([0x30, 2, 0, 0, 0, 1, 0, 0]).unwrap().unwrap();
@@ -1976,18 +1905,7 @@ mod tests {
             audio: 1,
             resume_tick: None,
         });
-        let (sender, receiver) = mpsc::sync_channel(16);
-        let worker_control = Arc::clone(&control);
-        let worker = thread::spawn(move || {
-            super::worker(
-                options,
-                &worker_control,
-                &sender,
-                &AtomicU8::new(2),
-                Instant::now(),
-                None,
-            );
-        });
+        let (receiver, worker) = spawn_worker(options, &control, 2);
         let mut tick = None;
         for epoch in 1..=3 {
             let mut overlays = Overlays::default();
@@ -2068,15 +1986,7 @@ mod tests {
     #[test]
     #[ignore = "requires generated caption disc: DVDP4_CC_ISO"]
     fn generated_caption_worker_restores_caption_on_resume() {
-        let options = Options {
-            source: image_from_env("DVDP4_CC_ISO"),
-            first_play: false,
-            title: 1,
-            chapter: 1,
-            end_chapter: None,
-            audio: 1,
-            output: dvd_p4_host::audio::OutputPreference::Stereo,
-        };
+        let options = worker_options(image_from_env("DVDP4_CC_ISO"));
         let mut nav = Navigator::open_source(&options.source).unwrap();
         nav.start().unwrap();
         let route = nav.activate([0x30, 2, 0, 0, 0, 1, 0, 0]).unwrap().unwrap();
@@ -2089,18 +1999,7 @@ mod tests {
             audio: 1,
             resume_tick: Some(tick),
         });
-        let (sender, receiver) = mpsc::sync_channel(16);
-        let worker_control = Arc::clone(&control);
-        let worker = thread::spawn(move || {
-            super::worker(
-                options,
-                &worker_control,
-                &sender,
-                &AtomicU8::new(2),
-                Instant::now(),
-                None,
-            );
-        });
+        let (receiver, worker) = spawn_worker(options, &control, 2);
         let mut first = true;
         loop {
             match receiver

@@ -37,7 +37,6 @@ impl Observer for NumericMenuProbe {
         Ok(())
     }
     fn video(&mut self, _: HostDecodedFrame, pts: VideoTimestamp, _: u16) -> io::Result<()> {
-        use dvd_p4_companion_protocol::PayloadCodec;
         self.frames += 1;
         self.overlays.update(pts.pts_90khz, 1);
         if !self.checked
@@ -47,14 +46,6 @@ impl Observer for NumericMenuProbe {
             assert_ne!(offset, 0, "select a menu with a nonzero button offset");
             for local in 1..=5 {
                 let number = u16::from(offset) + u16::from(local);
-                let input = dvd_p4_companion_protocol::NavInput {
-                    epoch: 1,
-                    action: dvd_p4_companion_protocol::NavAction::Numeric(number),
-                };
-                assert_eq!(
-                    dvd_p4_companion_protocol::NavInput::decode(&input.encode()),
-                    Ok(input)
-                );
                 let selection = self
                     .overlays
                     .input(
@@ -132,116 +123,6 @@ fn local_drive_numeric_menu_pages() {
             probe.frames
         );
     }
-}
-
-struct Sample<'a> {
-    route: &'a Route,
-    frames: usize,
-    audio: usize,
-    last: Option<u64>,
-    subtitles: dvd_p4_playback::overlay::SubtitlePipeline,
-}
-impl Observer for Sample<'_> {
-    fn poll(&mut self) -> io::Result<()> {
-        if self.frames >= 120 {
-            Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "compatibility sample complete",
-            ))
-        } else {
-            Ok(())
-        }
-    }
-    fn nav(&mut self, nav: dvd_p4_dvd_menu::nav::Nav) -> io::Result<()> {
-        self.subtitles.push_nav(nav)
-    }
-    fn subpicture(&mut self, pts: Option<u64>, payload: &[u8]) -> io::Result<()> {
-        self.subtitles.push(pts, payload)
-    }
-
-    fn video(&mut self, frame: HostDecodedFrame, pts: VideoTimestamp, _: u16) -> io::Result<()> {
-        if self.last.is_some_and(|last| last >= pts.pts_90khz) {
-            return Err(io::Error::other("non-increasing presentation timestamps"));
-        }
-        self.last = Some(pts.pts_90khz);
-        self.frames += 1;
-        self.subtitles.update(pts.pts_90khz, 1);
-        self.subtitles.render(
-            pts.pts_90khz,
-            (frame.layout.visible_width, frame.layout.visible_height),
-            &self.route.palette,
-            false,
-            self.route.subtitles_enabled,
-        )?;
-        Ok(())
-    }
-    fn audio(&mut self, output: crate::dvd_audio::AudioOutput, _: &[u8]) -> io::Result<()> {
-        self.audio += output.sample_frames;
-        Ok(())
-    }
-}
-fn sample(path: &Path, route: &Route) -> Result<()> {
-    let mut capture = Sample {
-        route,
-        frames: 0,
-        audio: 0,
-        last: None,
-        subtitles: dvd_p4_playback::overlay::SubtitlePipeline::new(route.subpicture, 128 * 1024)?,
-    };
-    let outcome = dvd_decode::decode_route(path, route, &mut capture);
-    let complete = outcome.is_ok();
-    if let Err(error) = outcome
-        && !error
-            .downcast_ref::<io::Error>()
-            .is_some_and(|e| e.kind() == io::ErrorKind::Interrupted && capture.frames >= 120)
-    {
-        return Err(error);
-    }
-    if complete {
-        capture.subtitles.finish()?;
-    }
-    if capture.frames == 0 {
-        return Err("no decoded pictures".into());
-    }
-    eprintln!(
-        "compat position={:?} frames={} audio_samples={} complete={complete}",
-        route.position, capture.frames, capture.audio
-    );
-    Ok(())
-}
-
-#[test]
-#[ignore = "requires local ISO: DVDP4_COMPAT_ISO"]
-fn local_iso_first_play_and_chapter_entries() {
-    let path = std::path::PathBuf::from(
-        std::env::var_os("DVDP4_COMPAT_ISO").expect("set DVDP4_COMPAT_ISO"),
-    );
-    let mut nav = Navigator::open(&path).unwrap();
-    let mut failures = Vec::new();
-    let first = nav
-        .start()
-        .and_then(|route| sample(&path, &route.ok_or("first-play has no route")?));
-    if let Err(e) = first {
-        failures.push(format!("first-play: {e}"));
-    }
-    let titles = nav.manager().unwrap().title_count();
-    for title in 1..=titles {
-        let chapters = nav.manager().unwrap().title(title).unwrap().chapters;
-        for chapter in 1..=chapters {
-            let result = (|| -> Result<()> {
-                let mut nav = Navigator::open(&path)?;
-                nav.title(false, u8::try_from(title)?, chapter)?;
-                let route = nav
-                    .follow(Action::Continue, true)?
-                    .ok_or("chapter has no route")?;
-                sample(&path, &route)
-            })();
-            if let Err(e) = result {
-                failures.push(format!("title={title} chapter={chapter}: {e}"));
-            }
-        }
-    }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 #[test]

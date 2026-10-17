@@ -637,28 +637,13 @@ mod tests {
 
     #[test]
     fn audio_tail_requires_explicit_end_and_drain_then_excludes_pause() {
-        let config = AudioConfig {
-            epoch: 1,
-            sample_rate: 48_000,
-            channels: 2,
-            format: presentation::SampleFormat::Signed16LittleEndian,
-        };
+        let config = AUDIO;
         let mut timeline = AudioTimeline::new(config);
-        let packet = AudioData {
-            epoch: 1,
-            pts_90khz: 90_000,
-            first_sample: 0,
-            frames: 48_000,
-            samples_le: &[],
-        };
+        let packet = packet(0, 48_000, 90_000);
         timeline.accept_audio(&packet).unwrap();
         let mut clock = Clock {
-            epoch: 1,
-            sample_rate: 48_000,
-            rendered_frames: 48_000,
-            monotonic_ns: 1_000_000_000,
-            queued_frames: 0,
             underruns: 1,
+            ..clock(48_000, 1_000_000_000)
         };
         assert_eq!(
             timeline
@@ -740,29 +725,12 @@ mod tests {
 
     #[test]
     fn declared_audio_end_waits_for_final_consumed_sample() {
-        let mut timeline = AudioTimeline::new(AudioConfig {
-            epoch: 1,
-            sample_rate: 48_000,
-            channels: 2,
-            format: presentation::SampleFormat::Signed16LittleEndian,
-        });
-        timeline
-            .accept_audio(&AudioData {
-                epoch: 1,
-                pts_90khz: 90_000,
-                first_sample: 0,
-                frames: 48_000,
-                samples_le: &[],
-            })
-            .unwrap();
+        let mut timeline = AudioTimeline::new(AUDIO);
+        timeline.accept_audio(&packet(0, 48_000, 90_000)).unwrap();
         timeline.finish_audio();
         let mut clock = Clock {
-            epoch: 1,
-            sample_rate: 48_000,
-            rendered_frames: 24_000,
-            monotonic_ns: 1_000_000_000,
             queued_frames: 24_000,
-            underruns: 0,
+            ..clock(24_000, 1_000_000_000)
         };
         assert_eq!(
             timeline

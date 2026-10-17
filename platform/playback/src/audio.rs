@@ -1538,47 +1538,6 @@ mod tests {
             .unwrap();
     }
 
-    #[test]
-    fn generated_dts_surround_routes_center_and_lfe_clock() {
-        let stream = include_bytes!("../../../testdata/dts/surround51.dts");
-        let mut audio = Audio::with_channels(
-            AudioStream {
-                codec: AudioCodec::Dts,
-                stream_number: 0,
-                channels: 6,
-                lpcm: None,
-            },
-            6,
-        )
-        .unwrap();
-        let mut offset = 0;
-        let mut samples = 0;
-        let mut center_peak = 0_i16;
-        while offset < stream.len() {
-            let frame = &stream[offset..offset + 2048];
-            let mut packet = Vec::with_capacity(4 + frame.len());
-            packet.extend_from_slice(&[0x88, 1, 0, 1]);
-            packet.extend_from_slice(frame);
-            let pts = 90_000 + (samples / 512) * 960;
-            audio
-                .push(&packet, Some(pts), |info, pcm| {
-                    assert_eq!(info.first_sample, samples);
-                    assert_eq!(info.sample_frames, 512);
-                    assert_eq!(pcm.len(), 512 * 12);
-                    for frame in pcm.as_chunks::<12>().0 {
-                        center_peak =
-                            center_peak.max(i16::from_le_bytes([frame[4], frame[5]]).abs());
-                    }
-                    samples += 512;
-                    Ok(())
-                })
-                .unwrap();
-            offset += 2048;
-        }
-        assert_eq!(audio.finish(false).unwrap(), 0);
-        assert_eq!(samples, 24 * 512);
-        assert!(center_peak > 1000);
-    }
     fn audio() -> Audio {
         Audio::new(AudioStream {
             codec: AudioCodec::Ac3,

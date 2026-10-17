@@ -1322,13 +1322,32 @@ mod tests {
         assert_eq!(start.tick, 20 * 90_000 * 8);
     }
 
+    fn long_route() -> Cell {
+        use dvd_p4_dvd_ifo::VobSector;
+        Cell {
+            last_vobu_start: VobSector(99_910),
+            last_sector: VobSector(100_009),
+            ..cell()
+        }
+    }
+
+    fn read_long_route(sector: u32, dst: &mut [u8]) -> usize {
+        for (n, block) in dst.as_chunks_mut::<2048>().0.iter_mut().enumerate() {
+            let at = sector + u32::try_from(n).unwrap();
+            if (at - 10).is_multiple_of(100) {
+                let second = (at - 10) / 100;
+                *block = nav_sector(at, second * 90_000, (second + 1) * 90_000);
+                block[0x40f..0x413].copy_from_slice(&99_u32.to_be_bytes());
+            } else {
+                block.fill(0);
+            }
+        }
+        dst.len()
+    }
+
     #[test]
     fn binary_nav_lookup_skips_most_of_a_long_route() {
-        use dvd_p4_dvd_ifo::VobSector;
-        let mut cell = cell();
-        cell.first_sector = VobSector(10);
-        cell.last_vobu_start = VobSector(99_910);
-        cell.last_sector = VobSector(100_009);
+        let cell = long_route();
         let mut sectors_read = 0;
         let mut input = vec![0; 16 * 2048];
         let lookup = find_nav_with_input(
@@ -1336,18 +1355,8 @@ mod tests {
             500 * 90_000,
             &mut input,
             |sector, dst| {
-                for (n, block) in dst.as_chunks_mut::<2048>().0.iter_mut().enumerate() {
-                    let at = sector + u32::try_from(n).unwrap();
-                    if (at - 10).is_multiple_of(100) {
-                        let second = (at - 10) / 100;
-                        *block = nav_sector(at, second * 90_000, (second + 1) * 90_000);
-                        block[0x40f..0x413].copy_from_slice(&99_u32.to_be_bytes());
-                    } else {
-                        block.fill(0);
-                    }
-                    sectors_read += 1;
-                }
-                Ok(dst.len())
+                sectors_read += dst.len() / 2048;
+                Ok(read_long_route(sector, dst))
             },
             || Ok(()),
         )
@@ -1385,25 +1394,11 @@ mod tests {
 
     #[test]
     fn validated_time_map_hint_finds_target_without_binary_probes() {
-        use dvd_p4_dvd_ifo::VobSector;
-        let mut cell = cell();
-        cell.first_sector = VobSector(10);
-        cell.last_vobu_start = VobSector(99_910);
-        cell.last_sector = VobSector(100_009);
+        let cell = long_route();
         let sectors_read = std::cell::Cell::new(0);
         let mut read = |sector: u32, dst: &mut [u8]| {
-            for (n, block) in dst.as_chunks_mut::<2048>().0.iter_mut().enumerate() {
-                let at = sector + u32::try_from(n).unwrap();
-                if (at - 10).is_multiple_of(100) {
-                    let second = (at - 10) / 100;
-                    *block = nav_sector(at, second * 90_000, (second + 1) * 90_000);
-                    block[0x40f..0x413].copy_from_slice(&99_u32.to_be_bytes());
-                } else {
-                    block.fill(0);
-                }
-                sectors_read.set(sectors_read.get() + 1);
-            }
-            Ok(dst.len())
+            sectors_read.set(sectors_read.get() + dst.len() / 2048);
+            Ok(read_long_route(sector, dst))
         };
         let lookup = find_nav_from_hint(&[cell], 500 * 90_000, 49_010, &mut read, || Ok(()))
             .unwrap()

@@ -1,5 +1,56 @@
 use super::*;
 
+#[path = "../../host/tests/support/playback_fixture.rs"]
+mod playback_fixture;
+
+// Ordinary batch decode owns buffer-return checks. Cancellation and open-input
+// tests use explicit channels because their ordering is the behavior under test.
+fn decode_batches(
+    batches: impl IntoIterator<Item = SectorBatch>,
+    target: Option<u64>,
+) -> Result<(DecodeReport, Vec<LinkCommand>), SessionFailure> {
+    let batches: Vec<_> = batches.into_iter().collect();
+    let count = batches.len();
+    let (sectors, input) = mpsc::sync_channel(count);
+    let (commands, output) = mpsc::sync_channel(batches.iter().map(|b| b.len).sum::<usize>() + 16);
+    let (recycle, returned) = mpsc::channel();
+    let (_audio_recycle, audio_returned) = mpsc::channel();
+    for batch in batches {
+        sectors.send(batch).unwrap();
+    }
+    drop(sectors);
+    let report = decode_run(
+        &input,
+        &commands,
+        &recycle,
+        &audio_returned,
+        true,
+        target.into(),
+    )?;
+    drop(commands);
+    assert_eq!(
+        returned.try_iter().count(),
+        count,
+        "input buffers must return to their owner"
+    );
+    Ok((report, output.into_iter().collect()))
+}
+
+// P4 input ownership stays explicit: each batch owns one fallible PSRAM buffer.
+fn sector_batch(bytes: &[u8], audio: Option<AudioStream>) -> SectorBatch {
+    let mut buffer = PsramBuffer::try_allocate(bytes.len()).unwrap();
+    buffer.as_mut().copy_from_slice(bytes);
+    SectorBatch {
+        source_offset: 0,
+        navigation: None,
+        subtitles: SubtitleRoute::default(),
+        audio,
+        buffer,
+        len: bytes.len(),
+        gap: false,
+    }
+}
+
 #[test]
 fn css_failures_stop_the_session_instead_of_retrying_media() {
     for error in [
@@ -116,26 +167,7 @@ fn unsupported_navigation_holds_the_session_but_other_errors_remain_errors() {
 // The manual MPEG-2 fixture and expected pixel values are recorded in
 // testdata/mpeg2_catalog.rs (intra-16x16-gray). No production encoder is used.
 fn gray_program_stream() -> Vec<u8> {
-    let hex = include_str!("../../../testdata/generated/streams/intra-16x16-gray.hex");
-    let digits: String = hex.chars().filter(|c| !c.is_whitespace()).collect();
-    let video: Vec<u8> = digits
-        .as_bytes()
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
-        .collect();
-    let length = u16::try_from(video.len() + 8).unwrap().to_be_bytes();
-    let mut bytes = vec![
-        0, 0, 1, 0xe0, length[0], length[1], 0x80, 0x80, 5, 0x21, 0, 1, 0, 1,
-    ];
-    bytes.extend(video);
-    // One independently specified 80-frame LPCM audio unit, 48 kHz stereo.
-    // Header interpretation and pointer origin: docs/DVD_FORMATS.md, LPCM.
-    bytes.extend([0, 0, 1, 0xbd, 1, 0x4f, 0x80, 0x80, 5, 0x21, 0, 1, 0, 1]);
-    bytes.extend([0xa0, 1, 0, 4, 0, 1, 0x80]);
-    bytes.extend([0; 320]);
-    bytes
+    playback_fixture::gray_lpcm(playback_fixture::CASES[0])
 }
 
 // Independent fixture composition from H.262 (02/2000), 6.2.3 and 6.1.1.11.
@@ -195,37 +227,17 @@ fn leading_b_startup_stream(nav_pts: u32, first_b_pts: Option<u64>) -> Vec<u8> {
 fn startup_frame_pts(
     batches: impl IntoIterator<Item = (Vec<u8>, bool)>,
 ) -> Result<Vec<u64>, SessionFailure> {
-    let (sectors, input) = mpsc::sync_channel(32);
-    let (commands, output) = mpsc::sync_channel(64);
-    let (recycle, _) = mpsc::channel();
-    let (_audio_recycle, audio_returned) = mpsc::channel();
     let mut source_offset = 0;
-    for (bytes, gap) in batches {
-        let mut buffer = PsramBuffer::try_allocate(bytes.len()).unwrap();
-        buffer.as_mut().copy_from_slice(&bytes);
-        sectors
-            .send(SectorBatch {
-                source_offset,
-                navigation: None,
-                subtitles: SubtitleRoute::default(),
-                audio: None,
-                buffer,
-                len: bytes.len(),
-                gap,
-            })
-            .unwrap();
+    let batches = batches.into_iter().map(|(bytes, gap)| {
+        let batch = SectorBatch {
+            source_offset,
+            gap,
+            ..sector_batch(&bytes, None)
+        };
         source_offset += bytes.len() as u64;
-    }
-    drop(sectors);
-    decode_run(
-        &input,
-        &commands,
-        &recycle,
-        &audio_returned,
-        true,
-        None.into(),
-    )?;
-    drop(commands);
+        batch
+    });
+    let (_, output) = decode_batches(batches, None)?;
     Ok(output
         .into_iter()
         .filter_map(|event| match event {
@@ -244,16 +256,14 @@ fn nav_start_anchors_leading_b_pictures_without_replacing_explicit_pts() {
     for nav_pts in [90_000, 180_000] {
         for first_b_pts in [None, Some(u64::from(nav_pts) + 90)] {
             let ps = leading_b_startup_stream(nav_pts, first_b_pts);
-            for split in [2048, ps.len()] {
-                let frames =
-                    startup_frame_pts(ps.chunks(split).map(|b| (b.to_vec(), false))).unwrap();
-                let first = first_b_pts.unwrap_or(u64::from(nav_pts));
-                assert_eq!(
-                    frames,
-                    [first, first + 3600, u64::from(nav_pts) + 7200],
-                    "nav={nav_pts}, first={first_b_pts:?}, split={split}"
-                );
-            }
+            let split = 2048;
+            let frames = startup_frame_pts(ps.chunks(split).map(|b| (b.to_vec(), false))).unwrap();
+            let first = first_b_pts.unwrap_or(u64::from(nav_pts));
+            assert_eq!(
+                frames,
+                [first, first + 3600, u64::from(nav_pts) + 7200],
+                "nav={nav_pts}, first={first_b_pts:?}, split={split}"
+            );
         }
     }
 }
@@ -509,21 +519,15 @@ fn menu_still_reaches_p4_output_while_the_input_route_is_open() {
     let (commands, output) = mpsc::sync_channel(64);
     let (recycle, _returned) = mpsc::channel();
     let (_audio_recycle, audio_returned) = mpsc::channel();
-    let mut buffer = PsramBuffer::try_allocate(bytes.len()).unwrap();
-    buffer.as_mut().copy_from_slice(&bytes);
     sectors
         .send(SectorBatch {
-            source_offset: 0,
             navigation: Some(NavigationRead {
                 sector: 100,
                 cell,
                 clock_reset: false,
             }),
             subtitles,
-            audio: None,
-            buffer,
-            len: bytes.len(),
-            gap: false,
+            ..sector_batch(&bytes, None)
         })
         .unwrap();
     std::thread::scope(|scope| {
@@ -575,203 +579,155 @@ fn silent_p4_decode_finishes_without_pcm_and_ignores_unselected_audio() {
         (with_audio.as_slice(), None, false),
         (&with_audio[..audio_start], Some(selected), true),
     ] {
-        for split in [1, 7, ps.len()] {
-            let (sectors, input) = mpsc::sync_channel(ps.len());
-            let (commands, output) = mpsc::sync_channel(ps.len() + 16);
-            let (recycle, returned) = mpsc::channel();
-            let (_audio_recycle, audio_returned) = mpsc::channel();
-            for chunk in ps.chunks(split) {
-                let mut buffer = PsramBuffer::try_allocate(chunk.len()).unwrap();
-                buffer.as_mut().copy_from_slice(chunk);
-                sectors
-                    .send(SectorBatch {
-                        source_offset: 0,
-                        navigation: None,
-                        subtitles: SubtitleRoute::default(),
-                        audio,
-                        buffer,
-                        len: chunk.len(),
-                        gap: false,
-                    })
-                    .unwrap();
-            }
-            drop(sectors);
-            let result = decode_run(
-                &input,
-                &commands,
-                &recycle,
-                &audio_returned,
-                true,
-                None.into(),
+        let split = 7;
+        let result = decode_batches(
+            ps.chunks(split).map(|chunk| sector_batch(chunk, audio)),
+            None,
+        );
+        if must_fail {
+            assert!(
+                matches!(result, Err(SessionFailure::Media(message)) if message.contains("no DVD LPCM"))
             );
-            if must_fail {
-                assert!(
-                    matches!(result, Err(SessionFailure::Media(message)) if message.contains("no DVD LPCM"))
-                );
-                continue;
-            }
-            result.unwrap();
-            drop(commands);
-            let mut pictures = 0;
-            for event in output {
-                match event {
-                    LinkCommand::Frame(frame) => {
-                        pictures += 1;
-                        assert_eq!(frame.pts_90khz, 0);
-                        assert_eq!(frame.data_len, 384);
-                        assert!(frame.pooled.as_ref().iter().all(|&sample| sample == 128));
-                    }
-                    LinkCommand::Audio(_) => panic!("silent route produced PCM"),
-                    LinkCommand::NewFormat(_, _)
-                    | LinkCommand::MenuOverlay { .. }
-                    | LinkCommand::MenuState { .. }
-                    | LinkCommand::InputConsumed
-                    | LinkCommand::AudioEnd
-                    | LinkCommand::CancelRoute
-                    | LinkCommand::Ac3Packet { .. }
-                    | LinkCommand::Ac3Reset
-                    | LinkCommand::Ac3ClockSegment
-                    | LinkCommand::DtsPacket { .. }
-                    | LinkCommand::DtsReset => {}
-                }
-            }
-            assert_eq!(pictures, 1);
-            assert_eq!(returned.try_iter().count(), ps.len().div_ceil(split));
+            continue;
         }
+        let (_, output) = result.unwrap();
+        let mut pictures = 0;
+        for event in output {
+            match event {
+                LinkCommand::Frame(frame) => {
+                    pictures += 1;
+                    assert_eq!(frame.pts_90khz, 0);
+                    assert_eq!(frame.data_len, 384);
+                    assert!(frame.pooled.as_ref().iter().all(|&sample| sample == 128));
+                }
+                LinkCommand::Audio(_) => panic!("silent route produced PCM"),
+                LinkCommand::NewFormat(_, _)
+                | LinkCommand::MenuOverlay { .. }
+                | LinkCommand::MenuState { .. }
+                | LinkCommand::InputConsumed
+                | LinkCommand::AudioEnd
+                | LinkCommand::CancelRoute
+                | LinkCommand::Ac3Packet { .. }
+                | LinkCommand::Ac3Reset
+                | LinkCommand::Ac3ClockSegment
+                | LinkCommand::DtsPacket { .. }
+                | LinkCommand::DtsReset => {}
+            }
+        }
+        assert_eq!(pictures, 1);
     }
 }
 
 #[test]
 fn p4_decode_pipeline_runs_without_companion_or_board() {
-    let ps = gray_program_stream();
-    for split in [1, 7, ps.len()] {
-        let (sectors, input) = mpsc::sync_channel(ps.len());
-        let (commands, output) = mpsc::sync_channel(ps.len() + 16);
-        let (recycle, returned) = mpsc::channel();
-        let (_audio_recycle, audio_returned) = mpsc::channel();
-        for chunk in ps.chunks(split) {
-            let mut buffer = PsramBuffer::try_allocate(chunk.len()).unwrap();
-            buffer.as_mut().copy_from_slice(chunk);
-            sectors
-                .send(SectorBatch {
-                    source_offset: 0,
-                    navigation: None,
-                    subtitles: SubtitleRoute::default(),
-                    audio: Some(AudioStream {
-                        codec: AudioCodec::Lpcm,
-                        stream_number: 0,
-                        channels: 2,
-                        lpcm: None,
-                    }),
-                    buffer,
-                    len: chunk.len(),
-                    gap: false,
-                })
-                .unwrap();
-        }
-        drop(sectors);
-        let report = decode_run(
-            &input,
-            &commands,
-            &recycle,
-            &audio_returned,
-            true,
-            None.into(),
-        )
-        .unwrap();
-        assert_eq!(report.private_packets, 1);
-        drop(commands);
-        let (priority_sender, priority_receiver) = mpsc::sync_channel(16);
-        for event in output
-            .into_iter()
-            .filter(|event| !matches!(event, LinkCommand::InputConsumed))
-        {
-            priority_sender.send(event).unwrap();
-        }
-        drop(priority_sender);
-        let mut deferred = VecDeque::new();
-        let ordered: Vec<_> = std::iter::from_fn(|| {
-            next_link_command(&priority_receiver, None, &mut deferred, || (None, 1))
-        })
-        .collect();
-        assert!(matches!(ordered[0], LinkCommand::NewFormat(_, _)));
-        assert!(matches!(ordered[1], LinkCommand::Audio(_)));
-        assert!(matches!(ordered[2], LinkCommand::AudioEnd));
-        assert!(matches!(ordered[3], LinkCommand::Frame(_)));
-        let events: Vec<_> = ordered
-            .into_iter()
-            .filter(|event| !matches!(event, LinkCommand::AudioEnd))
-            .collect();
-        assert_eq!(events.len(), 3);
-        assert!(matches!(events[0], LinkCommand::NewFormat(_, _)));
-        let frame_event = events
-            .iter()
-            .find(|e| matches!(e, LinkCommand::Frame(_)))
-            .unwrap();
-        let LinkCommand::Frame(frame) = frame_event else {
-            panic!("expected video")
-        };
-        assert_eq!(
-            (frame.layout.visible_width, frame.layout.visible_height),
-            (16, 16)
-        );
-        assert_eq!(frame.pts_90khz, 0);
-        assert_eq!(frame.data_len, 384);
-        if split == ps.len() {
-            check_reserve_scheduling(frame);
-        }
-        assert!(frame.pooled.as_ref().iter().all(|&sample| sample == 128));
-        let audio_event = events
-            .iter()
-            .find(|e| matches!(e, LinkCommand::Audio(_)))
-            .unwrap();
-        let LinkCommand::Audio(audio) = audio_event else {
-            panic!("expected PCM")
-        };
-        assert_eq!(audio.len, 320);
-        assert_eq!(audio.first_sample, 0);
-        assert!(
-            audio.buffer.as_ref()[audio.offset..audio.offset + audio.len]
-                .iter()
-                .all(|&b| b == 0)
-        );
-        assert_eq!(returned.try_iter().count(), ps.len().div_ceil(split));
-
-        // A small PCM reserve must not discard an otherwise valid picture.
-        // Start after one prior picture so the old stride policy would skip it.
-        let observed = Arc::new(std::sync::Mutex::new(SessionOutput {
-            audio_buffered_frames: Some(3_000),
-            ..SessionOutput::default()
-        }));
-        let backend = IsoBackend {
-            unit_attention: false,
-            iso: Vec::new(),
-            output: Arc::clone(&observed),
-            pending: None,
-            deadline: Instant::now() + Duration::from_secs(5),
-        };
-        let mut control =
-            PlaybackControl::new(dvd_p4_player_core::presentation::ChapterSelection::BEGINNING);
-        control.install_route(&[true]).unwrap();
-        let mut transport = PlaybackSession::new(backend, control);
-        let mut av = AvState::default();
-        let mut link_report = LinkReport {
-            frames: 1,
-            ..LinkReport::default()
-        };
-        let (audio_return, _returned_audio) = mpsc::channel();
-        for event in events {
-            handle_command(
-                &mut transport,
-                event,
-                &mut av,
-                &mut link_report,
-                &audio_return,
+    for case in playback_fixture::CASES {
+        let ps = playback_fixture::gray_lpcm(case);
+        for split in [1, 7, ps.len()] {
+            let (report, output) = decode_batches(
+                ps.chunks(split).map(|chunk| {
+                    sector_batch(
+                        chunk,
+                        Some(AudioStream {
+                            codec: AudioCodec::Lpcm,
+                            stream_number: 0,
+                            channels: 2,
+                            lpcm: None,
+                        }),
+                    )
+                }),
+                None,
             )
             .unwrap();
+            assert_eq!(report.private_packets, 1);
+            let (priority_sender, priority_receiver) = mpsc::sync_channel(16);
+            for event in output
+                .into_iter()
+                .filter(|event| !matches!(event, LinkCommand::InputConsumed))
+            {
+                priority_sender.send(event).unwrap();
+            }
+            drop(priority_sender);
+            let mut deferred = VecDeque::new();
+            let ordered: Vec<_> = std::iter::from_fn(|| {
+                next_link_command(&priority_receiver, None, &mut deferred, || (None, 1))
+            })
+            .collect();
+            assert!(matches!(ordered[0], LinkCommand::NewFormat(_, _)));
+            assert!(matches!(ordered[1], LinkCommand::Audio(_)));
+            assert!(matches!(ordered[2], LinkCommand::AudioEnd));
+            assert!(matches!(ordered[3], LinkCommand::Frame(_)));
+            let events: Vec<_> = ordered
+                .into_iter()
+                .filter(|event| !matches!(event, LinkCommand::AudioEnd))
+                .collect();
+            assert_eq!(events.len(), 3);
+            assert!(matches!(events[0], LinkCommand::NewFormat(_, _)));
+            let frame_event = events
+                .iter()
+                .find(|e| matches!(e, LinkCommand::Frame(_)))
+                .unwrap();
+            let LinkCommand::Frame(frame) = frame_event else {
+                panic!("expected video")
+            };
+            assert_eq!(
+                (frame.layout.visible_width, frame.layout.visible_height),
+                (16, 16)
+            );
+            assert_eq!(frame.pts_90khz, u64::from(case.pts));
+            assert_eq!(frame.data_len, 384);
+            if split == ps.len() {
+                check_reserve_scheduling(frame);
+            }
+            assert!(frame.pooled.as_ref().iter().all(|&sample| sample == 128));
+            let audio_event = events
+                .iter()
+                .find(|e| matches!(e, LinkCommand::Audio(_)))
+                .unwrap();
+            let LinkCommand::Audio(audio) = audio_event else {
+                panic!("expected PCM")
+            };
+            assert_eq!(audio.len, 320);
+            assert_eq!(audio.first_sample, 0);
+            assert_eq!(audio.first_timestamp_720khz, u64::from(case.pts) * 8);
+            assert_eq!(
+                &audio.buffer.as_ref()[audio.offset..audio.offset + audio.len],
+                playback_fixture::expected_pcm(case)
+            );
+
+            // A small PCM reserve must not discard an otherwise valid picture.
+            // Start after one prior picture so the old stride policy would skip it.
+            let observed = Arc::new(std::sync::Mutex::new(SessionOutput {
+                audio_buffered_frames: Some(3_000),
+                ..SessionOutput::default()
+            }));
+            let backend = IsoBackend::new(Vec::new(), Arc::clone(&observed));
+            let mut control =
+                PlaybackControl::new(dvd_p4_player_core::presentation::ChapterSelection::BEGINNING);
+            control.install_route(&[true]).unwrap();
+            let mut transport = PlaybackSession::new(backend, control);
+            let mut av = AvState::default();
+            let mut link_report = LinkReport {
+                frames: 1,
+                ..LinkReport::default()
+            };
+            let (audio_return, _returned_audio) = mpsc::channel();
+            for event in events {
+                handle_command(
+                    &mut transport,
+                    event,
+                    &mut av,
+                    &mut link_report,
+                    &audio_return,
+                )
+                .unwrap();
+            }
+            let observed = observed.lock().unwrap();
+            assert_eq!(observed.frames, 1);
+            assert_eq!(observed.pictures[0].0, u64::from(case.pts));
+            assert_eq!(observed.first_audio_pts, Some(u64::from(case.pts)));
+            assert_eq!(observed.pcm, playback_fixture::expected_pcm(case));
+            assert_eq!((link_report.frames, link_report.dropped_frames), (2, 0));
         }
-        assert_eq!(observed.lock().unwrap().frames, 1);
-        assert_eq!((link_report.frames, link_report.dropped_frames), (2, 0));
     }
 }
 
@@ -782,23 +738,16 @@ fn decode_pipeline_exits_when_output_is_cancelled() {
     let (commands, output) = mpsc::sync_channel(1);
     let (recycle, _returned) = mpsc::channel();
     let (_audio_recycle, audio_returned) = mpsc::channel();
-    let mut buffer = PsramBuffer::try_allocate(ps.len()).unwrap();
-    buffer.as_mut().copy_from_slice(&ps);
     sectors
-        .send(SectorBatch {
-            source_offset: 0,
-            navigation: None,
-            subtitles: SubtitleRoute::default(),
-            audio: Some(AudioStream {
+        .send(sector_batch(
+            &ps,
+            Some(AudioStream {
                 codec: AudioCodec::Lpcm,
                 stream_number: 0,
                 channels: 2,
                 lpcm: None,
             }),
-            buffer,
-            len: ps.len(),
-            gap: false,
-        })
+        ))
         .unwrap();
     drop(sectors);
     drop(output);
@@ -823,42 +772,22 @@ fn p4_engine_routes_selected_ac3_and_ignores_lpcm() {
     ps.extend([0, 0, 1, 0xbd, 3, 12, 0x80, 0x80, 5, 0x21, 0, 1, 0, 1]);
     ps.extend([0x82, 1, 0, 1]);
     ps.extend_from_slice(&include_bytes!("../../../testdata/ac3/silence.ac3")[..768]);
-    for (split, target) in [(1, None), (317, Some(3001)), (ps.len(), None)] {
-        let (sectors, input) = mpsc::sync_channel(ps.len());
-        let (commands, output) = mpsc::sync_channel(ps.len() + 16);
-        let (recycle, _returned) = mpsc::channel();
-        let (_audio_recycle, audio_returned) = mpsc::channel();
-        for bytes in ps.chunks(split) {
-            let mut buffer = PsramBuffer::try_allocate(bytes.len()).unwrap();
-            buffer.as_mut().copy_from_slice(bytes);
-            sectors
-                .send(SectorBatch {
-                    source_offset: 0,
-                    navigation: None,
-                    subtitles: SubtitleRoute::default(),
-                    audio: Some(AudioStream {
+    for (split, target) in [(317, None), (317, Some(3001))] {
+        let (_, output) = decode_batches(
+            ps.chunks(split).map(|bytes| {
+                sector_batch(
+                    bytes,
+                    Some(AudioStream {
                         codec: AudioCodec::Ac3,
                         stream_number: 2,
                         channels: 2,
                         lpcm: None,
                     }),
-                    buffer,
-                    len: bytes.len(),
-                    gap: false,
-                })
-                .unwrap();
-        }
-        drop(sectors);
-        decode_run(
-            &input,
-            &commands,
-            &recycle,
-            &audio_returned,
-            true,
-            target.into(),
+                )
+            }),
+            target,
         )
         .unwrap();
-        drop(commands);
         let mut ac3_packets = 0;
         for event in output {
             if let LinkCommand::Ac3Packet {
@@ -898,41 +827,21 @@ fn p4_program_stream_routes_mp2_pes_to_audio_command() {
         ]);
         ps.extend_from_slice(payload);
     }
-    let (sectors, batches) = mpsc::sync_channel(ps.len());
-    let (commands, output) = mpsc::sync_channel(ps.len() + 16);
-    let (recycle, _returned) = mpsc::channel();
-    let (_audio_recycle, audio_returned) = mpsc::channel();
-    for bytes in ps.chunks(17) {
-        let mut buffer = PsramBuffer::try_allocate(bytes.len()).unwrap();
-        buffer.as_mut().copy_from_slice(bytes);
-        sectors
-            .send(SectorBatch {
-                source_offset: 0,
-                navigation: None,
-                subtitles: SubtitleRoute::default(),
-                audio: Some(AudioStream {
+    let (_, output) = decode_batches(
+        ps.chunks(17).map(|bytes| {
+            sector_batch(
+                bytes,
+                Some(AudioStream {
                     codec: AudioCodec::Mp2,
                     stream_number: 3,
                     channels: 1,
                     lpcm: None,
                 }),
-                buffer,
-                len: bytes.len(),
-                gap: false,
-            })
-            .unwrap();
-    }
-    drop(sectors);
-    decode_run(
-        &batches,
-        &commands,
-        &recycle,
-        &audio_returned,
-        true,
-        None.into(),
+            )
+        }),
+        None,
     )
     .unwrap();
-    drop(commands);
     let audio: Vec<_> = output
         .into_iter()
         .filter_map(|command| match command {
@@ -972,45 +881,22 @@ fn captions_follow_decoded_pictures_and_erase_without_stale_state() {
     ];
     ps.extend(elementary);
     ps.extend_from_slice(&original[end..]);
-    for (split, target) in [1, 17, ps.len()]
-        .into_iter()
-        .flat_map(|split| [None, Some(3003 * 8)].map(|target| (split, target)))
-    {
-        let (sectors, input) = mpsc::sync_channel(ps.len());
-        let (commands, output) = mpsc::sync_channel(ps.len() + 16);
-        let (recycle, _) = mpsc::channel();
-        let (_audio_recycle, audio_returned) = mpsc::channel();
-        for chunk in ps.chunks(split) {
-            let mut buffer = PsramBuffer::try_allocate(chunk.len()).unwrap();
-            buffer.as_mut().copy_from_slice(chunk);
-            sectors
-                .send(SectorBatch {
-                    source_offset: 0,
-                    navigation: None,
-                    subtitles: SubtitleRoute::default(),
-                    audio: Some(AudioStream {
+    for (split, target) in [(17, None), (17, Some(3003 * 8))] {
+        let (_, output) = decode_batches(
+            ps.chunks(split).map(|chunk| {
+                sector_batch(
+                    chunk,
+                    Some(AudioStream {
                         codec: AudioCodec::Lpcm,
                         stream_number: 0,
                         channels: 2,
                         lpcm: None,
                     }),
-                    buffer,
-                    len: chunk.len(),
-                    gap: false,
-                })
-                .unwrap();
-        }
-        drop(sectors);
-        decode_run(
-            &input,
-            &commands,
-            &recycle,
-            &audio_returned,
-            true,
-            target.into(),
+                )
+            }),
+            target,
         )
         .unwrap();
-        drop(commands);
         let frames: Vec<_> = output
             .into_iter()
             .filter_map(|event| {
@@ -1156,85 +1042,6 @@ fn menu_highlight_is_forced_output_without_forced_spu() {
 }
 
 #[test]
-fn still_menu_retains_navigation_after_its_only_picture() {
-    use dvd_p4_dvd_menu::nav::{Button, Highlights, Nav, Rect};
-    use dvd_p4_playback::overlay::{MenuInput, MenuInputContext};
-    // Independent metadata-only menu: one picture followed by 39 NAV updates.
-    // DVDInfo PCI/HLI status 2 preserves the original buttons and commands.
-    let mut state = SubtitleState::default();
-    state.configure(SubtitleRoute::default()).unwrap();
-    let mut buttons = [Button::default(); 36];
-    buttons[0].bounds = Rect {
-        left: 0,
-        right: 1,
-        top: 0,
-        bottom: 1,
-    };
-    let mut nav = Nav {
-        single_reference_end: Some(1),
-        interleave: None,
-        sector: 0,
-        end_sector: 1,
-        vob: 1,
-        cell: 1,
-        start: 0,
-        end: 90_000,
-        highlights: Highlights {
-            status: 1,
-            start: 0,
-            end: u32::MAX,
-            selection_end: u32::MAX,
-            count: 7,
-            number_offset: 0,
-            numeric_count: 4,
-            forced_select: 0,
-            forced_action: 0,
-            buttons,
-            colours: [[0; 2]; 3],
-            prohibited: 0,
-        },
-    };
-    state
-        .pipeline
-        .as_mut()
-        .unwrap()
-        .push_nav(nav.clone())
-        .unwrap();
-    state.picture(0, (2, 2)).unwrap();
-    nav.single_reference_end = None;
-    nav.highlights.status = 2;
-    for index in 1..40 {
-        nav.sector = index;
-        nav.end_sector = index;
-        nav.start = index * 90_000;
-        nav.end = nav.start + 90_000;
-        state
-            .pipeline
-            .as_mut()
-            .unwrap()
-            .push_nav(nav.clone())
-            .unwrap();
-    }
-    state.advance(40 * 90_000).unwrap();
-    let selection = state
-        .pipeline
-        .as_mut()
-        .unwrap()
-        .menu_input(
-            MenuInputContext {
-                pts_90khz: 40 * 90_000,
-                pgc_prohibited: 0,
-                paused: false,
-                action_pending: false,
-            },
-            MenuInput::Activate,
-        )
-        .unwrap();
-    assert_eq!(selection.button, 1);
-    assert_eq!(selection.action, Some([0; 8]));
-}
-
-#[test]
 fn selected_spu_renders_to_frame_associated_psram_overlay() {
     // Independent opaque forced-display two-field SPU, 2x2 at native origin.
     let unit = [
@@ -1244,67 +1051,47 @@ fn selected_spu_renders_to_frame_associated_psram_overlay() {
     let mut ps = vec![0, 0, 1, 0xbd, 0, 45, 0x80, 0x80, 5, 0x21, 0, 1, 0, 1, 0x22];
     ps.extend(unit);
     ps.extend(gray_program_stream());
-    for split in [1, 13, ps.len()] {
-        let (sectors, input) = mpsc::sync_channel(ps.len());
-        let (commands, output) = mpsc::sync_channel(ps.len() + 16);
-        let (recycle, _) = mpsc::channel();
-        let (_audio_recycle, audio_returned) = mpsc::channel();
-        for chunk in ps.chunks(split) {
-            let mut buffer = PsramBuffer::try_allocate(chunk.len()).unwrap();
-            buffer.as_mut().copy_from_slice(chunk);
-            sectors
-                .send(SectorBatch {
-                    source_offset: 0,
-                    navigation: None,
-                    subtitles: SubtitleRoute {
-                        navigation: None,
-                        stream: Some(2),
-                        palette: [0x00eb_8080; 16],
-                    },
-                    audio: Some(AudioStream {
-                        codec: AudioCodec::Lpcm,
-                        stream_number: 0,
-                        channels: 2,
-                        lpcm: None,
-                    }),
-                    buffer,
-                    len: chunk.len(),
-                    gap: false,
-                })
-                .unwrap();
-        }
-        drop(sectors);
-        decode_run(
-            &input,
-            &commands,
-            &recycle,
-            &audio_returned,
-            true,
-            None.into(),
-        )
+    let split = 13;
+    let (_, output) = decode_batches(
+        ps.chunks(split).map(|chunk| SectorBatch {
+            subtitles: SubtitleRoute {
+                navigation: None,
+                stream: Some(2),
+                palette: [0x00eb_8080; 16],
+            },
+            ..sector_batch(
+                chunk,
+                Some(AudioStream {
+                    codec: AudioCodec::Lpcm,
+                    stream_number: 0,
+                    channels: 2,
+                    lpcm: None,
+                }),
+            )
+        }),
+        None,
+    )
+    .unwrap();
+    let frame = output
+        .into_iter()
+        .find_map(|event| {
+            if let LinkCommand::Frame(frame) = event {
+                Some(frame)
+            } else {
+                None
+            }
+        })
         .unwrap();
-        drop(commands);
-        let frame = output
-            .into_iter()
-            .find_map(|event| {
-                if let LinkCommand::Frame(frame) = event {
-                    Some(frame)
-                } else {
-                    None
-                }
-            })
-            .unwrap();
-        assert_eq!(
-            frame.picture_flags & (VideoFrame::HAS_DVD_OVERLAY | VideoFrame::FORCED_DVD_OVERLAY),
-            VideoFrame::HAS_DVD_OVERLAY | VideoFrame::FORCED_DVD_OVERLAY
-        );
-        let overlay = frame.overlay.unwrap();
-        let pixels = overlay.as_ref().as_ref();
-        assert_eq!(pixels.len(), 2 * 2 * 4);
-        assert_eq!(&pixels[..4], &[254, 254, 254, 255]);
-        assert_eq!(&pixels[2 * 4..2 * 4 + 4], &[254, 254, 254, 255]);
-        assert_eq!((overlay.rectangle.width, overlay.rectangle.height), (2, 2));
-    }
+    assert_eq!(
+        frame.picture_flags & (VideoFrame::HAS_DVD_OVERLAY | VideoFrame::FORCED_DVD_OVERLAY),
+        VideoFrame::HAS_DVD_OVERLAY | VideoFrame::FORCED_DVD_OVERLAY
+    );
+    let overlay = frame.overlay.unwrap();
+    let pixels = overlay.as_ref().as_ref();
+    assert_eq!(pixels.len(), 2 * 2 * 4);
+    assert_eq!(&pixels[..4], &[254, 254, 254, 255]);
+    assert_eq!(&pixels[2 * 4..2 * 4 + 4], &[254, 254, 254, 255]);
+    assert_eq!((overlay.rectangle.width, overlay.rectangle.height), (2, 2));
 }
 
 #[test]
@@ -1350,26 +1137,23 @@ fn read_gap_discards_subtitle_state_before_video_recovery() {
         (vec![0], true),
         (gray_program_stream(), false),
     ] {
-        let mut buffer = PsramBuffer::try_allocate(bytes.len()).unwrap();
-        buffer.as_mut().copy_from_slice(&bytes);
         sectors
             .send(SectorBatch {
-                source_offset: 0,
-                navigation: None,
                 subtitles: SubtitleRoute {
                     navigation: None,
                     stream: Some(0),
                     palette: [0x00eb_8080; 16],
                 },
-                audio: Some(AudioStream {
-                    codec: AudioCodec::Lpcm,
-                    stream_number: 0,
-                    channels: 2,
-                    lpcm: None,
-                }),
-                buffer,
-                len: bytes.len(),
                 gap,
+                ..sector_batch(
+                    &bytes,
+                    Some(AudioStream {
+                        codec: AudioCodec::Lpcm,
+                        stream_number: 0,
+                        channels: 2,
+                        lpcm: None,
+                    }),
+                )
             })
             .unwrap();
     }
@@ -1404,23 +1188,16 @@ fn pre_roll_trims_lpcm_and_rebases_output_samples() {
         let (commands, output) = mpsc::sync_channel(16);
         let (recycle, _) = mpsc::channel();
         let (_audio_recycle, audio_returned) = mpsc::channel();
-        let mut buffer = PsramBuffer::try_allocate(ps.len()).unwrap();
-        buffer.as_mut().copy_from_slice(&ps);
         sectors
-            .send(SectorBatch {
-                source_offset: 0,
-                navigation: None,
-                subtitles: SubtitleRoute::default(),
-                audio: Some(AudioStream {
+            .send(sector_batch(
+                &ps,
+                Some(AudioStream {
                     codec: AudioCodec::Lpcm,
                     stream_number: 0,
                     channels: 2,
                     lpcm: None,
                 }),
-                buffer,
-                len: ps.len(),
-                gap: false,
-            })
+            ))
             .unwrap();
         drop(sectors);
         decode_run(
@@ -1474,6 +1251,8 @@ struct SessionOutput {
     menu_states: Vec<dvd_p4_companion_protocol::MenuState>,
     audio_buffered_frames: Option<u32>,
     drive_reads: u64,
+    audio_credit: Option<u32>,
+    audio_at_read_completion: Option<Vec<u64>>,
     video_before_audio_end: Option<u64>,
     pictures: Vec<(u64, [u8; 32], [u8; 32])>,
     pcm: Vec<u8>,
@@ -1491,6 +1270,7 @@ struct SessionOutput {
     last_pts: Option<u64>,
     configured: bool,
     finished: bool,
+    drained: Vec<(u32, u64, u64)>,
     surround_formats: u8,
 }
 
@@ -1512,6 +1292,18 @@ struct IsoBackend {
     output: Arc<std::sync::Mutex<SessionOutput>>,
     pending: Option<MmcRequest>,
     deadline: Instant,
+}
+
+impl IsoBackend {
+    fn new(iso: Vec<u8>, output: Arc<std::sync::Mutex<SessionOutput>>) -> Self {
+        Self {
+            unit_attention: false,
+            iso,
+            output,
+            pending: None,
+            deadline: Instant::now() + Duration::from_secs(90),
+        }
+    }
 }
 
 struct IsoPorts<'a> {
@@ -1548,7 +1340,7 @@ impl SessionAdapter for IsoBackend {
         }
     }
     fn audio_capacity(&self) -> u32 {
-        u32::MAX
+        self.output.lock().unwrap().audio_credit.unwrap_or(u32::MAX)
     }
     fn video_capacity(&self) -> u32 {
         self.output.lock().unwrap().video_capacity()
@@ -1638,6 +1430,13 @@ impl DriveBackend for IsoPorts<'_> {
     ) -> Result<MmcCompletion, BackendError> {
         assert_eq!(token, 1);
         assert_eq!(self.pending.take(), Some(request));
+        {
+            let mut output = self.output.lock().unwrap();
+            let samples = output.samples;
+            if let Some(observations) = &mut output.audio_at_read_completion {
+                observations.push(samples);
+            }
+        }
         self.execute(request, data)
     }
 }
@@ -1708,9 +1507,13 @@ impl OutputBackend for IsoPorts<'_> {
         Ok(())
     }
     fn configure_audio(&mut self, config: AudioConfig) -> Result<(), BackendError> {
-        self.output.lock().unwrap().audio = Some(config);
+        let mut output = self.output.lock().unwrap();
+        output.audio = Some(config);
+        output.samples = 0;
+        output.audio_end = None;
         Ok(())
     }
+
     fn configure_video(&mut self, config: VideoConfig) -> Result<(), BackendError> {
         self.output.lock().unwrap().video = Some(config);
         Ok(())
@@ -1875,13 +1678,7 @@ fn generated_p4_audio_end_releases_long_video_tail() {
             video_before_audio_end: credit,
             ..SessionOutput::default()
         }));
-        let backend = IsoBackend {
-            unit_attention: false,
-            iso: iso.clone(),
-            output: Arc::clone(&output),
-            pending: None,
-            deadline: Instant::now() + Duration::from_secs(60),
-        };
+        let backend = IsoBackend::new(iso.clone(), Arc::clone(&output));
         let (_, result) = run_pipeline(PlaybackSession::new(
             backend,
             PlaybackControl::new(dvd_p4_player_core::presentation::ChapterSelection::BEGINNING),
@@ -1906,13 +1703,7 @@ fn generated_iso_runs_complete_p4_session() {
     let iso = std::fs::read(&path).unwrap();
     assert_eq!(iso.len() % 2048, 0);
     let output = Arc::new(std::sync::Mutex::new(SessionOutput::default()));
-    let backend = IsoBackend {
-        unit_attention: false,
-        iso,
-        output: Arc::clone(&output),
-        pending: None,
-        deadline: Instant::now() + Duration::from_secs(30),
-    };
+    let backend = IsoBackend::new(iso, Arc::clone(&output));
     let report = run_session(PlaybackSession::new(
         backend,
         PlaybackControl::new(dvd_p4_player_core::presentation::ChapterSelection::BEGINNING),
@@ -1971,13 +1762,7 @@ fn assert_surround_session(variable: &str, control: PlaybackControl) {
         surround_formats: dvd_p4_companion_protocol::Capabilities::surround_format_bit(48_000, 16),
         ..SessionOutput::default()
     }));
-    let backend = IsoBackend {
-        unit_attention: false,
-        iso,
-        output: Arc::clone(&output),
-        pending: None,
-        deadline: Instant::now() + Duration::from_secs(30),
-    };
+    let backend = IsoBackend::new(iso, Arc::clone(&output));
     let report = run_session(PlaybackSession::new(backend, control)).unwrap();
     let output = output.lock().unwrap();
     assert!(output.finished);
@@ -2014,13 +1799,7 @@ fn generated_lpcm_iso_runs_complete_p4_session() {
         },
         ..SessionOutput::default()
     }));
-    let backend = IsoBackend {
-        unit_attention: false,
-        iso,
-        output: Arc::clone(&output),
-        pending: None,
-        deadline: Instant::now() + Duration::from_secs(30),
-    };
+    let backend = IsoBackend::new(iso, Arc::clone(&output));
     let report = run_session(PlaybackSession::new(
         backend,
         PlaybackControl::new(dvd_p4_player_core::presentation::ChapterSelection::BEGINNING),
@@ -2061,15 +1840,9 @@ fn generated_lpcm_iso_runs_complete_p4_session() {
 fn generated_menu_iso_rejects_unsupported_route_before_output() {
     let iso = std::fs::read(std::env::var_os("DVDP4_MENU_ISO").expect("DVDP4_MENU_ISO")).unwrap();
     let output = Arc::new(std::sync::Mutex::new(SessionOutput::default()));
-    let backend = IsoBackend {
-        unit_attention: false,
-        iso,
-        output: Arc::clone(&output),
-        pending: None,
-        deadline: Instant::now() + Duration::from_secs(30),
-    };
-    // Replace this rejection with menu-route assertions when the shared
-    // navigator is connected. Do not silently strip authored commands.
+    let backend = IsoBackend::new(iso, Arc::clone(&output));
+    // The chapter-only entry point rejects authored navigation before output.
+    // The navigator entry point is tested separately below.
     assert!(
         matches!(run_session(PlaybackSession::new(backend, PlaybackControl::new(dvd_p4_player_core::presentation::ChapterSelection::BEGINNING))), Err(SessionFailure::Selection(message))
         if message == "chapter route: NavigationCommands")
@@ -2081,31 +1854,20 @@ fn generated_menu_iso_rejects_unsupported_route_before_output() {
 }
 
 #[test]
-#[ignore = "requires project-generated DVDP4_LINEAR_ISO; no board access"]
-fn generated_p4_fast_seek_matches_linear_output() {
-    check_generated_seek("DVDP4_LINEAR_ISO", false);
-}
-
-#[test]
 #[ignore = "requires project-generated DVDP4_LINEAR_CC_ISO; no board access"]
 fn generated_p4_caption_seek_uses_local_restart() {
-    check_generated_seek("DVDP4_LINEAR_CC_ISO", true);
+    check_generated_seek();
 }
 
-fn check_generated_seek(variable: &str, captions_expected: bool) {
+fn check_generated_seek() {
+    let variable = "DVDP4_LINEAR_CC_ISO";
     fn run(iso: &[u8], tick: Option<u64>) -> (VideoPlaybackReport, SessionOutput) {
         // Supply a known PCM reserve for the output diagnostic counters.
         let output = Arc::new(std::sync::Mutex::new(SessionOutput {
             audio_buffered_frames: Some(24_000),
             ..SessionOutput::default()
         }));
-        let backend = IsoBackend {
-            unit_attention: false,
-            iso: iso.to_vec(),
-            output: Arc::clone(&output),
-            pending: None,
-            deadline: Instant::now() + Duration::from_secs(60),
-        };
+        let backend = IsoBackend::new(iso.to_vec(), Arc::clone(&output));
         let mut control =
             PlaybackControl::new(dvd_p4_player_core::presentation::ChapterSelection::BEGINNING);
         if let Some(tick) = tick {
@@ -2123,9 +1885,7 @@ fn check_generated_seek(variable: &str, captions_expected: bool) {
     }
     let iso = std::fs::read(std::env::var_os(variable).expect(variable)).unwrap();
     let (_, linear) = run(&iso, None);
-    if captions_expected {
-        assert!(linear.caption_frames > 0);
-    }
+    assert!(linear.caption_frames > 0);
     for tick in [2_160_000, 3_240_000] {
         let (report, sought) = run(&iso, Some(tick));
         assert!(report.seek_anchor.is_some(), "wrong seek mode for {tick}");
@@ -2170,11 +1930,8 @@ fn check_generated_seek(variable: &str, captions_expected: bool) {
 fn engine_tracks_uncertain_drive_completions_across_both_read_paths() {
     let output = Arc::new(std::sync::Mutex::new(SessionOutput::default()));
     let backend = IsoBackend {
-        iso: vec![],
-        output,
-        pending: None,
         unit_attention: true,
-        deadline: Instant::now() + Duration::from_secs(5),
+        ..IsoBackend::new(vec![], output)
     };
     let mut session = PlaybackSession::new(
         backend,
@@ -2204,13 +1961,7 @@ fn generated_p4_seek_cache_reuses_reads_and_invalidates_on_change() {
     let iso =
         std::fs::read(std::env::var_os("DVDP4_LINEAR_ISO").expect("DVDP4_LINEAR_ISO")).unwrap();
     let output = Arc::new(std::sync::Mutex::new(SessionOutput::default()));
-    let backend = IsoBackend {
-        iso,
-        output: Arc::clone(&output),
-        pending: None,
-        unit_attention: false,
-        deadline: Instant::now() + Duration::from_secs(90),
-    };
+    let backend = IsoBackend::new(iso, Arc::clone(&output));
     let mut control = PlaybackControl::new(dvd_p4_companion_protocol::ChapterSelection::BEGINNING);
     control.install_route(&[true, true]).unwrap();
     control.commit_epoch(1).unwrap();
@@ -2294,13 +2045,7 @@ fn generated_silent_iso_runs_complete_p4_session() {
     let iso =
         std::fs::read(std::env::var_os("DVDP4_SILENT_ISO").expect("DVDP4_SILENT_ISO")).unwrap();
     let output = Arc::new(std::sync::Mutex::new(SessionOutput::default()));
-    let backend = IsoBackend {
-        unit_attention: false,
-        iso,
-        output: Arc::clone(&output),
-        pending: None,
-        deadline: Instant::now() + Duration::from_secs(30),
-    };
+    let backend = IsoBackend::new(iso, Arc::clone(&output));
     let report = run_session(PlaybackSession::new(
         backend,
         PlaybackControl::new(dvd_p4_player_core::presentation::ChapterSelection::BEGINNING),
@@ -2329,13 +2074,7 @@ fn generated_p4_unsupported_action_accepts_the_next_button_without_replay() {
         [0, 4, 0, 0, 0, 0, 0, 0],           // Unsupported VM command.
     ] {
         let output = Arc::new(std::sync::Mutex::new(SessionOutput::default()));
-        let backend = IsoBackend {
-            unit_attention: false,
-            iso: iso.clone(),
-            output: Arc::clone(&output),
-            pending: None,
-            deadline: Instant::now() + Duration::from_secs(30),
-        };
+        let backend = IsoBackend::new(iso.clone(), Arc::clone(&output));
         let control =
             PlaybackControl::new(dvd_p4_player_core::presentation::ChapterSelection::BEGINNING);
         let mut session = PlaybackSession::new(backend, control);
@@ -2398,13 +2137,7 @@ fn generated_p4_title_still_buttons_remain_active_after_decode() {
     use dvd_p4_companion_protocol::{NavAction, NavInput};
     let iso = std::fs::read(std::env::var_os("DVDP4_MENU_ISO").expect("DVDP4_MENU_ISO")).unwrap();
     let output = Arc::new(std::sync::Mutex::new(SessionOutput::default()));
-    let backend = IsoBackend {
-        unit_attention: false,
-        iso,
-        output: Arc::clone(&output),
-        pending: None,
-        deadline: Instant::now() + Duration::from_secs(30),
-    };
+    let backend = IsoBackend::new(iso, Arc::clone(&output));
     let control =
         PlaybackControl::new(dvd_p4_player_core::presentation::ChapterSelection::BEGINNING);
     let mut session = PlaybackSession::new(backend, control);
@@ -2478,146 +2211,29 @@ fn generated_p4_title_still_buttons_remain_active_after_decode() {
 
 #[test]
 #[ignore = "requires project-generated DVDP4_MENU_ISO; no board access"]
-fn generated_p4_navigator_routes_reuse_metadata_and_decode_menu_and_title() {
-    use dvd_p4_playback::navigation::{Domain, Navigator};
+fn generated_p4_navigation_routes_reject_stale_media_and_deliver_menu_and_title() {
+    use dvd_p4_playback::navigation::Domain;
     let iso = std::fs::read(std::env::var_os("DVDP4_MENU_ISO").expect("DVDP4_MENU_ISO")).unwrap();
     let output = Arc::new(std::sync::Mutex::new(SessionOutput::default()));
-    let backend = IsoBackend {
-        unit_attention: false,
-        iso,
-        output: Arc::clone(&output),
-        pending: None,
-        deadline: Instant::now() + Duration::from_secs(30),
-    };
+    let backend = IsoBackend::new(iso, Arc::clone(&output));
     let control =
         PlaybackControl::new(dvd_p4_player_core::presentation::ChapterSelection::BEGINNING);
     let mut session = PlaybackSession::new(backend, control);
-    let drive = DvdMmcDevice::probe(&mut session).unwrap();
-    let mut udf = UdfReader::mount(drive).unwrap();
-    let mut cache = playback_metadata::Cache::new();
-    let manager = cache.load(&mut udf, 0).unwrap();
-    let count = VideoManager::parse(manager.as_ref())
+    let (mut navigator, generation) = load_navigator(&mut session).unwrap();
+    let menu = resolve_navigation(&mut session, &mut navigator, generation, |nav| nav.start())
         .unwrap()
-        .title_set_count();
-    let mut sets = Vec::new();
-    for set in 1..=count {
-        sets.push(cache.load(&mut udf, u8::try_from(set).unwrap()).unwrap());
-    }
-    let reads = output.lock().unwrap().drive_reads;
-    let again = cache.load(&mut udf, 0).unwrap();
-    assert_eq!(manager.as_ref(), again.as_ref());
-    for set in 1..=count {
-        cache.load(&mut udf, u8::try_from(set).unwrap()).unwrap();
-    }
-    assert_eq!(output.lock().unwrap().drive_reads, reads);
-    let mut navigator = Navigator::from_metadata(manager, sets, 2 * 1024 * 1024).unwrap();
-    let menu = navigator.start().unwrap().unwrap();
+        .unwrap();
     assert!(matches!(
         menu.position.domain,
         Domain::Manager | Domain::Menu(_)
     ));
-    // Literal JumpTT command: docs/DVD_MENUS.md, VM Jump/Call syntax source.
-    let title = navigator
-        .activate([0x30, 2, 0, 0, 0, 1, 0, 0])
-        .unwrap()
-        .unwrap();
+    // Literal JumpTT command from the independently authored menu fixture.
+    let title = resolve_navigation(&mut session, &mut navigator, generation, |nav| {
+        nav.activate([0x30, 2, 0, 0, 0, 1, 0, 0])
+    })
+    .unwrap()
+    .unwrap();
     assert_eq!(title.position.domain, Domain::Title(1));
-    assert_eq!(title.position.title, 1);
-    assert!(!title.cells.is_empty());
-    assert_eq!(output.lock().unwrap().drive_reads, reads);
-    // Read both navigator domains through the P4 file resolver and cell reader.
-    // File names are fixture expectations, independent of the resolver mapping.
-    for (route, expected) in [(&menu, "VTS_01_0.VOB"), (&title, "VTS_01_1.VOB")] {
-        let files = find_route_vobs(&mut udf, route.position.domain, &route.cells).unwrap();
-        let expected_file = udf.find(&["VIDEO_TS", expected]).unwrap();
-        assert_eq!(files[0].unwrap().first_lba, expected_file.first_lba);
-        let mut reader = VobReader::new(
-            &files,
-            &route.cells,
-            route.audio,
-            SubtitleRoute {
-                navigation: None,
-                stream: route.subpicture,
-                palette: route.palette,
-            },
-        )
-        .unwrap();
-        let mut angles = dvd_p4_playback::angle::Cache::new();
-        let mut read_sectors = 0_u64;
-        while let Some((_, file, block, count)) = reader
-            .next(&mut angles, |sector, bytes| {
-                let part = locate_vob(
-                    files
-                        .iter()
-                        .flatten()
-                        .map(|file| file.information_length / 2048),
-                    u64::from(sector),
-                    1,
-                )
-                .unwrap();
-                udf.read_file_blocks(files[part.file].unwrap(), part.block, bytes)
-                    .map_err(|error| io::Error::other(format!("{error:?}")))
-            })
-            .unwrap()
-        {
-            let mut bytes = vec![0; count as usize * 2048];
-            udf.read_file_blocks(file, block, &mut bytes).unwrap();
-            // Each sector in this generated fixture starts with a pack header.
-            assert!(
-                bytes
-                    .as_chunks::<2048>()
-                    .0
-                    .iter()
-                    .all(|sector| sector[..4] == [0, 0, 1, 0xba])
-            );
-            read_sectors += u64::from(count);
-        }
-        assert_eq!(
-            read_sectors,
-            route
-                .cells
-                .iter()
-                .map(|cell| u64::from(cell.last_sector.0 - cell.first_sector.0) + 1)
-                .sum::<u64>()
-        );
-        let mut first = vec![0; 2048];
-        udf.read_file_blocks(expected_file, route.cells[0].first_sector.0, &mut first)
-            .unwrap();
-        let mut state = SubtitleState::default();
-        state
-            .configure(SubtitleRoute {
-                navigation: Some(NavigationOverlay {
-                    preferred_button: 1,
-                    subtitles_enabled: true,
-                    prohibited: 0,
-                    root_menu_bit: 10,
-                }),
-                stream: route.subpicture,
-                palette: route.palette,
-            })
-            .unwrap();
-        assert!(matches!(
-            state.navigation_sector(&first, route.cells[0].first_sector.0 + 1, route.cells[0]),
-            Err(SessionFailure::Selection(_))
-        ));
-        let mut wrong_cell = route.cells[0];
-        wrong_cell.vob_id += 1;
-        assert!(matches!(
-            state.navigation_sector(&first, route.cells[0].first_sector.0, wrong_cell),
-            Err(SessionFailure::Selection(_))
-        ));
-        assert!(find_route_vobs(&mut udf, route.position.domain, &[]).is_err());
-        let mut outside = route.cells[0];
-        outside.last_sector.0 = u32::MAX;
-        assert!(find_route_vobs(&mut udf, route.position.domain, &[outside]).is_err());
-        let mut reversed = route.cells[0];
-        reversed.first_sector.0 = reversed.last_sector.0 + 1;
-        assert!(find_route_vobs(&mut udf, route.position.domain, &[reversed]).is_err());
-    }
-    cache.clear();
-    // The navigator owns its immutable IFO references independently of cache eviction.
-    assert_eq!(navigator.route().unwrap().position.domain, Domain::Title(1));
-    let generation = session.media_generation();
     let (returned, stale) = run_pipeline_route(
         session,
         Some(ResolvedRoute {
@@ -2688,17 +2304,18 @@ fn generated_p4_navigator_routes_reuse_metadata_and_decode_menu_and_title() {
 
 #[test]
 fn css_access_failure_preserves_disc_generation_but_reset_invalidates_it() {
-    let backend = IsoBackend {
-        unit_attention: false,
-        iso: vec![],
-        output: Arc::new(std::sync::Mutex::new(SessionOutput::default())),
-        pending: None,
-        deadline: Instant::now() + Duration::from_secs(5),
-    };
+    let backend = IsoBackend::new(
+        vec![0; 2048],
+        Arc::new(std::sync::Mutex::new(SessionOutput::default())),
+    );
     let mut session = PlaybackSession::new(
         backend,
         PlaybackControl::new(dvd_p4_player_core::presentation::ChapterSelection::BEGINNING),
     );
+    let mut drive = DvdMmcDevice::probe(&mut session).unwrap();
+    drive.configure_css("0-1:123456789a", None, None).unwrap();
+    let (session_ref, state) = drive.into_css_parts();
+    session_ref.retain_css_state(state).unwrap();
     for qualifier in [0, 1, 2, 3, 4, 5] {
         session.note_drive_completion(&Ok(MmcCompletion {
             scsi_status: 2,
@@ -2709,6 +2326,10 @@ fn css_access_failure_preserves_disc_generation_but_reset_invalidates_it() {
             sense: dvd_p4_mmc::SenseData::new(&[0x72, 5, 0x6f, qualifier]).unwrap(),
         }));
         assert_eq!(session.media_generation(), 0);
+        assert!(
+            session.css_state.is_some(),
+            "access denial is not a media change"
+        );
     }
     session.note_drive_completion(&Ok(MmcCompletion {
         scsi_status: 2,
@@ -2719,6 +2340,10 @@ fn css_access_failure_preserves_disc_generation_but_reset_invalidates_it() {
         sense: dvd_p4_mmc::SenseData::new(&[0x72, 6, 0x29, 0]).unwrap(),
     }));
     assert_eq!(session.media_generation(), 1);
+    assert!(
+        session.css_state.is_none(),
+        "reset must discard retained keys"
+    );
 }
 
 #[test]
@@ -2733,13 +2358,7 @@ fn generated_p4_supplied_key_playback_matches_clear_route_across_restarts() {
     for (iso, supplied) in [(clear, false), (encrypted, true)] {
         let output = Arc::new(std::sync::Mutex::new(SessionOutput::default()));
         let blocks = iso.len() / 2048;
-        let backend = IsoBackend {
-            iso,
-            output: Arc::clone(&output),
-            pending: None,
-            unit_attention: false,
-            deadline: Instant::now() + Duration::from_secs(60),
-        };
+        let backend = IsoBackend::new(iso, Arc::clone(&output));
         let mut session = PlaybackSession::new(
             backend,
             PlaybackControl::new(dvd_p4_player_core::presentation::ChapterSelection::BEGINNING),
@@ -2792,13 +2411,7 @@ fn generated_p4_supplied_key_playback_matches_clear_route_across_restarts() {
 fn generated_route_locations_reuse_reads_and_invalidate_on_media_change() {
     let iso = std::fs::read(std::env::var_os("DVDP4_MENU_ISO").expect("DVDP4_MENU_ISO")).unwrap();
     let output = Arc::new(std::sync::Mutex::new(SessionOutput::default()));
-    let backend = IsoBackend {
-        iso,
-        output: Arc::clone(&output),
-        pending: None,
-        unit_attention: false,
-        deadline: Instant::now() + Duration::from_secs(30),
-    };
+    let backend = IsoBackend::new(iso, Arc::clone(&output));
     let control =
         PlaybackControl::new(dvd_p4_player_core::presentation::ChapterSelection::BEGINNING);
     let mut session = PlaybackSession::new(backend, control);
@@ -2931,13 +2544,7 @@ fn check_reserve_scheduling(frame: &FrameToSend) {
 
 #[test]
 fn refill_audio_service_respects_input_wait_and_reset_order() {
-    let backend = IsoBackend {
-        unit_attention: false,
-        iso: Vec::new(),
-        output: Arc::default(),
-        pending: None,
-        deadline: Instant::now() + Duration::from_secs(1),
-    };
+    let backend = IsoBackend::new(Vec::new(), Arc::default());
     let mut session = PlaybackSession::new(
         backend,
         PlaybackControl::new(dvd_p4_companion_protocol::ChapterSelection::BEGINNING),

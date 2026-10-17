@@ -1479,14 +1479,7 @@ mod tests {
 
     #[test]
     fn platform_buffers_are_borrowed_and_metadata_budget_is_enforced() {
-        let mut manager = vec![0; 4096];
-        manager[..12].copy_from_slice(b"DVDVIDEO-VMG");
-        for (at, value) in [(28, 1u32), (128, 511), (196, 1), (2052, 19)] {
-            manager[at..at + 4].copy_from_slice(&value.to_be_bytes());
-        }
-        manager[62..64].copy_from_slice(&1u16.to_be_bytes());
-        manager[2048..2050].copy_from_slice(&1u16.to_be_bytes());
-        manager[2056..2068].copy_from_slice(&[0, 1, 0, 1, 0, 0, 1, 1, 0, 0, 0, 0]);
+        let manager = manager_fixture(1, 1);
         let set = title_set_fixture();
         let total = manager.len() + set.len();
         assert!(
@@ -1603,28 +1596,16 @@ mod tests {
 
     #[test]
     fn absent_menu_preserves_title_and_resume_state() {
-        let bytes = title_set_fixture();
-        let position = Position {
-            domain: Domain::Title(1),
-            pgc: 1,
-            first_cell: 1,
-            title: 1,
-            chapter: 1,
-        };
-        let mut nav = Navigator {
-            manager: Vec::new(),
-            retained: bytes.len(),
-            max_bytes: 16384,
-            sets: vec![Some(bytes)],
-            machine: Machine::default(),
-            stopped: false,
-            position,
-            resume: Some((position, 123)),
-            resume_tick: Some(456),
-        };
+        let mut nav =
+            Navigator::from_metadata(manager_fixture(1, 1), vec![title_set_fixture()], 16384)
+                .unwrap();
+        nav.title(false, 1, 1).unwrap();
+        let position = nav.position;
+        nav.resume = Some((position, 123));
+        nav.resume_tick = Some(456);
         for _ in 0..2 {
             assert!(nav.menu(720_000).unwrap().is_none());
-            assert_eq!(format!("{:?}", nav.position), format!("{position:?}"));
+            assert_eq!(nav.position, position);
             assert_eq!(nav.resume.unwrap().1, 123);
             assert_eq!(nav.resume_tick, Some(456));
             assert!(!nav.stopped);

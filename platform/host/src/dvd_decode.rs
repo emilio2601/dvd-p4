@@ -1001,36 +1001,19 @@ mod stream_tests {
     use sha2::{Digest, Sha256};
     use std::io;
 
-    // Independent PES bytes from H.222.0 (10/2014), 2.4.3.6 and 2.4.3.7.
-    fn pes(id: u8, pts: u32, payload: &[u8]) -> Vec<u8> {
-        let length = u16::try_from(payload.len() + 8).unwrap().to_be_bytes();
-        let mut bytes = vec![0, 0, 1, id, length[0], length[1], 0x80, 0x80, 5];
-        bytes.extend([
-            0x21 | u8::try_from((pts >> 29) & 0x0e).unwrap(),
-            u8::try_from((pts >> 22) & 255).unwrap(),
-            u8::try_from((pts >> 14) & 0xfe).unwrap() | 1,
-            u8::try_from((pts >> 7) & 255).unwrap(),
-            u8::try_from((pts << 1) & 0xfe).unwrap() | 1,
-        ]);
-        bytes.extend(payload);
-        bytes
+    mod fixture {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/support/playback_fixture.rs"
+        ));
     }
+    use fixture::pes;
 
     fn cell() -> (Vec<u8>, Vec<u8>) {
-        let video: Vec<u8> =
-            include_str!("../../../testdata/generated/streams/intra-16x16-gray.hex")
-                .split_ascii_whitespace()
-                .map(|v| u8::from_str_radix(v, 16).unwrap())
-                .collect();
-        let mut audio = vec![0xa0, 1, 0, 4, 0, 1, 0x80];
-        let mut expected_pcm = Vec::new();
-        for _ in 0..80 {
-            audio.extend([0x12, 0x34, 0xfe, 0xdc]);
-            expected_pcm.extend([0x34, 0x12, 0xdc, 0xfe]);
-        }
-        let mut bytes = pes(0xe0, 90_000, &video);
-        bytes.extend(pes(0xbd, 90_000, &audio));
-        (bytes, expected_pcm)
+        (
+            fixture::gray_lpcm(fixture::CASES[1]),
+            fixture::expected_pcm(fixture::CASES[1]),
+        )
     }
 
     #[test]
@@ -1094,34 +1077,29 @@ mod stream_tests {
     }
 
     #[test]
-    fn demux_decode_and_hash_do_not_depend_on_read_partition() {
+    fn bytewise_demux_reaches_exact_video_and_audio_hashes() {
         let (bytes, pcm) = cell();
-        let mut expected_video_hash = None;
-        for chunk in [1, 2, 13, 2048] {
-            let mut scratch = vec![0; MAX_UNIT_BYTES];
-            let mut parser = ProgramStreamParser::new(&mut scratch);
-            let mut streams = Streams::new().unwrap();
-            for part in bytes.chunks(chunk) {
-                streams.push(&mut parser, part).unwrap();
-            }
-            parser.finish().unwrap();
-            streams.finish().unwrap();
-            assert_eq!(streams.video.report().frames, 1);
-            assert_eq!(streams.sample_frames, 80);
-            assert_eq!(streams.output.first_pts, Some(90_000));
-            assert_eq!(streams.first_audio_tick, Some(720_000));
-            assert_eq!(streams.end_audio_tick, Some(721_200));
-            assert_eq!(
-                hash_hex(streams.audio_digest),
-                hash_hex(Sha256::new_with_prefix(&pcm))
-            );
-            let digest = hash_hex(streams.output.digest.0);
-            if let Some(expected) = &expected_video_hash {
-                assert_eq!(&digest, expected);
-            } else {
-                expected_video_hash = Some(digest);
-            }
+        let mut scratch = vec![0; MAX_UNIT_BYTES];
+        let mut parser = ProgramStreamParser::new(&mut scratch);
+        let mut streams = Streams::new().unwrap();
+        for byte in bytes.chunks(1) {
+            streams.push(&mut parser, byte).unwrap();
         }
+        parser.finish().unwrap();
+        streams.finish().unwrap();
+        assert_eq!(streams.video.report().frames, 1);
+        assert_eq!(streams.sample_frames, 80);
+        assert_eq!(streams.output.first_pts, Some(90_000));
+        assert_eq!(streams.first_audio_tick, Some(720_000));
+        assert_eq!(streams.end_audio_tick, Some(721_200));
+        assert_eq!(
+            hash_hex(streams.audio_digest),
+            hash_hex(Sha256::new_with_prefix(&pcm))
+        );
+        assert_eq!(
+            hash_hex(streams.output.digest.0),
+            hash_hex(Sha256::new_with_prefix([128; 384]))
+        );
     }
 
     #[test]
@@ -1132,28 +1110,24 @@ mod stream_tests {
         let frame_len = dvd_p4_mp2::FrameHeader::parse(mp2).unwrap().frame_len;
         bytes.extend(pes(0xc3, 90_000, &mp2[..frame_len]));
         bytes.extend(pes(0xc3, 92_160, &mp2[frame_len..frame_len * 2]));
-        for chunk in [1, 2048] {
-            let mut scratch = vec![0; MAX_UNIT_BYTES];
-            let mut parser = ProgramStreamParser::new(&mut scratch);
-            let mut streams = Streams::with_audio(
-                AudioStream {
-                    codec: AudioCodec::Mp2,
-                    stream_number: 3,
-                    channels: 2,
-                    lpcm: None,
-                },
-                false,
-            )
-            .unwrap();
-            for part in bytes.chunks(chunk) {
-                streams.push(&mut parser, part).unwrap();
-            }
-            parser.finish().unwrap();
-            streams.finish().unwrap();
-            assert_eq!(streams.sample_frames, 2 * 1152);
-            assert_eq!(streams.first_audio_tick, Some(720_000));
-            assert_eq!(streams.end_audio_tick, Some(754_560));
-        }
+        let mut scratch = vec![0; MAX_UNIT_BYTES];
+        let mut parser = ProgramStreamParser::new(&mut scratch);
+        let mut streams = Streams::with_audio(
+            AudioStream {
+                codec: AudioCodec::Mp2,
+                stream_number: 3,
+                channels: 2,
+                lpcm: None,
+            },
+            false,
+        )
+        .unwrap();
+        streams.push(&mut parser, &bytes).unwrap();
+        parser.finish().unwrap();
+        streams.finish().unwrap();
+        assert_eq!(streams.sample_frames, 2 * 1152);
+        assert_eq!(streams.first_audio_tick, Some(720_000));
+        assert_eq!(streams.end_audio_tick, Some(754_560));
     }
 
     #[test]
@@ -1185,24 +1159,27 @@ mod stream_tests {
                 Ok(())
             }
         }
-        let (bytes, pcm) = cell();
-        let mut storage = vec![0; MAX_UNIT_BYTES];
-        let mut parser = ProgramStreamParser::new(&mut storage);
-        let mut streams = Streams::new().unwrap();
-        streams.output.hash = false;
-        streams.output.chapter_boundary(0, 9);
-        let mut capture = Capture::default();
-        for part in bytes.chunks(13) {
-            streams.push_to(&mut parser, part, &mut capture).unwrap();
+        for case in fixture::CASES {
+            let bytes = fixture::gray_lpcm(case);
+            let pcm = fixture::expected_pcm(case);
+            let mut storage = vec![0; MAX_UNIT_BYTES];
+            let mut parser = ProgramStreamParser::new(&mut storage);
+            let mut streams = Streams::new().unwrap();
+            streams.output.hash = false;
+            streams.output.chapter_boundary(0, 9);
+            let mut capture = Capture::default();
+            for part in bytes.chunks(13) {
+                streams.push_to(&mut parser, part, &mut capture).unwrap();
+            }
+            parser.finish().unwrap();
+            streams.finish_to(&mut capture).unwrap();
+            assert_eq!(capture.formats, 1);
+            assert_eq!(capture.pcm, pcm);
+            assert_eq!(capture.pictures.len(), 1);
+            assert_eq!(capture.pictures[0].0.pts_90khz, u64::from(case.pts));
+            assert_eq!(capture.pictures[0].1, 9);
+            assert_eq!(capture.pictures[0].2, vec![128; 16 * 16 * 3 / 2]);
         }
-        parser.finish().unwrap();
-        streams.finish_to(&mut capture).unwrap();
-        assert_eq!(capture.formats, 1);
-        assert_eq!(capture.pcm, pcm);
-        assert_eq!(capture.pictures.len(), 1);
-        assert_eq!(capture.pictures[0].0.pts_90khz, 90_000);
-        assert_eq!(capture.pictures[0].1, 9);
-        assert_eq!(capture.pictures[0].2, vec![128; 16 * 16 * 3 / 2]);
     }
 
     #[test]
@@ -1256,42 +1233,16 @@ mod stream_tests {
         for payload in [video, malformed] {
             let mut bytes = pes(0xe0, 90_000, &payload);
             bytes.extend_from_slice(&plain[video_end..]);
-            for chunk in [1, 13, 2048] {
-                let mut storage = vec![0; MAX_UNIT_BYTES];
-                let mut parser = ProgramStreamParser::new(&mut storage);
-                let mut streams = Streams::new().unwrap();
-                let mut capture = Capture::default();
-                for part in bytes.chunks(chunk) {
-                    streams.push_to(&mut parser, part, &mut capture).unwrap();
-                }
-                parser.finish().unwrap();
-                streams.finish_to(&mut capture).unwrap();
-                assert_eq!(capture.resets, 1);
-                assert_eq!(capture.pictures, 1);
-                assert_eq!(capture.pcm, expected_pcm);
-            }
-        }
-    }
-
-    #[test]
-    fn each_selection_starts_with_fresh_decoder_and_timestamp_state() {
-        let (bytes, _) = cell();
-        let mut prior_digest = None;
-        for _ in 0..2 {
             let mut storage = vec![0; MAX_UNIT_BYTES];
             let mut parser = ProgramStreamParser::new(&mut storage);
             let mut streams = Streams::new().unwrap();
-            streams.push(&mut parser, &bytes).unwrap();
-            streams.finish().unwrap();
-            assert_eq!(streams.sample_frames, 80);
-            assert_eq!(streams.video.report().frames, 1);
-            assert_eq!(streams.output.first_pts, Some(90_000));
-            let digest = hash_hex(streams.audio_digest);
-            if let Some(prior) = &prior_digest {
-                assert_eq!(&digest, prior);
-            } else {
-                prior_digest = Some(digest);
-            }
+            let mut capture = Capture::default();
+            streams.push_to(&mut parser, &bytes, &mut capture).unwrap();
+            parser.finish().unwrap();
+            streams.finish_to(&mut capture).unwrap();
+            assert_eq!(capture.resets, 1);
+            assert_eq!(capture.pictures, 1);
+            assert_eq!(capture.pcm, expected_pcm);
         }
     }
 

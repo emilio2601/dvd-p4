@@ -4107,44 +4107,72 @@ mod tests {
         }
     }
 
+    fn accept_end<'a>(
+        session: &mut PlaybackSession,
+        kind: FrameKind,
+        id: u32,
+        payload: &'a [u8],
+    ) -> Result<SessionAction<'a>, PlaybackProtocolError> {
+        session.accept(frame(kind, FLAG_END, id, payload))
+    }
+
     fn active_session() -> PlaybackSession {
         let mut session = PlaybackSession::new();
         assert_eq!(
-            session.accept(frame(
+            accept_end(
+                &mut session,
                 FrameKind::Hello,
-                FLAG_END,
                 0,
                 &Capabilities::M3.encode()
-            )),
+            ),
             Ok(SessionAction::Hello(Capabilities::M3))
         );
         session
     }
 
+    fn configure_av(session: &mut PlaybackSession, epoch: u32) {
+        accept_end(
+            session,
+            FrameKind::VideoConfig,
+            0,
+            &video_config(epoch).encode(),
+        )
+        .unwrap();
+        accept_end(
+            session,
+            FrameKind::AudioConfig,
+            0,
+            &AudioConfig {
+                epoch,
+                ..audio_config()
+            }
+            .encode(),
+        )
+        .unwrap();
+    }
+
     fn chapter_session() -> PlaybackSession {
         let mut session = configured_video_session(1);
-        session
-            .accept(frame(
-                FrameKind::AudioConfig,
-                FLAG_END,
-                0,
-                &audio_config().encode(),
-            ))
-            .unwrap();
+        accept_end(
+            &mut session,
+            FrameKind::AudioConfig,
+            0,
+            &audio_config().encode(),
+        )
+        .unwrap();
         let result = SelectionResult {
             epoch: 1,
             selection: ChapterSelection::BEGINNING,
             chapters: 21,
             applied: true,
         };
-        session
-            .accept(frame(
-                FrameKind::SelectionResult,
-                FLAG_END,
-                0,
-                &result.encode(),
-            ))
-            .unwrap();
+        accept_end(
+            &mut session,
+            FrameKind::SelectionResult,
+            0,
+            &result.encode(),
+        )
+        .unwrap();
         session
     }
 
@@ -4154,14 +4182,13 @@ mod tests {
             let mut session = chapter_session();
             let (pause_id, state) = session.request_pause(paused).unwrap();
             assert_eq!(
-                session
-                    .accept(frame(
-                        FrameKind::PauseState,
-                        FLAG_END,
-                        pause_id,
-                        &state.encode()
-                    ))
-                    .unwrap(),
+                accept_end(
+                    &mut session,
+                    FrameKind::PauseState,
+                    pause_id,
+                    &state.encode()
+                )
+                .unwrap(),
                 SessionAction::Pause {
                     id: pause_id,
                     state
@@ -4187,66 +4214,48 @@ mod tests {
                 epoch: 2,
                 tick_720khz: 720_000,
             };
-            assert!(
-                session
-                    .accept(frame(FrameKind::SeekResult, FLAG_END, id, &result.encode()))
-                    .is_err()
-            );
+            assert!(accept_end(&mut session, FrameKind::SeekResult, id, &result.encode()).is_err());
             let mut audio = audio_config();
             audio.epoch = 2;
-            session
-                .accept(frame(FrameKind::AudioConfig, FLAG_END, 0, &audio.encode()))
-                .unwrap();
+            accept_end(&mut session, FrameKind::AudioConfig, 0, &audio.encode()).unwrap();
             let video = video_config(2);
-            session
-                .accept(frame(FrameKind::VideoConfig, FLAG_END, 0, &video.encode()))
-                .unwrap();
+            accept_end(&mut session, FrameKind::VideoConfig, 0, &video.encode()).unwrap();
             let selected = SelectionResult {
                 epoch: 2,
                 selection: ChapterSelection::BEGINNING,
                 chapters: 21,
                 applied: true,
             };
-            session
-                .accept(frame(
-                    FrameKind::SelectionResult,
-                    FLAG_END,
-                    0,
-                    &selected.encode(),
-                ))
-                .unwrap();
+            accept_end(
+                &mut session,
+                FrameKind::SelectionResult,
+                0,
+                &selected.encode(),
+            )
+            .unwrap();
             let state = PauseState { epoch: 2, paused };
             assert_eq!(
-                session
-                    .accept(frame(FrameKind::PauseState, FLAG_END, 0, &state.encode()))
-                    .unwrap(),
+                accept_end(&mut session, FrameKind::PauseState, 0, &state.encode()).unwrap(),
                 SessionAction::Pause { id: 0, state }
             );
             assert!(
-                session
-                    .accept(frame(
-                        FrameKind::SeekResult,
-                        FLAG_END,
-                        id + 1,
-                        &result.encode()
-                    ))
-                    .is_err()
+                accept_end(
+                    &mut session,
+                    FrameKind::SeekResult,
+                    id + 1,
+                    &result.encode()
+                )
+                .is_err()
             );
             assert_eq!(
-                session
-                    .accept(frame(FrameKind::SeekResult, FLAG_END, id, &result.encode()))
-                    .unwrap(),
+                accept_end(&mut session, FrameKind::SeekResult, id, &result.encode()).unwrap(),
                 SessionAction::Seek {
                     id,
                     position: result
                 }
             );
             assert!(session.pending_seek.is_none());
-            assert!(
-                session
-                    .accept(frame(FrameKind::SeekResult, FLAG_END, id, &result.encode()))
-                    .is_err()
-            );
+            assert!(accept_end(&mut session, FrameKind::SeekResult, id, &result.encode()).is_err());
         }
     }
 
@@ -4259,27 +4268,25 @@ mod tests {
             available: 0,
             applied: true,
         };
-        session
-            .accept(frame(
-                FrameKind::AudioSelectionResult,
-                FLAG_END,
-                0,
-                &initial.encode(),
-            ))
-            .unwrap();
+        accept_end(
+            &mut session,
+            FrameKind::AudioSelectionResult,
+            0,
+            &initial.encode(),
+        )
+        .unwrap();
         let id = session.request_audio(AudioSelection { track: 1 }).unwrap();
         let rejected = AudioSelectionResult {
             applied: false,
             ..initial
         };
-        session
-            .accept(frame(
-                FrameKind::AudioSelectionResult,
-                FLAG_END,
-                id,
-                &rejected.encode(),
-            ))
-            .unwrap();
+        accept_end(
+            &mut session,
+            FrameKind::AudioSelectionResult,
+            id,
+            &rejected.encode(),
+        )
+        .unwrap();
         assert_eq!(session.selection.unwrap().epoch, 1);
         assert_eq!(session.audio_selection, Some(rejected));
         assert!(session.pending_audio.is_none());
@@ -4294,27 +4301,25 @@ mod tests {
             available: 5,
             applied: true,
         };
-        session
-            .accept(frame(
-                FrameKind::AudioSelectionResult,
-                FLAG_END,
-                0,
-                &initial.encode(),
-            ))
-            .unwrap();
+        accept_end(
+            &mut session,
+            FrameKind::AudioSelectionResult,
+            0,
+            &initial.encode(),
+        )
+        .unwrap();
         let id = session.request_audio(AudioSelection { track: 2 }).unwrap();
         let rejected = AudioSelectionResult {
             applied: false,
             ..initial
         };
-        session
-            .accept(frame(
-                FrameKind::AudioSelectionResult,
-                FLAG_END,
-                id,
-                &rejected.encode(),
-            ))
-            .unwrap();
+        accept_end(
+            &mut session,
+            FrameKind::AudioSelectionResult,
+            id,
+            &rejected.encode(),
+        )
+        .unwrap();
         assert_eq!(session.selection.unwrap().epoch, 1);
         let id = session.request_audio(AudioSelection { track: 3 }).unwrap();
         let applied = AudioSelectionResult {
@@ -4323,55 +4328,27 @@ mod tests {
             ..initial
         };
         assert!(
-            session
-                .accept(frame(
-                    FrameKind::AudioSelectionResult,
-                    FLAG_END,
-                    id,
-                    &applied.encode()
-                ))
-                .is_err()
+            accept_end(
+                &mut session,
+                FrameKind::AudioSelectionResult,
+                id,
+                &applied.encode()
+            )
+            .is_err()
         );
-        session
-            .accept(frame(
-                FrameKind::VideoConfig,
-                FLAG_END,
-                0,
-                &video_config(2).encode(),
-            ))
-            .unwrap();
-        session
-            .accept(frame(
-                FrameKind::AudioConfig,
-                FLAG_END,
-                0,
-                &AudioConfig {
-                    epoch: 2,
-                    ..audio_config()
-                }
-                .encode(),
-            ))
-            .unwrap();
+        configure_av(&mut session, 2);
         let route = SelectionResult {
             epoch: 2,
             ..session.selection.unwrap()
         };
-        session
-            .accept(frame(
-                FrameKind::SelectionResult,
-                FLAG_END,
-                0,
-                &route.encode(),
-            ))
-            .unwrap();
-        session
-            .accept(frame(
-                FrameKind::AudioSelectionResult,
-                FLAG_END,
-                id,
-                &applied.encode(),
-            ))
-            .unwrap();
+        accept_end(&mut session, FrameKind::SelectionResult, 0, &route.encode()).unwrap();
+        accept_end(
+            &mut session,
+            FrameKind::AudioSelectionResult,
+            id,
+            &applied.encode(),
+        )
+        .unwrap();
         assert_eq!(session.audio_selection, Some(applied));
         assert!(session.pending_audio.is_none());
     }
@@ -4391,32 +4368,30 @@ mod tests {
             available: 1,
             applied: true,
         };
-        session
-            .accept(frame(
-                FrameKind::AudioSelectionResult,
-                FLAG_END,
-                0,
-                &initial_audio.encode(),
-            ))
-            .unwrap();
+        accept_end(
+            &mut session,
+            FrameKind::AudioSelectionResult,
+            0,
+            &initial_audio.encode(),
+        )
+        .unwrap();
         let audio_id = session.request_audio(AudioSelection { track: 2 }).unwrap();
         assert!(
             session
                 .request_subtitle(SubtitleSelection { track: 1 })
                 .is_err()
         );
-        session
-            .accept(frame(
-                FrameKind::AudioSelectionResult,
-                FLAG_END,
-                audio_id,
-                &AudioSelectionResult {
-                    applied: false,
-                    ..initial_audio
-                }
-                .encode(),
-            ))
-            .unwrap();
+        accept_end(
+            &mut session,
+            FrameKind::AudioSelectionResult,
+            audio_id,
+            &AudioSelectionResult {
+                applied: false,
+                ..initial_audio
+            }
+            .encode(),
+        )
+        .unwrap();
         assert!(
             session
                 .request_subtitle(SubtitleSelection { track: 1 })
@@ -4433,14 +4408,13 @@ mod tests {
             available: 5,
             applied: true,
         };
-        session
-            .accept(frame(
-                FrameKind::SubtitleSelectionResult,
-                FLAG_END,
-                0,
-                &initial.encode(),
-            ))
-            .unwrap();
+        accept_end(
+            &mut session,
+            FrameKind::SubtitleSelectionResult,
+            0,
+            &initial.encode(),
+        )
+        .unwrap();
         let id = session
             .request_subtitle(SubtitleSelection { track: 2 })
             .unwrap();
@@ -4448,14 +4422,13 @@ mod tests {
             applied: false,
             ..initial
         };
-        session
-            .accept(frame(
-                FrameKind::SubtitleSelectionResult,
-                FLAG_END,
-                id,
-                &rejected.encode(),
-            ))
-            .unwrap();
+        accept_end(
+            &mut session,
+            FrameKind::SubtitleSelectionResult,
+            id,
+            &rejected.encode(),
+        )
+        .unwrap();
         assert_eq!(session.selection.unwrap().epoch, 1);
         let id = session
             .request_subtitle(SubtitleSelection { track: 3 })
@@ -4466,55 +4439,27 @@ mod tests {
             ..initial
         };
         assert!(
-            session
-                .accept(frame(
-                    FrameKind::SubtitleSelectionResult,
-                    FLAG_END,
-                    id,
-                    &applied.encode()
-                ))
-                .is_err()
+            accept_end(
+                &mut session,
+                FrameKind::SubtitleSelectionResult,
+                id,
+                &applied.encode()
+            )
+            .is_err()
         );
-        session
-            .accept(frame(
-                FrameKind::VideoConfig,
-                FLAG_END,
-                0,
-                &video_config(2).encode(),
-            ))
-            .unwrap();
-        session
-            .accept(frame(
-                FrameKind::AudioConfig,
-                FLAG_END,
-                0,
-                &AudioConfig {
-                    epoch: 2,
-                    ..audio_config()
-                }
-                .encode(),
-            ))
-            .unwrap();
+        configure_av(&mut session, 2);
         let route = SelectionResult {
             epoch: 2,
             ..session.selection.unwrap()
         };
-        session
-            .accept(frame(
-                FrameKind::SelectionResult,
-                FLAG_END,
-                0,
-                &route.encode(),
-            ))
-            .unwrap();
-        session
-            .accept(frame(
-                FrameKind::SubtitleSelectionResult,
-                FLAG_END,
-                id,
-                &applied.encode(),
-            ))
-            .unwrap();
+        accept_end(&mut session, FrameKind::SelectionResult, 0, &route.encode()).unwrap();
+        accept_end(
+            &mut session,
+            FrameKind::SubtitleSelectionResult,
+            id,
+            &applied.encode(),
+        )
+        .unwrap();
         assert_eq!(session.subtitle_selection, Some(applied));
         assert!(session.pending_subtitle.is_none());
     }
@@ -4528,14 +4473,7 @@ mod tests {
             captions: CaptionChannel::OFF,
             subtitles: true,
         };
-        session
-            .accept(frame(
-                FrameKind::OverlayState,
-                FLAG_END,
-                0,
-                &initial.encode(),
-            ))
-            .unwrap();
+        accept_end(&mut session, FrameKind::OverlayState, 0, &initial.encode()).unwrap();
         let (id, desired) = session
             .request_overlay(Some(CaptionChannel::from_number(2).unwrap()), None)
             .unwrap();
@@ -4561,48 +4499,38 @@ mod tests {
             ),
         ] {
             assert!(
-                session
-                    .accept(frame(
-                        FrameKind::OverlayState,
-                        FLAG_END,
-                        token,
-                        &state.encode()
-                    ))
-                    .is_err()
+                accept_end(
+                    &mut session,
+                    FrameKind::OverlayState,
+                    token,
+                    &state.encode()
+                )
+                .is_err()
             );
             assert_eq!(session.overlay_state, Some(initial));
         }
         assert!(matches!(
-            session
-                .accept(frame(
-                    FrameKind::OverlayState,
-                    FLAG_END,
-                    id,
-                    &desired.encode()
-                ))
-                .unwrap(),
+            accept_end(&mut session, FrameKind::OverlayState, id, &desired.encode()).unwrap(),
             SessionAction::Overlay { .. }
         ));
         let (next, hidden) = session.request_overlay(None, Some(false)).unwrap();
         assert_eq!(hidden.captions, desired.captions);
         assert!(!hidden.subtitles);
-        session
-            .accept(frame(
-                FrameKind::OverlayState,
-                FLAG_END,
-                next,
-                &hidden.encode(),
-            ))
-            .unwrap();
+        accept_end(
+            &mut session,
+            FrameKind::OverlayState,
+            next,
+            &hidden.encode(),
+        )
+        .unwrap();
         assert!(
-            session
-                .accept(frame(
-                    FrameKind::OverlayState,
-                    FLAG_END,
-                    next,
-                    &hidden.encode()
-                ))
-                .is_err()
+            accept_end(
+                &mut session,
+                FrameKind::OverlayState,
+                next,
+                &hidden.encode()
+            )
+            .is_err()
         );
     }
 
@@ -4619,25 +4547,12 @@ mod tests {
             );
             assert!(session.request_pause(!paused).is_err());
             let bad = PauseState { epoch: 2, ..state };
+            assert!(accept_end(&mut session, FrameKind::PauseState, id, &bad.encode()).is_err());
             assert!(
-                session
-                    .accept(frame(FrameKind::PauseState, FLAG_END, id, &bad.encode()))
-                    .is_err()
-            );
-            assert!(
-                session
-                    .accept(frame(
-                        FrameKind::PauseState,
-                        FLAG_END,
-                        id + 1,
-                        &state.encode()
-                    ))
-                    .is_err()
+                accept_end(&mut session, FrameKind::PauseState, id + 1, &state.encode()).is_err()
             );
             assert!(matches!(
-                session
-                    .accept(frame(FrameKind::PauseState, FLAG_END, id, &state.encode()))
-                    .unwrap(),
+                accept_end(&mut session, FrameKind::PauseState, id, &state.encode()).unwrap(),
                 SessionAction::Pause { .. }
             ));
             assert_eq!(session.selection, previous);
@@ -4661,84 +4576,77 @@ mod tests {
             applied: true,
         };
         assert!(
-            session
-                .accept(frame(
-                    FrameKind::SelectionResult,
-                    FLAG_END,
-                    id,
-                    &result.encode()
-                ))
-                .is_err()
+            accept_end(
+                &mut session,
+                FrameKind::SelectionResult,
+                id,
+                &result.encode()
+            )
+            .is_err()
         );
         let result = SelectionResult { epoch: 2, ..result };
         assert!(
-            session
-                .accept(frame(
-                    FrameKind::SelectionResult,
-                    FLAG_END,
-                    id,
-                    &result.encode()
-                ))
-                .is_err()
-        );
-        session
-            .accept(frame(
-                FrameKind::AudioConfig,
-                FLAG_END,
-                0,
-                &AudioConfig {
-                    epoch: 2,
-                    ..audio_config()
-                }
-                .encode(),
-            ))
-            .unwrap();
-        session
-            .accept(frame(
-                FrameKind::VideoConfig,
-                FLAG_END,
-                0,
-                &video_config(2).encode(),
-            ))
-            .unwrap();
-        assert!(
-            session
-                .accept(frame(
-                    FrameKind::SelectionResult,
-                    FLAG_END,
-                    id + 1,
-                    &result.encode()
-                ))
-                .is_err()
-        );
-        assert_eq!(
-            session.accept(frame(
+            accept_end(
+                &mut session,
                 FrameKind::SelectionResult,
-                FLAG_END,
                 id,
                 &result.encode()
-            )),
+            )
+            .is_err()
+        );
+        accept_end(
+            &mut session,
+            FrameKind::AudioConfig,
+            0,
+            &AudioConfig {
+                epoch: 2,
+                ..audio_config()
+            }
+            .encode(),
+        )
+        .unwrap();
+        accept_end(
+            &mut session,
+            FrameKind::VideoConfig,
+            0,
+            &video_config(2).encode(),
+        )
+        .unwrap();
+        assert!(
+            accept_end(
+                &mut session,
+                FrameKind::SelectionResult,
+                id + 1,
+                &result.encode()
+            )
+            .is_err()
+        );
+        assert_eq!(
+            accept_end(
+                &mut session,
+                FrameKind::SelectionResult,
+                id,
+                &result.encode()
+            ),
             Ok(SessionAction::Selection { id, result })
         );
         assert!(
-            session
-                .accept(frame(
-                    FrameKind::AudioData,
-                    FLAG_END,
-                    1,
-                    &audio_packet(90_000, 0)
-                ))
-                .is_err()
+            accept_end(
+                &mut session,
+                FrameKind::AudioData,
+                1,
+                &audio_packet(90_000, 0)
+            )
+            .is_err()
         );
         assert!(
-            session
-                .accept(frame(
-                    FrameKind::SelectionResult,
-                    FLAG_END,
-                    id,
-                    &result.encode()
-                ))
-                .is_err()
+            accept_end(
+                &mut session,
+                FrameKind::SelectionResult,
+                id,
+                &result.encode()
+            )
+            .is_err()
         );
         assert_eq!(session.request_chapter(selection).unwrap(), id + 1);
     }
@@ -4758,22 +4666,20 @@ mod tests {
             chapters: 21,
             applied: false,
         };
-        session
-            .accept(frame(
-                FrameKind::SelectionResult,
-                FLAG_END,
-                id,
-                &result.encode(),
-            ))
-            .unwrap();
-        session
-            .accept(frame(
-                FrameKind::AudioData,
-                FLAG_END,
-                1,
-                &audio_packet(90_000, 0),
-            ))
-            .unwrap();
+        accept_end(
+            &mut session,
+            FrameKind::SelectionResult,
+            id,
+            &result.encode(),
+        )
+        .unwrap();
+        accept_end(
+            &mut session,
+            FrameKind::AudioData,
+            1,
+            &audio_packet(90_000, 0),
+        )
+        .unwrap();
         session
             .accept(frame(
                 FrameKind::VideoFrame,
@@ -4790,72 +4696,53 @@ mod tests {
     fn silent_configuration_removes_pcm_credit_and_keeps_epoch_ordering() {
         use dvd_p4_companion_protocol::AudioSetup;
         let mut session = active_session();
-        session
-            .accept(frame(
-                FrameKind::AudioConfig,
-                FLAG_END,
-                0,
-                &audio_config().encode(),
-            ))
-            .unwrap();
+        accept_end(
+            &mut session,
+            FrameKind::AudioConfig,
+            0,
+            &audio_config().encode(),
+        )
+        .unwrap();
         let silent = AudioSetup::Silent { epoch: 2 }.encode();
         assert_eq!(
-            session.accept(frame(FrameKind::AudioConfig, FLAG_END, 0, &silent)),
+            accept_end(&mut session, FrameKind::AudioConfig, 0, &silent),
             Ok(SessionAction::SilentConfig(2))
         );
         assert!(session.initial_audio_credit().is_none());
-        assert!(
-            session
-                .accept(frame(
-                    FrameKind::AudioData,
-                    FLAG_END,
-                    1,
-                    &audio_packet(0, 0)
-                ))
-                .is_err()
-        );
-        assert!(
-            session
-                .accept(frame(FrameKind::AudioConfig, FLAG_END, 0, &silent))
-                .is_err()
-        );
+        assert!(accept_end(&mut session, FrameKind::AudioData, 1, &audio_packet(0, 0)).is_err());
+        assert!(accept_end(&mut session, FrameKind::AudioConfig, 0, &silent).is_err());
         let pcm = AudioConfig {
             epoch: 3,
             ..audio_config()
         };
-        session
-            .accept(frame(FrameKind::AudioConfig, FLAG_END, 0, &pcm.encode()))
-            .unwrap();
+        accept_end(&mut session, FrameKind::AudioConfig, 0, &pcm.encode()).unwrap();
         assert_eq!(session.initial_audio_credit().unwrap().epoch, 3);
     }
 
     #[test]
     fn pending_video_advances_empty_audio_before_full_credit_window() {
         let mut session = active_session();
-        session
-            .accept(frame(
-                FrameKind::AudioConfig,
-                FLAG_END,
-                0,
-                &audio_config().encode(),
-            ))
-            .unwrap();
-        session
-            .accept(frame(
-                FrameKind::VideoConfig,
-                FLAG_END,
-                0,
-                &video_config(1).encode(),
-            ))
-            .unwrap();
-        session
-            .accept(frame(
-                FrameKind::AudioData,
-                FLAG_END,
-                1,
-                &audio_packet(90_000, 0),
-            ))
-            .unwrap();
+        accept_end(
+            &mut session,
+            FrameKind::AudioConfig,
+            0,
+            &audio_config().encode(),
+        )
+        .unwrap();
+        accept_end(
+            &mut session,
+            FrameKind::VideoConfig,
+            0,
+            &video_config(1).encode(),
+        )
+        .unwrap();
+        accept_end(
+            &mut session,
+            FrameKind::AudioData,
+            1,
+            &audio_packet(90_000, 0),
+        )
+        .unwrap();
         session.first_video_pts = Some(90_000);
         session.video.as_mut().unwrap().credit.consume(1).unwrap();
         let mut clock = Clock {
@@ -4885,14 +4772,13 @@ mod tests {
             progressed.pts_90khz,
             "user pause must hold provisional time"
         );
-        session
-            .accept(frame(
-                FrameKind::AudioData,
-                FLAG_END,
-                2,
-                &audio_packet(90_003, 2),
-            ))
-            .unwrap();
+        accept_end(
+            &mut session,
+            FrameKind::AudioData,
+            2,
+            &audio_packet(90_003, 2),
+        )
+        .unwrap();
         clock.monotonic_ns += 1_000_000_000;
         clock.queued_frames = 2;
         assert_eq!(
@@ -4909,14 +4795,13 @@ mod tests {
     #[test]
     fn video_only_intro_needs_no_pcm_anchor_and_configuration_clears_progress() {
         let mut session = active_session();
-        session
-            .accept(frame(
-                FrameKind::AudioConfig,
-                FLAG_END,
-                0,
-                &audio_config().encode(),
-            ))
-            .unwrap();
+        accept_end(
+            &mut session,
+            FrameKind::AudioConfig,
+            0,
+            &audio_config().encode(),
+        )
+        .unwrap();
         session.first_video_pts = Some(180_000);
         let mut clock = Clock {
             epoch: 1,
@@ -4945,9 +4830,7 @@ mod tests {
             epoch: 2,
             ..audio_config()
         };
-        session
-            .accept(frame(FrameKind::AudioConfig, FLAG_END, 0, &next.encode()))
-            .unwrap();
+        accept_end(&mut session, FrameKind::AudioConfig, 0, &next.encode()).unwrap();
         assert!(!session.video_handoff.is_video_clock());
         assert!(session.first_video_pts.is_none());
     }
@@ -4956,37 +4839,25 @@ mod tests {
     fn audio_end_validates_final_sample_and_hands_clock_to_video_after_drain() {
         use dvd_p4_companion_protocol::AudioEnd;
         let mut session = active_session();
-        session
-            .accept(frame(
-                FrameKind::AudioConfig,
-                FLAG_END,
-                0,
-                &audio_config().encode(),
-            ))
-            .unwrap();
-        session
-            .accept(frame(
-                FrameKind::AudioData,
-                FLAG_END,
-                1,
-                &audio_packet(0, 0),
-            ))
-            .unwrap();
+        accept_end(
+            &mut session,
+            FrameKind::AudioConfig,
+            0,
+            &audio_config().encode(),
+        )
+        .unwrap();
+        accept_end(&mut session, FrameKind::AudioData, 1, &audio_packet(0, 0)).unwrap();
         let bad_end = AudioEnd {
             epoch: 1,
             end_sample: 3,
         };
-        assert!(
-            session
-                .accept(frame(FrameKind::AudioEnd, FLAG_END, 0, &bad_end.encode()))
-                .is_err()
-        );
+        assert!(accept_end(&mut session, FrameKind::AudioEnd, 0, &bad_end.encode()).is_err());
         let end = AudioEnd {
             end_sample: 2,
             ..bad_end
         };
         assert_eq!(
-            session.accept(frame(FrameKind::AudioEnd, FLAG_END, 0, &end.encode())),
+            accept_end(&mut session, FrameKind::AudioEnd, 0, &end.encode()),
             Ok(SessionAction::AudioEnd(2))
         );
         let mut clock = Clock {
@@ -5032,16 +4903,7 @@ mod tests {
                 .pts_90khz,
             90_003
         );
-        assert!(
-            session
-                .accept(frame(
-                    FrameKind::AudioData,
-                    FLAG_END,
-                    2,
-                    &audio_packet(3, 2)
-                ))
-                .is_err()
-        );
+        assert!(accept_end(&mut session, FrameKind::AudioData, 2, &audio_packet(3, 2)).is_err());
     }
 
     #[test]
@@ -5052,28 +4914,24 @@ mod tests {
             ..Capabilities::M3
         };
         let mut session = PlaybackSession::announcing(capabilities);
-        session
-            .accept(frame(
-                FrameKind::Hello,
-                FLAG_END,
-                0,
-                &Capabilities::M3.encode(),
-            ))
-            .unwrap();
+        accept_end(
+            &mut session,
+            FrameKind::Hello,
+            0,
+            &Capabilities::M3.encode(),
+        )
+        .unwrap();
         for epoch in [1, 2] {
             let mut audio = audio_config();
             audio.epoch = epoch;
-            session
-                .accept(frame(FrameKind::AudioConfig, FLAG_END, 0, &audio.encode()))
-                .unwrap();
-            session
-                .accept(frame(
-                    FrameKind::VideoConfig,
-                    FLAG_END,
-                    0,
-                    &video_config(epoch).encode(),
-                ))
-                .unwrap();
+            accept_end(&mut session, FrameKind::AudioConfig, 0, &audio.encode()).unwrap();
+            accept_end(
+                &mut session,
+                FrameKind::VideoConfig,
+                0,
+                &video_config(epoch).encode(),
+            )
+            .unwrap();
             assert_eq!(session.initial_audio_credit().unwrap().units, 1536);
             assert_eq!(session.initial_video_credit().unwrap().units, 3);
             assert!(session.release_audio(1).is_err());
@@ -5091,7 +4949,7 @@ mod tests {
             format: SampleFormat::Signed16LittleEndian,
         };
         assert_eq!(
-            session.accept(frame(FrameKind::AudioConfig, FLAG_END, 0, &config.encode())),
+            accept_end(&mut session, FrameKind::AudioConfig, 0, &config.encode()),
             Ok(SessionAction::AudioConfig(config))
         );
         assert_eq!(
@@ -5101,7 +4959,7 @@ mod tests {
         let mut payload = [0_u8; 32];
         encode_audio_data(config, 0, 0, 2, &[0; 8], &mut payload).unwrap();
         assert!(matches!(
-            session.accept(frame(FrameKind::AudioData, FLAG_END, 1, &payload)),
+            accept_end(&mut session, FrameKind::AudioData, 1, &payload),
             Ok(SessionAction::AudioData(AudioData { frames: 2, .. }))
         ));
         assert_eq!(
@@ -5138,14 +4996,14 @@ mod tests {
         ] {
             let mut session = active_session();
             assert_eq!(
-                session.accept(frame(FrameKind::AudioConfig, FLAG_END, 0, &config.encode())),
+                accept_end(&mut session, FrameKind::AudioConfig, 0, &config.encode()),
                 Ok(SessionAction::AudioConfig(config))
             );
             let samples = vec![0x55; 2 * config.bytes_per_frame()];
             let mut payload = vec![0; 24 + samples.len()];
             encode_audio_data(config, 0, 0, 2, &samples, &mut payload).unwrap();
             assert!(matches!(
-                session.accept(frame(FrameKind::AudioData, FLAG_END, 1, &payload)),
+                accept_end(&mut session, FrameKind::AudioData, 1, &payload),
                 Ok(SessionAction::AudioData(AudioData { frames: 2, .. }))
             ));
             assert_eq!(
@@ -5170,9 +5028,7 @@ mod tests {
             display_aspect_num: 4,
             display_aspect_den: 3,
         };
-        session
-            .accept(frame(FrameKind::VideoConfig, FLAG_END, 0, &config.encode()))
-            .unwrap();
+        accept_end(&mut session, FrameKind::VideoConfig, 0, &config.encode()).unwrap();
         let metadata = VideoFrame {
             epoch: 2,
             pts_90khz: 9_000,
@@ -5193,7 +5049,7 @@ mod tests {
         let mut second = [0_u8; 7];
         encode_mmc_data(3, &[4, 5, 6], &mut second).unwrap();
         assert_eq!(
-            session.accept(frame(FrameKind::VideoData, FLAG_END, 1, &second)),
+            accept_end(&mut session, FrameKind::VideoData, 1, &second),
             Ok(SessionAction::VideoReady {
                 frame: metadata,
                 pixels: vec![1, 2, 3, 4, 5, 6],
@@ -5207,7 +5063,7 @@ mod tests {
     fn handshake_and_epoch_order_are_strict() {
         let mut session = PlaybackSession::new();
         assert!(matches!(
-            session.accept(frame(FrameKind::EndStream, FLAG_END, 0, &[0; 8])),
+            accept_end(&mut session, FrameKind::EndStream, 0, &[0; 8]),
             Err(PlaybackProtocolError::InvalidState(_))
         ));
         let mut session = active_session();
@@ -5217,11 +5073,9 @@ mod tests {
             channels: 2,
             format: SampleFormat::Signed16LittleEndian,
         };
-        session
-            .accept(frame(FrameKind::AudioConfig, FLAG_END, 0, &config.encode()))
-            .unwrap();
+        accept_end(&mut session, FrameKind::AudioConfig, 0, &config.encode()).unwrap();
         assert!(matches!(
-            session.accept(frame(FrameKind::AudioConfig, FLAG_END, 0, &config.encode())),
+            accept_end(&mut session, FrameKind::AudioConfig, 0, &config.encode()),
             Err(PlaybackProtocolError::InvalidState(_))
         ));
     }
@@ -5253,14 +5107,13 @@ mod tests {
 
     fn configured_video_session(epoch: u32) -> PlaybackSession {
         let mut session = active_session();
-        session
-            .accept(frame(
-                FrameKind::VideoConfig,
-                FLAG_END,
-                0,
-                &video_config(epoch).encode(),
-            ))
-            .unwrap();
+        accept_end(
+            &mut session,
+            FrameKind::VideoConfig,
+            0,
+            &video_config(epoch).encode(),
+        )
+        .unwrap();
         session
     }
 
@@ -5280,9 +5133,7 @@ mod tests {
         let SessionAction::VideoReady {
             captions: Some(screens),
             ..
-        } = session
-            .accept(frame(FrameKind::VideoData, FLAG_END, 1, &data))
-            .unwrap()
+        } = accept_end(&mut session, FrameKind::VideoData, 1, &data).unwrap()
         else {
             panic!("missing caption snapshot");
         };
@@ -5298,9 +5149,7 @@ mod tests {
             ))
             .unwrap();
         assert!(matches!(
-            session
-                .accept(frame(FrameKind::VideoData, FLAG_END, 2, &data))
-                .unwrap(),
+            accept_end(&mut session, FrameKind::VideoData, 2, &data).unwrap(),
             SessionAction::VideoReady { captions: None, .. }
         ));
         header.pop();
@@ -5333,29 +5182,17 @@ mod tests {
             .accept(frame(FrameKind::VideoFrame, 0, 1, &header))
             .unwrap();
         let yuv = [0, 0, 0, 0, 1, 2, 3, 4, 5, 6];
-        assert!(
-            session
-                .accept(frame(FrameKind::OverlayData, FLAG_END, 1, &[0; 20]))
-                .is_err()
-        );
+        assert!(accept_end(&mut session, FrameKind::OverlayData, 1, &[0; 20]).is_err());
         assert_eq!(
-            session.accept(frame(FrameKind::VideoData, FLAG_END, 1, &yuv)),
+            accept_end(&mut session, FrameKind::VideoData, 1, &yuv),
             Ok(SessionAction::None)
         );
-        assert!(
-            session
-                .accept(frame(FrameKind::OverlayData, FLAG_END, 1, &[0; 12]))
-                .is_err()
-        );
+        assert!(accept_end(&mut session, FrameKind::OverlayData, 1, &[0; 12]).is_err());
         assert_eq!(
             session.accept(frame(FrameKind::OverlayData, 0, 1, &[0; 12])),
             Ok(SessionAction::None)
         );
-        assert!(
-            session
-                .accept(frame(FrameKind::OverlayData, FLAG_END, 1, &[0; 12]))
-                .is_err()
-        );
+        assert!(accept_end(&mut session, FrameKind::OverlayData, 1, &[0; 12]).is_err());
         let mut last = [255; 12];
         last[..4].copy_from_slice(&[8, 0, 0, 0]);
         let SessionAction::VideoReady {
@@ -5363,9 +5200,7 @@ mod tests {
             pixels,
             overlay,
             ..
-        } = session
-            .accept(frame(FrameKind::OverlayData, FLAG_END, 1, &last))
-            .unwrap()
+        } = accept_end(&mut session, FrameKind::OverlayData, 1, &last).unwrap()
         else {
             panic!("incomplete overlay");
         };
@@ -5377,11 +5212,7 @@ mod tests {
                 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255
             ]
         );
-        assert!(
-            session
-                .accept(frame(FrameKind::OverlayData, FLAG_END, 1, &last))
-                .is_err()
-        );
+        assert!(accept_end(&mut session, FrameKind::OverlayData, 1, &last).is_err());
     }
 
     #[test]
@@ -5393,17 +5224,14 @@ mod tests {
             ..Capabilities::M3
         };
         let mut session = PlaybackSession::announcing(capabilities);
-        session
-            .accept(frame(FrameKind::Hello, FLAG_END, 0, &capabilities.encode()))
-            .unwrap();
-        session
-            .accept(frame(
-                FrameKind::VideoConfig,
-                FLAG_END,
-                0,
-                &video_config(1).encode(),
-            ))
-            .unwrap();
+        accept_end(&mut session, FrameKind::Hello, 0, &capabilities.encode()).unwrap();
+        accept_end(
+            &mut session,
+            FrameKind::VideoConfig,
+            0,
+            &video_config(1).encode(),
+        )
+        .unwrap();
         let mut metadata = video_meta(1, 0);
         metadata.picture_flags = VideoFrame::HAS_DVD_OVERLAY;
         let mut header = metadata.encode().to_vec();
@@ -5411,14 +5239,13 @@ mod tests {
         session
             .accept(frame(FrameKind::VideoFrame, 0, 1, &header))
             .unwrap();
-        session
-            .accept(frame(
-                FrameKind::VideoData,
-                FLAG_END,
-                1,
-                &[0, 0, 0, 0, 1, 2, 3, 4, 5, 6],
-            ))
-            .unwrap();
+        accept_end(
+            &mut session,
+            FrameKind::VideoData,
+            1,
+            &[0, 0, 0, 0, 1, 2, 3, 4, 5, 6],
+        )
+        .unwrap();
         let first = [0_u8; 8];
         let mut first_chunk = vec![0, 0, 0, 0];
         first_chunk.extend_from_slice(&first);
@@ -5427,9 +5254,8 @@ mod tests {
             Ok(SessionAction::None)
         );
         let last = [8, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8];
-        let SessionAction::VideoReady { overlay, .. } = session
-            .accept(frame(FrameKind::OverlayData, FLAG_END, 1, &last))
-            .unwrap()
+        let SessionAction::VideoReady { overlay, .. } =
+            accept_end(&mut session, FrameKind::OverlayData, 1, &last).unwrap()
         else {
             panic!("incomplete overlay");
         };
@@ -5442,24 +5268,22 @@ mod tests {
         session
             .accept(frame(FrameKind::VideoFrame, 0, 2, &second_header))
             .unwrap();
-        session
-            .accept(frame(
-                FrameKind::VideoData,
-                FLAG_END,
-                2,
-                &[0, 0, 0, 0, 1, 2, 3, 4, 5, 6],
-            ))
-            .unwrap();
+        accept_end(
+            &mut session,
+            FrameKind::VideoData,
+            2,
+            &[0, 0, 0, 0, 1, 2, 3, 4, 5, 6],
+        )
+        .unwrap();
         let SessionAction::VideoReady {
             overlay: reused, ..
-        } = session
-            .accept(frame(
-                FrameKind::OverlayReuse,
-                FLAG_END,
-                2,
-                &1_u32.to_le_bytes(),
-            ))
-            .unwrap()
+        } = accept_end(
+            &mut session,
+            FrameKind::OverlayReuse,
+            2,
+            &1_u32.to_le_bytes(),
+        )
+        .unwrap()
         else {
             panic!("overlay reuse did not complete the picture");
         };
@@ -5475,21 +5299,20 @@ mod tests {
         session
             .accept(frame(FrameKind::VideoFrame, 0, 4, &second_header))
             .unwrap();
-        session
-            .accept(frame(
-                FrameKind::VideoData,
-                FLAG_END,
-                4,
-                &[0, 0, 0, 0, 1, 2, 3, 4, 5, 6],
-            ))
-            .unwrap();
+        accept_end(
+            &mut session,
+            FrameKind::VideoData,
+            4,
+            &[0, 0, 0, 0, 1, 2, 3, 4, 5, 6],
+        )
+        .unwrap();
         assert!(matches!(
-            session.accept(frame(
+            accept_end(
+                &mut session,
                 FrameKind::OverlayReuse,
-                FLAG_END,
                 4,
-                &3_u32.to_le_bytes(),
-            )),
+                &3_u32.to_le_bytes()
+            ),
             Ok(SessionAction::LostCredit(_))
         ));
         assert_eq!(session.take_overlay_refresh_request(), None);
@@ -5497,18 +5320,17 @@ mod tests {
         session
             .accept(frame(FrameKind::VideoFrame, 0, 5, &second_header))
             .unwrap();
-        session
-            .accept(frame(
-                FrameKind::VideoData,
-                FLAG_END,
-                5,
-                &[0, 0, 0, 0, 1, 2, 3, 4, 5, 6],
-            ))
-            .unwrap();
+        accept_end(
+            &mut session,
+            FrameKind::VideoData,
+            5,
+            &[0, 0, 0, 0, 1, 2, 3, 4, 5, 6],
+        )
+        .unwrap();
         let mut full = vec![0, 0, 0, 0];
         full.extend_from_slice(&overlay);
         assert!(matches!(
-            session.accept(frame(FrameKind::OverlayData, FLAG_END, 5, &full)),
+            accept_end(&mut session, FrameKind::OverlayData, 5, &full),
             Ok(SessionAction::VideoReady { .. })
         ));
         assert_eq!(session.take_overlay_refresh_request(), None);
@@ -5516,21 +5338,20 @@ mod tests {
         session
             .accept(frame(FrameKind::VideoFrame, 0, 6, &second_header))
             .unwrap();
-        session
-            .accept(frame(
-                FrameKind::VideoData,
-                FLAG_END,
-                6,
-                &[0, 0, 0, 0, 1, 2, 3, 4, 5, 6],
-            ))
-            .unwrap();
+        accept_end(
+            &mut session,
+            FrameKind::VideoData,
+            6,
+            &[0, 0, 0, 0, 1, 2, 3, 4, 5, 6],
+        )
+        .unwrap();
         assert!(matches!(
-            session.accept(frame(
+            accept_end(
+                &mut session,
                 FrameKind::OverlayReuse,
-                FLAG_END,
                 6,
-                &5_u32.to_le_bytes(),
-            )),
+                &5_u32.to_le_bytes()
+            ),
             Ok(SessionAction::VideoReady { .. })
         ));
     }
@@ -5551,23 +5372,20 @@ mod tests {
         session
             .accept(frame(FrameKind::VideoFrame, 0, 1, &header))
             .unwrap();
-        session
-            .accept(frame(
-                FrameKind::VideoData,
-                FLAG_END,
-                1,
-                &[0, 0, 0, 0, 1, 2, 3, 4, 5, 6],
-            ))
-            .unwrap();
-        let SessionAction::VideoReady { overlay, .. } = session
-            .accept(frame(
-                FrameKind::OverlayData,
-                FLAG_END,
-                1,
-                &[0, 0, 0, 0, 11, 12, 13, 14, 21, 22, 23, 24],
-            ))
-            .unwrap()
-        else {
+        accept_end(
+            &mut session,
+            FrameKind::VideoData,
+            1,
+            &[0, 0, 0, 0, 1, 2, 3, 4, 5, 6],
+        )
+        .unwrap();
+        let SessionAction::VideoReady { overlay, .. } = accept_end(
+            &mut session,
+            FrameKind::OverlayData,
+            1,
+            &[0, 0, 0, 0, 11, 12, 13, 14, 21, 22, 23, 24],
+        )
+        .unwrap() else {
             panic!("incomplete rectangle")
         };
         assert_eq!(
@@ -5582,15 +5400,13 @@ mod tests {
                 &video_meta(2, 3600).encode(),
             ))
             .unwrap();
-        let SessionAction::VideoReady { overlay, .. } = session
-            .accept(frame(
-                FrameKind::VideoData,
-                FLAG_END,
-                2,
-                &[0, 0, 0, 0, 1, 2, 3, 4, 5, 6],
-            ))
-            .unwrap()
-        else {
+        let SessionAction::VideoReady { overlay, .. } = accept_end(
+            &mut session,
+            FrameKind::VideoData,
+            2,
+            &[0, 0, 0, 0, 1, 2, 3, 4, 5, 6],
+        )
+        .unwrap() else {
             panic!("incomplete clear picture")
         };
         assert!(overlay.is_empty());
@@ -5623,7 +5439,7 @@ mod tests {
     #[derive(Debug, Default)]
     struct Driven {
         resyncs: u64,
-        released_video: u32,
+        released_video: Vec<Credit>,
         refunded: u32,
         pictures: u32,
         storm: bool,
@@ -5660,7 +5476,7 @@ mod tests {
             }
             if let Some(scan_from) = drop_from {
                 if let Some(credit) = session.recover_after_drop() {
-                    result.released_video += credit.units;
+                    result.released_video.push(credit);
                 }
                 decoder.reset();
                 result.resyncs += 1;
@@ -5675,49 +5491,6 @@ mod tests {
             }
         }
         result
-    }
-
-    #[test]
-    fn recover_after_drop_returns_pending_credit_and_admits_the_next_picture() {
-        let mut session = configured_video_session(2);
-        assert_eq!(
-            session.accept(frame(
-                FrameKind::VideoFrame,
-                0,
-                1,
-                &video_meta(2, 9_000).encode()
-            )),
-            Ok(SessionAction::None)
-        );
-        assert_eq!(
-            session.recover_after_drop(),
-            Some(Credit {
-                stream: CreditStream::Video,
-                epoch: 2,
-                units: 1,
-            })
-        );
-        assert_eq!(
-            session.accept(frame(
-                FrameKind::VideoFrame,
-                0,
-                2,
-                &video_meta(2, 12_000).encode()
-            )),
-            Ok(SessionAction::None)
-        );
-        let mut data = [0_u8; 10];
-        let length = encode_mmc_data(0, &[10, 20, 30, 40, 50, 60], &mut data).unwrap();
-        assert!(matches!(
-            session.accept(frame(FrameKind::VideoData, FLAG_END, 2, &data[..length])),
-            Ok(SessionAction::VideoReady { .. })
-        ));
-    }
-
-    #[test]
-    fn recover_after_drop_without_a_pending_picture_returns_no_credit() {
-        let mut session = configured_video_session(2);
-        assert_eq!(session.recover_after_drop(), None);
     }
 
     #[test]
@@ -5737,7 +5510,7 @@ mod tests {
             ),
         };
         assert!(matches!(
-            session.accept(frame(FrameKind::MmcRequest, FLAG_END, 3, &request.encode())),
+            accept_end(&mut session, FrameKind::MmcRequest, 3, &request.encode()),
             Ok(SessionAction::MmcReady { .. })
         ));
         assert!(!session.expects_peer_frames());
@@ -5745,9 +5518,7 @@ mod tests {
         let length =
             dvd_p4_companion_protocol::encode_error(ErrorCode::LocalIo, "drive", &mut payload)
                 .unwrap();
-        session
-            .accept(frame(FrameKind::Error, FLAG_END, 0, &payload[..length]))
-            .unwrap();
+        accept_end(&mut session, FrameKind::Error, 0, &payload[..length]).unwrap();
         assert!(!session.expects_peer_frames());
     }
 
@@ -5764,14 +5535,13 @@ mod tests {
             ))
             .unwrap();
         assert!(session.expects_peer_frames());
-        session
-            .accept(frame(
-                FrameKind::VideoData,
-                FLAG_END,
-                1,
-                &[0, 0, 0, 0, 1, 2, 3, 4, 5, 6],
-            ))
-            .unwrap();
+        accept_end(
+            &mut session,
+            FrameKind::VideoData,
+            1,
+            &[0, 0, 0, 0, 1, 2, 3, 4, 5, 6],
+        )
+        .unwrap();
         assert!(!session.expects_peer_frames());
         session.release_video(1).unwrap();
         assert!(session.expects_peer_frames());
@@ -5780,23 +5550,15 @@ mod tests {
     #[test]
     fn queued_pcm_suspends_peer_watchdog_until_credit_returns() {
         let mut session = active_session();
-        session
-            .accept(frame(
-                FrameKind::AudioConfig,
-                FLAG_END,
-                0,
-                &audio_config().encode(),
-            ))
-            .unwrap();
+        accept_end(
+            &mut session,
+            FrameKind::AudioConfig,
+            0,
+            &audio_config().encode(),
+        )
+        .unwrap();
         assert!(session.expects_peer_frames());
-        session
-            .accept(frame(
-                FrameKind::AudioData,
-                FLAG_END,
-                1,
-                &audio_packet(0, 0),
-            ))
-            .unwrap();
+        accept_end(&mut session, FrameKind::AudioData, 1, &audio_packet(0, 0)).unwrap();
         assert!(!session.expects_peer_frames());
         session.release_audio(2).unwrap();
         assert!(session.expects_peer_frames());
@@ -5815,7 +5577,7 @@ mod tests {
             selected: 1,
         };
         assert_eq!(
-            session.accept(frame(FrameKind::MenuState, FLAG_END, 0, &state.encode())),
+            accept_end(&mut session, FrameKind::MenuState, 0, &state.encode()),
             Ok(SessionAction::MenuState(state))
         );
         assert!(!session.expects_peer_frames());
@@ -5830,9 +5592,7 @@ mod tests {
             waiting: false,
             ..state
         };
-        session
-            .accept(frame(FrameKind::MenuState, FLAG_END, 0, &active.encode()))
-            .unwrap();
+        accept_end(&mut session, FrameKind::MenuState, 0, &active.encode()).unwrap();
         assert!(session.expects_peer_frames());
     }
 
@@ -5848,9 +5608,7 @@ mod tests {
             count: 1,
             selected: 1,
         };
-        session
-            .accept(frame(FrameKind::MenuState, FLAG_END, 0, &state.encode()))
-            .unwrap();
+        accept_end(&mut session, FrameKind::MenuState, 0, &state.encode()).unwrap();
         let mut chunk = [0_u8; 24];
         chunk[..4].copy_from_slice(&3_u32.to_le_bytes());
         chunk[4..12].copy_from_slice(
@@ -5869,23 +5627,17 @@ mod tests {
             Ok(SessionAction::None)
         );
         chunk[12..16].copy_from_slice(&5_u32.to_le_bytes());
-        assert!(
-            session
-                .accept(frame(FrameKind::MenuOverlay, FLAG_END, 0, &chunk))
-                .is_err()
-        );
+        assert!(accept_end(&mut session, FrameKind::MenuOverlay, 0, &chunk).is_err());
         assert_eq!(session.recover_after_drop(), None);
         chunk[12..16].copy_from_slice(&4_u32.to_le_bytes());
         assert_eq!(
-            session.accept(frame(FrameKind::MenuOverlay, FLAG_END, 0, &chunk)),
+            accept_end(&mut session, FrameKind::MenuOverlay, 0, &chunk),
             Ok(SessionAction::None)
         );
 
         let mut session = configured_video_session(3);
         session.host_capabilities.features |= dvd_p4_companion_protocol::features::MENU_INPUT;
-        session
-            .accept(frame(FrameKind::MenuState, FLAG_END, 0, &state.encode()))
-            .unwrap();
+        accept_end(&mut session, FrameKind::MenuState, 0, &state.encode()).unwrap();
         chunk[12..16].copy_from_slice(&0_u32.to_le_bytes());
         assert_eq!(
             session.accept(frame(FrameKind::MenuOverlay, 0, 0, &chunk)),
@@ -5897,7 +5649,7 @@ mod tests {
         expected[4..8].copy_from_slice(&[1, 2, 3, 255]);
         expected[12..16].copy_from_slice(&[4, 5, 6, 255]);
         assert_eq!(
-            session.accept(frame(FrameKind::MenuOverlay, FLAG_END, 0, &chunk)),
+            accept_end(&mut session, FrameKind::MenuOverlay, 0, &chunk),
             Ok(SessionAction::MenuOverlay {
                 epoch: 3,
                 pixels: expected,
@@ -5905,11 +5657,7 @@ mod tests {
             })
         );
         chunk[..4].copy_from_slice(&2_u32.to_le_bytes());
-        assert!(
-            session
-                .accept(frame(FrameKind::MenuOverlay, FLAG_END, 0, &chunk))
-                .is_err()
-        );
+        assert!(accept_end(&mut session, FrameKind::MenuOverlay, 0, &chunk).is_err());
     }
 
     #[test]
@@ -5926,14 +5674,14 @@ mod tests {
             ),
         };
         assert_eq!(
-            session.accept(frame(FrameKind::MmcRequest, FLAG_END, 3, &request.encode())),
+            accept_end(&mut session, FrameKind::MmcRequest, 3, &request.encode()),
             Ok(SessionAction::None)
         );
         assert_eq!(session.recover_after_drop(), None);
         let mut chunk = [0_u8; 8];
         let length = encode_mmc_data(0, &[1, 2, 3, 4], &mut chunk).unwrap();
         assert!(matches!(
-            session.accept(frame(FrameKind::MmcData, FLAG_END, 3, &chunk[..length])),
+            accept_end(&mut session, FrameKind::MmcData, 3, &chunk[..length]),
             Err(PlaybackProtocolError::InvalidState(_))
         ));
     }
@@ -6005,7 +5753,7 @@ mod tests {
         assert_eq!(driven.fatal, None);
         assert!(!driven.storm);
         assert_eq!(driven.resyncs, 1);
-        assert_eq!(driven.released_video, 0);
+        assert!(driven.released_video.is_empty());
         assert_eq!(driven.refunded, 1);
         assert_eq!(driven.pictures, 2);
     }
@@ -6053,7 +5801,15 @@ mod tests {
         assert_eq!(driven.fatal, None);
         assert!(!driven.storm);
         assert_eq!(driven.resyncs, 1);
-        assert_eq!(driven.released_video, 1);
+        assert_eq!(
+            driven.released_video,
+            [Credit {
+                stream: CreditStream::Video,
+                epoch: 2,
+                units: 1
+            }]
+        );
+        assert_eq!(session.recover_after_drop(), None);
         assert_eq!(driven.refunded, 0);
         assert_eq!(driven.pictures, 1);
     }
@@ -6100,48 +5856,6 @@ mod tests {
         assert_eq!(session.release_video(1).map(|credit| credit.units), Ok(1));
         assert!(matches!(
             session.release_video(1),
-            Err(PlaybackProtocolError::Credit(
-                CreditError::OverReleased { .. }
-            ))
-        ));
-    }
-
-    #[test]
-    fn a_lost_audio_packet_is_charged_to_the_window_as_silence() {
-        let mut session = active_session();
-        session
-            .accept(frame(
-                FrameKind::AudioConfig,
-                FLAG_END,
-                0,
-                &audio_config().encode(),
-            ))
-            .unwrap();
-        assert!(matches!(
-            session.accept(frame(
-                FrameKind::AudioData,
-                FLAG_END,
-                1,
-                &audio_packet(0, 0)
-            )),
-            Ok(SessionAction::AudioData(AudioData { frames: 2, .. }))
-        ));
-        assert!(matches!(
-            session.accept(frame(
-                FrameKind::AudioData,
-                FLAG_END,
-                3,
-                &audio_packet(11, 6)
-            )),
-            Ok(SessionAction::AudioData(AudioData {
-                frames: 2,
-                first_sample: 6,
-                ..
-            }))
-        ));
-        assert_eq!(session.release_audio(8).map(|credit| credit.units), Ok(8));
-        assert!(matches!(
-            session.release_audio(1),
             Err(PlaybackProtocolError::Credit(
                 CreditError::OverReleased { .. }
             ))

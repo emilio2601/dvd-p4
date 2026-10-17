@@ -315,6 +315,12 @@ mod usb_cdc {
     #[derive(Clone, Copy)]
     pub struct UsbCdc;
     impl UsbCdc {
+        pub fn try_read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            panic!("board access")
+        }
+        pub fn wait_readable_tick(&self) {
+            panic!("board access")
+        }
         pub fn install() -> io::Result<Self> {
             panic!("board access is forbidden in host tests")
         }
