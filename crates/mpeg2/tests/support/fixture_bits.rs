@@ -1,6 +1,9 @@
 // Test-only packing. Callers supply independent literal syntax and expected values.
 #![allow(dead_code)] // Each integration test uses only the operations it needs.
 
+extern crate alloc;
+use alloc::vec::Vec;
+
 #[derive(Debug, Default)]
 pub struct FixtureBits {
     pub bytes: Vec<u8>,
@@ -28,12 +31,11 @@ impl FixtureBits {
         self.push(value, width);
     }
 
-    pub fn finish_padded(self) -> Vec<u8> {
-        self.bytes
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
     }
 
-    pub fn finish_aligned(self) -> Vec<u8> {
-        assert!(self.bit_len.is_multiple_of(8));
+    pub fn finish_padded(self) -> Vec<u8> {
         self.bytes
     }
 }

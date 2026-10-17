@@ -327,3 +327,271 @@ where
         self.future = Some(next);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        CodedFrameSyntax, CodedPictureInfo, CodedPictureRange, FieldParity, FrameLayout,
+        IntraDcPrecision, PictureCodingExtension, PictureCodingFlags, PictureCodingType,
+        PictureDuration, PictureHeader, PictureStructure, PresentationCadence, PresentationInfo,
+        TimeCode,
+    };
+    use alloc::{vec, vec::Vec};
+
+    fn picture(temporal_reference: u16, coding_type: PictureCodingType) -> DecodedFrame<Vec<u8>> {
+        DecodedFrame {
+            syntax: CodedFrameSyntax::frame(CodedPictureInfo {
+                header: PictureHeader {
+                    position: StreamPosition::byte(0),
+                    temporal_reference,
+                    coding_type,
+                    vbv_delay: 0xffff,
+                    extra_information_bytes: 0,
+                },
+                coding: PictureCodingExtension {
+                    position: StreamPosition::byte(0),
+                    f_code: [[1; 2]; 2],
+                    intra_dc_precision: IntraDcPrecision::EightBit,
+                    picture_structure: PictureStructure::Frame,
+                    flags: PictureCodingFlags::from_test_bits(0),
+                    composite_display: None,
+                },
+                slice_count: 1,
+                source_range: CodedPictureRange { start: 0, end: 1 },
+            })
+            .unwrap(),
+            layout: FrameLayout {
+                visible_width: 16,
+                visible_height: 16,
+                coded_width: 16,
+                coded_height: 16,
+                y_stride: 16,
+                chroma_stride: 8,
+                cb_offset: 256,
+                cr_offset: 320,
+                allocation_len: 384,
+            },
+            frame: vec![
+                u8::try_from(temporal_reference)
+                    .expect("fixture temporal reference fits a byte");
+                384
+            ],
+            presentation: PresentationInfo {
+                cadence: PresentationCadence::ProgressiveFrames { count: 1 },
+                duration: PictureDuration {
+                    numerator: 1,
+                    denominator: 25,
+                },
+            },
+        }
+    }
+    fn emitted_picture_order(events: &[VideoEvent<Vec<u8>>]) -> Vec<u16> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                VideoEvent::Frame(picture) => {
+                    Some(picture.syntax.first_picture().header.temporal_reference)
+                }
+                VideoEvent::FormatChanged(_) | VideoEvent::StreamEnded { .. } => None,
+            })
+            .collect()
+    }
+
+    fn with_interlaced_cadence(
+        mut picture: DecodedFrame<Vec<u8>>,
+        first: FieldParity,
+        count: u8,
+    ) -> DecodedFrame<Vec<u8>> {
+        picture.presentation.cadence = PresentationCadence::InterlacedFields {
+            first,
+            count,
+            progressive_frame: count == 3,
+        };
+        picture
+    }
+
+    #[test]
+    fn a_next_anchor_emits_and_rotates_the_previous_future() {
+        let mut reorder = AnchorReorder::new();
+        let mut events = Vec::new();
+
+        for (temporal_reference, coding_type) in [
+            (0, PictureCodingType::I),
+            (3, PictureCodingType::P),
+            (1, PictureCodingType::B),
+            (2, PictureCodingType::B),
+            (6, PictureCodingType::P),
+        ] {
+            reorder
+                .checked_complete_frame(picture(temporal_reference, coding_type), &mut |event| {
+                    events.push(event);
+                })
+                .expect("picture has the required anchors");
+        }
+
+        assert_eq!(emitted_picture_order(&events), [0, 1, 2, 3]);
+        let references = reorder.b_references().expect("rotated pair is available");
+        assert_eq!(references.past.expect("past anchor")[0], 3);
+        assert_eq!(references.future[0], 6);
+        reorder.end(
+            StreamPosition::byte(100),
+            StreamEndReason::SequenceEndCode,
+            &mut |_| {},
+        );
+        assert!(matches!(
+            reorder.p_reference(),
+            Err(ReferenceError::PreviousAnchorUnavailable)
+        ));
+    }
+
+    #[test]
+    fn closed_and_broken_gops_withhold_the_pre_gop_past_anchor() {
+        for (closed_gop, broken_link) in [(true, false), (false, true)] {
+            let mut reorder = AnchorReorder::new();
+            reorder
+                .checked_complete_frame(picture(9, PictureCodingType::P), &mut |_| {})
+                .expect("old anchor completes");
+            reorder.group(GroupHeader {
+                position: StreamPosition::byte(10),
+                time_code: TimeCode {
+                    drop_frame: false,
+                    hours: 0,
+                    minutes: 0,
+                    seconds: 0,
+                    pictures: 0,
+                },
+                closed_gop,
+                broken_link,
+            });
+            reorder
+                .checked_complete_frame(picture(2, PictureCodingType::I), &mut |_| {})
+                .expect("new I completes");
+
+            let references = reorder.b_references().expect("future I is available");
+            assert!(references.past.is_none());
+        }
+    }
+
+    #[test]
+    fn changed_format_flushes_the_old_delayed_anchor_first() {
+        let mut reorder = AnchorReorder::new();
+        let format = VideoFormat {
+            layout: picture(0, PictureCodingType::I).layout,
+            aspect_ratio: crate::AspectRatio::Ratio4By3,
+            frame_rate: crate::ExactFrameRate {
+                numerator: 25,
+                denominator: 1,
+            },
+            progressive_sequence: true,
+            chroma_format: crate::ChromaFormat::Chroma420,
+            sequence_display: None,
+        };
+        let mut events = Vec::new();
+        reorder.sequence(format, false, &mut |event| events.push(event));
+        reorder
+            .checked_complete_frame(picture(0, PictureCodingType::I), &mut |event| {
+                events.push(event);
+            })
+            .expect("I completes");
+        let mut changed = format;
+        changed.frame_rate.numerator = 30;
+        reorder.sequence(changed, false, &mut |event| events.push(event));
+        assert!(
+            matches!(events[1], VideoEvent::Frame(ref value) if value.syntax.first_picture().header.temporal_reference == 0)
+        );
+        assert!(matches!(events[2], VideoEvent::FormatChanged(value) if value == changed));
+        reorder
+            .checked_complete_frame(picture(1, PictureCodingType::P), &mut |event| {
+                events.push(event);
+            })
+            .expect("P completes");
+
+        assert!(matches!(events[0], VideoEvent::FormatChanged(value) if value == format));
+        assert_eq!(emitted_picture_order(&events), [0]);
+    }
+
+    #[test]
+    fn sequence_end_flushes_a_delayed_anchor_across_a_cadence_break() {
+        let mut reorder = AnchorReorder::new();
+        let mut events = Vec::new();
+        reorder
+            .checked_complete_frame(
+                with_interlaced_cadence(picture(0, PictureCodingType::I), FieldParity::Top, 2),
+                &mut |event| events.push(event),
+            )
+            .expect("first anchor completes");
+        reorder
+            .checked_complete_frame(
+                with_interlaced_cadence(picture(1, PictureCodingType::P), FieldParity::Bottom, 2),
+                &mut |event| events.push(event),
+            )
+            .expect("second anchor delays after publishing the first");
+
+        reorder.end(
+            StreamPosition::byte(100),
+            StreamEndReason::SequenceEndCode,
+            &mut |event| events.push(event),
+        );
+
+        assert_eq!(emitted_picture_order(&events), [0, 1]);
+        assert!(matches!(
+            events.last(),
+            Some(VideoEvent::StreamEnded { .. })
+        ));
+    }
+
+    #[test]
+    fn three_field_picture_inverts_the_required_next_first_field() {
+        let mut reorder = AnchorReorder::new();
+        let mut events = Vec::new();
+        reorder
+            .checked_complete_frame(
+                with_interlaced_cadence(picture(0, PictureCodingType::I), FieldParity::Top, 3),
+                &mut |event| events.push(event),
+            )
+            .expect("first anchor completes");
+        reorder
+            .checked_complete_frame(
+                with_interlaced_cadence(picture(1, PictureCodingType::P), FieldParity::Bottom, 2),
+                &mut |event| events.push(event),
+            )
+            .expect("three output fields make bottom the next valid first field");
+        reorder.end(
+            StreamPosition::byte(100),
+            StreamEndReason::SequenceEndCode,
+            &mut |event| events.push(event),
+        );
+
+        assert_eq!(emitted_picture_order(&events), [0, 1]);
+    }
+
+    #[test]
+    fn b_picture_cadence_break_passes_through_in_presentation_order() {
+        let mut reorder = AnchorReorder::new();
+        let mut events = Vec::new();
+        for (temporal_reference, coding_type) in
+            [(0, PictureCodingType::I), (2, PictureCodingType::P)]
+        {
+            reorder
+                .checked_complete_frame(
+                    with_interlaced_cadence(
+                        picture(temporal_reference, coding_type),
+                        FieldParity::Top,
+                        2,
+                    ),
+                    &mut |event| events.push(event),
+                )
+                .expect("anchor completes");
+        }
+
+        reorder
+            .checked_complete_frame(
+                with_interlaced_cadence(picture(1, PictureCodingType::B), FieldParity::Bottom, 2),
+                &mut |event| events.push(event),
+            )
+            .expect("a bottom-first B picture after a top-ending I is an authored cadence break");
+
+        assert_eq!(emitted_picture_order(&events), [0, 1]);
+    }
+}

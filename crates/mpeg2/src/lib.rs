@@ -393,3 +393,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/support/fixture_bits.rs"]
+mod fixture_bits;

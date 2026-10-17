@@ -1836,7 +1836,6 @@ mod lookup_tests {
 
 #[cfg(test)]
 mod fused_intra_tests {
-    use alloc::vec::Vec;
 
     use super::{
         decode_intra_block_with_options_from_reader_profiled,
@@ -1848,32 +1847,7 @@ mod fused_intra_tests {
         QuantizerScaleType, inverse_quantize_intra_block,
     };
 
-    #[derive(Default)]
-    struct FixtureBits {
-        bytes: Vec<u8>,
-        bit_len: usize,
-    }
-
-    impl FixtureBits {
-        fn push(&mut self, value: u32, width: u8) {
-            for shift in (0..width).rev() {
-                if self.bit_len.is_multiple_of(8) {
-                    self.bytes.push(0);
-                }
-                if ((value >> shift) & 1) != 0 {
-                    self.bytes[self.bit_len / 8] |= 1 << (7 - self.bit_len % 8);
-                }
-                self.bit_len += 1;
-            }
-        }
-
-        fn finish_padded(mut self) -> Vec<u8> {
-            while !self.bit_len.is_multiple_of(8) {
-                self.push(0, 1);
-            }
-            self.bytes
-        }
-    }
+    use crate::fixture_bits::FixtureBits;
 
     fn assert_matches_scalar(
         payload: &[u8],

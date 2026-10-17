@@ -838,24 +838,23 @@ mod tests {
         assert_lookup_matches_scalar(&MOTION_CODE_LOOKUP, MOTION_CODE_TABLE);
     }
 
-    #[derive(Default)]
-    struct FixtureBits {
-        bytes: [u8; 8],
-        bit_len: usize,
+    use crate::fixture_bits::FixtureBits;
+
+    fn vector(horizontal: i16, vertical: i16) -> MotionVector {
+        MotionVector {
+            horizontal,
+            vertical,
+        }
     }
 
-    impl FixtureBits {
-        fn push(&mut self, value: u32, width: u8) {
-            for shift in (0..width).rev() {
-                if ((value >> shift) & 1) != 0 {
-                    self.bytes[self.bit_len / 8] |= 1 << (7 - self.bit_len % 8);
-                }
-                self.bit_len += 1;
-            }
-        }
-
-        fn as_bytes(&self) -> &[u8] {
-            &self.bytes[..self.bit_len.div_ceil(8)]
+    fn unit(payload: &[u8]) -> StartCodeUnit<'_> {
+        StartCodeUnit {
+            start_code: StartCode {
+                prefix_offset: 96,
+                code: 1,
+                payload_offset: 100,
+            },
+            payload,
         }
     }
 
@@ -894,7 +893,7 @@ mod tests {
                 if magnitude != 0 {
                     bits.push(u32::from(negative), 1);
                 }
-                let mut reader = BitReader::new(bits.as_bytes());
+                let mut reader = BitReader::new(&bits.bytes);
                 let decoded = read_motion_component(&mut reader, 100, 1)
                     .expect("independent Table B.10 code is valid");
                 let signed = i8::try_from(magnitude).expect("fixture magnitude fits i8");
@@ -963,22 +962,9 @@ mod tests {
     #[test]
     fn concealment_marker_failure_does_not_commit_pmv_state() {
         let payload = [0b0101_0000]; // +1 horizontal, zero vertical, marker zero
-        let unit = StartCodeUnit {
-            start_code: StartCode {
-                prefix_offset: 96,
-                code: 1,
-                payload_offset: 100,
-            },
-            payload: &payload,
-        };
+        let unit = unit(&payload);
         let mut pmv = PmvState::default();
-        pmv.update_frame(
-            MotionDirection::Forward,
-            MotionVector {
-                horizontal: 7,
-                vertical: -3,
-            },
-        );
+        pmv.update_frame(MotionDirection::Forward, vector(7, -3));
         let original = pmv;
         assert_eq!(
             consume_concealment_motion_vector(
@@ -1004,38 +990,19 @@ mod tests {
         // First vector is (+1, 0), then the second has two zero differentials.
         // Both independently transcribed marker bits are one.
         let payload = [0b0101_1111];
-        let unit = StartCodeUnit {
-            start_code: StartCode {
-                prefix_offset: 96,
-                code: 1,
-                payload_offset: 100,
-            },
-            payload: &payload,
-        };
+        let unit = unit(&payload);
         let f_code = FrameMotionFCode::new(1, 1).expect("usable f_code");
         let mut pmv = PmvState::default();
 
         let next = consume_concealment_motion_vector(unit, 0, f_code, &mut pmv)
             .expect("first concealment vector and marker are complete");
         assert_eq!(next, 5);
-        assert_eq!(
-            pmv.primary(MotionDirection::Forward),
-            MotionVector {
-                horizontal: 1,
-                vertical: 0,
-            }
-        );
+        assert_eq!(pmv.primary(MotionDirection::Forward), vector(1, 0));
 
         let next = consume_concealment_motion_vector(unit, next, f_code, &mut pmv)
             .expect("second concealment vector and marker are complete");
         assert_eq!(next, 8);
-        assert_eq!(
-            pmv.primary(MotionDirection::Forward),
-            MotionVector {
-                horizontal: 1,
-                vertical: 0,
-            }
-        );
+        assert_eq!(pmv.primary(MotionDirection::Forward), vector(1, 0));
     }
 
     #[test]
@@ -1043,59 +1010,27 @@ mod tests {
         // First: top selector, (+1,0), marker. Second: bottom selector,
         // zero differentials, marker. The selector does not alter PMV carry.
         let payload = [0b0010_1111, 0b1100_0000];
-        let unit = StartCodeUnit {
-            start_code: StartCode {
-                prefix_offset: 96,
-                code: 1,
-                payload_offset: 100,
-            },
-            payload: &payload,
-        };
+        let unit = unit(&payload);
         let f_code = FrameMotionFCode::new(1, 1).expect("usable f_code");
         let mut pmv = PmvState::default();
 
         let next = consume_field_concealment_motion_vector(unit, 0, f_code, &mut pmv)
             .expect("first field concealment vector");
         assert_eq!(next, 6);
-        assert_eq!(
-            pmv.primary(MotionDirection::Forward),
-            MotionVector {
-                horizontal: 1,
-                vertical: 0,
-            }
-        );
+        assert_eq!(pmv.primary(MotionDirection::Forward), vector(1, 0));
 
         let next = consume_field_concealment_motion_vector(unit, next, f_code, &mut pmv)
             .expect("second field concealment vector");
         assert_eq!(next, 10);
-        assert_eq!(
-            pmv.primary(MotionDirection::Forward),
-            MotionVector {
-                horizontal: 1,
-                vertical: 0,
-            }
-        );
+        assert_eq!(pmv.primary(MotionDirection::Forward), vector(1, 0));
     }
 
     #[test]
     fn field_concealment_marker_failure_does_not_commit_pmv() {
         let payload = [0b0110_0000]; // top selector, zero vector, marker zero
-        let unit = StartCodeUnit {
-            start_code: StartCode {
-                prefix_offset: 96,
-                code: 1,
-                payload_offset: 100,
-            },
-            payload: &payload,
-        };
+        let unit = unit(&payload);
         let mut pmv = PmvState::default();
-        pmv.update_frame(
-            MotionDirection::Forward,
-            MotionVector {
-                horizontal: 3,
-                vertical: -2,
-            },
-        );
+        pmv.update_frame(MotionDirection::Forward, vector(3, -2));
         let original = pmv;
 
         assert_eq!(
@@ -1120,14 +1055,7 @@ mod tests {
     #[test]
     fn truncated_field_concealment_marker_reports_first_missing_bit() {
         let payload = [0b0000_0011]; // at bit 5: top selector and zero vector
-        let unit = StartCodeUnit {
-            start_code: StartCode {
-                prefix_offset: 96,
-                code: 1,
-                payload_offset: 100,
-            },
-            payload: &payload,
-        };
+        let unit = unit(&payload);
         let mut pmv = PmvState::default();
 
         assert_eq!(
@@ -1151,14 +1079,7 @@ mod tests {
     fn frame_vectors_keep_forward_and_backward_predictors_independent() {
         // Forward is (+1, 0), followed by backward (-1, 0).
         let payload = [0b0101_0111];
-        let unit = StartCodeUnit {
-            start_code: StartCode {
-                prefix_offset: 96,
-                code: 1,
-                payload_offset: 100,
-            },
-            payload: &payload,
-        };
+        let unit = unit(&payload);
         let f_code = FrameMotionFCode::new(1, 1).expect("usable f_code");
         let mut pmv = PmvState::default();
 
@@ -1170,20 +1091,8 @@ mod tests {
                 .expect("complete backward vector");
 
         assert_eq!(next, 8);
-        assert_eq!(
-            forward,
-            MotionVector {
-                horizontal: 1,
-                vertical: 0
-            }
-        );
-        assert_eq!(
-            backward,
-            MotionVector {
-                horizontal: -1,
-                vertical: 0
-            }
-        );
+        assert_eq!(forward, vector(1, 0));
+        assert_eq!(backward, vector(-1, 0));
         assert_eq!(pmv.primary(MotionDirection::Forward), forward);
         assert_eq!(pmv.primary(MotionDirection::Backward), backward);
     }
@@ -1193,14 +1102,7 @@ mod tests {
         // Establish independent predictors, then provide a complete +1
         // horizontal differential and an incomplete vertical VLC.
         let payload = [0b0101_0111, 0b0100_0000];
-        let unit = StartCodeUnit {
-            start_code: StartCode {
-                prefix_offset: 96,
-                code: 1,
-                payload_offset: 100,
-            },
-            payload: &payload,
-        };
+        let unit = unit(&payload);
         let f_code = FrameMotionFCode::new(1, 1).expect("usable f_code");
         let mut pmv = PmvState::default();
         let (_, next) =
@@ -1229,14 +1131,7 @@ mod tests {
     #[test]
     fn truncated_residual_does_not_commit_pmv_state() {
         let payload = [0b0100_0000]; // +1 horizontal with only five residual bits left
-        let unit = StartCodeUnit {
-            start_code: StartCode {
-                prefix_offset: 96,
-                code: 1,
-                payload_offset: 100,
-            },
-            payload: &payload,
-        };
+        let unit = unit(&payload);
         let mut pmv = PmvState::default();
         let original = pmv;
         assert!(matches!(
@@ -1257,22 +1152,9 @@ mod tests {
         // The primary PMV starts at -1 frame half-sample, so floor(-1/2) is
         // -1 field half-sample and the stored PMV becomes -2.
         let payload = [0b0111_1100];
-        let unit = StartCodeUnit {
-            start_code: StartCode {
-                prefix_offset: 96,
-                code: 1,
-                payload_offset: 100,
-            },
-            payload: &payload,
-        };
+        let unit = unit(&payload);
         let mut pmv = PmvState::default();
-        pmv.vectors[MotionDirection::Forward.index()] = [
-            MotionVector {
-                horizontal: 0,
-                vertical: -1,
-            },
-            MotionVector::default(),
-        ];
+        pmv.vectors[MotionDirection::Forward.index()] = [vector(0, -1), MotionVector::default()];
 
         let (motion, next) = consume_frame_picture_motion(
             unit,
@@ -1290,10 +1172,7 @@ mod tests {
             FramePictureMotion::Field([
                 super::SelectedFieldMotion {
                     field: FieldParity::Top,
-                    vector: MotionVector {
-                        horizontal: 0,
-                        vertical: -1,
-                    },
+                    vector: vector(0, -1),
                 },
                 super::SelectedFieldMotion {
                     field: FieldParity::Bottom,
@@ -1311,14 +1190,7 @@ mod tests {
         // vector has zero differentials and must inherit +1 without the
         // frame-picture divide/store scaling rule from clause 7.6.3.1.
         let payload = [0b0101_0011];
-        let unit = StartCodeUnit {
-            start_code: StartCode {
-                prefix_offset: 96,
-                code: 1,
-                payload_offset: 100,
-            },
-            payload: &payload,
-        };
+        let unit = unit(&payload);
         let f_code = FrameMotionFCode::new(1, 1).expect("usable f_code");
         let mut pmv = PmvState::default();
 
@@ -1360,14 +1232,7 @@ mod tests {
         bits.push(0b0001, 4); // vertical magnitude 3, Table B.10
         bits.push(1, 1); // negative
         bits.push(0b11, 2); // dmvector vertical -1, Table B.11
-        let unit = StartCodeUnit {
-            start_code: StartCode {
-                prefix_offset: 96,
-                code: 1,
-                payload_offset: 100,
-            },
-            payload: bits.as_bytes(),
-        };
+        let unit = unit(&bits.bytes);
         let mut pmv = PmvState::default();
 
         let (motion, next) = consume_field_dual_prime_motion(
@@ -1380,20 +1245,8 @@ mod tests {
         .expect("complete dual-prime vector syntax");
 
         assert_eq!(next, 14);
-        assert_eq!(
-            motion.same,
-            MotionVector {
-                horizontal: 3,
-                vertical: -3,
-            }
-        );
-        assert_eq!(
-            motion.opposite,
-            MotionVector {
-                horizontal: 3,
-                vertical: -4,
-            }
-        );
+        assert_eq!(motion.same, vector(3, -3));
+        assert_eq!(motion.opposite, vector(3, -4));
         assert_eq!(pmv.vectors[0], [motion.same; 2]);
     }
 
@@ -1406,38 +1259,11 @@ mod tests {
         bits.push(0b0001, 4); // vertical magnitude 3, Table B.10
         bits.push(1, 1); // negative
         bits.push(0b11, 2); // dmvector vertical -1, Table B.11
-        let unit = StartCodeUnit {
-            start_code: StartCode {
-                prefix_offset: 96,
-                code: 1,
-                payload_offset: 100,
-            },
-            payload: bits.as_bytes(),
-        };
+        let unit = unit(&bits.bytes);
 
         for (top_field_first, expected_top, expected_bottom) in [
-            (
-                true,
-                MotionVector {
-                    horizontal: 3,
-                    vertical: -4,
-                },
-                MotionVector {
-                    horizontal: 6,
-                    vertical: -5,
-                },
-            ),
-            (
-                false,
-                MotionVector {
-                    horizontal: 6,
-                    vertical: -7,
-                },
-                MotionVector {
-                    horizontal: 3,
-                    vertical: -2,
-                },
-            ),
+            (true, vector(3, -4), vector(6, -5)),
+            (false, vector(6, -7), vector(3, -2)),
         ] {
             let mut pmv = PmvState::default();
             let (motion, next) = consume_frame_dual_prime_motion(
@@ -1450,22 +1276,10 @@ mod tests {
             .expect("complete frame dual-prime vector syntax");
 
             assert_eq!(next, 14);
-            assert_eq!(
-                motion.same,
-                MotionVector {
-                    horizontal: 3,
-                    vertical: -3,
-                }
-            );
+            assert_eq!(motion.same, vector(3, -3));
             assert_eq!(motion.opposite_top, expected_top);
             assert_eq!(motion.opposite_bottom, expected_bottom);
-            assert_eq!(
-                pmv.vectors[0],
-                [MotionVector {
-                    horizontal: 3,
-                    vertical: -6,
-                }; 2]
-            );
+            assert_eq!(pmv.vectors[0], [vector(3, -6); 2]);
         }
     }
 
@@ -1474,22 +1288,9 @@ mod tests {
         // At bit 4: horizontal zero, horizontal dmvector zero, vertical zero,
         // then only the prefix of the vertical dmvector.
         let payload = [0b0000_1011];
-        let unit = StartCodeUnit {
-            start_code: StartCode {
-                prefix_offset: 96,
-                code: 1,
-                payload_offset: 100,
-            },
-            payload: &payload,
-        };
+        let unit = unit(&payload);
         let mut pmv = PmvState::default();
-        pmv.update_frame(
-            MotionDirection::Forward,
-            MotionVector {
-                horizontal: 4,
-                vertical: -6,
-            },
-        );
+        pmv.update_frame(MotionDirection::Forward, vector(4, -6));
         let original = pmv;
 
         assert_eq!(
@@ -1513,22 +1314,9 @@ mod tests {
     #[test]
     fn truncated_dmvector_does_not_commit_pmv_state() {
         let payload = [0b0000_0011]; // at bit 6: motion_code zero, dmvector prefix one
-        let unit = StartCodeUnit {
-            start_code: StartCode {
-                prefix_offset: 96,
-                code: 1,
-                payload_offset: 100,
-            },
-            payload: &payload,
-        };
+        let unit = unit(&payload);
         let mut pmv = PmvState::default();
-        pmv.update_frame(
-            MotionDirection::Forward,
-            MotionVector {
-                horizontal: 4,
-                vertical: -5,
-            },
-        );
+        pmv.update_frame(MotionDirection::Forward, vector(4, -5));
         let original = pmv;
 
         assert_eq!(

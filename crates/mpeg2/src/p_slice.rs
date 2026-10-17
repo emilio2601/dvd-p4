@@ -774,7 +774,7 @@ fn reconstruct_p_field_macroblock<Kernel: MotionCompensationKernel>(
 
 #[cfg(test)]
 mod tests {
-    use alloc::{vec, vec::Vec};
+    use alloc::vec;
 
     use super::{
         CODED_BLOCK_PATTERN_LOOKUP, CODED_BLOCK_PATTERN_TABLE, CODED_BLOCK_PATTERNS,
@@ -796,37 +796,12 @@ mod tests {
         assert_lookup_matches_scalar(&CODED_BLOCK_PATTERN_LOOKUP, CODED_BLOCK_PATTERN_TABLE);
     }
 
-    #[derive(Default)]
-    struct FixtureBits {
-        bytes: Vec<u8>,
-        bit_len: usize,
-    }
-
-    impl FixtureBits {
-        fn push(&mut self, value: u32, width: u8) {
-            for shift in (0..width).rev() {
-                if self.bit_len.is_multiple_of(8) {
-                    self.bytes.push(0);
-                }
-                if value & (1 << shift) != 0 {
-                    self.bytes[self.bit_len / 8] |= 1 << (7 - self.bit_len % 8);
-                }
-                self.bit_len += 1;
-            }
-        }
-
-        fn finish(mut self) -> Vec<u8> {
-            while !self.bit_len.is_multiple_of(8) {
-                self.push(0, 1);
-            }
-            self.bytes
-        }
-    }
+    use crate::fixture_bits::FixtureBits;
 
     fn read_literal<T: Copy>(code: u32, width: u8, table: &[crate::VlcEntry<T>]) -> T {
         let mut bits = FixtureBits::default();
         bits.push(code, width);
-        let bytes = bits.finish();
+        let bytes = bits.finish_padded();
         let mut reader = BitReader::new(&bytes);
         let value = read_vlc(&mut reader, 0, SyntaxField::MacroblockType, table)
             .expect("independent literal code is valid");
@@ -963,80 +938,6 @@ mod tests {
     }
 
     #[test]
-    fn reconstructs_an_interior_skipped_macroblock_with_zero_motion() {
-        let parameters = SequenceParameters {
-            position: StreamPosition::byte(0),
-            width: 48,
-            height: 16,
-            bit_rate_value: 1,
-            vbv_buffer_size_value: 1,
-            intra_quantizer_matrix: IntraQuantizerMatrix::DEFAULT,
-            non_intra_quantizer_matrix: NonIntraQuantizerMatrix::DEFAULT,
-            aspect_ratio: AspectRatio::Ratio4By3,
-            progressive_sequence: true,
-            frame_rate: FrameRate::Fps25,
-            frame_rate_extension_n: 0,
-            frame_rate_extension_d: 0,
-            low_delay: false,
-        };
-        let layout = FrameLayout::for_sequence(parameters, DecodeLimits::default())
-            .expect("48 by 16 fixture fits");
-        let mut bits = FixtureBits::default();
-        bits.push(8, 5);
-        bits.push(0, 1);
-        bits.push(1, 1);
-        bits.push(0b001, 3);
-        bits.push(1, 1);
-        bits.push(1, 1);
-        bits.push(0b011, 3); // increment two synthesizes address one
-        bits.push(0b001, 3);
-        bits.push(1, 1);
-        bits.push(1, 1);
-        let payload = bits.finish();
-        let unit = StartCodeUnit {
-            start_code: StartCode {
-                prefix_offset: 96,
-                code: 1,
-                payload_offset: 100,
-            },
-            payload: &payload,
-        };
-        let slice = parse_slice_header(unit, 16).expect("fixture slice header");
-        let coding = PictureCodingExtension {
-            position: StreamPosition::byte(0),
-            f_code: [[1, 1], [15, 15]],
-            intra_dc_precision: IntraDcPrecision::EightBit,
-            picture_structure: PictureStructure::Frame,
-            flags: PictureCodingFlags::from_test_bits((1 << 1) | (1 << 7) | (1 << 8)),
-            composite_display: None,
-        };
-        let reference = vec![77; layout.allocation_len()];
-        let mut frame = vec![0; layout.allocation_len()];
-        let decoded = decode_progressive_p_slice(
-            unit,
-            slice,
-            layout,
-            &IntraQuantizerMatrix::DEFAULT,
-            &NonIntraQuantizerMatrix::DEFAULT,
-            QuantizerScaleType::Linear,
-            PictureBlockCodingOptions::DEFAULT,
-            coding,
-            &mut frame,
-            &reference,
-        )
-        .expect("two coded macroblocks may surround one skipped macroblock");
-        assert_eq!(
-            (
-                decoded.first_macroblock_address,
-                decoded.last_macroblock_address
-            ),
-            (0, 2)
-        );
-        assert_eq!(decoded.macroblock_count, 3);
-        assert_eq!(frame, reference);
-    }
-
-    #[test]
     fn reconstructs_literal_frame_dual_prime_and_reports_anchor_usage() {
         let parameters = SequenceParameters {
             position: StreamPosition::byte(0),
@@ -1065,7 +966,7 @@ mod tests {
         bits.push(0, 1); // horizontal dmvector = 0, Table B.11
         bits.push(1, 1); // vertical motion_code = 0, Table B.10
         bits.push(0, 1); // vertical dmvector = 0, Table B.11
-        let payload = bits.finish();
+        let payload = bits.finish_padded();
         let unit = StartCodeUnit {
             start_code: StartCode {
                 prefix_offset: 96,

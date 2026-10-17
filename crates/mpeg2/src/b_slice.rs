@@ -980,7 +980,7 @@ fn reader_at(unit: StartCodeUnit<'_>, bit_offset: usize) -> Result<BitReader<'_>
 
 #[cfg(test)]
 mod tests {
-    use alloc::{vec, vec::Vec};
+    use alloc::vec;
 
     use super::{
         B_MODE_LOOKUP, B_MODE_TABLE, B_MODES, BMacroblockKind, BidirectionalReferences,
@@ -1005,32 +1005,7 @@ mod tests {
         assert_lookup_matches_scalar(&CODED_BLOCK_PATTERN_LOOKUP, CODED_BLOCK_PATTERN_TABLE);
     }
 
-    #[derive(Default)]
-    struct FixtureBits {
-        bytes: Vec<u8>,
-        bit_len: usize,
-    }
-
-    impl FixtureBits {
-        fn push(&mut self, value: u32, width: u8) {
-            for shift in (0..width).rev() {
-                if self.bit_len.is_multiple_of(8) {
-                    self.bytes.push(0);
-                }
-                if value & (1 << shift) != 0 {
-                    self.bytes[self.bit_len / 8] |= 1 << (7 - self.bit_len % 8);
-                }
-                self.bit_len += 1;
-            }
-        }
-
-        fn finish(mut self) -> Vec<u8> {
-            while !self.bit_len.is_multiple_of(8) {
-                self.push(0, 1);
-            }
-            self.bytes
-        }
-    }
+    use crate::fixture_bits::FixtureBits;
 
     fn layout() -> FrameLayout {
         FrameLayout::for_sequence(
@@ -1063,6 +1038,41 @@ mod tests {
             flags: PictureCodingFlags::from_test_bits(0b1_1000_0010),
             composite_display: None,
         }
+    }
+
+    fn decode_fixture(
+        payload: &[u8],
+        coding: PictureCodingExtension,
+        forward: Option<&[u8]>,
+        backward: &[u8],
+        frame: &mut [u8],
+    ) -> Result<crate::predicted_slice::DecodedPredictedSlice, PredictedSliceDecodeError> {
+        let unit = StartCodeUnit {
+            start_code: StartCode {
+                prefix_offset: 0,
+                payload_offset: 4,
+                code: 1,
+            },
+            payload,
+        };
+        let slice = parse_slice_header(unit, 16).expect("fixture slice header");
+        let layout = layout();
+        let start = parse_predicted_slice_start(unit, slice, layout).expect("first macroblock");
+        decode_prepared_progressive_b_slice(
+            unit,
+            slice,
+            start,
+            BidirectionalSliceContext {
+                layout,
+                intra_matrix: &IntraQuantizerMatrix::DEFAULT,
+                non_intra_matrix: &NonIntraQuantizerMatrix::DEFAULT,
+                scale_type: QuantizerScaleType::Linear,
+                options: PictureBlockCodingOptions::DEFAULT,
+                coding,
+            },
+            frame,
+            BidirectionalReferences { forward, backward },
+        )
     }
 
     fn push_gray_intra_macroblock(bits: &mut FixtureBits) {
@@ -1131,7 +1141,7 @@ mod tests {
         for (code, width, quantizer, expected) in literals {
             let mut bits = FixtureBits::default();
             bits.push(code, width);
-            let bytes = bits.finish();
+            let bytes = bits.finish_padded();
             let mut reader = BitReader::new(&bytes);
             let mode = read_vlc(&mut reader, 0, SyntaxField::MacroblockType, B_MODES)
                 .expect("literal Table B.4 code");
@@ -1170,17 +1180,7 @@ mod tests {
         bits.push(0b001, 3); // horizontal differential magnitude two
         bits.push(1, 1); // negative: inherited +2 predictor reconstructs zero
         bits.push(1, 1); // vertical motion_code zero
-        let payload = bits.finish();
-        let unit = StartCodeUnit {
-            start_code: StartCode {
-                prefix_offset: 0,
-                payload_offset: 4,
-                code: 0x01,
-            },
-            payload: &payload,
-        };
-        let slice = parse_slice_header(unit, 16).expect("fixture slice header");
-        let start = parse_predicted_slice_start(unit, slice, layout).expect("first macroblock");
+        let payload = bits.finish_padded();
         let mut forward = vec![0_u8; layout.allocation_len()];
         for row in 0..usize::from(layout.coded_height) {
             for column in 0..usize::from(layout.coded_width) {
@@ -1191,25 +1191,8 @@ mod tests {
         let backward = vec![99_u8; layout.allocation_len()];
         let mut frame = vec![0; layout.allocation_len()];
 
-        let decoded = decode_prepared_progressive_b_slice(
-            unit,
-            slice,
-            start,
-            BidirectionalSliceContext {
-                layout,
-                intra_matrix: &IntraQuantizerMatrix::DEFAULT,
-                non_intra_matrix: &NonIntraQuantizerMatrix::DEFAULT,
-                scale_type: QuantizerScaleType::Linear,
-                options: PictureBlockCodingOptions::DEFAULT,
-                coding: coding(),
-            },
-            &mut frame,
-            BidirectionalReferences {
-                forward: Some(&forward),
-                backward: &backward,
-            },
-        )
-        .expect("one skipped B macroblock inherits forward prediction");
+        let decoded = decode_fixture(&payload, coding(), Some(&forward), &backward, &mut frame)
+            .expect("one skipped B macroblock inherits forward prediction");
 
         assert_eq!(decoded.first_macroblock_address, 0);
         assert_eq!(decoded.last_macroblock_address, 2);
@@ -1229,40 +1212,13 @@ mod tests {
         bits.push(0b0010, 4); // forward, no pattern
         bits.push(1, 1); // horizontal motion_code zero
         bits.push(1, 1); // vertical motion_code zero
-        let payload = bits.finish();
-        let unit = StartCodeUnit {
-            start_code: StartCode {
-                prefix_offset: 0,
-                payload_offset: 4,
-                code: 0x01,
-            },
-            payload: &payload,
-        };
-        let slice = parse_slice_header(unit, 16).expect("fixture slice header");
-        let start = parse_predicted_slice_start(unit, slice, layout).expect("first macroblock");
+        let payload = bits.finish_padded();
         let backward = vec![99_u8; layout.allocation_len()];
         let mut frame = vec![0x5a; layout.allocation_len()];
         let original = frame.clone();
 
         assert_eq!(
-            decode_prepared_progressive_b_slice(
-                unit,
-                slice,
-                start,
-                BidirectionalSliceContext {
-                    layout,
-                    intra_matrix: &IntraQuantizerMatrix::DEFAULT,
-                    non_intra_matrix: &NonIntraQuantizerMatrix::DEFAULT,
-                    scale_type: QuantizerScaleType::Linear,
-                    options: PictureBlockCodingOptions::DEFAULT,
-                    coding: coding(),
-                },
-                &mut frame,
-                BidirectionalReferences {
-                    forward: None,
-                    backward: &backward,
-                },
-            ),
+            decode_fixture(&payload, coding(), None, &backward, &mut frame),
             Err(PredictedSliceDecodeError::ForwardReferenceUnavailable {
                 position: StreamPosition {
                     byte_offset: 4,
@@ -1283,39 +1239,12 @@ mod tests {
         bits.push(0b010, 3); // backward, no pattern
         bits.push(1, 1); // horizontal motion_code zero
         bits.push(1, 1); // vertical motion_code zero
-        let payload = bits.finish();
-        let unit = StartCodeUnit {
-            start_code: StartCode {
-                prefix_offset: 0,
-                payload_offset: 4,
-                code: 0x01,
-            },
-            payload: &payload,
-        };
-        let slice = parse_slice_header(unit, 16).expect("fixture slice header");
-        let start = parse_predicted_slice_start(unit, slice, layout).expect("first macroblock");
+        let payload = bits.finish_padded();
         let backward = vec![99_u8; layout.allocation_len()];
         let mut frame = vec![0; layout.allocation_len()];
 
-        let decoded = decode_prepared_progressive_b_slice(
-            unit,
-            slice,
-            start,
-            BidirectionalSliceContext {
-                layout,
-                intra_matrix: &IntraQuantizerMatrix::DEFAULT,
-                non_intra_matrix: &NonIntraQuantizerMatrix::DEFAULT,
-                scale_type: QuantizerScaleType::Linear,
-                options: PictureBlockCodingOptions::DEFAULT,
-                coding: coding(),
-            },
-            &mut frame,
-            BidirectionalReferences {
-                forward: None,
-                backward: &backward,
-            },
-        )
-        .expect("backward-only leading B macroblock needs only the future anchor");
+        let decoded = decode_fixture(&payload, coding(), None, &backward, &mut frame)
+            .expect("backward-only leading B macroblock needs only the future anchor");
 
         assert_eq!(decoded.first_macroblock_address, 0);
         assert_eq!(decoded.last_macroblock_address, 0);
@@ -1333,17 +1262,7 @@ mod tests {
         bits.push(1, 1); // first address increment
         bits.push(0b0010, 4); // forward, no pattern, Table B.4
         bits.push(0b11, 2); // forbidden B-picture frame_motion_type
-        let payload = bits.finish();
-        let unit = StartCodeUnit {
-            start_code: StartCode {
-                prefix_offset: 0,
-                payload_offset: 4,
-                code: 0x01,
-            },
-            payload: &payload,
-        };
-        let slice = parse_slice_header(unit, 16).expect("fixture slice header");
-        let start = parse_predicted_slice_start(unit, slice, layout).expect("first macroblock");
+        let payload = bits.finish_padded();
         let forward = vec![23_u8; layout.allocation_len()];
         let backward = vec![99_u8; layout.allocation_len()];
         let mut frame = vec![0x5a; layout.allocation_len()];
@@ -1352,24 +1271,7 @@ mod tests {
         coding.flags = PictureCodingFlags::from_test_bits(0b1_1000_0000);
 
         assert_eq!(
-            decode_prepared_progressive_b_slice(
-                unit,
-                slice,
-                start,
-                BidirectionalSliceContext {
-                    layout,
-                    intra_matrix: &IntraQuantizerMatrix::DEFAULT,
-                    non_intra_matrix: &NonIntraQuantizerMatrix::DEFAULT,
-                    scale_type: QuantizerScaleType::Linear,
-                    options: PictureBlockCodingOptions::DEFAULT,
-                    coding,
-                },
-                &mut frame,
-                BidirectionalReferences {
-                    forward: Some(&forward),
-                    backward: &backward,
-                },
-            ),
+            decode_fixture(&payload, coding, Some(&forward), &backward, &mut frame),
             Err(PredictedSliceDecodeError::Syntax(DecodeError::Malformed(
                 MalformedError {
                     position: StreamPosition {
@@ -1397,39 +1299,12 @@ mod tests {
         bits.push(0b010, 3); // backward, no pattern
         bits.push(1, 1); // horizontal motion_code zero
         bits.push(1, 1); // vertical motion_code zero
-        let payload = bits.finish();
-        let unit = StartCodeUnit {
-            start_code: StartCode {
-                prefix_offset: 0,
-                payload_offset: 4,
-                code: 0x01,
-            },
-            payload: &payload,
-        };
-        let slice = parse_slice_header(unit, 16).expect("fixture slice header");
-        let start = parse_predicted_slice_start(unit, slice, layout).expect("first macroblock");
+        let payload = bits.finish_padded();
         let backward = vec![99_u8; layout.allocation_len()];
         let mut frame = vec![0; layout.allocation_len()];
 
-        let decoded = decode_prepared_progressive_b_slice(
-            unit,
-            slice,
-            start,
-            BidirectionalSliceContext {
-                layout,
-                intra_matrix: &IntraQuantizerMatrix::DEFAULT,
-                non_intra_matrix: &NonIntraQuantizerMatrix::DEFAULT,
-                scale_type: QuantizerScaleType::Linear,
-                options: PictureBlockCodingOptions::DEFAULT,
-                coding: coding(),
-            },
-            &mut frame,
-            BidirectionalReferences {
-                forward: None,
-                backward: &backward,
-            },
-        )
-        .expect("the first explicit macroblock may start after the row origin");
+        let decoded = decode_fixture(&payload, coding(), None, &backward, &mut frame)
+            .expect("the first explicit macroblock may start after the row origin");
 
         assert_eq!(decoded.first_macroblock_address, 1);
         assert_eq!(decoded.last_macroblock_address, 1);
@@ -1448,39 +1323,12 @@ mod tests {
         push_gray_intra_macroblock(&mut bits);
         assert_eq!(bits.bit_len, 40);
         bits.push(0b011, 3); // increment two would skip address one
-        let payload = bits.finish();
-        let unit = StartCodeUnit {
-            start_code: StartCode {
-                prefix_offset: 0,
-                payload_offset: 4,
-                code: 0x01,
-            },
-            payload: &payload,
-        };
-        let slice = parse_slice_header(unit, 16).expect("fixture slice header");
-        let start = parse_predicted_slice_start(unit, slice, layout).expect("first macroblock");
+        let payload = bits.finish_padded();
         let backward = vec![99_u8; layout.allocation_len()];
         let mut frame = vec![0; layout.allocation_len()];
 
         assert_eq!(
-            decode_prepared_progressive_b_slice(
-                unit,
-                slice,
-                start,
-                BidirectionalSliceContext {
-                    layout,
-                    intra_matrix: &IntraQuantizerMatrix::DEFAULT,
-                    non_intra_matrix: &NonIntraQuantizerMatrix::DEFAULT,
-                    scale_type: QuantizerScaleType::Linear,
-                    options: PictureBlockCodingOptions::DEFAULT,
-                    coding: coding(),
-                },
-                &mut frame,
-                BidirectionalReferences {
-                    forward: None,
-                    backward: &backward,
-                },
-            ),
+            decode_fixture(&payload, coding(), None, &backward, &mut frame),
             Err(PredictedSliceDecodeError::Syntax(DecodeError::Malformed(
                 MalformedError {
                     position: StreamPosition::byte(9),
@@ -1508,41 +1356,14 @@ mod tests {
         bits.push(0b0001, 4); // backward horizontal magnitude four
         bits.push(0, 1); // positive sign; vertical starts at end of payload
         assert_eq!(bits.bit_len, 16);
-        let payload = bits.finish();
-        let unit = StartCodeUnit {
-            start_code: StartCode {
-                prefix_offset: 0,
-                payload_offset: 4,
-                code: 0x01,
-            },
-            payload: &payload,
-        };
-        let slice = parse_slice_header(unit, 16).expect("fixture slice header");
-        let start = parse_predicted_slice_start(unit, slice, layout).expect("first macroblock");
+        let payload = bits.finish_padded();
         let forward = vec![23_u8; layout.allocation_len()];
         let backward = vec![99_u8; layout.allocation_len()];
         let mut frame = vec![0x5a; layout.allocation_len()];
         let original = frame.clone();
 
         assert_eq!(
-            decode_prepared_progressive_b_slice(
-                unit,
-                slice,
-                start,
-                BidirectionalSliceContext {
-                    layout,
-                    intra_matrix: &IntraQuantizerMatrix::DEFAULT,
-                    non_intra_matrix: &NonIntraQuantizerMatrix::DEFAULT,
-                    scale_type: QuantizerScaleType::Linear,
-                    options: PictureBlockCodingOptions::DEFAULT,
-                    coding: coding(),
-                },
-                &mut frame,
-                BidirectionalReferences {
-                    forward: Some(&forward),
-                    backward: &backward,
-                },
-            ),
+            decode_fixture(&payload, coding(), Some(&forward), &backward, &mut frame),
             Err(PredictedSliceDecodeError::Syntax(DecodeError::Incomplete(
                 IncompleteError {
                     position: StreamPosition::byte(6),

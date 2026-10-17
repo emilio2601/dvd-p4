@@ -1,0 +1,929 @@
+use crate::support::fixture_bits;
+use fixture_bits::FixtureBits as GeneratedBits;
+
+use crate::support;
+
+use core::convert::Infallible;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU32, Ordering},
+};
+
+use crate::probes::{TestSliceWorker, decode_events};
+use dvd_p4_mpeg2::{
+    ColourPrimaries, DecodeError, DecodeLimits, DecodeStatus, DecodedFrame, ExactFrameRate,
+    FinishProgress, FrameAllocation, FrameLayout, FrameStore, IntraSliceDecodeError,
+    MalformedError, MalformedKind, MatrixCoefficients, Mpeg2Decoder, PictureDuration,
+    PresentationCadence, SequenceVideoFormat, StreamEndReason, StreamPosition,
+    StreamingDecodeError, SyntaxContext, SyntaxField, TransferCharacteristics, VideoEvent,
+};
+use support::{PullDecoderTestExt, VecFrameStore, append_unit as append_start_code, fixture_bytes};
+
+const GRAY_16_HEX: &str =
+    include_str!("../../../../testdata/generated/streams/intra-16x16-gray.hex");
+const CUSTOM_MATRIX_16_HEX: &str =
+    include_str!("../../../../testdata/generated/streams/intra-16x16-custom-matrix.hex");
+const PICTURE_QUANTIZATION_16_HEX: &str =
+    include_str!("../../../../testdata/generated/streams/intra-16x16-picture-quantization.hex");
+const MULTISLICE_32_HEX: &str =
+    include_str!("../../../../testdata/generated/streams/intra-32x32-multislice.hex");
+const TRUNCATED_LATER_SLICE_HEX: &str =
+    include_str!("../../../../testdata/generated/malformed/intra-32x32-truncated-later-slice.hex");
+const MALFORMED_LATER_SLICE_HEX: &str =
+    include_str!("../../../../testdata/generated/malformed/intra-32x32-malformed-later-slice.hex");
+const COVERAGE_GAP_HEX: &str =
+    include_str!("../../../../testdata/generated/malformed/intra-32x32-coverage-gap.hex");
+const OVERLAP_HEX: &str =
+    include_str!("../../../../testdata/generated/malformed/intra-32x32-overlap.hex");
+const PROGRESSIVE_P_MOTION_32_HEX: &str =
+    include_str!("../../../../testdata/generated/streams/progressive-p-32x32-motion.hex");
+
+#[test]
+fn container_boundary_releases_intra_without_eof_or_duplicate_and_keeps_p_references() {
+    let bytes = fixture_bytes(PROGRESSIVE_P_MOTION_32_HEX);
+    let second = start_code_offsets(&bytes)
+        .into_iter()
+        .filter(|&at| bytes[at + 3] == 0)
+        .nth(1)
+        .unwrap();
+    let expected = decode_events(&bytes);
+    let mut decoder = Mpeg2Decoder::new(DecodeLimits::default(), VecFrameStore);
+    let mut actual = Vec::new();
+    decoder
+        .push(&bytes[..second], |event| actual.push(event))
+        .unwrap();
+    assert!(!actual.iter().any(|e| matches!(e, VideoEvent::Frame(_))));
+    assert!(
+        decoder
+            .release_intra_picture(|event| actual.push(event))
+            .unwrap()
+    );
+    assert_eq!(
+        actual
+            .iter()
+            .filter(|e| matches!(e, VideoEvent::Frame(_)))
+            .count(),
+        1
+    );
+    assert!(
+        !decoder
+            .release_intra_picture(|event| actual.push(event))
+            .unwrap()
+    );
+    decoder
+        .push(&bytes[second..], |event| actual.push(event))
+        .unwrap();
+    decoder.finish(|event| actual.push(event)).unwrap();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn container_hint_keeps_reordered_and_incomplete_pictures_on_the_normal_path() {
+    let mut bytes = fixture_bytes(GRAY_16_HEX);
+    bytes.truncate(bytes.len() - 4); // omit sequence end
+    let picture = start_code_offsets(&bytes)
+        .into_iter()
+        .find(|&at| bytes[at + 3] == 0)
+        .unwrap();
+    bytes[picture + 5] |= 0x40; // temporal_reference = 1, H.262 6.2.3
+    let mut decoder = Mpeg2Decoder::new(DecodeLimits::default(), VecFrameStore);
+    decoder.push(&bytes, |_| {}).unwrap();
+    assert!(
+        !decoder
+            .release_intra_picture(|_| panic!("no early output"))
+            .unwrap()
+    );
+    let mut frames = 0;
+    decoder
+        .finish(|event| frames += usize::from(matches!(event, VideoEvent::Frame(_))))
+        .unwrap();
+    assert_eq!(frames, 1);
+
+    let mut bytes = fixture_bytes(GRAY_16_HEX);
+    bytes.truncate(bytes.len() - 4);
+    bytes.extend([0, 0, 1]); // start code split across sectors
+    let mut decoder = Mpeg2Decoder::new(DecodeLimits::default(), VecFrameStore);
+    decoder.push(&bytes, |_| {}).unwrap();
+    assert!(
+        !decoder
+            .release_intra_picture(|_| panic!("no early output"))
+            .unwrap()
+    );
+    decoder.push(&[0xb7], |_| {}).unwrap();
+    decoder.finish(|_| {}).unwrap();
+}
+
+#[test]
+fn container_boundary_also_releases_picture_before_pending_sequence_end_unit() {
+    let bytes = fixture_bytes(GRAY_16_HEX);
+    let mut decoder = Mpeg2Decoder::new(DecodeLimits::default(), VecFrameStore);
+    let mut frames = 0;
+    decoder
+        .push(&bytes, |event| {
+            frames += usize::from(matches!(event, VideoEvent::Frame(_)));
+        })
+        .unwrap();
+    assert_eq!(frames, 0);
+    assert!(
+        decoder
+            .release_intra_picture(
+                |event| frames += usize::from(matches!(event, VideoEvent::Frame(_)))
+            )
+            .unwrap()
+    );
+    assert_eq!(frames, 1);
+    decoder
+        .finish(|event| frames += usize::from(matches!(event, VideoEvent::Frame(_))))
+        .unwrap();
+    assert_eq!(frames, 1);
+}
+
+#[test]
+fn false_container_boundary_followed_by_more_slices_returns_an_error() {
+    let mut bytes = fixture_bytes(GRAY_16_HEX);
+    bytes.truncate(bytes.len() - 4);
+    let slice = start_code_offsets(&bytes)
+        .into_iter()
+        .find(|&at| bytes[at + 3] == 1)
+        .unwrap();
+    let mut decoder = Mpeg2Decoder::new(DecodeLimits::default(), VecFrameStore);
+    decoder.push(&bytes, |_| {}).unwrap();
+    assert!(decoder.release_intra_picture(|_| {}).unwrap());
+    let mut continuation = bytes[slice..].to_vec();
+    continuation.extend([0, 0, 1, 0xb7]);
+    assert!(decoder.push(&continuation, |_| {}).is_err());
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct OwnedPicture {
+    temporal_reference: u16,
+    non_linear_quantizer_scale: bool,
+    layout: FrameLayout,
+    frame: Vec<u8>,
+    slice_count: u16,
+}
+
+impl OwnedPicture {
+    fn from_decoded(picture: DecodedFrame<Vec<u8>>) -> Self {
+        Self {
+            temporal_reference: picture.syntax.first_picture().header.temporal_reference,
+            non_linear_quantizer_scale: picture.syntax.first_picture().coding.flags.q_scale_type(),
+            layout: picture.layout,
+            frame: picture.frame,
+            slice_count: picture.syntax.first_picture().slice_count,
+        }
+    }
+}
+
+fn record_picture(event: VideoEvent<Vec<u8>>, pictures: &mut Vec<OwnedPicture>) {
+    if let VideoEvent::Frame(picture) = event {
+        pictures.push(OwnedPicture::from_decoded(picture));
+    }
+}
+
+#[test]
+fn reconstructs_picture_matrix_updates_and_non_linear_scale() {
+    let bytes = fixture_bytes(PICTURE_QUANTIZATION_16_HEX);
+    let (expected, result) = decode_chunks(&[&bytes]);
+    result.expect("independent two-picture quantization stream is complete");
+    assert_eq!(expected.len(), 2);
+
+    for (index, picture) in expected.iter().enumerate() {
+        assert_eq!(
+            picture.temporal_reference,
+            u16::try_from(index).expect("two-picture fixture index fits a temporal reference")
+        );
+        assert!(picture.non_linear_quantizer_scale);
+        assert_eq!(picture.slice_count, 1);
+        let shaped_rows = [
+            [217, 203, 178, 146, 110, 78, 53, 39],
+            [217, 203, 178, 146, 110, 78, 53, 39],
+            [217, 203, 178, 145, 111, 78, 53, 39],
+            [217, 203, 178, 146, 110, 78, 53, 39],
+            [217, 203, 178, 145, 111, 78, 53, 39],
+            [217, 203, 178, 146, 110, 78, 53, 39],
+            [217, 203, 178, 146, 110, 78, 53, 39],
+            [217, 203, 178, 146, 110, 78, 53, 39],
+        ];
+        for (row_index, row) in picture.frame[..128].as_chunks::<16>().0.iter().enumerate() {
+            assert_eq!(&row[..8], &shaped_rows[row_index % 8]);
+            assert_eq!(&row[8..], &[128; 8]);
+        }
+        assert!(picture.frame[128..].iter().all(|sample| *sample == 128));
+    }
+    assert_eq!(
+        expected[0].frame, expected[1].frame,
+        "the picture-level matrix update persists into the next picture"
+    );
+}
+
+fn with_sequence_display(bytes: &[u8]) -> Vec<u8> {
+    let sequence_extension = bytes
+        .windows(5)
+        .position(|window| window[..4] == [0, 0, 1, 0xb5] && window[4] >> 4 == 1)
+        .expect("fixture contains a sequence extension");
+    let insertion = start_code_offsets(bytes)
+        .into_iter()
+        .find(|offset| *offset > sequence_extension)
+        .expect("another unit follows the sequence extension");
+
+    let mut display = GeneratedBits::default();
+    display.push(2, 4); // sequence_display_extension identifier
+    display.push(5, 3); // unspecified video format
+    display.push(1, 1); // colour_description
+    display.push(1, 8); // BT.709 primaries
+    display.push(1, 8); // BT.709 transfer
+    display.push(5, 8); // BT.470 B/G matrix
+    display.push(720, 14);
+    display.push(1, 1); // marker_bit
+    display.push(480, 14);
+    let display = display.finish_padded();
+
+    let mut result = Vec::with_capacity(bytes.len() + display.len() + 9);
+    result.extend_from_slice(&bytes[..insertion]);
+    // H.262 extension_and_user_data(0) permits user data before the display extension.
+    append_start_code(&mut result, 0xb2, &[0x44]);
+    append_start_code(&mut result, 0xb5, &display);
+    result.extend_from_slice(&bytes[insertion..]);
+    result
+}
+
+fn p_without_reference_stream() -> Vec<u8> {
+    let source = fixture_bytes(PROGRESSIVE_P_MOTION_32_HEX);
+    let pictures: Vec<_> = start_code_offsets(&source)
+        .into_iter()
+        .filter(|&offset| source[offset + 3] == 0)
+        .collect();
+    let mut bytes = source[..pictures[0]].to_vec();
+    bytes.extend_from_slice(&source[pictures[1]..]);
+    bytes
+}
+
+fn decode_chunks(
+    chunks: &[&[u8]],
+) -> (
+    Vec<OwnedPicture>,
+    Result<(), StreamingDecodeError<Infallible>>,
+) {
+    let mut decoder = Mpeg2Decoder::new(DecodeLimits::default(), VecFrameStore);
+    let mut pictures = Vec::new();
+    for chunk in chunks {
+        if let Err(error) = decoder.push(chunk, |event| {
+            record_picture(event, &mut pictures);
+        }) {
+            return (pictures, Err(error));
+        }
+    }
+    let result = decoder.finish(|event| {
+        record_picture(event, &mut pictures);
+    });
+    (pictures, result)
+}
+
+fn start_code_offsets(bytes: &[u8]) -> Vec<usize> {
+    bytes
+        .windows(4)
+        .enumerate()
+        .filter_map(|(index, window)| (window[..3] == [0, 0, 1]).then_some(index))
+        .collect()
+}
+
+fn with_progressive_repetition(
+    mut bytes: Vec<u8>,
+    top_field_first: bool,
+    repeat_first_field: bool,
+) -> Vec<u8> {
+    let extension = bytes
+        .windows(5)
+        .position(|window| window[..4] == [0, 0, 1, 0xb5] && window[4] >> 4 == 8)
+        .expect("fixture contains a picture-coding extension");
+    let flags = &mut bytes[extension + 7];
+    *flags &= !(0x80 | 0x02);
+    if top_field_first {
+        *flags |= 0x80;
+    }
+    if repeat_first_field {
+        *flags |= 0x02;
+    }
+    bytes
+}
+
+fn with_zero_concealment_vector(mut bytes: Vec<u8>, marker: bool) -> Vec<u8> {
+    let extension = bytes
+        .windows(5)
+        .position(|window| window[..4] == [0, 0, 1, 0xb5] && window[4] >> 4 == 8)
+        .expect("fixture contains a picture-coding extension");
+    let extension_payload = extension + 4;
+    assert_eq!(
+        &bytes[extension_payload..extension_payload + 5],
+        &[0x8f, 0xff, 0xf3, 0x41, 0x80]
+    );
+    bytes[extension_payload] = 0x81; // identifier 8, forward horizontal f_code 1
+    bytes[extension_payload + 1] = 0x1f; // forward vertical 1, backward horizontal 15
+    bytes[extension_payload + 3] |= 0x20; // concealment_motion_vectors
+
+    let slice = bytes
+        .windows(4)
+        .position(|window| window == [0, 0, 1, 0x01])
+        .expect("fixture contains its one-row slice");
+    let sequence_end = bytes
+        .windows(4)
+        .position(|window| window == [0, 0, 1, 0xb7])
+        .expect("fixture contains sequence_end_code");
+    let payload_start = slice + 4;
+    let original = bytes[payload_start..sequence_end].to_vec();
+    assert_eq!(original, [0x43, 0x94, 0xa5, 0x22, 0x20]);
+
+    // The generated gray fixture has eight header/macroblock bits followed by
+    // 28 independently specified neutral intra-block bits and four zero pad
+    // bits. Insert Table B.10 zero codes 1, 1 and the concealment marker before
+    // those blocks. The new syntax occupies 39 bits and retains one zero pad.
+    let mut rebuilt = [0_u8; 5];
+    let mut output_bit = 0_usize;
+    for input_bit in 0..36_usize {
+        if input_bit == 8 {
+            for value in [true, true, marker] {
+                if value {
+                    rebuilt[output_bit / 8] |= 1 << (7 - output_bit % 8);
+                }
+                output_bit += 1;
+            }
+        }
+        if original[input_bit / 8] & (1 << (7 - input_bit % 8)) != 0 {
+            rebuilt[output_bit / 8] |= 1 << (7 - output_bit % 8);
+        }
+        output_bit += 1;
+    }
+    assert_eq!(output_bit, 39);
+    bytes[payload_start..sequence_end].copy_from_slice(&rebuilt);
+    bytes
+}
+
+#[test]
+fn parallel_slice_rows_match_serial_progressive_frames() {
+    for source in [MULTISLICE_32_HEX, PROGRESSIVE_P_MOTION_32_HEX] {
+        let bytes = fixture_bytes(source);
+        let expected = decode_events(&bytes);
+        for row_pattern in [None, Some(&[true][..]), Some(&[true, false][..])] {
+            let jobs = Arc::new(AtomicU32::new(0));
+            let mut decoder = Mpeg2Decoder::new(DecodeLimits::default(), VecFrameStore);
+            decoder.set_parallel_slice_worker(Box::new(TestSliceWorker {
+                pending: None,
+                scratch: Vec::new(),
+                jobs: Arc::clone(&jobs),
+                row_pattern,
+            }));
+            let mut actual = Vec::new();
+            decoder
+                .push(&bytes, |event| actual.push(event))
+                .expect("parallel slice fixture");
+            decoder
+                .finish(|event| actual.push(event))
+                .expect("parallel slice completion");
+            assert_eq!(actual, expected);
+            assert!(jobs.load(Ordering::Relaxed) > 0);
+        }
+    }
+}
+
+#[test]
+fn streams_and_discards_syntax_only_intra_concealment_vectors() {
+    let bytes = with_zero_concealment_vector(fixture_bytes(GRAY_16_HEX), true);
+    let events = decode_events(&bytes);
+    let picture = events
+        .iter()
+        .find_map(|event| match event {
+            VideoEvent::Frame(picture) => Some(picture),
+            VideoEvent::FormatChanged(_) | VideoEvent::StreamEnded { .. } => None,
+        })
+        .expect("complete concealment syntax still emits the intact I-picture");
+
+    assert!(
+        picture
+            .syntax
+            .first_picture()
+            .coding
+            .flags
+            .concealment_motion_vectors()
+    );
+    assert_eq!(
+        picture.syntax.first_picture().coding.f_code,
+        [[1, 1], [15, 15]]
+    );
+    assert!(picture.frame.iter().all(|sample| *sample == 128));
+}
+
+#[test]
+fn matches_the_independent_half_pixel_p_picture() {
+    let bytes = fixture_bytes(PROGRESSIVE_P_MOTION_32_HEX);
+    let (pictures, result) = decode_chunks(&[&bytes]);
+    result.expect("independent motion stream is complete");
+    assert_eq!(pictures.len(), 2);
+
+    let picture = &pictures[1];
+    assert_eq!(picture.temporal_reference, 1);
+    assert_eq!(picture.slice_count, 2);
+    assert_eq!(picture.layout.allocation_len(), 1_536);
+
+    for row_index in 0..16 {
+        let row = &picture.frame[row_index * 32..(row_index + 1) * 32];
+        assert_eq!(&row[..15], &[100; 15]);
+        assert_eq!(&row[15..17], &[114; 2]);
+        assert_eq!(&row[17..], &[128; 15]);
+    }
+    let transition = &picture.frame[16 * 32..17 * 32];
+    assert_eq!(&transition[..16], &[100; 16]);
+    assert_eq!(transition[16], 107);
+    assert_eq!(&transition[17..], &[114; 15]);
+    assert!(
+        picture.frame[17 * 32..1_024]
+            .iter()
+            .all(|sample| *sample == 100)
+    );
+
+    for (offset, left) in [(1_024, 110), (1_280, 120)] {
+        for row_index in 0..16 {
+            let start = offset + row_index * 16;
+            let row = &picture.frame[start..start + 16];
+            assert_eq!(&row[..8], &[left; 8]);
+            assert_eq!(&row[8..], &[if row_index < 8 { 128 } else { left }; 8]);
+        }
+    }
+}
+
+#[test]
+fn reports_a_p_picture_without_a_reference_before_allocation() {
+    let bytes = p_without_reference_stream();
+    let (pictures, result) = decode_chunks(&[&bytes]);
+    assert!(pictures.is_empty());
+    assert!(matches!(
+        result,
+        Err(StreamingDecodeError::ReferenceUnavailable { .. })
+    ));
+}
+
+#[test]
+fn rejects_a_zero_concealment_marker_at_its_exact_bit() {
+    let bytes = with_zero_concealment_vector(fixture_bytes(GRAY_16_HEX), false);
+    let (pictures, result) = decode_chunks(&[&bytes]);
+
+    assert!(pictures.is_empty());
+    assert!(matches!(
+        result,
+        Err(StreamingDecodeError::IntraSlice(
+            IntraSliceDecodeError::Syntax(DecodeError::Malformed(MalformedError {
+                position: dvd_p4_mpeg2::StreamPosition {
+                    byte_offset: 44,
+                    bit_offset: 2,
+                },
+                context: SyntaxContext::MotionVector,
+                kind: MalformedKind::ExpectedMarkerBit,
+            }))
+        ))
+    ));
+}
+
+#[test]
+fn emits_owned_format_picture_and_end_events_in_order() {
+    let bytes = fixture_bytes(GRAY_16_HEX);
+    let events = decode_events(&bytes);
+    assert_eq!(events.len(), 3);
+
+    let VideoEvent::FormatChanged(format) = events[0] else {
+        panic!("first decoder event must establish the format");
+    };
+    assert_eq!(
+        (format.layout.visible_width, format.layout.visible_height),
+        (16, 16)
+    );
+    assert_eq!(
+        format.frame_rate,
+        ExactFrameRate {
+            numerator: 25,
+            denominator: 1,
+        }
+    );
+    assert!(format.progressive_sequence);
+
+    let VideoEvent::Frame(picture) = &events[1] else {
+        panic!("second decoder event must own the completed picture");
+    };
+    assert_eq!(picture.frame.len(), picture.layout.allocation_len());
+    assert!(picture.frame.iter().all(|sample| *sample == 128));
+    assert!(matches!(events[2], VideoEvent::StreamEnded { .. }));
+}
+
+#[test]
+fn clean_eof_completes_the_picture_and_emits_an_implicit_end() {
+    let mut bytes = fixture_bytes(GRAY_16_HEX);
+    let sequence_end = bytes
+        .windows(4)
+        .position(|window| window == [0, 0, 1, 0xb7])
+        .expect("fixture contains sequence_end_code");
+    bytes.truncate(sequence_end);
+
+    let events = decode_events(&bytes);
+    assert_eq!(events.len(), 3);
+    assert!(matches!(events[0], VideoEvent::FormatChanged(_)));
+    assert!(matches!(events[1], VideoEvent::Frame(_)));
+    assert_eq!(
+        events[2],
+        VideoEvent::StreamEnded {
+            position: StreamPosition::byte(bytes.len() as u64),
+            reason: StreamEndReason::CleanEof,
+        }
+    );
+}
+
+#[test]
+fn publishes_sequence_display_metadata_in_one_complete_format_event() {
+    let bytes = with_sequence_display(&fixture_bytes(GRAY_16_HEX));
+    let events = decode_events(&bytes);
+    assert_eq!(events.len(), 3);
+
+    let VideoEvent::FormatChanged(format) = events[0] else {
+        panic!("format must be published before the picture");
+    };
+    let display = format
+        .sequence_display
+        .expect("sequence display metadata must reach the public format");
+    assert_eq!(display.video_format, SequenceVideoFormat::Unspecified);
+    let colour = display
+        .colour_description
+        .expect("explicit colour metadata must be retained");
+    assert_eq!(colour.primaries, ColourPrimaries::Bt709);
+    assert_eq!(
+        colour.transfer_characteristics,
+        TransferCharacteristics::Bt709
+    );
+    assert_eq!(
+        colour.matrix_coefficients,
+        MatrixCoefficients::Bt470SystemsBg
+    );
+    assert_eq!(
+        (
+            display.display_horizontal_size,
+            display.display_vertical_size,
+        ),
+        (720, 480)
+    );
+    assert!(matches!(events[1], VideoEvent::Frame(_)));
+    assert!(matches!(events[2], VideoEvent::StreamEnded { .. }));
+}
+
+#[test]
+fn repeated_identical_sequence_does_not_report_a_format_change() {
+    let bytes = fixture_bytes(GRAY_16_HEX);
+    let picture_start = bytes
+        .windows(4)
+        .position(|window| window == [0, 0, 1, 0])
+        .expect("fixture contains a picture start");
+    let mut repeated = Vec::with_capacity(bytes.len() + picture_start);
+    repeated.extend_from_slice(&bytes[..picture_start]);
+    repeated.extend_from_slice(&bytes[..picture_start]);
+    repeated.extend_from_slice(&bytes[picture_start..]);
+
+    let events = decode_events(&repeated);
+    assert_eq!(events.len(), 3);
+    assert!(matches!(events[0], VideoEvent::FormatChanged(_)));
+    assert!(matches!(events[1], VideoEvent::Frame(_)));
+    assert!(matches!(events[2], VideoEvent::StreamEnded { .. }));
+}
+
+#[test]
+fn main_level_progressive_sequence_rejects_repeat_first_field() {
+    let base = fixture_bytes(GRAY_16_HEX);
+    let events = decode_events(&with_progressive_repetition(base.clone(), false, false));
+    let picture = events
+        .iter()
+        .find_map(|event| match event {
+            VideoEvent::Frame(picture) => Some(picture),
+            VideoEvent::FormatChanged(_) | VideoEvent::StreamEnded { .. } => None,
+        })
+        .expect("fixture emits one picture");
+    assert_eq!(
+        picture.presentation.cadence,
+        PresentationCadence::ProgressiveFrames { count: 1 }
+    );
+    assert_eq!(
+        picture.presentation.duration,
+        PictureDuration {
+            numerator: 1,
+            denominator: 25,
+        }
+    );
+
+    for top_field_first in [false, true] {
+        let bytes = with_progressive_repetition(base.clone(), top_field_first, true);
+        let mut decoder = Mpeg2Decoder::new(DecodeLimits::default(), VecFrameStore);
+        let mut pictures = 0;
+        let error = decoder
+            .push(&bytes, |event| {
+                if matches!(event, VideoEvent::Frame(_)) {
+                    pictures += 1;
+                }
+            })
+            .expect_err("25 Hz progressive Main Profile cannot repeat a frame");
+        assert!(matches!(
+            error,
+            StreamingDecodeError::Stream(DecodeError::Malformed(MalformedError {
+                position: StreamPosition {
+                    byte_offset: 37,
+                    bit_offset: 6,
+                },
+                context: SyntaxContext::PictureSubset,
+                kind: MalformedKind::ExpectedValue {
+                    field: SyntaxField::RepeatFirstField,
+                    expected: 0,
+                    actual: 1,
+                },
+            }))
+        ));
+        assert_eq!(pictures, 0);
+    }
+}
+
+#[test]
+fn reconstructs_the_independent_custom_matrix_picture() {
+    let bytes = fixture_bytes(CUSTOM_MATRIX_16_HEX);
+    let (expected, result) = decode_chunks(&[&bytes]);
+    result.expect("independent custom-matrix stream is complete");
+    assert_eq!(expected.len(), 1);
+
+    let picture = &expected[0];
+    assert_eq!(picture.slice_count, 1);
+    let shaped_row = [197, 187, 167, 142, 114, 89, 69, 59];
+    for row in picture.frame[..128].as_chunks::<16>().0 {
+        assert_eq!(&row[..8], &shaped_row);
+        assert_eq!(&row[8..], &[128; 8]);
+    }
+    assert!(picture.frame[128..].iter().all(|sample| *sample == 128));
+}
+
+#[test]
+fn emits_only_when_the_non_slice_boundary_code_is_observed() {
+    let bytes = fixture_bytes(MULTISLICE_32_HEX);
+    let sequence_end_offset = *start_code_offsets(&bytes)
+        .last()
+        .expect("fixture contains a sequence end");
+    let mut decoder = Mpeg2Decoder::new(DecodeLimits::default(), VecFrameStore);
+    let mut pictures = Vec::new();
+
+    decoder
+        .push(&bytes[..sequence_end_offset + 3], |event| {
+            record_picture(event, &mut pictures);
+        })
+        .expect("a pending start-code prefix is valid while streaming");
+    assert!(pictures.is_empty());
+
+    decoder
+        .push(
+            &bytes[sequence_end_offset + 3..sequence_end_offset + 4],
+            |event| {
+                record_picture(event, &mut pictures);
+            },
+        )
+        .expect("the sequence-end code closes and retains the delayed anchor");
+    assert!(pictures.is_empty());
+
+    decoder
+        .push(&bytes[sequence_end_offset + 4..], |event| {
+            record_picture(event, &mut pictures);
+        })
+        .expect("the fixture has no remaining bytes");
+    decoder
+        .finish(|event| record_picture(event, &mut pictures))
+        .expect("processing sequence end publishes the delayed anchor");
+    assert_eq!(pictures.len(), 1);
+}
+
+#[test]
+fn truncated_later_slice_discards_the_current_picture() {
+    let bytes = fixture_bytes(TRUNCATED_LATER_SLICE_HEX);
+    let (pictures, result) = decode_chunks(&[&bytes]);
+
+    assert!(pictures.is_empty());
+    assert!(matches!(
+        result,
+        Err(StreamingDecodeError::IntraSlice(
+            IntraSliceDecodeError::Syntax(DecodeError::Incomplete(_))
+        ))
+    ));
+}
+
+#[test]
+fn malformed_later_slice_discards_the_current_picture() {
+    let bytes = fixture_bytes(MALFORMED_LATER_SLICE_HEX);
+    let (pictures, result) = decode_chunks(&[&bytes]);
+
+    assert!(pictures.is_empty());
+    assert!(matches!(
+        result,
+        Err(StreamingDecodeError::IntraSlice(
+            IntraSliceDecodeError::Syntax(DecodeError::Malformed(MalformedError {
+                context: SyntaxContext::Macroblock,
+                kind: MalformedKind::NonZeroPadding,
+                ..
+            }))
+        ))
+    ));
+}
+
+#[test]
+fn rejects_an_irreversible_gap_before_decoding_the_later_slice() {
+    let bytes = fixture_bytes(COVERAGE_GAP_HEX);
+    let (pictures, result) = decode_chunks(&[&bytes]);
+
+    assert!(pictures.is_empty());
+    assert!(matches!(
+        result,
+        Err(StreamingDecodeError::Stream(DecodeError::Malformed(
+            MalformedError {
+                context: SyntaxContext::PictureData,
+                kind: MalformedKind::MissingMacroblocks {
+                    first_address: 1,
+                    count: 1,
+                },
+                ..
+            }
+        )))
+    ));
+}
+
+#[test]
+fn rejects_slice_overlap_before_reconstructing_it() {
+    let bytes = fixture_bytes(OVERLAP_HEX);
+    let (pictures, result) = decode_chunks(&[&bytes]);
+
+    assert!(pictures.is_empty());
+    assert!(matches!(
+        result,
+        Err(StreamingDecodeError::Stream(DecodeError::Malformed(
+            MalformedError {
+                context: SyntaxContext::PictureData,
+                kind: MalformedKind::OverlappingSlice {
+                    first_address: 0,
+                    next_uncovered_address: 1,
+                },
+                ..
+            }
+        )))
+    ));
+}
+
+#[test]
+fn reports_missing_tail_coverage_at_the_picture_boundary() {
+    let bytes = fixture_bytes(MULTISLICE_32_HEX);
+    let offsets = start_code_offsets(&bytes);
+    let mut missing_tail = Vec::new();
+    missing_tail.extend_from_slice(&bytes[..offsets[5]]);
+    missing_tail.extend_from_slice(&bytes[offsets[7]..]);
+
+    let (pictures, result) = decode_chunks(&[&missing_tail]);
+    assert!(pictures.is_empty());
+    assert!(matches!(
+        result,
+        Err(StreamingDecodeError::Stream(DecodeError::Malformed(
+            MalformedError {
+                context: SyntaxContext::PictureData,
+                kind: MalformedKind::MissingMacroblocks {
+                    first_address: 1,
+                    count: 3,
+                },
+                ..
+            }
+        )))
+    ));
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RejectingFrameStore;
+
+impl FrameStore for RejectingFrameStore {
+    type WritableFrame = Vec<u8>;
+    type SharedFrame = Vec<u8>;
+    type Error = &'static str;
+
+    fn try_allocate(
+        &mut self,
+        _layout: FrameLayout,
+    ) -> Result<dvd_p4_mpeg2::FrameAllocation<Self::WritableFrame>, Self::Error> {
+        Err("fixture allocation failure")
+    }
+
+    fn freeze(&mut self, frame: Self::WritableFrame) -> Self::SharedFrame {
+        frame
+    }
+}
+
+struct TemporarilyExhaustedStore {
+    unavailable_attempts: u8,
+}
+
+impl FrameStore for TemporarilyExhaustedStore {
+    type WritableFrame = Vec<u8>;
+    type SharedFrame = Vec<u8>;
+    type Error = Infallible;
+
+    fn try_allocate(
+        &mut self,
+        layout: FrameLayout,
+    ) -> Result<FrameAllocation<Self::WritableFrame>, Self::Error> {
+        if self.unavailable_attempts != 0 {
+            self.unavailable_attempts -= 1;
+            Ok(FrameAllocation::TemporarilyUnavailable)
+        } else {
+            Ok(FrameAllocation::Ready(vec![0xee; layout.allocation_len()]))
+        }
+    }
+
+    fn freeze(&mut self, frame: Self::WritableFrame) -> Self::SharedFrame {
+        frame
+    }
+}
+
+#[test]
+fn pull_decoder_retries_temporary_frame_exhaustion_without_consuming_input() {
+    let bytes = fixture_bytes(GRAY_16_HEX);
+    let mut decoder = Mpeg2Decoder::new(
+        DecodeLimits::default(),
+        TemporarilyExhaustedStore {
+            unavailable_attempts: 2,
+        },
+    );
+    let mut offset = 0;
+    let mut events = Vec::new();
+    let blocked_offset = loop {
+        let progress = decoder
+            .step(&bytes[offset..])
+            .expect("fixture syntax and allocation policy are valid");
+        offset += progress.consumed;
+        match progress.status {
+            DecodeStatus::Event(event) => events.push(event),
+            DecodeStatus::NeedFrame(layout) => {
+                assert_eq!((layout.visible_width, layout.visible_height), (16, 16));
+                break offset;
+            }
+            DecodeStatus::NeedInput => panic!("fixture contains a pending allocation boundary"),
+        }
+    };
+
+    let blocked = decoder
+        .step(&bytes[offset..])
+        .expect("temporary exhaustion is resumable");
+    assert_eq!(blocked.consumed, 0);
+    assert!(matches!(blocked.status, DecodeStatus::NeedFrame(_)));
+    assert_eq!(offset, blocked_offset);
+
+    while offset < bytes.len() {
+        let progress = decoder
+            .step(&bytes[offset..])
+            .expect("retry succeeds without resubmitting consumed bytes");
+        offset += progress.consumed;
+        match progress.status {
+            DecodeStatus::Event(event) => events.push(event),
+            DecodeStatus::NeedInput => assert_eq!(offset, bytes.len()),
+            DecodeStatus::NeedFrame(_) => panic!("store becomes ready on the third attempt"),
+        }
+    }
+    loop {
+        match decoder.finish_step().expect("fixture finishes cleanly") {
+            FinishProgress::Event(event) => events.push(event),
+            FinishProgress::Finished => break,
+            FinishProgress::NeedFrame(_) => panic!("allocated frame remains available"),
+        }
+    }
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, VideoEvent::Frame(_)))
+    );
+    assert!(matches!(
+        events.last(),
+        Some(VideoEvent::StreamEnded {
+            reason: StreamEndReason::SequenceEndCode,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn propagates_caller_allocation_failure_without_emission() {
+    let bytes = fixture_bytes(GRAY_16_HEX);
+    let mut decoder = Mpeg2Decoder::new(DecodeLimits::default(), RejectingFrameStore);
+    let mut emitted = false;
+    let result = decoder.push(&bytes, |event| {
+        if matches!(event, VideoEvent::Frame(_)) {
+            emitted = true;
+        }
+    });
+
+    assert!(!emitted);
+    assert!(matches!(
+        result,
+        Err(StreamingDecodeError::Allocation {
+            error: "fixture allocation failure",
+            ..
+        })
+    ));
+}
