@@ -85,9 +85,9 @@ def run(name, direct=False, seek=False, pause=False):
         assert not re.search(r'error:|progress timeout|ClockRegressed', text), text
         match = re.search(r'finished epoch=(\d+) presented=(\d+) dropped=(\d+)', text)
         epoch, presented, dropped = map(int, match.groups())
-        # Pi shader setup can drop the first one or two pictures. The tail
-        # must introduce no further drops after the first progress report.
-        assert dropped <= 2, text
+        # Renderer warm-up must finish before audio starts. Startup and the
+        # video tail must both preserve every picture.
+        assert dropped == 0, text
         progress_drops = re.findall(r'progress epoch=' + str(epoch) + r' .*?dropped=(\d+)', text)
         assert progress_drops and all(int(value) == dropped for value in progress_drops), text
         assert 'late_frames: 0, silence_frames: 0, stalls: 0' in text, text

@@ -342,7 +342,23 @@ impl CpalAudioSink {
         Ok(())
     }
 
+    /// Holds initial device start while the local renderer prepares its first draw.
+    /// Call with `true` before enqueueing PCM. Release preserves the normal
+    /// prefill threshold, including an explicit pending start requested at EOF.
+    /// # Errors
+    /// Returns a backend error if a deferred device start fails.
+    pub fn hold_start(&self, held: bool) -> Result<(), AudioSinkError> {
+        lock_recover(&self.shared).start_held = held;
+        if !held && self.started.load(Ordering::Acquire) && !self.is_paused() {
+            self.start_device()?;
+        }
+        Ok(())
+    }
+
     fn start_device(&self) -> Result<(), AudioSinkError> {
+        if lock_recover(&self.shared).start_held {
+            return Ok(());
+        }
         if !self.device_running.swap(true, Ordering::AcqRel)
             && let Err(error) = self.stream.play()
         {
@@ -749,7 +765,7 @@ fn write_callback_buffer<T>(
 ) where
     T: Sample + FromSample<i32>,
 {
-    if started {
+    if started && !state.start_held {
         state.write_output(output, playback, silence);
     } else {
         output.fill(silence);
@@ -775,6 +791,7 @@ fn callback_playback_instant(
 
 #[derive(Debug)]
 struct CallbackState {
+    start_held: bool,
     // Video waits for the first PCM callback, including its device latency.
     prefill_at: Option<StreamInstant>,
     paused_at: Option<StreamInstant>,
@@ -839,6 +856,7 @@ impl CallbackState {
         map: Option<SurroundMap>,
     ) -> Self {
         Self {
+            start_held: false,
             prefill_at: None,
             paused_at: None,
             paused_total_ns: 0,
@@ -1312,6 +1330,30 @@ mod tests {
         assert_eq!(output, [1, 2, 3, 4]);
         assert!(state.samples.is_empty());
         assert_eq!(state.released_frames, 2);
+    }
+
+    #[test]
+    fn renderer_start_hold_preserves_pcm_and_prefill_until_release() {
+        let mut state = CallbackState::new(1, 2, 4);
+        state.prefill_at = Some(StreamInstant::ZERO);
+        state.start_held = true;
+        state
+            .enqueue(packet(1, 0, 2, &[1, 0, 2, 0, 3, 0, 4, 0]))
+            .unwrap();
+        assert!(state.ready_to_start());
+        let mut output = [99_i16; 4];
+        let playback = StreamInstant::ZERO + Duration::from_secs(1);
+        write_callback_buffer(&mut state, &mut output, playback, 0, true);
+        assert_eq!(output, [0; 4]);
+        assert_eq!(state.released_frames, 0);
+        assert_eq!(state.samples.len(), 4);
+        assert_eq!(state.prefill_at, Some(StreamInstant::ZERO));
+        state.start_held = false;
+        write_callback_buffer(&mut state, &mut output, playback, 0, true);
+        assert_eq!(output, [1, 2, 3, 4]);
+        assert_eq!(state.released_frames, 2);
+        assert_eq!(state.paused_total_ns, 1_000_000_000);
+        assert_eq!(state.diagnostics.silence_frames, 0);
     }
 
     #[test]

@@ -911,7 +911,8 @@ impl Player {
         Ok(())
     }
 
-    fn receive_media(&mut self) -> Result<()> {
+    #[allow(clippy::too_many_lines)] // Keep bounded media dispatch and startup handling together.
+    fn receive_media(&mut self, window: &glium::winit::window::Window) -> Result<()> {
         // Limit each event-loop turn so controls remain responsive during decoding.
         for _ in 0..256 {
             let Some(media) = self.buffers.receive(&self.receiver)? else {
@@ -948,6 +949,8 @@ impl Player {
                 Media::Failed(error) => return Err(error.into()),
                 Media::AudioFinished(samples) => self.finish_audio(samples)?,
                 Media::Finished => {
+                    // Audio-only input has no picture to release the startup hold.
+                    self.audio.hold_start(false)?;
                     self.buffers.ended = true;
                     self.audio.play_pending()?;
                 }
@@ -961,6 +964,18 @@ impl Player {
                                 self.buffers.epoch, picture.frame.pts_90khz
                             ),
                         );
+                    }
+                    if self.renderer.is_none() {
+                        self.configure_renderer(&picture, window)?;
+                        self.renderer
+                            .as_mut()
+                            .ok_or("renderer unavailable")?
+                            .warm_up(picture.frame, picture.cadence)?;
+                        local_log(
+                            self.started,
+                            format_args!("video renderer warmed before audio start"),
+                        );
+                        self.audio.hold_start(false)?;
                     }
                     // A sparse audio mux can fill video before the normal audio prefill.
                     if self.buffers.video.len() == VIDEO_QUEUE {
@@ -1000,6 +1015,9 @@ impl Player {
                             self.anchored = true;
                         }
                         Err(AudioSinkError::QueueFull { .. }) => {
+                            // An audio-only source or a long audio lead must drain
+                            // before demux can reach its first video picture.
+                            self.audio.hold_start(false)?;
                             // A packet can cross the one-second startup threshold
                             // without fitting in the queue. Start the PCM already
                             // queued so the deferred packet can make progress.
@@ -1027,7 +1045,7 @@ impl Player {
                 renderer.set_overlay("")?;
             }
         }
-        self.receive_media()?;
+        self.receive_media(window)?;
         if !self.first_frame_presented && self.last_startup_log.elapsed() >= Duration::from_secs(2)
         {
             self.last_startup_log = Instant::now();
@@ -1066,6 +1084,11 @@ impl Player {
             && let Some(tick) = self.position_tick
         {
             self.menu_tick(tick / 8)?;
+        }
+        // The shared sink distinguishes PCM queued for the device from PCM
+        // actually playing. Keep the prepared black frame during that hold.
+        if self.anchored && dvd_p4_player_core::output::VideoTiming::is_buffering(&self.audio) {
+            return Ok(());
         }
         self.audio.take_released_frames();
         let (clock, paused_ns) = self.audio.clock_with_pause();
@@ -1267,7 +1290,11 @@ impl Player {
         Ok(())
     }
 
-    fn present(&mut self, picture: &Picture, window: &glium::winit::window::Window) -> Result<()> {
+    fn configure_renderer(
+        &mut self,
+        picture: &Picture,
+        window: &glium::winit::window::Window,
+    ) -> Result<()> {
         if self.cc_screens != picture.captions {
             self.cc_screens.clone_from(&picture.captions);
             self.overlays.invalidate();
@@ -1287,6 +1314,12 @@ impl Player {
         }
         let renderer = self.renderer.as_mut().ok_or("renderer unavailable")?;
         self.output_pixel_aspect = renderer.refresh_output(window)?;
+        Ok(())
+    }
+
+    fn present(&mut self, picture: &Picture, window: &glium::winit::window::Window) -> Result<()> {
+        self.configure_renderer(picture, window)?;
+        let renderer = self.renderer.as_mut().ok_or("renderer unavailable")?;
         renderer.present_cadenced(picture.frame, &picture.pixels, picture.cadence)?;
         self.chapter = picture.chapter;
         self.has_picture = true;
@@ -1371,6 +1404,7 @@ fn run_mode(options: &Options, menus: bool) -> Result<()> {
         AUDIO_CAPACITY,
         options.output,
     )?;
+    audio.hold_start(true)?;
     let output_channels = audio.channels();
     let initial_audio_config = audio.config(1);
     let worker_channels = Arc::new(AtomicU8::new(output_channels));

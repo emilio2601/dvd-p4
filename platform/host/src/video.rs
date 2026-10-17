@@ -507,6 +507,27 @@ impl VideoSink for GliumVideoSink {
 }
 
 impl GliumVideoSink {
+    /// Executes the first GPU draw with black pixels before the media clock starts.
+    /// Keeps allocated textures and compiled programs, but no active cadence.
+    /// # Errors
+    /// Returns an error for invalid frame metadata or graphics work.
+    pub fn warm_up(
+        &mut self,
+        frame: VideoFrame,
+        cadence: dvd_p4_mpeg2::PresentationCadence,
+    ) -> Result<(), VideoSinkError> {
+        let length = self
+            .config
+            .frame_bytes()
+            .map_err(|_| VideoSinkError::InvalidConfiguration)?;
+        let mut black = vec![128; length as usize];
+        let planes = plane_ranges(self.config, black.len())?;
+        black[planes.y].fill(16);
+        self.present_cadenced(frame, &black, cadence)?;
+        self.cadence = None;
+        Ok(())
+    }
+
     /// Uploads one reconstructed picture and retains its complete output cadence.
     /// # Errors
     /// Returns an error for invalid cadence, frame metadata, or graphics work.

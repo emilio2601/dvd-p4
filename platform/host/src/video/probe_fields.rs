@@ -18,6 +18,19 @@ pub(super) fn verify(sink: &mut GliumVideoSink, frame: VideoFrame) -> Result<(),
     result
 }
 
+fn check_warm_up(
+    sink: &mut GliumVideoSink,
+    frame: VideoFrame,
+    fields: PresentationCadence,
+) -> Result<(), VideoSinkError> {
+    sink.warm_up(frame, fields)?;
+    if sink.cadence.is_some() {
+        return Err(super::backend("warm-up retained a media cadence"));
+    }
+    check(sink, [[0, 0, 0]; 2], "startup warm-up stays black")
+}
+
+#[allow(clippy::too_many_lines)] // Keep the GPU cadence checks in presentation order.
 fn checks(sink: &mut GliumVideoSink, mut frame: VideoFrame) -> Result<(), VideoSinkError> {
     sink.output_pixel_aspect = (1, 1);
     let fields = PresentationCadence::InterlacedFields {
@@ -29,6 +42,7 @@ fn checks(sink: &mut GliumVideoSink, mut frame: VideoFrame) -> Result<(), VideoS
     sink.output_info.scan = ScanMode::Progressive;
     sink.output_info.native_fullscreen = true;
     sink.flush_cadence();
+    check_warm_up(sink, frame, fields)?;
     sink.present_cadenced(frame, &pixels, fields)?;
     check(sink, [[0, 0, 0]; 2], "bob top")?;
     sink.advance(frame.pts_90khz + u64::from(frame.duration_90khz) / 2)?;
