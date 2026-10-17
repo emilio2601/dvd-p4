@@ -170,5 +170,7 @@ pub(crate) fn vob_files(
         TitleVobError::Lookup(error) => Box::<dyn Error>::from(error),
         other => format!("title VOB set: {other:?}").into(),
     })?;
-    Ok(parts.into_iter().flatten().collect())
+    let files = parts.into_iter().flatten().collect::<Vec<_>>();
+    udf.device_mut().register_css_scope(set, &files)?;
+    Ok(files)
 }

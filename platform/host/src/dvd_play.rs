@@ -173,6 +173,7 @@ enum Media {
         output: AudioOutput,
         samples: Vec<u8>,
     },
+    AudioFinished(u64),
     Finished,
     Failed(String),
 }
@@ -281,6 +282,9 @@ impl Observer for Output<'_> {
             })?;
         }
         Ok(())
+    }
+    fn audio_finished(&mut self) -> io::Result<()> {
+        self.emit(Media::AudioFinished(self.audio_sample))
     }
     fn output_channels(&self) -> u8 {
         self.channels
@@ -446,17 +450,21 @@ fn worker(
             ),
         );
         let result = if let Some(route) = &request.route {
-            let decoded = if let Some(mut udf) = initial_udf.take() {
+            let decoded = (|| {
+                if initial_udf.is_none() {
+                    initial_udf = Some(
+                        UdfReader::mount(DvdBlockDevice::open(&options.source)?)
+                            .map_err(|error| invalid(format!("UDF mount: {error:?}")))?,
+                    );
+                }
                 output.startup_stage("source reused from navigation");
-                dvd_decode::decode_route_cached_udf(&mut udf, route, &mut output, &mut cache)
-            } else {
-                dvd_decode::decode_route_cached_source(
-                    &options.source,
+                dvd_decode::decode_route_cached_udf(
+                    initial_udf.as_mut().expect("source installed"),
                     route,
                     &mut output,
                     &mut cache,
                 )
-            };
+            })();
             decoded.and_then(|()| output.assembly.finish().map_err(Into::into))
         } else {
             dvd_decode::decode_cached(&options, &mut output, false, &mut cache)
@@ -499,6 +507,7 @@ struct Buffers {
     video: VecDeque<Picture>,
     pending: Option<Envelope>,
     ended: bool,
+    audio_ended: bool,
 }
 impl Buffers {
     fn new(epoch: u32) -> Self {
@@ -507,6 +516,7 @@ impl Buffers {
             video: VecDeque::new(),
             pending: None,
             ended: false,
+            audio_ended: false,
         }
     }
     fn reset(&mut self, epoch: u32) {
@@ -547,6 +557,7 @@ struct Player {
     first_audio_rendered: bool,
     first_frame_presented: bool,
     first_chapter: u16,
+    chapter_limit: Option<(u16, u16)>,
     paused_at: Option<Instant>,
     cc_channel: usize,
     cc_screens: Box<[dvd_p4_cea608::Screen; 4]>,
@@ -554,8 +565,9 @@ struct Player {
     navigation: Option<Navigator>,
     route: Option<Arc<Route>>,
     overlays: Overlays,
-    silent_start: Option<(Instant, u64)>,
+    handoff: dvd_p4_player_core::video_clock::Handoff,
     menu_timing: dvd_p4_player_core::menu_timing::MenuTiming,
+    menu_number: dvd_p4_host::video::MenuNumberEntry,
     menu_time_origin: Instant,
     cursor: (f64, f64),
     framebuffer: (u32, u32),
@@ -578,7 +590,6 @@ struct Player {
     title: u16,
     chapter: u16,
     chapters: u16,
-    tail: Option<(Instant, u64)>,
     last_end_pts: u64,
     finished: bool,
     has_picture: bool,
@@ -617,12 +628,6 @@ impl Player {
         }
         if let Some(since) = self.paused_at.take() {
             let elapsed = since.elapsed();
-            for time in [&mut self.silent_start, &mut self.tail]
-                .into_iter()
-                .flatten()
-            {
-                time.0 += elapsed;
-            }
             if let Some(time) = &mut self.notice_until {
                 *time += elapsed;
             }
@@ -867,7 +872,7 @@ impl Player {
         self.timeline = AudioTimeline::new(self.audio.config(epoch));
         self.position_tick = resume_tick;
         self.anchored = false;
-        self.tail = None;
+        self.handoff = dvd_p4_player_core::video_clock::Handoff::default();
         self.last_end_pts = 0;
         self.finished = false;
         if resume_tick.is_none() {
@@ -891,6 +896,20 @@ impl Player {
         Ok(())
     }
 
+    fn finish_audio(&mut self, samples: u64) -> Result<()> {
+        self.audio.finish_at(samples);
+        self.audio.play_pending()?;
+        self.buffers.audio_ended = true;
+        local_log(
+            self.started,
+            format_args!(
+                "audio finished epoch={} sample_frames={samples}",
+                self.buffers.epoch
+            ),
+        );
+        Ok(())
+    }
+
     fn receive_media(&mut self) -> Result<()> {
         // Limit each event-loop turn so controls remain responsive during decoding.
         for _ in 0..256 {
@@ -898,7 +917,9 @@ impl Player {
                 break;
             };
             match media {
-                Media::SeekReady(tick) => self.position_tick = Some(tick),
+                Media::SeekReady(tick) => {
+                    self.position_tick = Some(tick);
+                }
                 Media::Nav(nav) => {
                     if self.overlays.nav.len() >= 64 {
                         self.buffers.defer(Media::Nav(nav));
@@ -924,6 +945,7 @@ impl Player {
                     self.tracks = tracks;
                 }
                 Media::Failed(error) => return Err(error.into()),
+                Media::AudioFinished(samples) => self.finish_audio(samples)?,
                 Media::Finished => {
                     self.buffers.ended = true;
                     self.audio.play_pending()?;
@@ -971,6 +993,9 @@ impl Player {
                     match self.audio.enqueue(packet) {
                         Ok(()) => {
                             self.timeline = next;
+                            if !self.anchored {
+                                self.last_motion = Instant::now();
+                            }
                             self.anchored = true;
                         }
                         Err(AudioSinkError::QueueFull { .. }) => {
@@ -1041,7 +1066,7 @@ impl Player {
             self.menu_tick(tick / 8)?;
         }
         self.audio.take_released_frames();
-        let clock = self.audio.clock();
+        let (clock, paused_ns) = self.audio.clock_with_pause();
         if !self.first_audio_rendered && clock.rendered_frames != 0 {
             self.first_audio_rendered = true;
             local_log(
@@ -1058,49 +1083,70 @@ impl Player {
         }
         let silent = self.route.as_ref().is_some_and(|r| r.audio.is_none());
         let progress_limit = if self.anchored { 10 } else { 120 };
-        if !silent
-            && !self.finished
-            && self.last_motion.elapsed() > Duration::from_secs(progress_limit)
-        {
-            return Err("local playback exceeded the audio progress timeout".into());
-        }
-        let mut presentation = if silent {
-            if self.silent_start.is_none() {
-                let Some(front) = self.buffers.video.front() else {
-                    return Ok(());
-                };
-                self.silent_start = Some((Instant::now(), front.frame.pts_90khz));
-            }
-            let (start, pts) = self.silent_start.ok_or("missing silent clock")?;
-            dvd_p4_player_core::PresentationClock {
-                epoch: self.buffers.epoch,
-                pts_90khz: pts
-                    + u64::try_from(start.elapsed().as_micros())?.saturating_mul(90) / 1000,
-                monotonic_ns: 0,
-            }
+        let audio_pts = if self.anchored {
+            Some(
+                self.timeline
+                    .observe_clock(clock)
+                    .map_err(|e| {
+                        invalid(format!(
+                            "{e:?}: clock={clock:?} timeline={:?}",
+                            self.timeline
+                        ))
+                    })?
+                    .pts_90khz,
+            )
         } else {
-            if !self.anchored {
-                return Ok(());
+            None
+        };
+        let Some(position) = self
+            .handoff
+            .observe(dvd_p4_player_core::video_clock::Input {
+                now: Duration::from_nanos(clock.monotonic_ns.saturating_sub(paused_ns)),
+                audio_pts,
+                video_pts: self
+                    .buffers
+                    .video
+                    .front()
+                    .map(|picture| picture.frame.pts_90khz),
+                audio_empty: clock.queued_frames == 0,
+                video_blocked: self.buffers.video.len() == VIDEO_QUEUE,
+                audio: if silent {
+                    dvd_p4_player_core::video_clock::AudioState::Silent
+                } else if self.buffers.audio_ended {
+                    dvd_p4_player_core::video_clock::AudioState::Ended
+                } else {
+                    dvd_p4_player_core::video_clock::AudioState::Running
+                },
+            })
+        else {
+            if self.last_motion.elapsed() > Duration::from_secs(progress_limit) {
+                return Err("local playback exceeded the audio progress timeout".into());
             }
-            self.timeline.observe_clock(clock).map_err(|e| {
-                invalid(format!(
-                    "{e:?}: clock={clock:?} timeline={:?}",
-                    self.timeline
-                ))
-            })?
+            return Ok(());
+        };
+        match position.change {
+            dvd_p4_player_core::video_clock::Change::Video => local_log(
+                self.started,
+                format_args!(
+                    "audio drained; video progress clock started epoch={} pts={}",
+                    self.buffers.epoch, position.pts
+                ),
+            ),
+            dvd_p4_player_core::video_clock::Change::Audio => local_log(
+                self.started,
+                format_args!("audio clock resumed epoch={}", self.buffers.epoch),
+            ),
+            dvd_p4_player_core::video_clock::Change::None => (),
+        }
+        let video_clock = position.video_clock;
+        let presentation = dvd_p4_player_core::PresentationClock {
+            epoch: self.buffers.epoch,
+            pts_90khz: position.pts,
+            monotonic_ns: clock.monotonic_ns,
         };
         self.position_tick = Some(presentation.pts_90khz.saturating_mul(8));
-        if !silent && self.buffers.ended && clock.queued_frames == 0 {
-            let (start, pts) = *self
-                .tail
-                .get_or_insert((Instant::now(), presentation.pts_90khz));
-            let extra = u64::try_from(start.elapsed().as_micros())?.saturating_mul(90) / 1000;
-            presentation.pts_90khz = pts.saturating_add(extra);
-        }
+        let mut presented = false;
         while let Some(front) = self.buffers.video.front() {
-            if let Some(renderer) = &mut self.renderer {
-                renderer.advance(presentation.pts_90khz)?;
-            }
             let decision = PresentationPolicy::default()
                 .decide(self.buffers.epoch, front.frame.pts_90khz, presentation)
                 .map_err(|e| invalid(format!("{e:?}")))?;
@@ -1113,13 +1159,30 @@ impl Player {
                 .pop_front()
                 .ok_or("video queue lost a frame")?;
             self.last_end_pts = picture.frame.pts_90khz + u64::from(picture.frame.duration_90khz);
+            if video_clock {
+                self.last_motion = Instant::now();
+            }
             if matches!(decision, VideoDecision::DropLate { .. }) {
                 self.dropped += 1;
                 continue;
             }
             self.present(&picture, window)?;
+            presented = true;
+            // A swap can block. Obtain a fresh media clock on the next turn.
+            break;
         }
-        if let Some(renderer) = &mut self.renderer {
+        let progress_limit = if video_clock { 10 } else { progress_limit };
+        if !self.finished && self.last_motion.elapsed() > Duration::from_secs(progress_limit) {
+            return Err(if video_clock {
+                "local playback exceeded the video progress timeout"
+            } else {
+                "local playback exceeded the audio progress timeout"
+            }
+            .into());
+        }
+        // A due picture supersedes retained fields. Do not swap an old field
+        // before that picture, or advance its cadence using a pre-swap clock.
+        if !presented && let Some(renderer) = &mut self.renderer {
             renderer.advance(presentation.pts_90khz)?;
         }
         if self.buffers.ended
@@ -1212,14 +1275,12 @@ fn run_mode(options: &Options, menus: bool) -> Result<()> {
         started,
         format_args!("startup source={:?} first_play={menus}", options.source),
     );
-    let (mut navigation, initial_udf) = if menus || options.end_chapter.is_none() {
+    let (mut navigation, initial_udf) = {
         local_log(started, format_args!("opening navigation metadata"));
         let (navigation, udf) = Navigator::open_source_with_progress(&options.source, |stage| {
             local_log(started, format_args!("navigation {stage}"));
         })?;
         (Some(navigation), Some(udf))
-    } else {
-        (None, None)
     };
     if navigation.is_some() {
         local_log(started, format_args!("navigation metadata ready"));
@@ -1237,7 +1298,22 @@ fn run_mode(options: &Options, menus: bool) -> Result<()> {
         })
         .transpose()?
         .flatten()
+        .map(|route| {
+            if let Some(end) = options.end_chapter {
+                navigation
+                    .as_ref()
+                    .ok_or("navigator absent")?
+                    .through_chapter(route, end)
+            } else {
+                Ok(route)
+            }
+        })
+        .transpose()?
         .map(Arc::new);
+    let chapter_limit = options
+        .end_chapter
+        .zip(route.as_ref().map(|route| route.position.title))
+        .map(|(end, title)| (title, end));
     if navigation.is_some() && route.is_none() {
         local_log(
             started,
@@ -1300,6 +1376,7 @@ fn run_mode(options: &Options, menus: bool) -> Result<()> {
         first_audio_rendered: false,
         first_frame_presented: false,
         first_chapter: options.chapter,
+        chapter_limit,
         paused_at: None,
         cc_channel: 0,
         cc_screens: Box::new([[dvd_p4_cea608::Cell::EMPTY; 480]; 4]),
@@ -1307,8 +1384,9 @@ fn run_mode(options: &Options, menus: bool) -> Result<()> {
         navigation,
         route,
         overlays: Overlays::default(),
-        silent_start: None,
+        handoff: dvd_p4_player_core::video_clock::Handoff::default(),
         menu_timing: dvd_p4_player_core::menu_timing::MenuTiming::default(),
+        menu_number: dvd_p4_host::video::MenuNumberEntry::default(),
         menu_time_origin: Instant::now(),
         cursor: (-1.0, -1.0),
         framebuffer: window.inner_size().into(),
@@ -1331,7 +1409,6 @@ fn run_mode(options: &Options, menus: bool) -> Result<()> {
         title: options.title,
         chapter: options.chapter,
         chapters: 0,
-        tail: None,
         last_end_pts: 0,
         finished: false,
         has_picture: false,
@@ -1500,6 +1577,100 @@ fn run_mode(options: &Options, menus: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires generated 20-second video / 0.25-second audio: DVDP4_HOST_TAIL_ISO"]
+    fn generated_forward_worker_reports_audio_end_and_tail_seek() {
+        let source = image_from_env("DVDP4_HOST_TAIL_ISO");
+        let mut nav = Navigator::open_source(&source).unwrap();
+        nav.title(false, 1, 1).unwrap();
+        let route = Arc::new(nav.follow(Action::Continue, true).unwrap().unwrap());
+        for navigation in [false, true] {
+            let options = Options {
+                source: source.clone(),
+                first_play: false,
+                title: 1,
+                chapter: 1,
+                end_chapter: Some(1),
+                audio: 1,
+                output: dvd_p4_host::audio::OutputPreference::Stereo,
+            };
+            let control = Arc::new(Control::new(1));
+            let (sender, receiver) = mpsc::sync_channel(CHANNEL_CAPACITY);
+            let worker_control = Arc::clone(&control);
+            if navigation {
+                control.seek(Request {
+                    route: Some(Arc::clone(&route)),
+                    epoch: 1,
+                    chapter: 1,
+                    audio: 1,
+                    resume_tick: None,
+                });
+            }
+            let decode = thread::spawn(move || {
+                super::worker(
+                    options,
+                    &worker_control,
+                    &sender,
+                    &AtomicU8::new(2),
+                    Instant::now(),
+                    None,
+                );
+            });
+            for (epoch, target) in [(1, None), (2, Some(10 * 720_000))] {
+                if epoch != 1 {
+                    control.seek(Request {
+                        route: navigation.then(|| Arc::clone(&route)),
+                        epoch,
+                        chapter: 1,
+                        audio: 1,
+                        resume_tick: target,
+                    });
+                }
+                let mut frames = 0;
+                let mut tail_frames = 0;
+                let mut audio_frames = 0;
+                let mut audio_end = None;
+                loop {
+                    let message = receiver.recv_timeout(Duration::from_secs(20)).unwrap();
+                    assert_eq!(message.epoch, epoch);
+                    match message.media {
+                        Media::Audio { output, .. } => {
+                            assert!(audio_end.is_none(), "PCM after completion");
+                            audio_frames += output.sample_frames as u64;
+                        }
+                        Media::AudioFinished(samples) => {
+                            assert_eq!(samples, audio_frames);
+                            assert!(audio_end.replace(samples).is_none());
+                        }
+                        Media::Video(picture) => {
+                            if let Some(tick) = target {
+                                assert!(picture.frame.pts_90khz * 8 >= tick);
+                            }
+                            frames += 1;
+                            tail_frames += u32::from(audio_end.is_some());
+                        }
+                        Media::Finished => break,
+                        Media::Failed(error) => panic!("{error}"),
+                        _ => (),
+                    }
+                }
+                assert!(audio_end.is_some());
+                assert!(
+                    tail_frames > 0,
+                    "audio end must precede video decoder flush"
+                );
+                if target.is_none() {
+                    assert!(audio_frames > 0);
+                    assert_eq!(frames, 600);
+                } else {
+                    assert_eq!(audio_frames, 0);
+                }
+            }
+            control.stop();
+            decode.join().unwrap();
+        }
+    }
 
     #[test]
     fn direct_chapter_selection_uses_shared_restart_rules() {
@@ -1767,7 +1938,7 @@ mod tests {
                         }
                         Media::Finished => break,
                         Media::Failed(error) => panic!("{error}"),
-                        Media::Opened(_) | Media::SeekReady(_) => (),
+                        Media::Opened(_) | Media::SeekReady(_) | Media::AudioFinished(_) => (),
                         Media::Nav(_) | Media::Spu(_, _) => {
                             panic!("unexpected menu data on direct route")
                         }
@@ -2044,6 +2215,7 @@ mod tests {
         let mut buffers = Buffers::new(1);
         buffers.defer(Media::Failed("old failure".into()));
         buffers.ended = true;
+        buffers.audio_ended = true;
         sender
             .send(Envelope {
                 epoch: 1,
@@ -2058,6 +2230,7 @@ mod tests {
             .unwrap();
         buffers.reset(2);
         assert!(!buffers.ended);
+        assert!(!buffers.audio_ended);
         assert!(buffers.pending.is_none());
         assert!(matches!(
             buffers.receive(&receiver).unwrap(),

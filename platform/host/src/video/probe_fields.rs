@@ -72,6 +72,9 @@ fn checks(sink: &mut GliumVideoSink, mut frame: VideoFrame) -> Result<(), VideoS
 
     sink.output_info.scan = ScanMode::Interlaced;
     sink.flush_cadence();
+    // Configuration can allocate the target before any picture arrives.
+    // The first picture must still populate both field rows.
+    sink.ensure_raster()?;
     sink.present_cadenced(frame, &pixels, fields)?;
     check(sink, [[0, 0, 0], [255, 255, 255]], "weave parity")?;
     frame.pts_90khz += u64::from(frame.duration_90khz);

@@ -60,14 +60,16 @@ impl Navigator {
             sets.push(bytes);
         }
         progress("IFO metadata read");
-        Ok((
-            Self(dvd_p4_playback::navigation::Navigator::from_metadata(
-                manager,
-                sets,
-                32 * 1024 * 1024,
-            )?),
-            udf,
-        ))
+        let mut navigator =
+            dvd_p4_playback::navigation::Navigator::from_metadata(manager, sets, 32 * 1024 * 1024)?;
+        let region = udf
+            .device_mut()
+            .player_region(u8::try_from(navigator.machine.system[20]).map_err(invalid)?)?;
+        navigator.set_player_region(region)?;
+        let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+        navigator.machine.seed_random(seed.subsec_nanos());
+        progress("player region selected");
+        Ok((Self(navigator), udf))
     }
 }
 

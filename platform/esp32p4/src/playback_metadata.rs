@@ -1,5 +1,7 @@
 //! Session-owned IFO storage. Format sources: `docs/DVD_FORMATS.md`.
-use super::{LinkUdf, PlaybackBackend, PsramBuffer, SessionFailure, read_proxy_ifo};
+use super::{LinkUdf, PlaybackBackend, PsramBuffer, SessionFailure, UdfFile, read_proxy_ifo};
+use dvd_p4_playback::navigation::Domain;
+use dvd_p4_udf::MountMetadata;
 use std::{collections::VecDeque, sync::Arc};
 
 /// Exact IFO bytes backed by a sector-aligned platform allocation.
@@ -25,6 +27,9 @@ const RETAINED_LIMIT: usize = 2 * 1024 * 1024;
 #[derive(Default)]
 pub(super) struct Cache {
     generation: Option<u64>,
+    capacity: Option<u64>,
+    pub(super) mount: Option<MountMetadata>,
+    pub(super) vobs: Option<(Domain, [Option<UdfFile>; 9])>,
     entries: VecDeque<(u8, IfoBytes)>,
     retained: usize,
 }
@@ -32,6 +37,9 @@ impl Cache {
     pub(super) const fn new() -> Self {
         Self {
             generation: None,
+            capacity: None,
+            mount: None,
+            vobs: None,
             entries: VecDeque::new(),
             retained: 0,
         }
@@ -41,6 +49,17 @@ impl Cache {
         self.entries.clear();
         self.retained = 0;
         self.generation = None;
+        self.capacity = None;
+        self.mount = None;
+        self.vobs = None;
+    }
+
+    pub(super) fn prepare(&mut self, generation: u64, capacity: Option<u64>) {
+        if self.generation != Some(generation) || self.capacity != capacity {
+            self.clear();
+            self.generation = Some(generation);
+            self.capacity = capacity;
+        }
     }
 
     fn lookup(&mut self, generation: u64, set: u8) -> Option<IfoBytes> {
@@ -74,6 +93,15 @@ impl Cache {
         udf: &mut LinkUdf<'_, B>,
         set: u8,
     ) -> Result<IfoBytes, SessionFailure> {
+        self.load_file(udf, set, None)
+    }
+
+    pub(super) fn load_file<B: PlaybackBackend>(
+        &mut self,
+        udf: &mut LinkUdf<'_, B>,
+        set: u8,
+        file: Option<UdfFile>,
+    ) -> Result<IfoBytes, SessionFailure> {
         let generation = udf.device_mut().transport_mut().media_generation();
         if let Some(bytes) = self.lookup(generation, set) {
             return Ok(bytes);
@@ -83,7 +111,7 @@ impl Cache {
         } else {
             format!("VTS_{set:02}_0.IFO")
         };
-        let (storage, length) = match read_proxy_ifo(udf, &name) {
+        let (storage, length) = match read_proxy_ifo(udf, &name, file) {
             Ok(bytes) => bytes,
             Err(error) => {
                 self.clear();

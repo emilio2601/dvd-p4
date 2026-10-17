@@ -12,6 +12,7 @@ fn invalid(e: impl std::fmt::Debug) -> io::Error {
 }
 #[derive(Default)]
 pub(crate) struct Cache {
+    pub(crate) angles: dvd_p4_playback::angle::Cache,
     key: Vec<(u64, u64)>,
     index: Option<Index>,
     recent: Option<Recent>,
@@ -103,6 +104,7 @@ fn local_read(
 }
 
 struct HostLocalIo<'a> {
+    angles: &'a mut dvd_p4_playback::angle::Cache,
     udf: &'a mut UdfReader<DvdBlockDevice>,
     files: &'a [UdfFile],
     observer: &'a mut dyn Observer,
@@ -236,9 +238,27 @@ impl seek::LocalSearchOps for HostLocalIo<'_> {
             read_failed,
             buffered,
             allow_caption_restart,
+            angles,
         } = self;
+        let total = files
+            .iter()
+            .map(|file| file.information_length / 2048)
+            .sum();
+        let window = angles.spans(window, total, |sector, dst| {
+            observer.poll()?;
+            read_cached(buffered, sector, dst, |sector, dst| {
+                local_read(udf, files, sectors_read, read_failed, sector, dst)
+            })
+            .and_then(|bytes| {
+                if bytes == 2048 {
+                    Ok(())
+                } else {
+                    Err(invalid("short angle NAV"))
+                }
+            })
+        })?;
         let index = seek::build(
-            window,
+            &window,
             seek::Limits {
                 subtitle_streams: 0,
                 allow_caption_restart: *allow_caption_restart,
@@ -268,6 +288,7 @@ fn subtitle_history(
     anchor: u32,
     stream: u8,
     observer: &mut dyn Observer,
+    angles: &mut dvd_p4_playback::angle::Cache,
 ) -> io::Result<(Index, u64)> {
     if stream > 31 {
         return Err(invalid("subpicture stream"));
@@ -289,12 +310,25 @@ fn subtitle_history(
         }
         let mut cell = *cell;
         cell.last_sector.0 = cell.last_sector.0.min(nav.end_sector);
+        cell.last_vobu_start.0 = cell.last_vobu_start.0.min(anchor);
         prefix.push(cell);
         if cell.last_sector.0 == nav.end_sector {
             break;
         }
     }
     let mut sectors_read = 1_u64;
+    let total = files
+        .iter()
+        .map(|file| file.information_length / 2048)
+        .sum();
+    let prefix = angles.spans(&prefix, total, |sector, dst| {
+        observer.poll()?;
+        let (file, offset, _) = crate::dvd_decode::locate(files, u64::from(sector), 1)?;
+        udf.read_file_blocks(files[file], offset, dst)
+            .map_err(invalid)?;
+        sectors_read += 1;
+        Ok(())
+    })?;
     let index = seek::build(
         &prefix,
         seek::Limits {
@@ -380,13 +414,14 @@ impl Cache {
                 .map(|saved| (saved.lookup, saved.rate));
             let local = {
                 let mut io = HostLocalIo {
+                    angles: &mut self.angles,
                     udf,
                     files,
                     observer,
                     sectors_read: &sectors_read,
                     read_failed: &read_failed,
                     buffered: Vec::new(),
-                    allow_caption_restart: self.allows_caption_restart(),
+                    allow_caption_restart: self.restart.allow_caption_restart(),
                 };
                 seek::search_local(
                     cells,
@@ -409,7 +444,15 @@ impl Cache {
                     let (subtitle_history, subtitle_sectors) = if self.allows_caption_restart() {
                         (Some(Index::empty()), 0)
                     } else if let Some(stream) = subpicture.filter(|_| start.entries != 0) {
-                        match subtitle_history(udf, files, cells, start.sector, stream, observer) {
+                        match subtitle_history(
+                            udf,
+                            files,
+                            cells,
+                            start.sector,
+                            stream,
+                            observer,
+                            &mut self.angles,
+                        ) {
                             Ok((index, sectors)) => (Some(index), sectors),
                             Err(error) if error.kind() == io::ErrorKind::Interrupted => {
                                 return Err(error.into());
@@ -467,8 +510,18 @@ impl Cache {
             }
         }
         if self.key != key || self.index.is_none() {
+            let total = files
+                .iter()
+                .map(|file| file.information_length / 2048)
+                .sum();
+            let scan_cells = self.angles.spans(cells, total, |sector, dst| {
+                observer.poll()?;
+                let (file, offset, _) = crate::dvd_decode::locate(files, u64::from(sector), 1)?;
+                udf.read_file_blocks(files[file], offset, dst)
+                    .map_err(invalid)
+            })?;
             let index = match seek::build(
-                cells,
+                &scan_cells,
                 seek::Limits::default(),
                 |sector, dst| {
                     let (file, offset, count) = crate::dvd_decode::locate(

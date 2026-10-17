@@ -21,12 +21,7 @@ pub fn video_config(epoch: u32, format: VideoFormat) -> Result<VideoConfig, &'st
     }) {
         return Err("unsupported video colour matrix");
     }
-    let (display_aspect_num, display_aspect_den) = match format.aspect_ratio {
-        AspectRatio::Square => (format.layout.visible_width, format.layout.visible_height),
-        AspectRatio::Ratio4By3 => (4, 3),
-        AspectRatio::Ratio16By9 => (16, 9),
-        AspectRatio::Ratio221By1 => (221, 100),
-    };
+    let (display_aspect_num, display_aspect_den) = display_aspect(format)?;
     Ok(VideoConfig {
         epoch,
         width: format.layout.visible_width,
@@ -39,6 +34,60 @@ pub fn video_config(epoch: u32, format: VideoFormat) -> Result<VideoConfig, &'st
         display_aspect_num,
         display_aspect_den,
     })
+}
+
+// H.262 (02/2000), §§6.3.3, 6.3.6. DAR describes the display rectangle;
+// presentation of the complete reconstructed frame preserves its sample aspect.
+fn display_aspect(format: VideoFormat) -> Result<(u16, u16), &'static str> {
+    frame_aspect(
+        format.aspect_ratio,
+        format.layout.visible_width,
+        format.layout.visible_height,
+        format.sequence_display.map(|display| {
+            (
+                display.display_horizontal_size,
+                display.display_vertical_size,
+            )
+        }),
+    )
+}
+
+fn frame_aspect(
+    aspect: AspectRatio,
+    width: u16,
+    height: u16,
+    display: Option<(u16, u16)>,
+) -> Result<(u16, u16), &'static str> {
+    let width = u64::from(width);
+    let height = u64::from(height);
+    let (mut numerator, mut denominator) = match aspect {
+        AspectRatio::Square => (width, height),
+        aspect => {
+            let (n, d) = match aspect {
+                AspectRatio::Ratio4By3 => (4, 3),
+                AspectRatio::Ratio16By9 => (16, 9),
+                AspectRatio::Ratio221By1 => (221, 100),
+                AspectRatio::Square => unreachable!(),
+            };
+            let (display_width, display_height) =
+                display.map_or((width, height), |(w, h)| (u64::from(w), u64::from(h)));
+            (n * width * display_height, d * height * display_width)
+        }
+    };
+    if numerator == 0 || denominator == 0 {
+        return Err("invalid video display dimensions");
+    }
+    let (mut a, mut b) = (numerator, denominator);
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    numerator /= a;
+    denominator /= a;
+    Ok((
+        u16::try_from(numerator).map_err(|_| "video display aspect exceeds presentation limit")?,
+        u16::try_from(denominator)
+            .map_err(|_| "video display aspect exceeds presentation limit")?,
+    ))
 }
 
 /// Maps the MPEG-2 picture flags to the shared presentation flags.
@@ -66,6 +115,26 @@ fn cadence_flags(cadence: dvd_p4_mpeg2::PresentationCadence) -> u16 {
 mod tests {
     use super::*;
     use dvd_p4_mpeg2::{FieldParity, PresentationCadence};
+
+    #[test]
+    fn display_rectangle_preserves_full_frame_sample_aspect() {
+        use AspectRatio::{Ratio4By3, Ratio16By9, Square};
+        assert_eq!(
+            frame_aspect(Ratio4By3, 720, 480, Some((540, 480))),
+            Ok((16, 9))
+        );
+        assert_eq!(frame_aspect(Ratio4By3, 720, 480, None), Ok((4, 3)));
+        assert_eq!(
+            frame_aspect(Ratio16By9, 720, 576, Some((720, 576))),
+            Ok((16, 9))
+        );
+        assert_eq!(
+            frame_aspect(Ratio4By3, 720, 480, Some((720, 360))),
+            Ok((1, 1))
+        );
+        assert_eq!(frame_aspect(Square, 720, 480, Some((540, 480))), Ok((3, 2)));
+        assert!(frame_aspect(Ratio4By3, 720, 480, Some((0, 480))).is_err());
+    }
 
     #[test]
     fn output_flags_use_presentation_parity_and_repetition() {

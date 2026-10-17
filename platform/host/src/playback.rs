@@ -24,6 +24,14 @@ use dvd_p4_player_core::{
     AudioTimeline, CreditError, CreditWindow, PresentationClock, PresentationError,
 };
 
+/// Proxy receive storage: fewer than 1.5 seconds at 24 pictures/s and
+/// 1.5 seconds of PCM at 48 kHz (0.75 seconds at 96 kHz).
+pub const PROXY_CAPABILITIES: Capabilities = Capabilities {
+    audio_credit_frames: 72_000,
+    video_credit_frames: 35,
+    ..Capabilities::M3
+};
+
 /// Host-window input resolved against acknowledged proxy playback state.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ProxyControl {
@@ -381,6 +389,9 @@ pub struct PlaybackSession {
     discard_menu_overlay: bool,
     overlay_reuse: bool,
     next_control_id: u32,
+    video_handoff: dvd_p4_player_core::video_clock::Handoff,
+    first_video_pts: Option<u64>,
+    last_video_release: Option<std::time::Instant>,
 }
 
 impl Default for PlaybackSession {
@@ -422,6 +433,9 @@ impl PlaybackSession {
             discard_menu_overlay: false,
             overlay_reuse: false,
             next_control_id: 1,
+            video_handoff: dvd_p4_player_core::video_clock::Handoff::new(),
+            first_video_pts: None,
+            last_video_release: None,
         }
     }
 
@@ -505,6 +519,7 @@ impl PlaybackSession {
     ) -> Result<(u32, NavInput), PlaybackProtocolError> {
         let valid = match action {
             NavAction::Select(button) => (1..=36).contains(&button),
+            NavAction::Numeric(number) => (1..=291).contains(&number),
             NavAction::Point { x, y, .. } => self
                 .video
                 .as_ref()
@@ -1162,6 +1177,9 @@ impl PlaybackSession {
                 "video release before configuration",
             ))?;
         video.credit.release(frames)?;
+        if frames != 0 {
+            self.last_video_release = Some(std::time::Instant::now());
+        }
         Ok(Credit {
             stream: CreditStream::Video,
             epoch: video.config.epoch,
@@ -1247,12 +1265,20 @@ impl PlaybackSession {
     }
 
     /// Reports whether the peer owes this session a frame: the session is
-    /// live and the P4 is not waiting on a local SCSI job.
+    /// live and the P4 is not waiting on local I/O or queued output.
     #[must_use]
     pub fn expects_peer_frames(&self) -> bool {
         self.phase != Phase::Ended
             && !self.menu_state.is_some_and(|state| state.waiting)
             && !matches!(self.mmc, Some(MmcState::Executing { .. }))
+            && self.video.as_ref().is_none_or(|video| {
+                video.credit.capacity() - video.credit.available()
+                    <= u32::from(video.pending.is_some())
+            })
+            && self
+                .audio
+                .as_ref()
+                .is_none_or(|audio| audio.credit.available() == audio.credit.capacity())
     }
 
     /// Active video discontinuity epoch, if configured.
@@ -1369,6 +1395,9 @@ impl PlaybackSession {
         let setup = dvd_p4_companion_protocol::AudioSetup::decode(frame.payload)?;
         require_new_epoch(self.audio_epoch, setup.epoch())?;
         self.audio_epoch = Some(setup.epoch());
+        self.video_handoff = dvd_p4_player_core::video_clock::Handoff::new();
+        self.first_video_pts = None;
+        self.last_video_release = None;
         let dvd_p4_companion_protocol::AudioSetup::Pcm(config) = setup else {
             self.audio = None;
             return Ok(SessionAction::SilentConfig(setup.epoch()));
@@ -1376,7 +1405,7 @@ impl PlaybackSession {
         self.audio = Some(AudioState {
             config,
             timeline: AudioTimeline::new(config),
-            credit: CreditWindow::new(Capabilities::M3.audio_credit_frames),
+            credit: CreditWindow::new(self.host_capabilities.audio_credit_frames),
             last_id: 0,
         });
         Ok(SessionAction::AudioConfig(config))
@@ -1405,19 +1434,76 @@ impl PlaybackSession {
             .is_some_and(|audio| audio.timeline.is_finished_and_drained())
     }
 
+    // Let normal audio prefill build its reserve. Start a short reserve only
+    // when video credit prevents the P4 from reaching more audio packets.
+    fn video_credit_exhausted(&self) -> bool {
+        self.video
+            .as_ref()
+            .is_some_and(|video| video.credit.available() == 0)
+    }
+
+    fn has_pending_video(&self) -> bool {
+        self.video
+            .as_ref()
+            .is_some_and(|video| video.credit.available() < video.credit.capacity())
+    }
+
+    #[cfg(test)]
     fn observe_presentation_clock(
         &mut self,
         clock: Clock,
         paused_ns: u64,
     ) -> Result<PresentationClock, PlaybackProtocolError> {
-        self.audio
+        self.observe_presentation_reference(clock, paused_ns)
+            .map(|reference| reference.position)
+    }
+
+    fn observe_presentation_reference(
+        &mut self,
+        clock: Clock,
+        paused_ns: u64,
+    ) -> Result<crate::presentation_clock::AudioPresentationReference, PlaybackProtocolError> {
+        use dvd_p4_player_core::video_clock::{AudioState as ProgressAudio, Input};
+        // The P4 frame pool can block before all host credits are used.
+        let video_waiting = self.has_pending_video();
+        let audio = self
+            .audio
             .as_mut()
             .ok_or(PlaybackProtocolError::InvalidState(
                 "clock before audio configuration",
-            ))?
-            .timeline
-            .observe_presentation_clock(clock, paused_ns)
-            .map_err(Into::into)
+            ))?;
+        let audio_pts = match audio.timeline.observe_presentation_clock(clock, paused_ns) {
+            Ok(position) => Some(position.pts_90khz),
+            Err(PresentationError::MissingAudioAnchor) => None,
+            Err(error) => return Err(error.into()),
+        };
+        let position = self
+            .video_handoff
+            .observe(Input {
+                now: std::time::Duration::from_nanos(clock.monotonic_ns.saturating_sub(paused_ns)),
+                audio_pts,
+                video_pts: self.first_video_pts,
+                audio_empty: clock.queued_frames == 0,
+                video_blocked: video_waiting || audio_pts.is_none(),
+                audio: if audio.timeline.is_finished_and_drained() {
+                    ProgressAudio::Ended
+                } else {
+                    ProgressAudio::Running
+                },
+            })
+            .ok_or(PresentationError::MissingAudioAnchor)?;
+        Ok(crate::presentation_clock::AudioPresentationReference {
+            position: PresentationClock {
+                epoch: clock.epoch,
+                pts_90khz: position.pts,
+                monotonic_ns: clock.monotonic_ns,
+            },
+            audio_pts,
+            rendered_frames: clock.rendered_frames,
+            paused_ns,
+            video_clock: position.video_clock,
+            last_pts: position.pts,
+        })
     }
 
     fn accept_audio_data<'a>(
@@ -1468,10 +1554,13 @@ impl PlaybackSession {
             self.video.as_ref().map(|state| state.config.epoch),
             config.epoch,
         )?;
+        self.video_handoff = dvd_p4_player_core::video_clock::Handoff::new();
+        self.first_video_pts = None;
+        self.last_video_release = None;
         self.video = Some(VideoState {
             config,
             overlay_reuse_enabled: self.overlay_reuse,
-            credit: CreditWindow::new(u32::from(Capabilities::M3.video_credit_frames)),
+            credit: CreditWindow::new(u32::from(self.host_capabilities.video_credit_frames)),
             last_id: 0,
             accounted_id: 0,
             pending: None,
@@ -1909,7 +1998,7 @@ fn require_next_id(previous: u32, next: u32) -> Result<(), PlaybackProtocolError
 mod runtime {
     use dvd_p4_companion_protocol::PayloadCodec;
     use std::{
-        io::{self, Read, Write},
+        io::{self, Write},
         sync::{Arc, Mutex, PoisonError, mpsc},
         thread,
         time::{Duration, Instant},
@@ -1944,7 +2033,7 @@ mod runtime {
     const MAX_RESYNC_BYTES: usize = 1024 * 1024;
     const CLOCK_INTERVAL: Duration = Duration::from_millis(50);
     const CONFIGURE_TIMEOUT: Duration = Duration::from_secs(5);
-    const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+    const DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
     const LINK_READ_CHUNK_BYTES: usize = 64 * 1024;
     const LINK_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
     /// Longest the P4 may send nothing while it owes the session a frame.
@@ -2149,10 +2238,9 @@ mod runtime {
             Self { link }
         }
 
-        fn receive(&self) -> Result<Option<Vec<u8>>, PlaybackRunError> {
+        fn receive(&self, timeout: Duration) -> Result<Option<Vec<u8>>, PlaybackRunError> {
             let mut bytes = vec![0_u8; LINK_READ_CHUNK_BYTES];
-            let mut source: &Link = &self.link;
-            match source.read(&mut bytes) {
+            match self.link.read_with_usb_timeout(&mut bytes, timeout) {
                 Ok(0) => Ok(None),
                 Ok(count) => {
                     bytes.truncate(count);
@@ -2237,7 +2325,7 @@ mod runtime {
                 } else {
                     0
                 },
-            ..Capabilities::M3
+            ..super::PROXY_CAPABILITIES
         };
         let result = run_session_inner(
             &reader,
@@ -2479,7 +2567,14 @@ mod runtime {
                 next_link_diagnostics = Instant::now() + LINK_DIAGNOSTICS_INTERVAL;
             }
 
-            let Some(mut input) = reader.receive()? else {
+            // The P4 can be waiting for this command's completion instead of
+            // sending more link data. Check the result without a full idle wait.
+            let read_timeout = if matches!(session.mmc, Some(super::MmcState::Executing { .. })) {
+                Duration::from_millis(1)
+            } else {
+                LINK_READ_TIMEOUT
+            };
+            let Some(mut input) = reader.receive(read_timeout)? else {
                 if !session.expects_peer_frames()
                     || output_is_paused(audio.as_deref(), &silent_clock)
                 {
@@ -2683,10 +2778,15 @@ mod runtime {
         }
         match action {
             SessionAction::None => {}
-            SessionAction::MenuState(state) => eprintln!(
-                "menu state: {} buttons, selected {}, waiting={}",
-                state.count, state.selected, state.waiting
-            ),
+            SessionAction::MenuState(state) => {
+                eprintln!(
+                    "menu state: {} buttons, selected {}, waiting={}, unsupported={}",
+                    state.count, state.selected, state.waiting, state.unsupported
+                );
+                video_commands
+                    .send(VideoCommand::UnsupportedNotice(state.unsupported))
+                    .map_err(|_| PlaybackRunError::WorkerStopped)?;
+            }
             SessionAction::MenuOverlay {
                 epoch,
                 pixels,
@@ -2794,7 +2894,7 @@ mod runtime {
                     let paused = audio.as_ref().is_some_and(|sink| sink.is_paused());
                     let sink = Arc::new(CpalAudioSink::open_proxy(
                         config,
-                        Capabilities::M3.audio_credit_frames,
+                        session.host_capabilities().audio_credit_frames,
                         output,
                     )?);
                     if paused {
@@ -2851,11 +2951,17 @@ mod runtime {
                 captions,
                 overlay,
             } => {
+                session.first_video_pts.get_or_insert(frame.pts_90khz);
+                if session.video_credit_exhausted()
+                    && let Some(sink) = audio.as_ref()
+                {
+                    sink.play_pending()?;
+                }
                 let (sink, observation, audio_queue_frames) = if let Some(sink) = audio.as_ref() {
                     let (clock, paused_ns) = sink.clock_with_pause();
                     let observation = select_video_clock(
                         fallback_video_clock,
-                        session.observe_presentation_clock(clock, paused_ns),
+                        observe_audio_presentation(session, sink, clock, paused_ns),
                         frame.epoch,
                         frame.pts_90khz,
                         clock.monotonic_ns,
@@ -2899,6 +3005,17 @@ mod runtime {
             }
         }
         Ok(false)
+    }
+
+    fn observe_audio_presentation(
+        session: &mut PlaybackSession,
+        sink: &CpalAudioSink,
+        clock: dvd_p4_companion_protocol::Clock,
+        paused: u64,
+    ) -> Result<super::PresentationClock, PlaybackProtocolError> {
+        let reference = session.observe_presentation_reference(clock, paused)?;
+        sink.publish_presentation_clock(reference);
+        Ok(reference.position)
     }
 
     fn select_video_clock(
@@ -3074,6 +3191,14 @@ mod runtime {
 
         let command = match input {
             ProxyControl::Nav(_) => None,
+            ProxyControl::Direct(PlayerCommand::Seek(_))
+                if session
+                    .selection
+                    .is_some_and(|selection| selection.chapters == 0) =>
+            {
+                eprintln!("P4 seek is unsupported on a navigation route; playback continues");
+                None
+            }
             ProxyControl::Direct(command) => Some(command),
             ProxyControl::TogglePause => {
                 Some(PlayerCommand::Pause(!output_is_paused(audio, silent)))
@@ -3157,7 +3282,7 @@ mod runtime {
         };
         let position = if let Some(audio) = audio {
             let (clock, paused) = audio.clock_with_pause();
-            match session.observe_presentation_clock(clock, paused) {
+            match observe_audio_presentation(session, audio, clock, paused) {
                 Ok(position) => Some(position),
                 Err(PlaybackProtocolError::Presentation(PresentationError::MissingAudioAnchor)) => {
                     fallback_position(fallback, clock.monotonic_ns, paused)?
@@ -3210,11 +3335,14 @@ mod runtime {
         audio: &CpalAudioSink,
         fallback: &mut VideoClockFallback,
     ) -> Result<(), PlaybackRunError> {
+        if session.video_credit_exhausted() {
+            audio.play_pending()?;
+        }
         let (clock, paused_ns) = audio.clock_with_pause();
-        match session.observe_presentation_clock(clock, paused_ns) {
+        match observe_audio_presentation(session, audio, clock, paused_ns) {
             Ok(position) => {
                 send_payload(writer, FrameKind::Clock, FLAG_END, 0, &clock.encode())?;
-                if session.audio_is_drained() {
+                if session.video_handoff.is_video_clock() {
                     send_payload(
                         writer,
                         FrameKind::VideoClock,
@@ -3262,8 +3390,13 @@ mod runtime {
         if released != 0 {
             send_credit(writer, session.release_audio(released)?)?;
         }
+        let video_progress = session.video_handoff.is_video_clock()
+            && session
+                .last_video_release
+                .is_some_and(|last| last.elapsed() < AUDIO_STALL_LIMIT);
         if !audio.is_paused()
             && !session.audio_is_drained()
+            && !video_progress
             && audio
                 .stalled_for()
                 .is_some_and(|stalled| stalled >= AUDIO_STALL_LIMIT)
@@ -3714,28 +3847,18 @@ mod runtime {
             };
             assert!(tick >= 11 * 720_000);
             session.selection.as_mut().unwrap().chapters = 0;
-            assert_eq!(
-                resolve_proxy_control(
-                    ProxyControl::ChapterBy(1),
-                    &mut session,
-                    None,
-                    &silent,
-                    &mut fallback,
-                )
-                .unwrap(),
-                None
-            );
-            assert_eq!(
-                resolve_proxy_control(
-                    ProxyControl::SeekBySeconds(10),
-                    &mut session,
-                    None,
-                    &silent,
-                    &mut fallback,
-                )
-                .unwrap(),
-                None
-            );
+            for input in [
+                ProxyControl::Direct(PlayerCommand::Seek(720_000)),
+                ProxyControl::ChapterBy(1),
+                ProxyControl::SeekBySeconds(10),
+            ] {
+                assert_eq!(
+                    resolve_proxy_control(input, &mut session, None, &silent, &mut fallback)
+                        .unwrap(),
+                    None
+                );
+            }
+            assert!(session.pending_seek.is_none());
         }
 
         #[test]
@@ -4707,6 +4830,129 @@ mod tests {
     }
 
     #[test]
+    fn pending_video_advances_empty_audio_before_full_credit_window() {
+        let mut session = active_session();
+        session
+            .accept(frame(
+                FrameKind::AudioConfig,
+                FLAG_END,
+                0,
+                &audio_config().encode(),
+            ))
+            .unwrap();
+        session
+            .accept(frame(
+                FrameKind::VideoConfig,
+                FLAG_END,
+                0,
+                &video_config(1).encode(),
+            ))
+            .unwrap();
+        session
+            .accept(frame(
+                FrameKind::AudioData,
+                FLAG_END,
+                1,
+                &audio_packet(90_000, 0),
+            ))
+            .unwrap();
+        session.first_video_pts = Some(90_000);
+        session.video.as_mut().unwrap().credit.consume(1).unwrap();
+        let mut clock = Clock {
+            epoch: 1,
+            sample_rate: 48_000,
+            rendered_frames: 2,
+            monotonic_ns: 1_000_000_000,
+            queued_frames: 0,
+            underruns: 0,
+        };
+        let start = session.observe_presentation_clock(clock, 0).unwrap();
+        assert!(session.video_handoff.is_video_clock());
+        assert!(
+            !session.audio_is_drained(),
+            "an empty interval is not audio EOF"
+        );
+        session.release_video(1).unwrap();
+        clock.monotonic_ns += 2_000_000_000;
+        let progressed = session.observe_presentation_clock(clock, 0).unwrap();
+        assert_eq!(progressed.pts_90khz, start.pts_90khz + 180_000);
+        clock.monotonic_ns += 1_000_000_000;
+        assert_eq!(
+            session
+                .observe_presentation_clock(clock, 1_000_000_000)
+                .unwrap()
+                .pts_90khz,
+            progressed.pts_90khz,
+            "user pause must hold provisional time"
+        );
+        session
+            .accept(frame(
+                FrameKind::AudioData,
+                FLAG_END,
+                2,
+                &audio_packet(90_003, 2),
+            ))
+            .unwrap();
+        clock.monotonic_ns += 1_000_000_000;
+        clock.queued_frames = 2;
+        assert_eq!(
+            session
+                .observe_presentation_clock(clock, 1_000_000_000)
+                .unwrap()
+                .pts_90khz,
+            progressed.pts_90khz,
+            "late audio must not rewind video"
+        );
+        assert!(!session.video_handoff.is_video_clock());
+    }
+
+    #[test]
+    fn video_only_intro_needs_no_pcm_anchor_and_configuration_clears_progress() {
+        let mut session = active_session();
+        session
+            .accept(frame(
+                FrameKind::AudioConfig,
+                FLAG_END,
+                0,
+                &audio_config().encode(),
+            ))
+            .unwrap();
+        session.first_video_pts = Some(180_000);
+        let mut clock = Clock {
+            epoch: 1,
+            sample_rate: 48_000,
+            rendered_frames: 0,
+            monotonic_ns: 1_000_000_000,
+            queued_frames: 0,
+            underruns: 0,
+        };
+        assert_eq!(
+            session
+                .observe_presentation_clock(clock, 0)
+                .unwrap()
+                .pts_90khz,
+            180_000
+        );
+        clock.monotonic_ns += 2_000_000_000;
+        assert_eq!(
+            session
+                .observe_presentation_clock(clock, 0)
+                .unwrap()
+                .pts_90khz,
+            360_000
+        );
+        let next = AudioConfig {
+            epoch: 2,
+            ..audio_config()
+        };
+        session
+            .accept(frame(FrameKind::AudioConfig, FLAG_END, 0, &next.encode()))
+            .unwrap();
+        assert!(!session.video_handoff.is_video_clock());
+        assert!(session.first_video_pts.is_none());
+    }
+
+    #[test]
     fn audio_end_validates_final_sample_and_hands_clock_to_video_after_drain() {
         use dvd_p4_companion_protocol::AudioEnd;
         let mut session = active_session();
@@ -4796,6 +5042,43 @@ mod tests {
                 ))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn advertised_receiver_capacities_apply_to_each_epoch() {
+        let capabilities = Capabilities {
+            audio_credit_frames: 1536,
+            video_credit_frames: 3,
+            ..Capabilities::M3
+        };
+        let mut session = PlaybackSession::announcing(capabilities);
+        session
+            .accept(frame(
+                FrameKind::Hello,
+                FLAG_END,
+                0,
+                &Capabilities::M3.encode(),
+            ))
+            .unwrap();
+        for epoch in [1, 2] {
+            let mut audio = audio_config();
+            audio.epoch = epoch;
+            session
+                .accept(frame(FrameKind::AudioConfig, FLAG_END, 0, &audio.encode()))
+                .unwrap();
+            session
+                .accept(frame(
+                    FrameKind::VideoConfig,
+                    FLAG_END,
+                    0,
+                    &video_config(epoch).encode(),
+                ))
+                .unwrap();
+            assert_eq!(session.initial_audio_credit().unwrap().units, 1536);
+            assert_eq!(session.initial_video_credit().unwrap().units, 3);
+            assert!(session.release_audio(1).is_err());
+            assert!(session.release_video(1).is_err());
+        }
     }
 
     #[test]
@@ -5469,6 +5752,57 @@ mod tests {
     }
 
     #[test]
+    fn only_complete_queued_video_suspends_peer_watchdog() {
+        let mut session = configured_video_session(2);
+        assert!(session.expects_peer_frames());
+        session
+            .accept(frame(
+                FrameKind::VideoFrame,
+                0,
+                1,
+                &video_meta(2, 0).encode(),
+            ))
+            .unwrap();
+        assert!(session.expects_peer_frames());
+        session
+            .accept(frame(
+                FrameKind::VideoData,
+                FLAG_END,
+                1,
+                &[0, 0, 0, 0, 1, 2, 3, 4, 5, 6],
+            ))
+            .unwrap();
+        assert!(!session.expects_peer_frames());
+        session.release_video(1).unwrap();
+        assert!(session.expects_peer_frames());
+    }
+
+    #[test]
+    fn queued_pcm_suspends_peer_watchdog_until_credit_returns() {
+        let mut session = active_session();
+        session
+            .accept(frame(
+                FrameKind::AudioConfig,
+                FLAG_END,
+                0,
+                &audio_config().encode(),
+            ))
+            .unwrap();
+        assert!(session.expects_peer_frames());
+        session
+            .accept(frame(
+                FrameKind::AudioData,
+                FLAG_END,
+                1,
+                &audio_packet(0, 0),
+            ))
+            .unwrap();
+        assert!(!session.expects_peer_frames());
+        session.release_audio(2).unwrap();
+        assert!(session.expects_peer_frames());
+    }
+
+    #[test]
     fn menu_state_suspends_silence_watchdog_until_input() {
         let mut session = chapter_session();
         session.host_capabilities.features |= dvd_p4_companion_protocol::features::MENU_INPUT;
@@ -5476,6 +5810,7 @@ mod tests {
             epoch: session.video_epoch().unwrap(),
             menu: true,
             waiting: true,
+            unsupported: false,
             count: 2,
             selected: 1,
         };
@@ -5509,6 +5844,7 @@ mod tests {
             epoch: 3,
             menu: true,
             waiting: false,
+            unsupported: false,
             count: 1,
             selected: 1,
         };

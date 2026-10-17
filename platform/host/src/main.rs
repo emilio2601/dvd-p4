@@ -439,12 +439,12 @@ fn play_p4(
 ) -> Result<(), Box<dyn Error>> {
     use std::{sync::mpsc, thread};
 
-    use dvd_p4_companion_protocol::Capabilities;
+    use dvd_p4_host::playback::PROXY_CAPABILITIES;
     use dvd_p4_host::video::{VideoCommand, VideoFeedback};
 
     let link_spec = link_spec.clone();
     let drive_spec = drive_spec.clone();
-    let video_capacity = usize::from(Capabilities::M3.video_credit_frames);
+    let video_capacity = usize::from(PROXY_CAPABILITIES.video_credit_frames);
     let (video_sender, video_receiver) = mpsc::sync_channel::<VideoCommand>(video_capacity);
     let (feedback_sender, feedback_receiver) = mpsc::sync_channel::<VideoFeedback>(video_capacity);
     let (control_sender, control_receiver) =
@@ -470,6 +470,11 @@ fn play_p4(
                     1..=36 => Some(NavAction::Select(button)),
                     _ => None,
                 }),
+                ["number", number] => number
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|number| (1..=291).contains(number))
+                    .map(NavAction::Numeric),
                 ["point" | "click", x, y] => {
                     x.parse::<u16>()
                         .ok()

@@ -460,6 +460,11 @@ impl<S: std::ops::DerefMut<Target = dvd_p4_cea608::Decoder>> Pipeline<S> {
         self.decoder = None;
     }
 
+    /// Starts new coded-byte associations without clearing caption memories.
+    pub fn restart_input(&mut self) {
+        self.extractor = Extractor::default();
+    }
+
     /// Adds selected video bytes. A caption error disables this route only.
     /// # Errors
     /// Returns the first malformed caption stream error.

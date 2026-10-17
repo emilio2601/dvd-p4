@@ -85,6 +85,21 @@ pub struct Overlays {
     forced_fired: bool,
     last_key: Option<RenderKey>,
 }
+/// Caller-owned decoded SPU codes. Keep this storage for one overlay pipeline.
+/// Call `invalidate` before using the storage with a new pipeline.
+pub struct SpuCodeCache<B> {
+    storage: B,
+    key: Option<(u64, dvd_p4_dvd_menu::nav::Rect, [u16; 2])>,
+}
+impl<B> SpuCodeCache<B> {
+    pub const fn new(storage: B) -> Self {
+        Self { storage, key: None }
+    }
+    pub fn invalidate(&mut self) {
+        self.key = None;
+    }
+}
+
 /// Native DVD menu directions, in authored neighbour order.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MenuDirection {
@@ -99,8 +114,20 @@ pub enum MenuDirection {
 pub enum MenuInput {
     Move(MenuDirection),
     Activate,
-    Select { button: u8, activate: bool },
-    Point { x: f64, y: f64, activate: bool },
+    Select {
+        button: u8,
+        activate: bool,
+    },
+    /// A user number. The current menu supplies its offset and numeric limit.
+    Numeric {
+        number: u16,
+        activate: bool,
+    },
+    Point {
+        x: f64,
+        y: f64,
+        activate: bool,
+    },
 }
 
 /// Presentation state relevant to authored button input.
@@ -156,6 +183,9 @@ impl Overlays {
             }
             MenuInput::Activate => (self.selected, true),
             MenuInput::Select { button, activate } => (button, activate),
+            MenuInput::Numeric { number, activate } => {
+                (highlights.numeric_button(number)?, activate)
+            }
             MenuInput::Point { x, y, activate } => (highlights.hit(x, y)?, activate),
         };
         let target = highlights.button(button)?;
@@ -313,58 +343,150 @@ impl Overlays {
             return Ok(false);
         }
         rgba.fill(0);
-        if let Some((start, bytes)) = &self.current {
-            let unit = Unit::parse(bytes).map_err(invalid)?;
-            let state = unit.state(pts.saturating_sub(*start)).map_err(invalid)?;
-            if state.visible && (enabled || state.forced) {
-                if state.area.right >= size.0 || state.area.bottom >= size.1 {
-                    return Err(invalid("SPU exceeds video dimensions"));
-                }
-                let count = unit.pixels(state, codes).map_err(invalid)?;
-                let width = usize::from(state.area.right - state.area.left) + 1;
-                let highlight = self
-                    .highlights
-                    .as_ref()
-                    .filter(|h| h.active(pts))
-                    .and_then(|h| {
-                        h.button(self.selected)
-                            .filter(|b| b.colour != 0)
-                            .map(|b| (b, h.colours[usize::from(b.colour - 1)][usize::from(action)]))
-                    });
-                for (i, &code) in codes[..count].iter().enumerate() {
-                    let x = usize::from(state.area.left) + i % width;
-                    let y = usize::from(state.area.top) + i / width;
-                    let (colours, alpha) = highlight
-                        .filter(|(b, _)| {
-                            x >= usize::from(b.bounds.left)
-                                && x <= usize::from(b.bounds.right)
-                                && y >= usize::from(b.bounds.top)
-                                && y <= usize::from(b.bounds.bottom)
-                        })
-                        .map_or((state.colours, state.alpha), |(_, v)| {
-                            ((v >> 16) as u16, v as u16)
-                        });
-                    let index = usize::from((colours >> (code * 4)) & 15);
-                    let a = ((alpha >> (code * 4)) & 15) as u8 * 17;
-                    let p = palette[index];
-                    let luma = f64::from((p >> 16) & 255) - 16.0;
-                    let cr = f64::from((p >> 8) & 255) - 128.0;
-                    let cb = f64::from(p & 255) - 128.0;
-                    let rgb = [
-                        1.164_383 * luma + 1.596_027 * cr,
-                        1.164_383 * luma - 0.391_762 * cb - 0.812_968 * cr,
-                        1.164_383 * luma + 2.017_232 * cb,
-                    ];
-                    let at = (y * usize::from(size.0) + x) * 4;
-                    for c in 0..3 {
-                        rgba[at + c] = rgb[c].clamp(0.0, 255.0) as u8;
-                    }
-                    rgba[at + 3] = a;
-                }
-            }
-        }
+        let mut cache = SpuCodeCache::new(codes);
+        self.draw(pts, key, (0, 0), usize::from(size.0), rgba, &mut cache)?;
         self.last_key = Some(key);
         Ok(true)
+    }
+    /// Returns the authored rectangle in native video coordinates.
+    /// # Errors
+    /// Rejects invalid video dimensions, control data, or an out-of-picture area.
+    pub fn render_area(
+        &self,
+        pts: u64,
+        size: (u16, u16),
+        enabled: bool,
+    ) -> io::Result<Option<dvd_p4_dvd_menu::nav::Rect>> {
+        let key = self.render_key(pts, size, &[0; 16], false, enabled)?;
+        let Some(state) = key.1.filter(|s| s.visible && (enabled || s.forced)) else {
+            return Ok(None);
+        };
+        if state.area.right >= size.0 || state.area.bottom >= size.1 {
+            return Err(invalid("SPU exceeds video dimensions"));
+        }
+        Ok(Some(state.area))
+    }
+
+    /// Writes every RGBA pixel in the authored rectangle. No canvas clear is needed.
+    /// The code cache belongs to this pipeline and survives opacity changes.
+    /// # Errors
+    /// Rejects hidden overlays, wrong buffer lengths, or malformed SPU data.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_cropped_into<B: AsMut<[u8]>>(
+        &mut self,
+        pts: u64,
+        size: (u16, u16),
+        palette: &[u32; 16],
+        action: bool,
+        enabled: bool,
+        rgba: &mut [u8],
+        codes: &mut SpuCodeCache<B>,
+    ) -> io::Result<()> {
+        let area = self
+            .render_area(pts, size, enabled)?
+            .ok_or_else(|| invalid("hidden SPU"))?;
+        let width = usize::from(area.right - area.left) + 1;
+        let height = usize::from(area.bottom - area.top) + 1;
+        if rgba.len() != width * height * 4 {
+            return Err(invalid("cropped overlay buffer length"));
+        }
+        let key = self.render_key(pts, size, palette, action, enabled)?;
+        self.draw(pts, key, (area.left, area.top), width, rgba, codes)?;
+        self.last_key = Some(key);
+        Ok(())
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )]
+    fn draw<B: AsMut<[u8]>>(
+        &self,
+        pts: u64,
+        key: RenderKey,
+        origin: (u16, u16),
+        stride: usize,
+        rgba: &mut [u8],
+        cache: &mut SpuCodeCache<B>,
+    ) -> io::Result<()> {
+        let Some((_, bytes)) = &self.current else {
+            return Ok(());
+        };
+        let Some(state) = key.1.filter(|s| s.visible && (key.5 || s.forced)) else {
+            return Ok(());
+        };
+        if state.area.right >= key.6.0 || state.area.bottom >= key.6.1 {
+            return Err(invalid("SPU exceeds video dimensions"));
+        }
+        let width = usize::from(state.area.right - state.area.left) + 1;
+        let count = width * (usize::from(state.area.bottom - state.area.top) + 1);
+        let codes = cache.storage.as_mut();
+        if codes.len() < count {
+            return Err(invalid("SPU code buffer length"));
+        }
+        let code_key = (self.revision, state.area, state.fields);
+        if cache.key != Some(code_key) {
+            // Invalidate before decoding: a failed decode can partially write codes.
+            cache.key = None;
+            Unit::parse(bytes)
+                .and_then(|unit| unit.pixels(state, codes))
+                .map_err(invalid)?;
+            cache.key = Some(code_key);
+        }
+        let rgb: [[u8; 3]; 16] = core::array::from_fn(|index| {
+            let p = key.7[index];
+            let luma = f64::from((p >> 16) & 255) - 16.0;
+            let cr = f64::from((p >> 8) & 255) - 128.0;
+            let cb = f64::from(p & 255) - 128.0;
+            [
+                1.164_383 * luma + 1.596_027 * cr,
+                1.164_383 * luma - 0.391_762 * cb - 0.812_968 * cr,
+                1.164_383 * luma + 2.017_232 * cb,
+            ]
+            .map(|v| v.clamp(0.0, 255.0) as u8)
+        });
+        let highlight = self
+            .highlights
+            .as_ref()
+            .filter(|h| h.active(pts))
+            .and_then(|h| {
+                h.button(self.selected)
+                    .filter(|b| b.colour != 0)
+                    .map(|b| (b, h.colours[usize::from(b.colour - 1)][usize::from(key.3)]))
+            });
+        for (row, codes) in codes[..count].chunks_exact(width).enumerate() {
+            let y = usize::from(state.area.top) + row;
+            let start = ((y - usize::from(origin.1)) * stride
+                + usize::from(state.area.left - origin.0))
+                * 4;
+            for (column, (&code, pixel)) in codes
+                .iter()
+                .zip(
+                    rgba[start..start + width * 4]
+                        .as_chunks_mut::<4>()
+                        .0
+                        .iter_mut(),
+                )
+                .enumerate()
+            {
+                let x = usize::from(state.area.left) + column;
+                let (colours, alpha) = highlight
+                    .filter(|(b, _)| {
+                        x >= usize::from(b.bounds.left)
+                            && x <= usize::from(b.bounds.right)
+                            && y >= usize::from(b.bounds.top)
+                            && y <= usize::from(b.bounds.bottom)
+                    })
+                    .map_or((state.colours, state.alpha), |(_, v)| {
+                        ((v >> 16) as u16, v as u16)
+                    });
+                let index = usize::from((colours >> (code * 4)) & 15);
+                pixel[..3].copy_from_slice(&rgb[index]);
+                pixel[3] = ((alpha >> (code * 4)) & 15) as u8 * 17;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -380,61 +502,36 @@ mod tests {
         ];
         let mut overlays = Overlays::default();
         overlays.spu.push_back((90_000, bytes.clone()));
-        let visible = |pixels: Vec<u8>| pixels.as_chunks::<4>().0.iter().any(|p| p[3] != 0);
-        overlays.update(89_999, 1);
-        assert!(!visible(
+        let visible = |overlays: &mut Overlays, pts, enabled| {
             overlays
-                .render(89_999, (2, 2), &[0; 16], false, true)
+                .render(pts, (2, 2), &[0; 16], false, enabled)
                 .unwrap()
                 .unwrap()
-        ));
-        overlays.update(90_000, 1);
-        assert!(visible(
-            overlays
-                .render(90_000, (2, 2), &[0; 16], false, true)
-                .unwrap()
-                .unwrap()
-        ));
-        assert!(!visible(
-            overlays
-                .render(90_000, (2, 2), &[0; 16], false, false)
-                .unwrap()
-                .unwrap()
-        ));
-        assert!(visible(
-            overlays
-                .render(90_000, (2, 2), &[0; 16], false, true)
-                .unwrap()
-                .unwrap()
-        ));
-        assert!(!visible(
-            overlays
-                .render(91_024, (2, 2), &[0; 16], false, true)
-                .unwrap()
-                .unwrap()
-        ));
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|p| p[3] != 0)
+        };
+        for (update, pts, enabled, expected) in [
+            (true, 89_999, true, false),
+            (true, 90_000, true, true),
+            (false, 90_000, false, false),
+            (false, 90_000, true, true),
+            (false, 91_024, true, false),
+        ] {
+            if update {
+                overlays.update(pts, 1);
+            }
+            assert_eq!(visible(&mut overlays, pts, enabled), expected);
+        }
         bytes[10] = 0; // Forced start, not normal start.
         overlays.spu.push_back((92_000, bytes));
         overlays.update(92_000, 1);
-        assert!(visible(
-            overlays
-                .render(92_000, (2, 2), &[0; 16], false, false)
-                .unwrap()
-                .unwrap()
-        ));
-        assert!(!visible(
-            overlays
-                .render(93_024, (2, 2), &[0; 16], false, false)
-                .unwrap()
-                .unwrap()
-        ));
+        for (pts, expected) in [(92_000, true), (93_024, false)] {
+            assert_eq!(visible(&mut overlays, pts, false), expected);
+        }
         let mut cleared = Overlays::default();
-        assert!(!visible(
-            cleared
-                .render(92_000, (2, 2), &[0; 16], false, true)
-                .unwrap()
-                .unwrap()
-        ));
+        assert!(!visible(&mut cleared, 92_000, true));
     }
     #[test]
     fn repeated_spu_and_control_only_nav_keep_the_cached_canvas() {
@@ -569,6 +666,107 @@ mod tests {
 #[cfg(test)]
 mod buffer_tests {
     use super::*;
+
+    #[test]
+    fn cropped_fades_preserve_codes_and_new_units_replace_them() {
+        // Independent 2x2 bitmap at (3,4), then alpha 7/15, then stop.
+        let mut unit = vec![
+            0, 44, 0, 6, 0x90, 0xa0, 0, 0, 0, 30, 0, 3, 0x32, 0x10, 4, 0xff, 0xff, 5, 0, 0x30, 4,
+            0, 0x40, 5, 6, 0, 4, 0, 5, 0xff, 0, 1, 0, 38, 4, 0x77, 0x77, 0xff, 0, 2, 0, 38, 2,
+            0xff,
+        ];
+        let mut overlay = Overlays::default();
+        let mut codes = SpuCodeCache::new([0; 4]);
+        let mut pixels = [0xa5; 16];
+        let mut palette = [0x0010_8080; 16];
+        palette[1] = 0x00eb_8080;
+        overlay.spu.push_back((0, unit.clone()));
+        overlay.update(0, 1);
+        let area = overlay.render_area(0, (16, 16), false).unwrap().unwrap();
+        assert_eq!((area.left, area.top, area.right, area.bottom), (3, 4, 4, 5));
+        for (pts, alpha) in [(0, 255), (1024, 119)] {
+            overlay
+                .render_cropped_into(
+                    pts,
+                    (16, 16),
+                    &palette,
+                    false,
+                    false,
+                    &mut pixels,
+                    &mut codes,
+                )
+                .unwrap();
+            assert_eq!(&pixels[..8], &[254, 254, 254, alpha, 254, 254, 254, alpha]);
+            assert_eq!(&pixels[8..], &[0, 0, 0, alpha, 0, 0, 0, alpha]);
+        }
+        assert!(
+            overlay
+                .render_area(2048, (16, 16), false)
+                .unwrap()
+                .is_none()
+        );
+        assert!(overlay.render_area(0, (4, 5), false).is_err());
+        assert!(
+            overlay
+                .render_cropped_into(
+                    0,
+                    (16, 16),
+                    &palette,
+                    false,
+                    false,
+                    &mut pixels[..15],
+                    &mut codes
+                )
+                .is_err()
+        );
+        // Same area and field offsets, different RLE: stale codes must not survive.
+        unit[4] = 0xa0;
+        unit[5] = 0x90;
+        overlay.spu.push_back((3000, unit));
+        overlay.update(3000, 1);
+        overlay
+            .render_cropped_into(
+                3000,
+                (16, 16),
+                &palette,
+                false,
+                false,
+                &mut pixels,
+                &mut codes,
+            )
+            .unwrap();
+        assert_eq!(&pixels[..4], &[0, 0, 0, 255]);
+        assert_eq!(&pixels[8..12], &[254, 254, 254, 255]);
+        // A highlight uses native coordinates, not cropped-buffer coordinates.
+        let mut highlight = Highlights {
+            status: 1,
+            count: 1,
+            end: u32::MAX,
+            ..Highlights::parse(&[0; 979]).unwrap()
+        };
+        highlight.buttons[0].colour = 1;
+        highlight.buttons[0].bounds = dvd_p4_dvd_menu::nav::Rect {
+            left: 3,
+            right: 3,
+            top: 4,
+            bottom: 4,
+        };
+        highlight.colours[0][0] = 0x0100_ffff; // Code2 maps to white only inside the button.
+        overlay.highlights = Some(highlight);
+        overlay.selected = 1;
+        overlay
+            .render_cropped_into(
+                3000,
+                (16, 16),
+                &palette,
+                false,
+                false,
+                &mut pixels,
+                &mut codes,
+            )
+            .unwrap();
+        assert_eq!(&pixels[..8], &[254, 254, 254, 255, 0, 0, 0, 255]);
+    }
 
     #[test]
     fn caller_buffers_match_owned_render_and_palette_changes_redraw() {
@@ -824,14 +1022,17 @@ impl SubtitlePipeline {
     /// # Errors
     /// Rejects a full queue or navigation packets in decreasing time order.
     pub fn push_nav(&mut self, nav: Nav) -> io::Result<()> {
-        if self.overlays.nav.len() >= self.max_queued_nav
-            || self
-                .overlays
-                .nav
-                .back()
-                .is_some_and(|previous| previous.start > nav.start)
+        if self.overlays.nav.len() >= self.max_queued_nav {
+            return Err(invalid(("navigation queue full", self.max_queued_nav)));
+        }
+        if let Some(previous) = self.overlays.nav.back()
+            && previous.start > nav.start
         {
-            return Err(invalid("navigation queue budget or order"));
+            return Err(invalid((
+                "navigation time order",
+                previous.start,
+                nav.start,
+            )));
         }
         self.overlays.nav.push_back(nav);
         Ok(())
@@ -848,6 +1049,34 @@ impl SubtitlePipeline {
         enabled: bool,
     ) -> io::Result<Option<Vec<u8>>> {
         self.overlays.render(pts, size, palette, action, enabled)
+    }
+    /// Returns the authored rectangle for a visible overlay.
+    /// # Errors
+    /// Rejects invalid dimensions or malformed control sequences.
+    pub fn render_area(
+        &self,
+        pts: u64,
+        size: (u16, u16),
+        enabled: bool,
+    ) -> io::Result<Option<dvd_p4_dvd_menu::nav::Rect>> {
+        self.overlays.render_area(pts, size, enabled)
+    }
+    /// Writes a packed authored rectangle with cached SPU pixel codes.
+    /// # Errors
+    /// Rejects hidden overlays, wrong buffer lengths, or malformed SPU data.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_cropped_into<B: AsMut<[u8]>>(
+        &mut self,
+        pts: u64,
+        size: (u16, u16),
+        palette: &[u32; 16],
+        action: bool,
+        enabled: bool,
+        pixels: &mut [u8],
+        codes: &mut SpuCodeCache<B>,
+    ) -> io::Result<()> {
+        self.overlays
+            .render_cropped_into(pts, size, palette, action, enabled, pixels, codes)
     }
     /// Renders into platform-owned storage without allocation.
     /// # Errors
@@ -1008,6 +1237,130 @@ mod subtitle_pipeline_tests {
 mod menu_input_tests {
     use super::*;
     use dvd_p4_dvd_menu::nav::{Button, Rect};
+    #[test]
+    fn numeric_pages_share_local_arrow_pointer_and_vm_selection() {
+        let data = include_bytes!("../../../testdata/generated/nav/buttons.bin");
+        let mut menu = Overlays::default();
+        menu.nav
+            .push_back(Nav::sector(&data[..2048]).unwrap().unwrap());
+        menu.update(0, 1);
+        let context = MenuInputContext {
+            pts_90khz: 0,
+            ..context()
+        };
+        assert_eq!(menu.selected, 2); // Forced local ID; the offset does not apply.
+        let chosen = menu
+            .input(
+                context,
+                MenuInput::Numeric {
+                    number: 6,
+                    activate: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(chosen.button, 1);
+        assert_eq!(
+            dvd_p4_dvd_menu::vm::Machine::default()
+                .execute(chosen.action.unwrap())
+                .unwrap(),
+            dvd_p4_dvd_menu::vm::Action::Title {
+                local: true,
+                title: 1,
+                chapter: 6
+            }
+        );
+        assert_eq!(
+            menu.input(context, MenuInput::Move(MenuDirection::Right))
+                .unwrap()
+                .button,
+            2
+        );
+        assert_eq!(
+            menu.input(
+                context,
+                MenuInput::Point {
+                    x: 1.0,
+                    y: 51.0,
+                    activate: false
+                }
+            )
+            .unwrap()
+            .button,
+            1
+        );
+        for number in [0, 1, 5, 12, u16::MAX] {
+            assert_eq!(
+                menu.input(
+                    context,
+                    MenuInput::Numeric {
+                        number,
+                        activate: true
+                    }
+                ),
+                None
+            );
+            assert_eq!(menu.selected, 1);
+        }
+        let control = menu
+            .input(
+                context,
+                MenuInput::Numeric {
+                    number: 11,
+                    activate: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(control.button, 6);
+        assert_eq!(
+            dvd_p4_dvd_menu::vm::Machine::default()
+                .execute(control.action.unwrap())
+                .unwrap(),
+            dvd_p4_dvd_menu::vm::Action::Link {
+                kind: 1,
+                value: 1,
+                button: 6
+            }
+        );
+        menu.nav
+            .push_back(Nav::sector(&data[2048..4096]).unwrap().unwrap());
+        menu.update(0, 1);
+        assert_eq!(
+            menu.input(
+                context,
+                MenuInput::Numeric {
+                    number: 11,
+                    activate: true
+                }
+            )
+            .unwrap()
+            .button,
+            1
+        );
+    }
+    #[test]
+    fn reused_highlights_keep_numeric_mapping_until_a_new_page() {
+        let data = include_bytes!("../../../testdata/generated/nav/buttons.bin");
+        let mut menu = Overlays::default();
+        let first = Nav::sector(&data[..2048]).unwrap().unwrap();
+        let next = Nav::sector(&data[2048..4096]).unwrap().unwrap();
+        menu.nav.push_back(first);
+        menu.update(0, 1);
+        for status in [2, 3] {
+            let mut reused = next.clone();
+            reused.highlights.status = status;
+            menu.nav.push_back(reused);
+            menu.update(0, 1);
+            assert_eq!(menu.highlights.as_ref().unwrap().numeric_button(6), Some(1));
+            assert_eq!(menu.highlights.as_ref().unwrap().numeric_button(12), None);
+        }
+        menu.nav.push_back(next);
+        menu.update(0, 1);
+        assert_eq!(menu.highlights.as_ref().unwrap().numeric_button(6), None);
+        assert_eq!(
+            menu.highlights.as_ref().unwrap().numeric_button(11),
+            Some(1)
+        );
+    }
 
     fn menu() -> Overlays {
         let mut buttons = [Button::default(); 36];

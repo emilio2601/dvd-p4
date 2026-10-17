@@ -10,10 +10,13 @@ parser.add_argument('--aspect',choices=['4:3','16:9'],default='16:9')
 parser.add_argument('--captions',action='store_true')
 parser.add_argument('--linear',action='store_true',help='Author the title without menus or VM commands for P4 session tests')
 parser.add_argument('--silent',action='store_true',help='Remove title audio for silent route tests; requires --linear')
-parser.add_argument('--audio-seconds',type=float,default=6,help='Title audio duration, from above zero through six seconds; shorter audio requires --linear')
+parser.add_argument('--video-seconds',type=float,default=6,help='Title video duration, at least six seconds; longer video requires --linear')
+parser.add_argument('--audio-seconds',type=float,default=6,help='Title audio duration, above zero and no longer than video; shorter audio requires --linear')
 args=parser.parse_args()
 if args.silent and not args.linear:parser.error('--silent requires --linear')
-if not math.isfinite(args.audio_seconds) or not 0 < args.audio_seconds <= 6:parser.error('--audio-seconds must be above zero and at most six')
+if not math.isfinite(args.video_seconds) or args.video_seconds < 6:parser.error('--video-seconds must be at least six')
+if args.video_seconds != 6 and not args.linear:parser.error('long video requires --linear')
+if not math.isfinite(args.audio_seconds) or not 0 < args.audio_seconds <= args.video_seconds:parser.error('--audio-seconds must be above zero and no longer than video')
 if args.audio_seconds != 6 and (not args.linear or args.silent):parser.error('short audio requires --linear without --silent')
 root=args.output.resolve();root.mkdir(parents=True,exist_ok=False)
 records=[]
@@ -62,7 +65,7 @@ for name,labels in menus:
     xml=root/f'{name}-spu.xml';xml.write_text(f'<subpictures><stream><spu start="00:00:00.00" force="yes" image="{root/f"{name}-normal.png"}" highlight="{root/f"{name}-highlight.png"}" select="{root/f"{name}-select.png"}">{buttons}</spu></stream></subpictures>')
     run(['spumux',xml],stdin=base,stdout=root/f'{name}.mpg')
 program=root/'title.mpg'
-run(['ffmpeg','-nostdin','-y','-v','error','-f','lavfi','-i','testsrc2=size=720x480:rate=30000/1001:duration=6','-f','lavfi','-i',f'sine=frequency=440:sample_rate=48000:duration={args.audio_seconds:g}','-f','lavfi','-i',f'sine=frequency=660:sample_rate=48000:duration={args.audio_seconds:g}','-map','0:v','-map','1:a','-map','2:a','-target','ntsc-dvd','-aspect',args.aspect,'-g','15','-bf',('2' if args.captions else '0'),'-flags','+cgop','-sc_threshold','1000000000','-c:a','ac3','-ac','2','-b:a','192k','-f','dvd',program])
+run(['ffmpeg','-nostdin','-y','-v','error','-f','lavfi','-i',f'testsrc2=size=720x480:rate=30000/1001:duration={args.video_seconds:g}','-f','lavfi','-i',f'sine=frequency=440:sample_rate=48000:duration={args.audio_seconds:g}','-f','lavfi','-i',f'sine=frequency=660:sample_rate=48000:duration={args.audio_seconds:g}','-map','0:v','-map','1:a','-map','2:a','-target','ntsc-dvd','-aspect',args.aspect,'-g','15','-bf',('2' if args.captions else '0'),'-flags','+cgop','-sc_threshold','1000000000','-c:a','ac3','-ac','2','-b:a','192k','-f','dvd',program])
 if args.captions:
     # Independent fixture writer: FCC 15.119 commands; McPoodle DVD GOP wrapper.
     elementary=root/'title.m2v'
@@ -149,5 +152,5 @@ if args.linear:
     for kind in ['pre','post']:title.remove(title.find(kind))
     tree.write(xml,encoding='unicode')
 run(['dvdauthor','-x',xml]);run(['mkisofs','-dvd-video','-udf','-o',root/'menus.iso',root/'dvd'])
-(root/'manifest.json').write_text(json.dumps({'source':'Project-owned generated grid, circle, labelled buttons, test pattern and sine tones','aspect':args.aspect,'captions':args.captions,'linear':args.linear,'silent':args.silent,'audio_seconds':args.audio_seconds,'generator':'tools/menus/generate.py','tools':versions,'commands':records},indent=2)+'\n')
+(root/'manifest.json').write_text(json.dumps({'source':'Project-owned generated grid, circle, labelled buttons, test pattern and sine tones','aspect':args.aspect,'captions':args.captions,'linear':args.linear,'silent':args.silent,'audio_seconds':args.audio_seconds,'video_seconds':args.video_seconds,'generator':'tools/menus/generate.py','tools':versions,'commands':records},indent=2)+'\n')
 print(root/'menus.iso')

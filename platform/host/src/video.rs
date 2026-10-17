@@ -259,17 +259,11 @@ impl GliumVideoSink {
     /// Returns a graphics error.
     pub fn advance(&mut self, pts_90khz: u64) -> Result<(), VideoSinkError> {
         self.ensure_raster()?;
-        let mut changed = false;
-        while let Some(mut state) = self.cadence {
-            if state.next().is_none_or(|next| next > pts_90khz) {
-                break;
-            }
-            state.unit += 1;
+        if let Some(mut state) = self.cadence
+            && state.advance_to(pts_90khz)
+        {
             self.cadence = Some(state);
             self.render_unit(false)?;
-            changed = true;
-        }
-        if changed {
             self.redraw()?;
         }
         Ok(())
@@ -485,7 +479,8 @@ impl GliumVideoSink {
             u32::from(self.config.height / 2),
         );
 
-        if self.cadence.is_none() {
+        let initialize = self.cadence.is_none();
+        if initialize {
             eprintln!(
                 "video source cadence={cadence:?} output_scan={:?} render_fields={} field_phase=unverified",
                 self.output_info.scan,
@@ -499,7 +494,7 @@ impl GliumVideoSink {
         if self.raster_dimensions == (0, 0) {
             return Err(VideoSinkError::InvalidConfiguration);
         }
-        self.render_unit(false)?;
+        self.render_unit(initialize)?;
         self.redraw()
     }
 }
@@ -553,6 +548,9 @@ impl GliumVideoSink {
     /// # Errors
     /// Returns a graphics backend error.
     pub fn set_overlay(&mut self, text: &str) -> Result<(), VideoSinkError> {
+        if text.is_empty() && self.overlay.is_none() {
+            return Ok(());
+        }
         self.overlay = if text.is_empty() {
             None
         } else {
@@ -644,6 +642,8 @@ pub fn run_video_probe(duration: Duration) -> Result<(), VideoSinkError> {
 /// Bounded command sent from the link/session worker to the main-thread video
 /// event loop.
 pub enum VideoCommand {
+    /// Shows or clears a rejected DVD action notice.
+    UnsupportedNotice(bool),
     /// Selects the displayed caption memory without changing playback state.
     Captions(CaptionChannel),
     /// Holds normal subtitles off or on; forced overlays remain visible.
@@ -694,12 +694,62 @@ pub enum VideoFeedback {
     Failed(String),
 }
 
+/// Decimal menu input is submitted with Enter. Other keys clear the entry.
+#[derive(Default)]
+pub struct MenuNumberEntry(Option<u16>);
+
+pub enum MenuNumberInput {
+    Other,
+    Pending,
+    Submit(u16),
+}
+
+impl MenuNumberEntry {
+    pub fn clear(&mut self) {
+        self.0 = None;
+    }
+    pub fn input(&mut self, key: &glium::winit::keyboard::Key) -> MenuNumberInput {
+        use glium::winit::keyboard::{Key, NamedKey};
+        if let Key::Character(text) = key
+            && text.len() == 1
+            && text.as_bytes()[0].is_ascii_digit()
+        {
+            // An overlong entry stays invalid until submitted or cleared.
+            self.0 = Some(
+                self.0
+                    .unwrap_or(0)
+                    .saturating_mul(10)
+                    .saturating_add(u16::from(text.as_bytes()[0] - b'0')),
+            );
+            return MenuNumberInput::Pending;
+        }
+        if *key == Key::Named(NamedKey::Enter)
+            && let Some(number) = self.0.take()
+        {
+            return MenuNumberInput::Submit(number);
+        }
+        self.clear();
+        MenuNumberInput::Other
+    }
+}
+
 fn proxy_key_input(
     key: &glium::winit::keyboard::Key,
     captions: CaptionChannel,
     subtitles: bool,
+    number_entry: &mut MenuNumberEntry,
 ) -> Option<ProxyControl> {
     use glium::winit::keyboard::{Key, NamedKey};
+
+    match number_entry.input(key) {
+        MenuNumberInput::Pending => return None,
+        MenuNumberInput::Submit(number) => {
+            return (1..=291)
+                .contains(&number)
+                .then_some(ProxyControl::Nav(NavAction::Numeric(number)));
+        }
+        MenuNumberInput::Other => {}
+    }
 
     match key {
         Key::Named(NamedKey::Space) => Some(ProxyControl::TogglePause),
@@ -808,6 +858,7 @@ pub fn run_video_session(
     let mut last_overlay_forced = false;
     let mut pending_menu_overlay: Option<(u32, Vec<u8>, bool)> = None;
     let mut cursor = None;
+    let mut number_entry = MenuNumberEntry::default();
     let mut pending_controls = VecDeque::with_capacity(8);
     let mut subtitles_enabled = true;
     let mut last_caption_pts = 0;
@@ -840,6 +891,7 @@ pub fn run_video_session(
                     event: WindowEvent::CursorMoved { position, .. },
                     ..
                 } => {
+                    number_entry.clear();
                     cursor = Some((position.x, position.y));
                     if pending_controls.is_empty()
                         && let Some(renderer) = &sink
@@ -861,6 +913,7 @@ pub fn run_video_session(
                 } if state == glium::winit::event::ElementState::Pressed
                     && button == glium::winit::event::MouseButton::Left =>
                 {
+                    number_entry.clear();
                     if let (Some(position), Some(renderer)) = (cursor, &sink)
                         && let Some(command) = proxy_pointer_input(
                             position,
@@ -890,7 +943,7 @@ pub fn run_video_session(
                         return;
                     }
                     let Some(command) =
-                        proxy_key_input(&event.logical_key, caption_channel, subtitles_enabled)
+                        proxy_key_input(&event.logical_key, caption_channel, subtitles_enabled, &mut number_entry)
                     else {
                         return;
                     };
@@ -902,22 +955,11 @@ pub fn run_video_session(
                     }
                 }
                 Event::AboutToWait => {
-                    if let Some(renderer) = &mut sink {
-                        if let Err(error) = renderer.refresh_output(&window) {
-                            send_feedback(&feedback, VideoFeedback::Failed(error.to_string()));
-                            target.exit(); return;
-                        }
-                        if let Some((frame, clock, pause_offset, target_ns)) = &active_timing
-                            && !clock.is_paused()
-                        {
-                            let shifted = *target_ns + i128::from(clock.pause_offset_ns().saturating_sub(*pause_offset));
-                            let elapsed = (i128::from(clock.monotonic_now_ns()) - shifted).max(0);
-                            let pts = frame.pts_90khz.saturating_add(u64::try_from(elapsed * 90_000 / 1_000_000_000).unwrap_or(u64::MAX));
-                            if let Err(error) = renderer.advance(pts) {
-                                send_feedback(&feedback, VideoFeedback::Failed(error.to_string()));
-                                target.exit(); return;
-                            }
-                        }
+                    if let Some(renderer) = &mut sink
+                        && let Err(error) = renderer.refresh_output(&window)
+                    {
+                        send_feedback(&feedback, VideoFeedback::Failed(error.to_string()));
+                        target.exit(); return;
                     }
                     while let Some(command) = pending_controls.front().copied() {
                         if controls.try_send(command).is_err() {
@@ -936,6 +978,11 @@ pub fn run_video_session(
                         };
                         match command {
                             VideoCommand::Flush(epoch) => {
+                                eprintln!(
+                                    "video flush next_epoch={epoch} queued={} presented={presented_frames} dropped={dropped_frames}",
+                                    queued.len()
+                                );
+                                number_entry.clear();
                                 queued.clear();
                                 active_timing = None;
                                 if let Some(renderer) = &mut sink { renderer.flush_cadence(); }
@@ -949,6 +996,15 @@ pub fn run_video_session(
                                 forced,
                             } => {
                                 pending_menu_overlay = Some((epoch, pixels, forced));
+                            }
+                            VideoCommand::UnsupportedNotice(unsupported) => {
+                                if let Some(renderer) = &mut sink
+                                    && let Err(error) = renderer.set_overlay(if unsupported { "Unsupported DVD action" } else { "" })
+                                {
+                                    send_feedback(&feedback, VideoFeedback::Failed(error.to_string()));
+                                    target.exit();
+                                    return;
+                                }
                             }
                             VideoCommand::Subtitles(enabled) => {
                                 subtitles_enabled = enabled;
@@ -1021,6 +1077,16 @@ pub fn run_video_session(
                                 } else {
                                     Err(VideoSinkError::Backend("video display was lost".into()))
                                 };
+                                // Allocate the existing output target before the first
+                                // picture deadline. Its contents are initialized by that
+                                // picture, including both rows of interlaced output.
+                                let result = result.and_then(|()| {
+                                    if let Some(renderer) = &mut sink {
+                                        renderer.refresh_output(&window)?;
+                                        renderer.ensure_raster()?;
+                                    }
+                                    Ok(())
+                                });
                                 match result {
                                     Ok(()) => send_feedback(
                                         &feedback,
@@ -1075,7 +1141,8 @@ pub fn run_video_session(
                         }
                     }
 
-                    while let Some(front) = queued.front() {
+                    let mut presented = false;
+                    while let Some(front) = queued.front_mut() {
                         let Some(gate) = presentation_gate.as_mut() else {
                             send_feedback(
                                 &feedback,
@@ -1084,6 +1151,9 @@ pub fn run_video_session(
                             target.exit();
                             return;
                         };
+                        if front.clock.is_buffering() {
+                            break;
+                        }
                         let permit = gate.permit(front.frame.epoch, front.clock.is_paused());
                         let preview = match permit {
                             Ok(VideoPermit::Hold) => break,
@@ -1098,6 +1168,13 @@ pub fn run_video_session(
                                 return;
                             }
                         };
+                        if !preview
+                            && let Some(observation) = front.clock.presentation_clock()
+                            && let Err(error) = front.retime(observation) {
+                            send_feedback(&feedback, VideoFeedback::Failed(format!("video clock: {error:?}")));
+                            target.exit();
+                            return;
+                        }
                         let pause_shift = front
                             .clock
                             .pause_offset_ns()
@@ -1109,7 +1186,7 @@ pub fn run_video_session(
                         });
                         if !preview && !remaining.is_zero() {
                             target.set_control_flow(ControlFlow::WaitUntil(
-                                std::time::Instant::now() + remaining,
+                                std::time::Instant::now() + remaining.min(Duration::from_millis(5)),
                             ));
                             break;
                         }
@@ -1238,6 +1315,8 @@ pub fn run_video_session(
                                     display_window_presented.saturating_add(1);
                                 log_video_outcomes(presented_frames, dropped_frames);
                                 send_feedback(&feedback, released);
+                                presented = true;
+                                break;
                             }
                             Err(error) => {
                                 send_feedback(&feedback, VideoFeedback::Failed(error.to_string()));
@@ -1245,6 +1324,18 @@ pub fn run_video_session(
                                 return;
                             }
                         }
+                    }
+                    if !presented && let Some(renderer) = &mut sink
+                        && let Some((frame, clock, pause_offset, target_ns)) = &active_timing
+                        && !clock.is_paused()
+                    {
+                            let shifted = *target_ns + i128::from(clock.pause_offset_ns().saturating_sub(*pause_offset));
+                            let elapsed = (i128::from(clock.monotonic_now_ns()) - shifted).max(0);
+                            let pts = frame.pts_90khz.saturating_add(u64::try_from(elapsed * 90_000 / 1_000_000_000).unwrap_or(u64::MAX));
+                            if let Err(error) = renderer.advance(pts) {
+                                send_feedback(&feedback, VideoFeedback::Failed(error.to_string()));
+                                target.exit(); return;
+                            }
                     }
                     if queued.is_empty()
                         && let Some((epoch, pixels, forced)) = pending_menu_overlay.take()
@@ -1332,6 +1423,34 @@ struct ScheduledFrame {
     audio_queue_frames: Option<u32>,
     pause_offset_ns: u64,
     clock: Arc<dyn VideoTiming>,
+}
+
+impl ScheduledFrame {
+    fn retime(
+        &mut self,
+        observation: dvd_p4_player_core::PresentationClock,
+    ) -> Result<(), dvd_p4_player_core::PresentationError> {
+        use dvd_p4_player_core::{PresentationPolicy, VideoDecision};
+        let decision = PresentationPolicy::default().decide(
+            self.frame.epoch,
+            self.frame.pts_90khz,
+            observation,
+        )?;
+        (self.deadline_ns, self.drop_after_ns) = match decision {
+            VideoDecision::DropLate { .. } => (None, 0),
+            VideoDecision::Present { drop_after_ns } => (None, drop_after_ns),
+            VideoDecision::WaitUntil {
+                deadline_ns,
+                drop_after_ns,
+            } => (Some(deadline_ns), drop_after_ns),
+        };
+        self.target_ns = i128::from(observation.monotonic_ns)
+            + (i128::from(self.frame.pts_90khz) - i128::from(observation.pts_90khz))
+                * 1_000_000_000
+                / 90_000;
+        self.pause_offset_ns = self.clock.pause_offset_ns();
+        Ok(())
+    }
 }
 
 /// Signed time to the picture PTS. Negative values mean that PTS passed.
@@ -1722,10 +1841,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn menu_number_entry_submits_multiple_digits_and_clears_other_input() {
+        use glium::winit::keyboard::{Key, NamedKey};
+        let mut entry = MenuNumberEntry::default();
+        let mut input = |key| proxy_key_input(&key, CaptionChannel::OFF, true, &mut entry);
+        assert_eq!(input(Key::Character("4".into())), None);
+        assert_eq!(input(Key::Character("6".into())), None);
+        assert_eq!(
+            input(Key::Named(NamedKey::Enter)),
+            Some(ProxyControl::Nav(NavAction::Numeric(46)))
+        );
+        assert_eq!(
+            input(Key::Named(NamedKey::Enter)),
+            Some(ProxyControl::Nav(NavAction::Activate))
+        );
+        assert_eq!(input(Key::Character("0".into())), None);
+        assert_eq!(input(Key::Named(NamedKey::Enter)), None);
+        for _ in 0..10 {
+            assert_eq!(input(Key::Character("9".into())), None);
+        }
+        assert_eq!(input(Key::Named(NamedKey::Enter)), None);
+        assert_eq!(input(Key::Character("5".into())), None);
+        assert_eq!(
+            input(Key::Named(NamedKey::ArrowRight)),
+            Some(ProxyControl::Nav(NavAction::Right))
+        );
+        assert_eq!(
+            input(Key::Named(NamedKey::Enter)),
+            Some(ProxyControl::Nav(NavAction::Activate))
+        );
+    }
+
+    #[test]
     fn proxy_window_keys_match_local_playback_controls() {
         use glium::winit::keyboard::{Key, NamedKey};
 
-        let input = |key| proxy_key_input(&key, CaptionChannel::OFF, true);
+        let input = |key| {
+            proxy_key_input(
+                &key,
+                CaptionChannel::OFF,
+                true,
+                &mut MenuNumberEntry::default(),
+            )
+        };
         assert_eq!(
             input(Key::Named(NamedKey::Space)),
             Some(ProxyControl::TogglePause)

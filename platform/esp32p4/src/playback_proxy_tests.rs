@@ -1,3 +1,16 @@
+fn overlay_pixels(size: (u16, u16), data: &[u8]) -> crate::playback_engine::SubtitlePixels {
+    let mut pixels = PsramBuffer::try_allocate(data.len()).unwrap();
+    pixels.as_mut().copy_from_slice(data);
+    crate::playback_engine::SubtitlePixels {
+        rectangle: dvd_p4_companion_protocol::overlay::OverlayRect {
+            x: 0,
+            y: 0,
+            width: size.0,
+            height: size.1,
+        },
+        pixels,
+    }
+}
 use super::*;
 use std::io::{self, Cursor};
 
@@ -194,6 +207,53 @@ fn navigation_input_requires_first_play_and_is_consumed_once() {
 }
 
 #[test]
+fn stale_navigation_input_does_not_interrupt_or_activate_the_new_epoch() {
+    use dvd_p4_companion_protocol::{NavAction, NavInput};
+    let (mut remote, mut control) = ready();
+    remote.first_play = true;
+    remote.menu_input = true;
+    remote.video_epoch = Some(2);
+    let mut peer = RemotePorts {
+        remote: &mut remote,
+        control: &mut control,
+    };
+    let mut frame = IncomingFrame {
+        header: FrameHeader {
+            kind: FrameKind::NavInput,
+            flags: FLAG_END,
+            id: 1,
+            payload_len: NavInput::LEN as u32,
+        },
+        payload: NavInput {
+            epoch: 1,
+            action: NavAction::RootMenu,
+        }
+        .encode()
+        .to_vec(),
+    };
+    assert!(peer.accept_async(&frame).unwrap());
+    assert_eq!(peer.take_nav_input(), None);
+    assert!(!peer.menu_interrupt_requested());
+    assert!(peer.accept_async(&frame).is_err()); // Request IDs still cannot repeat.
+    frame.header.id = 2;
+    frame.payload = NavInput {
+        epoch: 3,
+        action: NavAction::Activate,
+    }
+    .encode()
+    .to_vec();
+    assert!(peer.accept_async(&frame).is_err()); // A future epoch is still invalid.
+    let current = NavInput {
+        epoch: 2,
+        action: NavAction::Activate,
+    };
+    frame.payload = current.encode().to_vec();
+    assert!(peer.accept_async(&frame).unwrap());
+    assert_eq!(peer.take_nav_input(), Some(current));
+    assert_eq!(peer.take_nav_input(), None);
+}
+
+#[test]
 fn root_menu_input_interrupts_read_ahead_only_when_allowed() {
     let (mut remote, mut control) = ready();
     remote.first_play = true;
@@ -237,13 +297,16 @@ fn menu_overlay_sends_only_the_active_rectangle() {
         control: &mut control,
     };
     let pixels = [0, 0, 0, 0, 1, 2, 3, 255, 0, 0, 0, 0, 4, 5, 6, 255];
-    peer.menu_overlay((2, 2), &pixels, true).unwrap();
+    let mut cropped = overlay_pixels((2, 2), &pixels);
+    cropped.rectangle.x = 7;
+    cropped.rectangle.y = 9;
+    peer.menu_overlay((16, 16), Some(&cropped), true).unwrap();
     let mut wire = Cursor::new(&peer.link.output);
     let frame = read_frame(&mut wire).unwrap();
     assert_eq!(frame.header.kind, FrameKind::MenuOverlay);
     assert_eq!(frame.header.flags, FLAG_END);
     assert_eq!(&frame.payload[..4], &1_u32.to_le_bytes());
-    assert_eq!(&frame.payload[4..12], &[1, 0, 0, 0, 1, 0, 2, 0]);
+    assert_eq!(&frame.payload[4..12], &[8, 0, 9, 0, 1, 0, 2, 0]);
     assert_eq!(&frame.payload[12..16], &[0; 4]);
     assert_eq!(frame.payload[16], 1);
     assert_eq!(&frame.payload[20..], &[1, 2, 3, 255, 4, 5, 6, 255]);
@@ -395,7 +458,7 @@ fn video_metadata_transports_caption_snapshot_with_the_same_frame_id() {
         layout,
         &vec![128; layout.allocation_len()],
         Some(&screens),
-        &[255; 16 * 16 * 4],
+        Some(&overlay_pixels((16, 16), &[255; 16 * 16 * 4])),
         None,
     )
     .unwrap();
@@ -426,7 +489,7 @@ fn video_metadata_transports_caption_snapshot_with_the_same_frame_id() {
         layout,
         &vec![128; layout.allocation_len()],
         None,
-        &sparse,
+        Some(&overlay_pixels((16, 16), &sparse)),
         None,
     )
     .unwrap();
@@ -450,7 +513,7 @@ fn video_metadata_transports_caption_snapshot_with_the_same_frame_id() {
         layout,
         &vec![128; layout.allocation_len()],
         None,
-        &sparse,
+        Some(&overlay_pixels((16, 16), &sparse)),
         Some(7),
     )
     .unwrap();
@@ -484,7 +547,7 @@ fn video_metadata_transports_caption_snapshot_with_the_same_frame_id() {
         layout,
         &vec![128; layout.allocation_len()],
         None,
-        &sparse,
+        Some(&overlay_pixels((16, 16), &sparse)),
         Some(7),
     )
     .unwrap();
@@ -508,7 +571,7 @@ fn video_metadata_transports_caption_snapshot_with_the_same_frame_id() {
         layout,
         &vec![128; layout.allocation_len()],
         None,
-        &[0; 16 * 16 * 4],
+        Some(&overlay_pixels((16, 16), &[0; 16 * 16 * 4])),
         None,
     )
     .unwrap();
@@ -524,6 +587,53 @@ fn video_metadata_transports_caption_snapshot_with_the_same_frame_id() {
         FrameKind::VideoData
     );
     assert_eq!(wire.position() as usize, wire.get_ref().len());
+    // Empty canvases also carry a generation. A new generation must replace
+    // either empty or visible bounds, and unversioned canvases always rescan.
+    for (generation, visible, reused) in [
+        (Some(8), false, false),
+        (Some(8), false, false),
+        (Some(9), true, false),
+        (Some(9), true, true),
+        (Some(10), false, false),
+        (None, true, false),
+        (None, false, false),
+    ] {
+        let canvas = if visible { &sparse } else { &[0; 16 * 16 * 4] };
+        peer.video_credit = 1;
+        peer.send_video(
+            metadata,
+            layout,
+            &vec![128; layout.allocation_len()],
+            None,
+            Some(&overlay_pixels((16, 16), canvas)),
+            generation,
+        )
+        .unwrap();
+        assert_eq!(peer.overlay_generation, generation);
+        assert_eq!(peer.overlay_rectangle.is_some(), visible);
+        let mut wire = Cursor::new(std::mem::take(&mut peer.link.output));
+        let header = read_frame(&mut wire).unwrap();
+        let sent = VideoFrame::decode(&header.payload[..VideoFrame::LEN]).unwrap();
+        assert_eq!(
+            sent.picture_flags & VideoFrame::HAS_DVD_OVERLAY != 0,
+            visible
+        );
+        assert_eq!(
+            read_frame(&mut wire).unwrap().header.kind,
+            FrameKind::VideoData
+        );
+        if visible {
+            assert_eq!(
+                read_frame(&mut wire).unwrap().header.kind,
+                if reused {
+                    FrameKind::OverlayReuse
+                } else {
+                    FrameKind::OverlayData
+                }
+            );
+        }
+        assert_eq!(wire.position() as usize, wire.get_ref().len());
+    }
 }
 
 #[test]
@@ -643,6 +753,7 @@ fn rendered_clock_selects_audio_restart_position_through_adapter() {
         payload: clock.encode().to_vec(),
     };
     peer.accept_async(&incoming).unwrap();
+    assert!(OutputBackend::audio_reserve(&peer).is_some());
     peer.link.input = Cursor::new(vec![
         b'D', b'4', b'A', b'V', 0x54, 0, 1, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0,
     ]);
@@ -652,6 +763,17 @@ fn rendered_clock_selects_audio_restart_position_through_adapter() {
     peer.control.take_restart().unwrap();
     assert_eq!(peer.control.resume_tick(), Some(900_000));
     assert_eq!(peer.control.audio_track(), 3);
+    peer.configure_audio(AudioConfig {
+        epoch: 2,
+        sample_rate: 44_100,
+        channels: 2,
+        format: SampleFormat::Signed16LittleEndian,
+    })
+    .unwrap();
+    assert_eq!(OutputBackend::audio_reserve(&peer), None);
+    peer.audio_reserve = Some(AudioReserve::observe(None, clock, Instant::now()));
+    peer.configure_silent(3).unwrap();
+    assert_eq!(OutputBackend::audio_reserve(&peer), None);
 }
 
 #[test]
@@ -753,6 +875,12 @@ fn engine_owned_state_survives_adapter_operations_and_restart() {
     session.control_mut().commit_epoch(2).unwrap();
     let token = session.control_mut().take_acknowledgement();
     session.report_selection(token, true).unwrap();
+    session
+        .finish_audio(dvd_p4_player_core::presentation::AudioEnd {
+            epoch: 2,
+            end_sample: 0,
+        })
+        .unwrap();
     // Finish borrows the same state and must process resume before END_STREAM.
     session.finish().unwrap();
     assert!(!session.control().paused());
@@ -871,4 +999,219 @@ fn overlay_preferences_cross_adapter_and_survive_restart() {
     assert_eq!(frame.header.kind, FrameKind::OverlayState);
     assert_eq!(frame.header.id, 0);
     assert_eq!(frame.payload, [2, 0, 0, 0, 3, 0, 0, 0]);
+}
+
+#[test]
+fn natural_handoff_waits_for_video_release_and_audio_device_drain() {
+    let (mut remote, _) = ready();
+    remote.audio_window = 48_000;
+    remote.video_window = 35;
+    remote.audio_credit = 48_000;
+    remote.video_credit = 35;
+    // A silent route needs no audio clock.
+    assert!(SessionAdapter::output_drained(&remote));
+    remote.video_credit -= 1;
+    assert!(!SessionAdapter::output_drained(&remote));
+    remote.video_credit += 1;
+    remote.audio_config = Some(AudioConfig {
+        epoch: 1,
+        sample_rate: 48_000,
+        channels: 2,
+        format: dvd_p4_companion_protocol::SampleFormat::Signed16LittleEndian,
+    });
+    assert!(!SessionAdapter::output_drained(&remote));
+    remote.audio_end_sample = Some(0);
+    assert!(SessionAdapter::output_drained(&remote));
+    remote.audio_end_sample = Some(100);
+    assert!(!SessionAdapter::output_drained(&remote));
+    remote.last_clock = Some(Clock {
+        epoch: 1,
+        sample_rate: 48_000,
+        rendered_frames: 99,
+        monotonic_ns: 1_000_000_000,
+        queued_frames: 0,
+        underruns: 0,
+    });
+    // An older empty-queue observation cannot release a later audio tail.
+    assert!(!SessionAdapter::output_drained(&remote));
+    remote.last_clock.as_mut().unwrap().rendered_frames = 100;
+    remote.last_clock.as_mut().unwrap().queued_frames = 1;
+    assert!(!SessionAdapter::output_drained(&remote));
+    remote.last_clock.as_mut().unwrap().queued_frames = 0;
+    assert!(SessionAdapter::output_drained(&remote));
+    remote.audio_credit -= 1;
+    assert!(!SessionAdapter::output_drained(&remote));
+}
+
+#[test]
+fn session_end_waits_for_the_last_video_credit() {
+    let (mut remote, mut control) = ready();
+    remote.video_window = 1;
+    let mut incoming = MemoryLink::default();
+    let credit = Credit {
+        stream: CreditStream::Video,
+        epoch: 1,
+        units: 1,
+    }
+    .encode();
+    write_frame(
+        &mut incoming,
+        FrameHeader {
+            kind: FrameKind::Credit,
+            flags: FLAG_END,
+            id: 0,
+            payload_len: credit.len() as u32,
+        },
+        &credit,
+    )
+    .unwrap();
+    remote.link.input = Cursor::new(incoming.output);
+    RemotePorts {
+        remote: &mut remote,
+        control: &mut control,
+    }
+    .finish()
+    .unwrap();
+    assert_eq!(remote.video_credit, 1);
+    assert_eq!(
+        remote.link.input.position() as usize,
+        remote.link.input.get_ref().len()
+    );
+    let end = read_frame(&mut Cursor::new(remote.link.output)).unwrap();
+    assert_eq!(end.header.kind, FrameKind::EndStream);
+}
+
+#[test]
+fn pcm_reserve_uses_sample_rate_and_ages_delayed_clock_reports() {
+    let start = Instant::now();
+    for rate in [44_100, 48_000, 96_000] {
+        let mut clock = Clock {
+            epoch: 1,
+            sample_rate: rate,
+            rendered_frames: 0,
+            monotonic_ns: 1_000_000_000,
+            queued_frames: rate / 10,
+            underruns: 0,
+        };
+        let initial = AudioReserve::observe(None, clock, start);
+        assert_eq!(initial.remaining(start), Duration::from_millis(100));
+        assert_eq!(
+            initial.remaining(start + Duration::from_millis(36)),
+            Duration::from_millis(64)
+        );
+        assert_eq!(
+            initial.remaining(start + Duration::from_secs(1)),
+            Duration::ZERO
+        );
+        // A report generated 10 ms later spends 60 ms longer in transit.
+        clock.monotonic_ns += 10_000_000;
+        let delayed =
+            AudioReserve::observe(Some(initial), clock, start + Duration::from_millis(70));
+        assert_eq!(
+            delayed.remaining(start + Duration::from_millis(70)),
+            Duration::from_millis(40)
+        );
+        let duplicate =
+            AudioReserve::observe(Some(delayed), clock, start + Duration::from_millis(100));
+        assert_eq!(
+            duplicate.remaining(start + Duration::from_millis(100)),
+            Duration::from_millis(10)
+        );
+        // A fresher path reduces the estimated transport offset.
+        clock.monotonic_ns += 100_000_000;
+        let fresh =
+            AudioReserve::observe(Some(duplicate), clock, start + Duration::from_millis(105));
+        assert_eq!(
+            fresh.remaining(start + Duration::from_millis(105)),
+            Duration::from_millis(100)
+        );
+    }
+}
+
+#[test]
+fn mmc_chunk_service_preserves_response_state_while_audio_is_sent() {
+    let (mut remote, mut control) = ready();
+    let config = AudioConfig {
+        epoch: 1,
+        sample_rate: 48_000,
+        channels: 2,
+        format: dvd_p4_player_core::presentation::SampleFormat::Signed16LittleEndian,
+    };
+    remote.audio_config = Some(config);
+    remote.audio_credit = 1;
+    let mut input = Vec::new();
+    for (offset, value) in [(0_u32, 0x31), (2, 0x52)] {
+        let mut payload = offset.to_le_bytes().to_vec();
+        payload.extend_from_slice(&[value; 2]);
+        write_frame(
+            &mut input,
+            FrameHeader {
+                kind: FrameKind::MmcData,
+                flags: if offset == 2 { FLAG_END } else { 0 },
+                id: 7,
+                payload_len: 6,
+            },
+            &payload,
+        )
+        .unwrap();
+    }
+    let completion = MmcCompletion {
+        scsi_status: 0,
+        host_status: 0,
+        driver_status: 0,
+        residual: 0,
+        duration_ms: 0,
+        sense: dvd_p4_mmc::SenseData::EMPTY,
+    };
+    let mut payload = [0; 128];
+    let length =
+        dvd_p4_companion_protocol::encode_mmc_completion(&completion, &mut payload).unwrap();
+    write_frame(
+        &mut input,
+        FrameHeader {
+            kind: FrameKind::MmcComplete,
+            flags: FLAG_END,
+            id: 7,
+            payload_len: length as u32,
+        },
+        &payload[..length],
+    )
+    .unwrap();
+    remote.link.input = Cursor::new(input);
+    let mut peer = RemotePorts {
+        remote: &mut remote,
+        control: &mut control,
+    };
+    let request = MmcRequest::new(
+        dvd_p4_mmc::commands::read_12(10, 1),
+        DataDirection::FromDrive,
+        4,
+        1000,
+    );
+    let mut data = [0; 4];
+    let mut progress = MmcReadProgress::default();
+    assert!(
+        peer.advance_mmc(7, request, &mut data, &mut progress)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(progress.received, 2);
+    peer.send_audio(0, 0, &[0; 4]).unwrap();
+    assert!(
+        peer.advance_mmc(7, request, &mut data, &mut progress)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        peer.advance_mmc(7, request, &mut data, &mut progress)
+            .unwrap(),
+        Some(completion)
+    );
+    assert_eq!(data, [0x31, 0x31, 0x52, 0x52]);
+    // A resumed reader still rejects any data after an END chunk.
+    peer.link.input.set_position(0);
+    assert!(
+        peer.advance_mmc(7, request, &mut data, &mut progress)
+            .is_err()
+    );
 }

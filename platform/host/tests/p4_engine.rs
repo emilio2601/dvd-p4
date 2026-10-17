@@ -70,7 +70,7 @@ mod parallel_slices {
 
     pub struct ReusableSliceWorker;
     impl ReusableSliceWorker {
-        pub fn try_new() -> Result<Self, &'static str> {
+        pub fn try_new(_: Option<&'static [bool]>) -> Result<Self, &'static str> {
             Err("host uses serial slice decoding")
         }
     }
@@ -104,6 +104,28 @@ mod quant_pie {
     pub use dvd_p4_mpeg2::ScalarInverseQuantization as PieInverseQuantization;
 }
 mod psram {
+    pub struct PsramBox<T>(Box<T>);
+    impl<T> PsramBox<T> {
+        // Match the platform's fallible PSRAM constructor.
+        #[allow(clippy::unnecessary_wraps)]
+        pub fn try_new(value: T) -> Result<Self, std::io::Error> {
+            Ok(Self(Box::new(value)))
+        }
+        pub fn into_inner(self) -> T {
+            *self.0
+        }
+    }
+    impl<T> std::ops::Deref for PsramBox<T> {
+        type Target = T;
+        fn deref(&self) -> &T {
+            &self.0
+        }
+    }
+    impl<T> std::ops::DerefMut for PsramBox<T> {
+        fn deref_mut(&mut self) -> &mut T {
+            &mut self.0
+        }
+    }
     pub struct PsramArray<T> {
         values: Vec<T>,
         capacity: usize,

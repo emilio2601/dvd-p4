@@ -4,6 +4,136 @@ use crate::dvd_decode::{self, Observer};
 use dvd_p4_host::HostDecodedFrame;
 use dvd_p4_player_core::VideoTimestamp;
 
+use dvd_p4_playback::overlay::{MenuInput, MenuInputContext, Overlays};
+use std::time::{Duration, Instant};
+
+struct NumericMenuProbe {
+    frames: usize,
+    checked: bool,
+    prohibited: u32,
+    limit: bool,
+    deadline: Instant,
+    overlays: Overlays,
+}
+impl Observer for NumericMenuProbe {
+    fn poll(&mut self) -> io::Result<()> {
+        if Instant::now() >= self.deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "menu probe deadline",
+            ));
+        }
+        if self.frames >= 60 {
+            self.limit = true;
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "menu probe complete",
+            ));
+        }
+        Ok(())
+    }
+    fn nav(&mut self, nav: dvd_p4_dvd_menu::nav::Nav) -> io::Result<()> {
+        self.overlays.nav.push_back(nav);
+        Ok(())
+    }
+    fn video(&mut self, _: HostDecodedFrame, pts: VideoTimestamp, _: u16) -> io::Result<()> {
+        use dvd_p4_companion_protocol::PayloadCodec;
+        self.frames += 1;
+        self.overlays.update(pts.pts_90khz, 1);
+        if !self.checked
+            && let Some(highlights) = self.overlays.active(pts.pts_90khz)
+        {
+            let offset = highlights.number_offset;
+            assert_ne!(offset, 0, "select a menu with a nonzero button offset");
+            for local in 1..=5 {
+                let number = u16::from(offset) + u16::from(local);
+                let input = dvd_p4_companion_protocol::NavInput {
+                    epoch: 1,
+                    action: dvd_p4_companion_protocol::NavAction::Numeric(number),
+                };
+                assert_eq!(
+                    dvd_p4_companion_protocol::NavInput::decode(&input.encode()),
+                    Ok(input)
+                );
+                let selection = self
+                    .overlays
+                    .input(
+                        MenuInputContext {
+                            pts_90khz: pts.pts_90khz,
+                            pgc_prohibited: self.prohibited,
+                            paused: false,
+                            action_pending: false,
+                        },
+                        MenuInput::Numeric {
+                            number,
+                            activate: true,
+                        },
+                    )
+                    .expect("numeric selection");
+                assert_eq!(selection.button, local);
+                assert_eq!(
+                    dvd_p4_dvd_menu::vm::Machine::default().execute(selection.action.unwrap()),
+                    Ok(Action::Title {
+                        local: true,
+                        title: 1,
+                        chapter: number
+                    })
+                );
+            }
+            self.checked = true;
+        }
+        self.poll()
+    }
+}
+
+/// Read-only, bounded regression for local chapter menus named by the operator.
+#[test]
+#[ignore = "requires DVDP4_BUTTON_DEVICE, DVDP4_BUTTON_SET, DVDP4_BUTTON_PGCS and CSS environment"]
+fn local_drive_numeric_menu_pages() {
+    let source = DriveSpec::parse(
+        &std::env::var_os("DVDP4_BUTTON_DEVICE").expect("set DVDP4_BUTTON_DEVICE"),
+    )
+    .unwrap();
+    let set: u8 = std::env::var("DVDP4_BUTTON_SET")
+        .expect("set DVDP4_BUTTON_SET")
+        .parse()
+        .unwrap();
+    assert!((1..=99).contains(&set));
+    let pgcs: Vec<u16> = std::env::var("DVDP4_BUTTON_PGCS")
+        .expect("set DVDP4_BUTTON_PGCS")
+        .split(',')
+        .map(|number| number.parse().unwrap())
+        .collect();
+    assert!(!pgcs.is_empty() && pgcs.len() <= 64);
+    let (mut nav, mut udf) = Navigator::open_source_with_progress(&source, |_| {}).unwrap();
+    for pgc in pgcs {
+        nav.position.domain = Domain::Menu(set);
+        nav.position.pgc = pgc;
+        nav.position.first_cell = 1;
+        let route = nav.route().unwrap();
+        let mut probe = NumericMenuProbe {
+            frames: 0,
+            checked: false,
+            prohibited: route.prohibited,
+            limit: false,
+            deadline: Instant::now() + Duration::from_secs(60),
+            overlays: Overlays::default(),
+        };
+        let result = dvd_decode::decode_route_cached_udf(
+            &mut udf,
+            &route,
+            &mut probe,
+            &mut crate::dvd_seek::Cache::default(),
+        );
+        assert!(result.is_ok() || probe.limit, "PGC {pgc}: {result:?}");
+        assert!(probe.checked, "PGC {pgc}: no numeric highlights reached");
+        eprintln!(
+            "numeric menu set={set} pgc={pgc} pictures={} chapter_buttons=5 passed",
+            probe.frames
+        );
+    }
+}
+
 struct Sample<'a> {
     route: &'a Route,
     frames: usize,

@@ -62,6 +62,26 @@ impl IncrementalVideoDecoder {
         push_and_emit(&mut self.decoder, bytes, &mut self.report, &mut emit)
     }
 
+    /// Releases a container-confirmed complete initial I-picture.
+    /// # Errors
+    /// Returns a decoder or consumer error.
+    pub fn release_intra_picture(
+        &mut self,
+        mut emit: impl FnMut(HostVideoEvent) -> io::Result<()>,
+    ) -> Result<bool, HostDecodeError> {
+        let mut consumer = Ok(());
+        let released = self
+            .decoder
+            .release_intra_picture(|event| {
+                if consumer.is_ok() {
+                    consumer = record_emission(event, &mut self.report, &mut emit);
+                }
+            })
+            .map_err(HostDecodeError::Decoder)?;
+        consumer?;
+        Ok(released)
+    }
+
     /// Enables coded-frame work reports for diagnostic ISO decoding.
     pub fn enable_picture_budget(&mut self) {
         self.decoder.profiler_mut().enabled = true;

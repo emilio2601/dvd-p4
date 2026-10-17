@@ -56,18 +56,22 @@ pub struct P4ParallelSliceWorker {
 }
 
 /// Reuses the worker task after a decoder is replaced by a seek or restart.
-pub struct ReusableSliceWorker(Option<P4ParallelSliceWorker>);
+pub struct ReusableSliceWorker(Option<P4ParallelSliceWorker>, Option<&'static [bool]>);
 
 impl ReusableSliceWorker {
-    pub fn try_new() -> Result<Self, String> {
+    pub fn try_new(row_pattern: Option<&'static [bool]>) -> Result<Self, String> {
         if let Some(worker) = IDLE_WORKER.lock().unwrap().take() {
-            return Ok(Self(Some(worker)));
+            return Ok(Self(Some(worker), row_pattern));
         }
-        P4ParallelSliceWorker::try_new().map(|worker| Self(Some(worker)))
+        P4ParallelSliceWorker::try_new().map(|worker| Self(Some(worker), row_pattern))
     }
 }
 
 impl ParallelSliceWorker<SharedFrame> for ReusableSliceWorker {
+    fn row_pattern(&self) -> Option<&[bool]> {
+        self.1
+    }
+
     fn submit(
         &mut self,
         job: ParallelSliceJob<SharedFrame>,

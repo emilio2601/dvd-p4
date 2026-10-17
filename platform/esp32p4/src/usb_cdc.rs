@@ -177,8 +177,8 @@ impl UsbCdc {
     fn wait_writable_within(deadline: Instant) -> io::Result<()> {
         loop {
             // SAFETY: The installed interface owns the TX FIFO; this only
-            // starts pending transfers and polls the free space, bounded by
-            // the supplied microsecond budget.
+            // starts pending transfers and waits for TX completion, bounded
+            // by the supplied microsecond budget.
             let result = unsafe { dvd_p4_tinyusb_wait_writable(WRITE_WAIT_SLICE_US) };
             if result == ESP_OK {
                 return Ok(());

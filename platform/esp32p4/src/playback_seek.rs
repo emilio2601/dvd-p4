@@ -65,17 +65,20 @@ struct CacheKey {
 /// One retained route index. Device failures and key changes invalidate it.
 #[derive(Default)]
 pub(super) struct Cache {
+    pub(super) angles: dvd_p4_playback::angle::Cache,
     retained: Option<(CacheKey, seek::Index<SeekStorage>)>,
     recent: Option<(CacheKey, NavLookup, Option<u32>)>,
 }
 impl Cache {
     pub(super) const fn new() -> Self {
         Self {
+            angles: dvd_p4_playback::angle::Cache::new(),
             retained: None,
             recent: None,
         }
     }
     pub(super) fn clear(&mut self) {
+        self.angles.clear();
         self.retained = None;
         self.recent = None;
     }
@@ -136,7 +139,8 @@ pub(super) fn prepare<B: PlaybackBackend>(
             .as_ref()
             .is_some_and(|(saved, _)| saved != &key)
     {
-        cache.clear();
+        cache.retained = None;
+        cache.recent = None;
     }
     if local.allow {
         let restart = RestartPolicy::Live;
@@ -154,6 +158,7 @@ pub(super) fn prepare<B: PlaybackBackend>(
             local.map_rate,
             sector_input,
             parser_storage.as_mut(),
+            &mut cache.angles,
         ) {
             Ok(Some(start)) => {
                 cache.recent = Some((key.clone(), start.lookup, start.rate));
@@ -183,7 +188,8 @@ pub(super) fn prepare<B: PlaybackBackend>(
         .as_ref()
         .is_none_or(|(saved, _)| *saved != key)
     {
-        cache.clear();
+        cache.retained = None;
+        cache.recent = None;
         let limits = seek::Limits {
             entries: 65_536,
             subtitle_bytes: 1024 * 1024,
@@ -193,9 +199,28 @@ pub(super) fn prepare<B: PlaybackBackend>(
             allow_caption_restart: false,
         };
         let mut read_error = None;
+        let total = vobs
+            .iter()
+            .flatten()
+            .map(|file| file.information_length / 2048)
+            .sum();
+        let scan_cells = cache
+            .angles
+            .spans(cells, total, |sector, dst| {
+                let bytes = read_local(udf, vobs, &mut read_error, sector, dst)?;
+                if bytes != 2048 {
+                    return Err(io::Error::other("short angle NAV"));
+                }
+                Ok(())
+            })
+            .map_err(|error| {
+                read_error
+                    .take()
+                    .unwrap_or_else(|| SessionFailure::Selection(format!("angle seek: {error}")))
+            })?;
         let index = SeekStorage::new(limits.entries, 4096).and_then(|storage| {
             seek::build_in_with_scratch(
-                cells,
+                &scan_cells,
                 limits,
                 storage,
                 parser_storage.as_mut(),
@@ -229,7 +254,7 @@ pub(super) fn prepare<B: PlaybackBackend>(
             Err(error) => {
                 log::warn!("playback seek index unavailable; full pre-roll: {error}");
                 return Ok((
-                    resolve_resume_target(udf, vobs, cells, requested, sector_input)?.into(),
+                    resolve_resume_target(udf, vobs, &scan_cells, requested, sector_input)?.into(),
                     None,
                 ));
             }
@@ -274,6 +299,7 @@ struct LocalIo<'a, 'b, B: PlaybackBackend> {
     sector_input: &'a mut [u8],
     parser_storage: &'a mut [u8],
     drive_error: Option<SessionFailure>,
+    angles: &'a mut dvd_p4_playback::angle::Cache,
 }
 
 fn read_local<B: PlaybackBackend>(
@@ -408,8 +434,20 @@ impl<B: PlaybackBackend> seek::LocalSearchOps for LocalIo<'_, '_, B> {
             &mut self.sector_input,
             &mut self.parser_storage,
         );
+        let total = vobs
+            .iter()
+            .flatten()
+            .map(|file| file.information_length / 2048)
+            .sum();
+        let window = self.angles.spans(window, total, |sector, dst| {
+            let bytes = read_local(udf, vobs, drive_error, sector, dst)?;
+            if bytes != 2048 {
+                return Err(io::Error::other("short angle NAV"));
+            }
+            Ok(())
+        })?;
         let index = seek::build_in_with_scratch(
-            window,
+            &window,
             limits,
             SeekStorage::new(limits.entries, 1)?,
             parser_storage,
@@ -434,8 +472,10 @@ fn local_seek<B: PlaybackBackend>(
     map_rate: Option<u32>,
     sector_input: &mut [u8],
     parser_storage: &mut [u8],
+    angles: &mut dvd_p4_playback::angle::Cache,
 ) -> Result<Option<seek::LocalStart>, LocalError> {
     let mut io = LocalIo {
+        angles,
         udf,
         vobs,
         sector_input,

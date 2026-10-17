@@ -130,6 +130,24 @@ impl Link {
         }
     }
 
+    /// Reads with a per-call USB wait limit. Tty keeps its configured timeout.
+    /// # Errors
+    /// Returns a transport error.
+    pub fn read_with_usb_timeout(
+        &self,
+        destination: &mut [u8],
+        timeout: Duration,
+    ) -> io::Result<usize> {
+        match self {
+            Self::Tty(tty) => tty.port.read(destination),
+            Self::Usb(usb) => usb
+                .inbound
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .read(destination, timeout),
+        }
+    }
+
     /// Sets the DTR control line.
     ///
     /// # Errors

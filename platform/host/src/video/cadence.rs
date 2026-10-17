@@ -28,6 +28,15 @@ impl CadenceState {
         (self.unit + 1 < self.count()).then(|| self.start(self.unit + 1))
     }
 
+    /// Selects the current field after a delayed event-loop turn.
+    pub fn advance_to(&mut self, pts: u64) -> bool {
+        let before = self.unit;
+        while self.next().is_some_and(|next| next <= pts) {
+            self.unit += 1;
+        }
+        self.unit != before
+    }
+
     pub fn parity(self) -> Option<u8> {
         match self.cadence {
             PresentationCadence::ProgressiveFrames { .. } => None,
@@ -101,5 +110,32 @@ mod tests {
         state.unit = 0;
         assert_eq!(state.parity(), Some(1));
         assert!(state.interlaced_samples());
+    }
+
+    #[test]
+    fn overdue_fields_coalesce_but_timely_fields_keep_their_parity() {
+        let mut state = CadenceState {
+            frame: VideoFrame {
+                epoch: 1,
+                pts_90khz: 0,
+                duration_90khz: 4500,
+                data_len: 0,
+                picture_flags: 0,
+            },
+            cadence: PresentationCadence::InterlacedFields {
+                first: FieldParity::Top,
+                count: 3,
+                progressive_frame: false,
+            },
+            unit: 0,
+        };
+        assert!(!state.advance_to(1499));
+        assert!(state.advance_to(1500));
+        assert_eq!(state.parity(), Some(1));
+        state.unit = 0;
+        assert!(state.advance_to(4500));
+        assert_eq!(state.unit, 2);
+        assert_eq!(state.parity(), Some(0));
+        assert!(!state.advance_to(9000));
     }
 }

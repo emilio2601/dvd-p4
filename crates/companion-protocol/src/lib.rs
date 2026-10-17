@@ -75,7 +75,13 @@ pub enum NavAction {
     Right,
     Activate,
     Select(u8),
-    Point { x: u16, y: u16, activate: bool },
+    /// Numeric menu selection. The receiver applies the current menu offset.
+    Numeric(u16),
+    Point {
+        x: u16,
+        y: u16,
+        activate: bool,
+    },
     RootMenu,
 }
 
@@ -102,6 +108,10 @@ impl PayloadCodec for NavInput {
                 bytes[8..10].copy_from_slice(&y.to_le_bytes());
             }
             NavAction::RootMenu => bytes[4] = 9,
+            NavAction::Numeric(number) => {
+                bytes[4] = 10;
+                bytes[6..8].copy_from_slice(&number.to_le_bytes());
+            }
         }
         bytes
     }
@@ -130,6 +140,13 @@ impl PayloadCodec for NavInput {
                 activate: bytes[4] == 8,
             },
             9 if bytes[5..10] == [0; 5] => NavAction::RootMenu,
+            10 if bytes[5] == 0 && bytes[8..10] == [0; 2] => {
+                let number = u16::from_le_bytes([bytes[6], bytes[7]]);
+                if !(1..=291).contains(&number) {
+                    return Err(ProtocolError::InvalidValue("numeric button number"));
+                }
+                NavAction::Numeric(number)
+            }
             _ => return Err(ProtocolError::InvalidValue("navigation input action")),
         };
         Ok(Self {
@@ -145,6 +162,7 @@ pub struct MenuState {
     pub epoch: u32,
     pub menu: bool,
     pub waiting: bool,
+    pub unsupported: bool,
     pub count: u8,
     pub selected: u8,
 }
@@ -156,7 +174,7 @@ impl PayloadCodec for MenuState {
     fn encode(self) -> Self::Encoded {
         let mut bytes = [0; 8];
         bytes[..4].copy_from_slice(&self.epoch.to_le_bytes());
-        bytes[4] = u8::from(self.menu);
+        bytes[4] = u8::from(self.menu) | (u8::from(self.unsupported) << 1);
         bytes[5] = u8::from(self.waiting);
         bytes[6] = self.count;
         bytes[7] = self.selected;
@@ -167,17 +185,18 @@ impl PayloadCodec for MenuState {
         let bytes: &[u8; 8] = bytes
             .try_into()
             .map_err(|_| ProtocolError::InvalidValue("menu state length"))?;
-        if bytes[4] > 1
+        if bytes[4] > 3
             || bytes[5] > 1
             || bytes[6] > 36
             || bytes[7] > bytes[6]
-            || (bytes[4] == 0 && bytes[6] != 0)
+            || (bytes[4] & 1 == 0 && bytes[6] != 0)
         {
             return Err(ProtocolError::InvalidValue("menu state value"));
         }
         Ok(Self {
             epoch: u32::from_le_bytes(bytes[..4].try_into().expect("four bytes")),
-            menu: bytes[4] != 0,
+            menu: bytes[4] & 1 != 0,
+            unsupported: bytes[4] & 2 != 0,
             waiting: bytes[5] != 0,
             count: bytes[6],
             selected: bytes[7],
@@ -188,6 +207,33 @@ impl PayloadCodec for MenuState {
 #[cfg(test)]
 mod navigation_wire_tests {
     use super::*;
+
+    #[test]
+    fn numeric_input_preserves_wide_user_number_and_reserved_fields() {
+        let input = NavInput {
+            epoch: 7,
+            action: NavAction::Numeric(291),
+        };
+        assert_eq!(input.encode(), [7, 0, 0, 0, 10, 0, 35, 1, 0, 0, 0, 0]);
+        assert_eq!(NavInput::decode(&input.encode()), Ok(input));
+        for number in [0, 292, u16::MAX] {
+            assert!(
+                NavInput::decode(
+                    &NavInput {
+                        epoch: 7,
+                        action: NavAction::Numeric(number)
+                    }
+                    .encode()
+                )
+                .is_err()
+            );
+        }
+        for at in [5, 8, 9, 10, 11] {
+            let mut bad = input.encode();
+            bad[at] = 1;
+            assert!(NavInput::decode(&bad).is_err());
+        }
+    }
 
     #[test]
     fn input_has_epoch_and_rejects_reserved_or_invalid_actions() {
@@ -223,10 +269,20 @@ mod navigation_wire_tests {
             epoch: 3,
             menu: true,
             waiting: true,
+            unsupported: false,
             count: 36,
             selected: 2,
         };
         assert_eq!(MenuState::decode(&state.encode()), Ok(state));
+        let rejected = MenuState {
+            unsupported: true,
+            ..state
+        };
+        assert_eq!(rejected.encode(), [3, 0, 0, 0, 3, 1, 36, 2]);
+        assert_eq!(MenuState::decode(&rejected.encode()), Ok(rejected));
+        let mut flags = rejected.encode();
+        flags[4] = 4;
+        assert!(MenuState::decode(&flags).is_err());
         let mut bad = state.encode();
         bad[7] = 37;
         assert!(MenuState::decode(&bad).is_err());

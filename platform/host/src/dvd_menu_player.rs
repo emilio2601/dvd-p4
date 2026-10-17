@@ -10,7 +10,41 @@ use dvd_p4_playback::overlay::{
 };
 use std::sync::atomic::Ordering;
 impl Player {
-    pub(super) fn transition(&mut self, route: Route) -> Result<()> {
+    fn navigation_step(
+        &mut self,
+        step: impl FnOnce(&mut super::Navigator) -> Result<Option<Route>>,
+    ) -> Result<Option<Route>> {
+        let result = step(self.navigation.as_mut().ok_or("navigator absent")?);
+        match result {
+            Err(error) if error.is::<dvd_p4_playback::navigation::UnsupportedNavigation>() => {
+                super::local_log(self.started, format_args!("{error}; keep current route"));
+                self.notice_until = Some(Instant::now() + Duration::from_secs(3));
+                if let Some(renderer) = &mut self.renderer {
+                    renderer.set_overlay("Unsupported DVD action")?;
+                }
+                Ok(None)
+            }
+            result => result,
+        }
+    }
+
+    pub(super) fn transition(&mut self, mut route: Route) -> Result<()> {
+        if let Some((title, end)) = self.chapter_limit {
+            if !matches!(
+                route.position.domain,
+                crate::dvd_navigation::Domain::Title(_)
+            ) || route.position.title != title
+                || route.position.chapter > end
+            {
+                self.finished = true;
+                return Ok(());
+            }
+            route = self
+                .navigation
+                .as_ref()
+                .ok_or("navigator absent")?
+                .through_chapter(route, end)?;
+        }
         let epoch = self.buffers.epoch.checked_add(1).ok_or("epoch overflow")?;
         let resume_tick = self.navigation.as_mut().and_then(|n| n.resume_tick.take());
         let chapters = if matches!(
@@ -55,11 +89,11 @@ impl Player {
         self.route = Some(route);
         self.overlays = Overlays::default();
         *self.cc_screens = [[dvd_p4_cea608::Cell::EMPTY; 480]; 4];
-        self.silent_start = None;
         self.menu_timing.reset_route();
+        self.menu_number.clear();
         self.position_tick = resume_tick;
         self.anchored = false;
-        self.tail = None;
+        self.handoff = dvd_p4_player_core::video_clock::Handoff::default();
         self.last_end_pts = 0;
         self.finished = false;
         self.has_picture = false;
@@ -164,11 +198,7 @@ impl Player {
             .menu_timing
             .take_action(self.menu_time_origin.elapsed())
         {
-            let route = self
-                .navigation
-                .as_mut()
-                .ok_or("navigator absent")?
-                .activate(command)?;
+            let route = self.navigation_step(|nav| nav.activate(command))?;
             if let Some(route) = route {
                 self.transition(route)?;
             } else if let Some(n) = &self.navigation {
@@ -190,11 +220,8 @@ impl Player {
             .menu_timing
             .take_route_end(self.menu_time_origin.elapsed())
         {
-            let route = self
-                .navigation
-                .as_mut()
-                .ok_or("navigator absent")?
-                .end(self.route.as_ref().ok_or("route absent")?)?;
+            let current = Arc::clone(self.route.as_ref().ok_or("route absent")?);
+            let route = self.navigation_step(|nav| nav.end(&current))?;
             if let Some(route) = route {
                 self.transition(route)?;
             }
@@ -223,11 +250,30 @@ impl Player {
         }
         self.redraw_menu()
     }
+    fn menu_numeric_key(&mut self, key: &Key) -> Result<bool> {
+        if self.overlays.active(self.menu_pts()).is_some() {
+            use dvd_p4_host::video::MenuNumberInput;
+            match self.menu_number.input(key) {
+                MenuNumberInput::Pending => return Ok(true),
+                MenuNumberInput::Submit(number) => {
+                    self.select_button(MenuInput::Numeric {
+                        number,
+                        activate: true,
+                    })?;
+                    return Ok(true);
+                }
+                MenuNumberInput::Other => {}
+            }
+        } else {
+            self.menu_number.clear();
+        }
+        Ok(false)
+    }
     pub(super) fn menu_key(&mut self, key: &Key) -> Result<()> {
-        if self
-            .route
-            .as_ref()
-            .is_some_and(|r| matches!(r.position.domain, crate::dvd_navigation::Domain::Title(_)))
+        if self.overlays.active(self.menu_pts()).is_none()
+            && self.route.as_ref().is_some_and(|r| {
+                matches!(r.position.domain, crate::dvd_navigation::Domain::Title(_))
+            })
         {
             match key {
                 Key::Named(NamedKey::ArrowRight) => return self.skip_chapter(true),
@@ -248,6 +294,9 @@ impl Player {
             return self.redraw_menu();
         }
         if self.menu_timing.action_pending() {
+            return Ok(());
+        }
+        if self.menu_numeric_key(key)? {
             return Ok(());
         }
         if let Key::Character(text) = key
@@ -292,9 +341,7 @@ impl Player {
             }
             let pts = self.menu_pts();
             let tick = pts.saturating_mul(8);
-            if let Some(n) = &mut self.navigation
-                && let Some(route) = n.menu(tick)?
-            {
+            if let Some(route) = self.navigation_step(|nav| nav.menu(tick))? {
                 self.transition(route)?;
             }
             return Ok(());
@@ -314,6 +361,7 @@ impl Player {
         Ok(())
     }
     pub(super) fn menu_mouse(&mut self, activate: bool) -> Result<()> {
+        self.menu_number.clear();
         if self.paused_at.is_some() {
             return Ok(());
         }
