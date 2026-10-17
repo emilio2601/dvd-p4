@@ -1193,11 +1193,16 @@ impl<L: Read + Write> RemotePorts<'_, L> {
         ))
     }
 
-    fn finish(&mut self) -> Result<(), RemoteError> {
+    fn drain_output(&mut self) -> Result<(), RemoteError> {
         self.wait_video_sender()?;
         while self.control.paused() || !SessionAdapter::output_drained(self.remote) {
             self.receive_async()?;
         }
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<(), RemoteError> {
+        self.drain_output()?;
         let payload = EndStream {
             epoch: self.audio_epoch.or(self.video_epoch).unwrap_or(0),
             reason: EndReason::Complete,
@@ -1978,6 +1983,9 @@ impl<L: Read + Write> OutputBackend for RemotePorts<'_, L> {
     }
     fn configure_video(&mut self, config: VideoConfig) -> Result<(), RemoteError> {
         Self::configure_video(self, config)
+    }
+    fn drain_output(&mut self) -> Result<(), RemoteError> {
+        Self::drain_output(self)
     }
     fn send_audio(&mut self, pts: u64, first: u64, samples: &[u8]) -> Result<(), RemoteError> {
         Self::send_audio(self, pts, first, samples)

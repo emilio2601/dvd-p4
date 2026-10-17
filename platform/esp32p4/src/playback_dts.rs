@@ -230,10 +230,11 @@ impl LinkDtsState {
                 if av.epoch == 0 {
                     pending.push(audio);
                 } else {
-                    let sent = send_lpcm_audio(transport, &audio)?;
+                    let sent = send_lpcm_audio(transport, &audio, av.sample_base)?;
                     av.end_sample = audio
                         .first_sample
-                        .checked_add(sent)
+                        .checked_sub(av.sample_base)
+                        .and_then(|first| first.checked_add(sent))
                         .ok_or(BackendError::InvalidState("final DTS sample overflow"))?;
                     report.audio_frames = report.audio_frames.saturating_add(sent);
                     free.push(audio.buffer);
@@ -264,10 +265,11 @@ impl LinkDtsState {
         report: &mut LinkReport,
     ) -> Result<(), SessionFailure> {
         for audio in self.pending.drain(..) {
-            let frames = send_lpcm_audio(transport, &audio)?;
+            let frames = send_lpcm_audio(transport, &audio, av.sample_base)?;
             av.end_sample = audio
                 .first_sample
-                .checked_add(frames)
+                .checked_sub(av.sample_base)
+                .and_then(|first| first.checked_add(frames))
                 .ok_or(BackendError::InvalidState("final DTS sample overflow"))?;
             report.audio_frames = report.audio_frames.saturating_add(frames);
             self.free.push(audio.buffer);

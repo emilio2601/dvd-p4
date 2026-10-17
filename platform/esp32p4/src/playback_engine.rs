@@ -349,6 +349,10 @@ pub(super) trait OutputBackend {
         Ok(self.video_writer_idle())
     }
     fn audio_packet_frames(&self) -> usize;
+    /// Wait for presentation without ending the session. Synchronous sinks are drained.
+    fn drain_output(&mut self) -> Result<(), BackendError> {
+        Ok(())
+    }
     fn finish(&mut self) -> Result<(), BackendError>;
 }
 
@@ -631,6 +635,9 @@ impl<B: SessionAdapter> OutputBackend for PlaybackSession<B> {
     }
     fn audio_packet_frames(&self) -> usize {
         self.backend.audio_packet_frames()
+    }
+    fn drain_output(&mut self) -> Result<(), BackendError> {
+        self.backend.bind(&mut self.control).drain_output()
     }
     fn finish(&mut self) -> Result<(), BackendError> {
         self.backend.bind(&mut self.control).finish()
@@ -1353,6 +1360,8 @@ enum LinkCommand {
     InputConsumed,
     /// Open a new A/V epoch for this format (first format or a discontinuity).
     NewFormat(VideoFormat, Option<AudioStream>),
+    /// Drain the old A/V epoch, then configure a changed continuous-cell format.
+    ContinueFormat(VideoFormat, Option<AudioStream>),
     /// Transmit decoded LPCM under receiver credit, then recycle its buffer.
     Audio(AudioToSend),
     Ac3Packet {
@@ -1822,6 +1831,8 @@ struct DecodeReport {
 struct AvState {
     epoch: u32,
     end_sample: u64,
+    /// Source sample index at the start of this output epoch.
+    sample_base: u64,
     audio_ended: bool,
     ac3: Option<LinkAc3State>,
     dts: Option<LinkDtsState>,
@@ -1928,10 +1939,11 @@ impl LinkAc3State {
                 if av.epoch == 0 {
                     pending.push(audio);
                 } else {
-                    let frames = send_lpcm_audio(transport, &audio)?;
+                    let frames = send_lpcm_audio(transport, &audio, av.sample_base)?;
                     av.end_sample = audio
                         .first_sample
-                        .checked_add(frames)
+                        .checked_sub(av.sample_base)
+                        .and_then(|first| first.checked_add(frames))
                         .ok_or(BackendError::InvalidState("final audio sample overflow"))?;
                     report.audio_frames = report.audio_frames.saturating_add(frames);
                     free.push(audio.buffer);
@@ -1974,10 +1986,11 @@ impl LinkAc3State {
         report: &mut LinkReport,
     ) -> Result<(), SessionFailure> {
         for audio in self.pending.drain(..) {
-            let frames = send_lpcm_audio(transport, &audio)?;
+            let frames = send_lpcm_audio(transport, &audio, av.sample_base)?;
             av.end_sample = audio
                 .first_sample
-                .checked_add(frames)
+                .checked_sub(av.sample_base)
+                .and_then(|first| first.checked_add(frames))
                 .ok_or(BackendError::InvalidState("final audio sample overflow"))?;
             report.audio_frames = report.audio_frames.saturating_add(frames);
             self.free.push(audio.buffer);
@@ -3364,7 +3377,10 @@ fn link_run<B: PlaybackBackend>(
                             audio_return_tx,
                         )?;
                     } else {
-                        let format = matches!(command, LinkCommand::NewFormat(_, _));
+                        let format = matches!(
+                            command,
+                            LinkCommand::NewFormat(_, _) | LinkCommand::ContinueFormat(_, _)
+                        );
                         handle_command(transport, command, &mut av, &mut report, audio_return_tx)?;
                         if format && let Some(menu) = navigation_menu {
                             let epoch = transport
@@ -3579,6 +3595,7 @@ fn link_order_barrier(command: &LinkCommand) -> bool {
     matches!(
         command,
         LinkCommand::NewFormat(_, _)
+            | LinkCommand::ContinueFormat(_, _)
             | LinkCommand::Ac3Reset
             | LinkCommand::Ac3ClockSegment
             | LinkCommand::DtsReset
@@ -3965,6 +3982,7 @@ fn handle_command<B: PlaybackBackend>(
     report: &mut LinkReport,
     audio_return_tx: &Sender<PsramBuffer>,
 ) -> Result<(), SessionFailure> {
+    let continuing = matches!(command, LinkCommand::ContinueFormat(_, _));
     match command {
         LinkCommand::InputConsumed => {}
         LinkCommand::AudioEnd => {
@@ -3996,8 +4014,29 @@ fn handle_command<B: PlaybackBackend>(
                 finish_link_audio(transport, av)?;
             }
         }
-        LinkCommand::NewFormat(format, selected_audio) => {
+        LinkCommand::NewFormat(format, selected_audio)
+        | LinkCommand::ContinueFormat(format, selected_audio) => {
+            let sample_base = if continuing {
+                if !av.audio_ended {
+                    finish_link_audio(transport, av)?;
+                }
+                transport.drain_output()?;
+                log::info!(
+                    "playback_proxy format_output_drained epoch={} audio_frames={}",
+                    av.epoch,
+                    av.end_sample
+                );
+                av.sample_base
+                    .checked_add(av.end_sample)
+                    .ok_or(BackendError::InvalidState(
+                        "audio epoch sample base overflow",
+                    ))?
+            } else {
+                0
+            };
             let epoch = transport.next_av_epoch()?;
+            // Validate after the old pictures drain, before changing either sink.
+            let output = video_config(epoch, format)?;
             let lpcm = selected_audio.and_then(|selected| selected.lpcm);
             let sample_rate = lpcm.map_or(AUDIO_SAMPLE_RATE, |source| source.sample_rate_hz);
             let bits = if lpcm.is_some_and(|source| source.bits_per_sample != 16) {
@@ -4023,9 +4062,10 @@ fn handle_command<B: PlaybackBackend>(
                 transport.configure_silent(epoch)?;
                 transport.control_mut().configure_silent_clock();
             }
-            transport.configure_video(video_config(epoch, format)?)?;
+            transport.configure_video(output)?;
             av.epoch = epoch;
             av.end_sample = 0;
+            av.sample_base = sample_base;
             av.audio_ended = false;
             transport
                 .control_mut()
@@ -4096,12 +4136,13 @@ fn handle_command<B: PlaybackBackend>(
         LinkCommand::Audio(audio) => {
             #[cfg(feature = "playback-profile")]
             let started = std::time::Instant::now();
-            let frames = send_lpcm_audio(transport, &audio)?;
+            let frames = send_lpcm_audio(transport, &audio, av.sample_base)?;
             #[cfg(feature = "playback-profile")]
             record_profile_elapsed(&AUDIO_TRANSMIT_MICROS, started);
             av.end_sample = audio
                 .first_sample
-                .checked_add(frames)
+                .checked_sub(av.sample_base)
+                .and_then(|first| first.checked_add(frames))
                 .ok_or(BackendError::InvalidState("final audio sample overflow"))?;
             report.audio_frames = report.audio_frames.saturating_add(frames);
             let _ = audio_return_tx.send(audio.buffer);
@@ -5066,16 +5107,30 @@ fn emit_frame(
     match event {
         VideoEvent::FormatChanged(format) => {
             if let Some(previous) = subtitles.continuation_format.take() {
-                // Source-system labels can change without changing the frame
-                // storage or presentation. Validate the actual output contract.
-                let previous_output = video_format::video_config(0, previous)
-                    .map_err(|error| SessionFailure::Selection(error.into()))?;
-                let next_output = video_format::video_config(0, format)
-                    .map_err(|error| SessionFailure::Selection(error.into()))?;
-                if previous.layout != format.layout || previous_output != next_output {
-                    return Err(SessionFailure::Selection(
-                        "clock-reset cell changed video format".into(),
-                    ));
+                // Source labels alone do not change storage or presentation.
+                let previous_output = video_format::video_config(0, previous);
+                let next_output = video_format::video_config(0, format);
+                if previous.layout != format.layout
+                    || previous_output != next_output
+                    || next_output.is_err()
+                {
+                    log::info!("playback_proxy format_boundary old_output={previous_output:?}");
+                    log::info!("playback_proxy format_boundary new_output={next_output:?}");
+                    log::info!(
+                        "playback_proxy format_boundary old_layout={:?}",
+                        previous.layout
+                    );
+                    log::info!(
+                        "playback_proxy format_boundary new_layout={:?}",
+                        format.layout
+                    );
+                    send_command(
+                        command_tx,
+                        LinkCommand::ContinueFormat(format, lpcm.selected),
+                    )?;
+                    // An audio end belongs to an epoch, not to the entire route.
+                    lpcm.end_sent = false;
+                    lpcm.flush_pending(command_tx)?;
                 }
                 *current_format = Some(format);
                 return Ok(());
@@ -5249,6 +5304,7 @@ fn send_command(
         }
         LinkCommand::Frame(_) => Some(&VIDEO_COMMAND_WAIT_MICROS),
         LinkCommand::NewFormat(_, _)
+        | LinkCommand::ContinueFormat(_, _)
         | LinkCommand::InputConsumed
         | LinkCommand::AudioEnd
         | LinkCommand::CancelRoute
@@ -5373,6 +5429,7 @@ where
 fn send_lpcm_audio<B: PlaybackBackend>(
     transport: &mut B,
     audio: &AudioToSend,
+    sample_base: u64,
 ) -> Result<u64, SessionFailure> {
     let end = audio
         .offset
@@ -5410,7 +5467,8 @@ fn send_lpcm_audio<B: PlaybackBackend>(
             .ok_or_else(|| "DVD LPCM chunk timestamp overflow".to_owned())?;
         let first_sample = audio
             .first_sample
-            .checked_add(sample_offset)
+            .checked_sub(sample_base)
+            .and_then(|first| first.checked_add(sample_offset))
             .ok_or_else(|| "DVD LPCM chunk sample index overflow".to_owned())?;
         transport.send_audio(timestamp / 8, first_sample, &samples[byte_start..byte_end])?;
         let epoch = transport

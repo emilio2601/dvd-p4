@@ -393,8 +393,6 @@ fn continuous_cells_keep_one_output_epoch_and_drain_leading_b_pictures() {
                 vob_id: index as u16 + 1,
                 cell_id: 1,
             };
-            let mut buffer = PsramBuffer::try_allocate(bytes.len()).unwrap();
-            buffer.as_mut().copy_from_slice(&bytes);
             sectors
                 .send(SectorBatch {
                     source_offset: index as u64 * 4096,
@@ -403,11 +401,7 @@ fn continuous_cells_keep_one_output_epoch_and_drain_leading_b_pictures() {
                         cell,
                         clock_reset: index != 0,
                     }),
-                    subtitles: SubtitleRoute::default(),
-                    audio: None,
-                    buffer,
-                    len: bytes.len(),
-                    gap: false,
+                    ..sector_batch(&bytes, None)
                 })
                 .unwrap();
         }
@@ -420,24 +414,24 @@ fn continuous_cells_keep_one_output_epoch_and_drain_leading_b_pictures() {
             true,
             None.into(),
         );
-        if change_aspect {
-            assert!(
-                result
-                    .err()
-                    .expect("changed output aspect must be rejected")
-                    .to_string()
-                    .contains("clock-reset cell changed video format")
-            );
-            continue;
-        }
         let report = result.unwrap();
         drop(commands);
         let mut formats = 0;
         let mut audio_segments = 0;
+        let mut changes = 0;
         let mut frames = Vec::new();
         for command in output {
             match command {
                 LinkCommand::NewFormat(_, _) => formats += 1,
+                LinkCommand::ContinueFormat(_, _) => {
+                    assert!(link_order_barrier(&command));
+                    assert_eq!(
+                        frames.len(),
+                        3,
+                        "old reordered pictures must precede the barrier"
+                    );
+                    changes += 1;
+                }
                 LinkCommand::Ac3ClockSegment => {
                     assert!(link_order_barrier(&command));
                     audio_segments += 1;
@@ -446,7 +440,8 @@ fn continuous_cells_keep_one_output_epoch_and_drain_leading_b_pictures() {
                 _ => (),
             }
         }
-        assert_eq!(formats, 1, "an input clock reset must not flush the output");
+        assert_eq!(formats, 1, "an input clock reset alone keeps the epoch");
+        assert_eq!(changes, usize::from(change_aspect));
         assert_eq!(audio_segments, 1);
         assert_eq!(
             frames,
@@ -602,6 +597,7 @@ fn silent_p4_decode_finishes_without_pcm_and_ignores_unselected_audio() {
                 }
                 LinkCommand::Audio(_) => panic!("silent route produced PCM"),
                 LinkCommand::NewFormat(_, _)
+                | LinkCommand::ContinueFormat(_, _)
                 | LinkCommand::MenuOverlay { .. }
                 | LinkCommand::MenuState { .. }
                 | LinkCommand::InputConsumed
@@ -1224,6 +1220,7 @@ fn pre_roll_trims_lpcm_and_rebases_output_samples() {
                 }
                 LinkCommand::InputConsumed => input_consumed = true,
                 LinkCommand::NewFormat(_, _)
+                | LinkCommand::ContinueFormat(_, _)
                 | LinkCommand::MenuOverlay { .. }
                 | LinkCommand::MenuState { .. }
                 | LinkCommand::AudioEnd
@@ -1513,7 +1510,21 @@ impl OutputBackend for IsoPorts<'_> {
         output.audio_end = None;
         Ok(())
     }
-
+    fn drain_output(&mut self) -> Result<(), BackendError> {
+        let mut output = self.output.lock().unwrap();
+        let epoch = output.video.unwrap().epoch;
+        let frames = output.frames;
+        let samples = output.samples;
+        assert_eq!(
+            output.audio_end,
+            Some(AudioEnd {
+                epoch,
+                end_sample: samples
+            })
+        );
+        output.drained.push((epoch, frames, samples));
+        Ok(())
+    }
     fn configure_video(&mut self, config: VideoConfig) -> Result<(), BackendError> {
         self.output.lock().unwrap().video = Some(config);
         Ok(())
@@ -2612,4 +2623,57 @@ fn refill_audio_service_respects_input_wait_and_reset_order() {
     assert!(audio_receive_safe(&ac3, 26_112, 1));
     assert!(!audio_receive_safe(&ac3, u32::MAX, 0));
     assert!(!audio_receive_safe(&LinkCommand::AudioEnd, u32::MAX, 1));
+}
+
+#[test]
+fn changed_cell_format_drains_old_output_and_rebases_only_pcm_sample_indices() {
+    let observed = Arc::new(std::sync::Mutex::new(SessionOutput::default()));
+    let backend = IsoBackend::new(Vec::new(), Arc::clone(&observed));
+    let mut control = PlaybackControl::new(dvd_p4_companion_protocol::ChapterSelection::BEGINNING);
+    control.install_route(&[true]).unwrap();
+    let mut transport = PlaybackSession::new(backend, control);
+    let mut av = AvState::default();
+    let mut report = LinkReport::default();
+    let (returned, _) = mpsc::channel();
+    let selected = Some(AudioStream {
+        codec: AudioCodec::Lpcm,
+        stream_number: 0,
+        channels: 2,
+        lpcm: None,
+    });
+    for segment in 0..3 {
+        let mut case = playback_fixture::CASES[1];
+        case.pts += segment * 9000;
+        let ps = playback_fixture::gray_lpcm(case);
+        let (_, events) = decode_batches([sector_batch(&ps, selected)], None).unwrap();
+        for event in events {
+            let event = match event {
+                LinkCommand::NewFormat(mut format, _) if segment != 0 => {
+                    format.aspect_ratio = if segment == 1 {
+                        dvd_p4_mpeg2::AspectRatio::Ratio16By9
+                    } else {
+                        dvd_p4_mpeg2::AspectRatio::Ratio4By3
+                    };
+                    LinkCommand::ContinueFormat(format, selected)
+                }
+                LinkCommand::Audio(mut audio) => {
+                    audio.first_sample += u64::from(segment) * 80;
+                    LinkCommand::Audio(audio)
+                }
+                other => other,
+            };
+            handle_command(&mut transport, event, &mut av, &mut report, &returned).unwrap();
+        }
+        assert_eq!(av.end_sample, 80);
+        assert_eq!(av.sample_base, u64::from(segment) * 80);
+    }
+    let output = observed.lock().unwrap();
+    assert_eq!(output.drained, [(1, 1, 80), (2, 2, 80)]);
+    assert_eq!(output.frames, 3);
+    assert_eq!(
+        output.pictures.iter().map(|p| p.0).collect::<Vec<_>>(),
+        [90_000, 99_000, 108_000]
+    );
+    assert_eq!(output.pcm.len(), 3 * 80 * 4);
+    assert!(!output.finished, "format change must not end the session");
 }
