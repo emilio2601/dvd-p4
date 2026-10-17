@@ -92,6 +92,8 @@ pub struct GliumVideoSink {
     y: PlaneTexture,
     cb: PlaneTexture,
     cr: PlaneTexture,
+    spare_planes: Option<[PlaneTexture; 3]>,
+    prepared_frame: Option<VideoFrame>,
     dvd_overlay: Texture2d,
     overlay: Option<crate::overlay::Overlay>,
 }
@@ -104,7 +106,15 @@ impl GliumVideoSink {
         &mut self,
         window: &glium::winit::window::Window,
     ) -> Result<(u32, u32), VideoSinkError> {
-        if self.last_output_poll.elapsed() < Duration::from_secs(1) {
+        let elapsed = self.last_output_poll.elapsed();
+        if elapsed < Duration::from_secs(1)
+            || (elapsed < Duration::from_secs(2)
+                && self.field_output()
+                && self.cadence.is_some()
+                && self.prepared_frame.is_none())
+        {
+            // Keep the display query out of the next luma upload's field
+            // interval. Still poll output modes while idle or paused.
             return Ok(self.output_pixel_aspect);
         }
         self.last_output_poll = std::time::Instant::now();
@@ -269,6 +279,75 @@ impl GliumVideoSink {
         Ok(())
     }
 
+    /// Reserves one native field period for rendering and the blocking swap.
+    #[must_use]
+    pub fn field_lead_90khz(&self) -> u32 {
+        if !self.field_output() {
+            return 0;
+        }
+        self.output_info
+            .field_rate
+            .and_then(|(num, den)| {
+                (num != 0).then(|| u32::try_from((90_000 * den).div_ceil(num)).unwrap_or(u32::MAX))
+            })
+            .unwrap_or(0)
+    }
+
+    /// Uploads the next luma plane while the retained field is pending.
+    /// Chroma uploads share the next picture's first-field interval.
+    /// A different configuration waits for reconfiguration at presentation.
+    /// # Errors
+    /// Returns a graphics error or rejects an invalid plane length.
+    pub fn prepare_frame(
+        &mut self,
+        config: VideoConfig,
+        frame: VideoFrame,
+        pixels: &[u8],
+    ) -> Result<(), VideoSinkError> {
+        if !self.field_output() || config != self.config || self.prepared_frame == Some(frame) {
+            return Ok(());
+        }
+        if self.spare_planes.is_none() {
+            let w = u32::from(config.width);
+            let h = u32::from(config.height);
+            self.spare_planes = Some([
+                plane_texture(&self.display, w, h)?,
+                plane_texture(&self.display, w / 2, h / 2)?,
+                plane_texture(&self.display, w / 2, h / 2)?,
+            ]);
+        }
+        let planes = plane_ranges(config, pixels.len())?;
+        if let Some([y, _, _]) = &mut self.spare_planes {
+            write_plane(
+                y,
+                &pixels[planes.y],
+                u32::from(config.width),
+                u32::from(config.height),
+            );
+        }
+        self.prepared_frame = Some(frame);
+        Ok(())
+    }
+
+    /// Submits one due native field before a later picture can replace it.
+    /// # Errors
+    /// Returns a graphics error.
+    pub fn advance_field(&mut self, pts_90khz: u64) -> Result<bool, VideoSinkError> {
+        if !self.field_output() {
+            return Ok(false);
+        }
+        if let Some(mut state) = self.cadence
+            && state.advance_one(pts_90khz)
+        {
+            self.cadence = Some(state);
+            self.ensure_raster()?;
+            self.render_unit(false)?;
+            self.redraw()?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     /// Returns the next field or repeated-frame deadline in media ticks.
     #[must_use]
     pub fn next_unit_pts(&self) -> Option<u64> {
@@ -277,6 +356,7 @@ impl GliumVideoSink {
 
     /// Drops cadence and retained fields at a discontinuity.
     pub fn flush_cadence(&mut self) {
+        self.prepared_frame = None;
         self.cadence = None;
         self.raster = None;
     }
@@ -357,6 +437,8 @@ impl GliumVideoSink {
                 .unwrap_or_else(std::time::Instant::now),
             cadence: None,
             sampler_objects,
+            spare_planes: None,
+            prepared_frame: None,
             y,
             cb,
             cr,
@@ -400,6 +482,8 @@ impl GliumVideoSink {
             &vec![0; usize::from(config.width) * usize::from(config.height) * 4],
         )?;
         self.config = config;
+        self.spare_planes = None;
+        self.prepared_frame = None;
         self.cadence = None;
         self.raster = None;
         Ok(())
@@ -459,25 +543,26 @@ impl GliumVideoSink {
                 actual: pixels.len(),
             });
         }
-        let planes = plane_ranges(self.config, pixels.len())?;
-        write_plane(
-            &mut self.y,
-            &pixels[planes.y],
-            u32::from(self.config.width),
-            u32::from(self.config.height),
-        );
-        write_plane(
-            &mut self.cb,
-            &pixels[planes.cb],
-            u32::from(self.config.width / 2),
-            u32::from(self.config.height / 2),
-        );
-        write_plane(
-            &mut self.cr,
-            &pixels[planes.cr],
-            u32::from(self.config.width / 2),
-            u32::from(self.config.height / 2),
-        );
+        if self.field_output() {
+            self.prepare_frame(self.config, frame, pixels)?;
+            if let Some([y, cb, cr]) = &mut self.spare_planes {
+                let planes = plane_ranges(self.config, pixels.len())?;
+                let width = u32::from(self.config.width) / 2;
+                let height = u32::from(self.config.height) / 2;
+                write_plane(cb, &pixels[planes.cb], width, height);
+                write_plane(cr, &pixels[planes.cr], width, height);
+                std::mem::swap(&mut self.y, y);
+                std::mem::swap(&mut self.cb, cb);
+                std::mem::swap(&mut self.cr, cr);
+            }
+        } else {
+            upload_planes(
+                [&mut self.y, &mut self.cb, &mut self.cr],
+                self.config,
+                pixels,
+            )?;
+        }
+        self.prepared_frame = None;
 
         let initialize = self.cadence.is_none();
         if initialize {
@@ -1628,6 +1713,20 @@ fn plane_texture(
         }
         Err(error) => Err(backend(error)),
     }
+}
+
+fn upload_planes(
+    [y, cb, cr]: [&mut PlaneTexture; 3],
+    config: VideoConfig,
+    pixels: &[u8],
+) -> Result<(), VideoSinkError> {
+    let planes = plane_ranges(config, pixels.len())?;
+    let width = u32::from(config.width);
+    let height = u32::from(config.height);
+    write_plane(y, &pixels[planes.y], width, height);
+    write_plane(cb, &pixels[planes.cb], width / 2, height / 2);
+    write_plane(cr, &pixels[planes.cr], width / 2, height / 2);
+    Ok(())
 }
 
 fn write_plane(plane: &mut PlaneTexture, bytes: &[u8], width: u32, height: u32) {

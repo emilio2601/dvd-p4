@@ -9,7 +9,7 @@ use glium::{
         context::{ContextApi, ContextAttributesBuilder, Version},
         display::GetGlDisplay,
         prelude::*,
-        surface::{SurfaceAttributesBuilder, WindowSurface},
+        surface::{SurfaceAttributesBuilder, SwapInterval, WindowSurface},
     },
     winit::{
         dpi::PhysicalSize,
@@ -103,6 +103,9 @@ pub fn create_window(
     let surface = unsafe { gl_display.create_window_surface(&config, &surface_attributes) }
         .map_err(backend)?;
     let context = context.make_current(&surface).map_err(backend)?;
+    surface
+        .set_swap_interval(&context, SwapInterval::Wait(NonZeroU32::new(1).unwrap()))
+        .map_err(backend)?;
     let display = Display::from_context_surface(context, surface).map_err(backend)?;
     eprintln!(
         "video renderer={:?} version={:?}",

@@ -77,8 +77,17 @@ fn checks(sink: &mut GliumVideoSink, mut frame: VideoFrame) -> Result<(), VideoS
     sink.ensure_raster()?;
     sink.present_cadenced(frame, &pixels, fields)?;
     check(sink, [[0, 0, 0], [255, 255, 255]], "weave parity")?;
-    frame.pts_90khz += u64::from(frame.duration_90khz);
+    let mut next = frame;
+    next.pts_90khz += u64::from(frame.duration_90khz);
     let inverse = pattern(sink.config, [235, 16], [128, 128]);
+    sink.prepare_frame(sink.config, next, &inverse)?;
+    sink.advance_field(frame.pts_90khz + u64::from(frame.duration_90khz) / 2)?;
+    check(
+        sink,
+        [[0, 0, 0], [255, 255, 255]],
+        "prepared picture leaves active fields intact",
+    )?;
+    frame = next;
     sink.present_cadenced(frame, &inverse, fields)?;
     check(sink, [[255, 255, 255]; 2], "retain opposite field")?;
     sink.advance(frame.pts_90khz + u64::from(frame.duration_90khz) / 2)?;

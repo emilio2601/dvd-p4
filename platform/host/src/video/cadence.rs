@@ -37,6 +37,16 @@ impl CadenceState {
         self.unit != before
     }
 
+    /// Advances exactly one submitted field. A later picture must not erase it.
+    pub fn advance_one(&mut self, pts: u64) -> bool {
+        if self.next().is_some_and(|next| next <= pts) {
+            self.unit += 1;
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn parity(self) -> Option<u8> {
         match self.cadence {
             PresentationCadence::ProgressiveFrames { .. } => None,
@@ -137,5 +147,37 @@ mod tests {
         assert_eq!(state.unit, 2);
         assert_eq!(state.parity(), Some(0));
         assert!(!state.advance_to(9000));
+    }
+    #[test]
+    fn native_swaps_preserve_each_pending_field_when_the_clock_passes_the_picture() {
+        for first in [FieldParity::Top, FieldParity::Bottom] {
+            let mut state = CadenceState {
+                frame: VideoFrame {
+                    epoch: 1,
+                    pts_90khz: 48_003,
+                    duration_90khz: 4_505,
+                    data_len: 0,
+                    picture_flags: 0,
+                },
+                cadence: PresentationCadence::InterlacedFields {
+                    first,
+                    count: 3,
+                    progressive_frame: true,
+                },
+                unit: 0,
+            };
+            let initial = state.parity();
+            assert!(!state.advance_one(49_503));
+            // The next picture is already due. Its activation must wait for both
+            // retained fields, each with its own swap, including the repeat.
+            assert!(state.advance_one(52_508));
+            assert_ne!(state.parity(), initial);
+            assert_eq!(state.unit, 1);
+            assert!(state.advance_one(52_508));
+            assert_eq!(state.parity(), initial);
+            assert_eq!(state.unit, 2);
+            assert!(!state.advance_one(52_508));
+            assert_eq!(state.next(), None);
+        }
     }
 }

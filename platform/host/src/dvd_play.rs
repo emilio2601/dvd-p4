@@ -596,6 +596,7 @@ struct Player {
     presented: u64,
     dropped: u64,
     last_progress: Instant,
+    next_video_wake: Option<Instant>,
     last_motion: Instant,
     last_rendered: u64,
 }
@@ -1016,6 +1017,7 @@ impl Player {
 
     #[allow(clippy::too_many_lines)]
     fn pump(&mut self, window: &glium::winit::window::Window) -> Result<()> {
+        self.next_video_wake = None;
         if self
             .notice_until
             .is_some_and(|until| Instant::now() >= until)
@@ -1145,9 +1147,28 @@ impl Player {
             monotonic_ns: clock.monotonic_ns,
         };
         self.position_tick = Some(presentation.pts_90khz.saturating_mul(8));
-        let mut presented = false;
-        while let Some(front) = self.buffers.video.front() {
-            let decision = PresentationPolicy::default()
+        let lead = self
+            .renderer
+            .as_ref()
+            .map_or(0, GliumVideoSink::field_lead_90khz);
+        let policy = PresentationPolicy {
+            early_tolerance_90khz: lead.max(PresentationPolicy::default().early_tolerance_90khz),
+            ..PresentationPolicy::default()
+        };
+        if lead != 0
+            && let Some(renderer) = &mut self.renderer
+            && renderer.next_unit_pts().is_some()
+            && let Some(picture) = self.buffers.video.front()
+        {
+            renderer.prepare_frame(picture.config, picture.frame, &picture.pixels)?;
+        }
+        let mut presented = if let Some(renderer) = &mut self.renderer {
+            renderer.advance_field(presentation.pts_90khz.saturating_add(u64::from(lead)))?
+        } else {
+            false
+        };
+        while !presented && let Some(front) = self.buffers.video.front() {
+            let decision = policy
                 .decide(self.buffers.epoch, front.frame.pts_90khz, presentation)
                 .map_err(|e| invalid(format!("{e:?}")))?;
             if matches!(decision, VideoDecision::WaitUntil { .. }) {
@@ -1180,14 +1201,37 @@ impl Player {
             }
             .into());
         }
-        // A due picture supersedes retained fields. Do not swap an old field
-        // before that picture, or advance its cadence using a pre-swap clock.
-        if !presented && let Some(renderer) = &mut self.renderer {
+        // Progressive outputs may coalesce overdue repeats. Native fields
+        // were submitted one at a time above, before replacing their picture.
+        if !presented
+            && lead == 0
+            && let Some(renderer) = &mut self.renderer
+        {
             renderer.advance(presentation.pts_90khz)?;
+        }
+        if lead != 0 {
+            let next = self
+                .renderer
+                .as_ref()
+                .and_then(GliumVideoSink::next_unit_pts)
+                .or_else(|| self.buffers.video.front().map(|p| p.frame.pts_90khz));
+            if let Some(next) = next {
+                let ticks = next
+                    .saturating_sub(u64::from(lead))
+                    .saturating_sub(presentation.pts_90khz);
+                let deadline = presentation
+                    .monotonic_ns
+                    .saturating_add(ticks.saturating_mul(1_000_000_000) / 90_000);
+                self.next_video_wake = Some(Instant::now() + self.audio.remaining_until(deadline));
+            }
         }
         if self.buffers.ended
             && clock.queued_frames == 0
             && self.buffers.video.is_empty()
+            && self
+                .renderer
+                .as_ref()
+                .is_none_or(|r| r.next_unit_pts().is_none())
             && presentation.pts_90khz >= self.last_end_pts
             && !self.finished
         {
@@ -1415,6 +1459,7 @@ fn run_mode(options: &Options, menus: bool) -> Result<()> {
         presented: 0,
         dropped: 0,
         last_progress: Instant::now(),
+        next_video_wake: None,
         last_motion: Instant::now(),
         last_rendered: 0,
     };
@@ -1541,6 +1586,11 @@ fn run_mode(options: &Options, menus: bool) -> Result<()> {
                         player.output_pixel_aspect = renderer.refresh_output(&window)?;
                     }
                     player.pump(&window)?;
+                    if let Some(wake) = player.next_video_wake {
+                        target.set_control_flow(ControlFlow::WaitUntil(
+                            wake.min(Instant::now() + Duration::from_millis(5)),
+                        ));
+                    }
                     if player.navigation.as_ref().is_some_and(|n| n.stopped) {
                         player.control.stop();
                         player.audio.reset();
