@@ -287,7 +287,8 @@ pub(super) trait DriveBackend: MmcTransport<Error = BackendError> {
         request: MmcRequest,
         data: &mut [u8],
     ) -> Result<MmcCompletion, BackendError>;
-    /// Receives one complete wire frame. Local devices can finish in one step.
+    /// Advances a receive without waiting for a complete wire frame.
+    /// Remote devices may use a bounded idle wait. Local devices can finish in one step.
     fn advance_mmc(
         &mut self,
         token: u32,
@@ -3700,11 +3701,40 @@ fn top_up_reads<B: PlaybackBackend>(
                 )
                 .ok_or_else(|| io::Error::other("angle NAV outside VOB set"))?;
                 let file = vobs[part.file].ok_or_else(|| io::Error::other("angle VOB absent"))?;
-                udf.read_file_blocks(file, part.block, bytes)
-                    .map_err(|error| {
-                        failure = Some(udf_failure("angle NAV read", error));
-                        io::Error::other("angle NAV read failed")
-                    })
+                let result = (|| {
+                    if u64::from(part.block) >= u64::from(file.extent_blocks()) {
+                        return Err(SessionFailure::Media("angle NAV outside file".into()));
+                    }
+                    let lba =
+                        file.first_lba.0.checked_add(part.block).ok_or_else(|| {
+                            SessionFailure::Media("angle NAV LBA overflow".into())
+                        })?;
+                    let request = MmcRequest::new(
+                        commands::read_12(lba, 1),
+                        DataDirection::FromDrive,
+                        2_048,
+                        30_000,
+                    );
+                    let completion = read_playback_mmc(
+                        *udf.device_mut().transport_mut(),
+                        request,
+                        bytes,
+                        "angle NAV read",
+                        command_rx,
+                        deferred_commands,
+                        av,
+                        report,
+                        audio_return_tx,
+                        decoder_waiting,
+                    )?;
+                    udf.device_mut()
+                        .complete_read(u64::from(lba), bytes, completion)
+                        .map_err(|error| device_failure("angle NAV read", error))
+                })();
+                result.map_err(|error| {
+                    failure = Some(error);
+                    io::Error::other("angle NAV read failed")
+                })
             })
             .map_err(|error| {
                 failure
@@ -3765,6 +3795,70 @@ pub(super) fn set_task_priority(priority: u32) {
     }
 }
 
+// The same receive-safe audio policy applies to NAV probes and bulk VOB reads.
+#[allow(clippy::too_many_arguments)]
+fn read_playback_mmc<B: PlaybackBackend>(
+    transport: &mut B,
+    request: MmcRequest,
+    read: &mut [u8],
+    context: &str,
+    command_rx: &Receiver<LinkCommand>,
+    deferred_commands: &mut VecDeque<LinkCommand>,
+    av: &mut AvState,
+    report: &mut LinkReport,
+    audio_return_tx: &Sender<PsramBuffer>,
+    decoder_waiting: &AtomicBool,
+) -> Result<MmcCompletion, SessionFailure> {
+    #[cfg(any(feature = "playback-profile", feature = "playback-timing"))]
+    let begin_started = Instant::now();
+    let id = transport
+        .begin_mmc(request, read)
+        .map_err(|error| device_failure(context, MmcDeviceError::Transport(error)))?;
+    #[cfg(any(feature = "playback-profile", feature = "playback-timing"))]
+    record_profile_elapsed(&MMC_BEGIN_MICROS, begin_started);
+
+    #[cfg(feature = "playback-profile")]
+    if decoder_waiting.load(Ordering::Acquire) {
+        MMC_INPUT_WAIT_READS.fetch_add(1, Ordering::Relaxed);
+    }
+    #[cfg(any(feature = "playback-profile", feature = "playback-timing"))]
+    let finish_started = Instant::now();
+    let mut progress = MmcReadProgress::default();
+    let completion = loop {
+        // No nested receive is permitted while an MMC response is outstanding.
+        // Only audio with enough existing credit for its entire output may run.
+        service_urgent_audio(
+            transport,
+            command_rx,
+            deferred_commands,
+            av,
+            report,
+            audio_return_tx,
+            decoder_waiting,
+            true,
+        )?;
+        if let Some(completion) = transport
+            .advance_mmc(id, request, read, &mut progress)
+            .map_err(|error| device_failure(context, MmcDeviceError::Transport(error)))?
+        {
+            break completion;
+        }
+    };
+    service_urgent_audio(
+        transport,
+        command_rx,
+        deferred_commands,
+        av,
+        report,
+        audio_return_tx,
+        decoder_waiting,
+        false,
+    )?;
+    #[cfg(any(feature = "playback-profile", feature = "playback-timing"))]
+    record_profile_elapsed(&MMC_FINISH_MICROS, finish_started);
+    Ok(completion)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn read_batch<B: PlaybackBackend>(
     udf: &mut LinkUdf<'_, B>,
@@ -3800,62 +3894,18 @@ fn read_batch<B: PlaybackBackend>(
         transfer_len,
         30_000,
     );
-    let transport: &mut B = udf.device_mut().transport_mut();
-    #[cfg(any(feature = "playback-profile", feature = "playback-timing"))]
-    let begin_started = Instant::now();
-    let id = transport.begin_mmc(request, read).map_err(|error| {
-        device_failure(
-            &format!("VTS_01_{}.VOB read at block {block}", vob_index + 1),
-            MmcDeviceError::Transport(error),
-        )
-    })?;
-    #[cfg(any(feature = "playback-profile", feature = "playback-timing"))]
-    record_profile_elapsed(&MMC_BEGIN_MICROS, begin_started);
-
-    #[cfg(feature = "playback-profile")]
-    if decoder_waiting.load(Ordering::Acquire) {
-        MMC_INPUT_WAIT_READS.fetch_add(1, Ordering::Relaxed);
-    }
-    #[cfg(any(feature = "playback-profile", feature = "playback-timing"))]
-    let finish_started = Instant::now();
-    let mut progress = MmcReadProgress::default();
-    let completion = loop {
-        // No nested receive is permitted while an MMC response is outstanding.
-        // Only audio with enough existing credit for its entire output may run.
-        service_urgent_audio(
-            transport,
-            command_rx,
-            deferred_commands,
-            av,
-            report,
-            audio_return_tx,
-            decoder_waiting,
-            true,
-        )?;
-        if let Some(completion) = transport
-            .advance_mmc(id, request, read, &mut progress)
-            .map_err(|error| {
-                device_failure(
-                    &format!("VTS_01_{}.VOB read at block {block}", vob_index + 1),
-                    MmcDeviceError::Transport(error),
-                )
-            })?
-        {
-            break completion;
-        }
-    };
-    service_urgent_audio(
-        transport,
+    let completion = read_playback_mmc(
+        *udf.device_mut().transport_mut(),
+        request,
+        read,
+        &format!("VTS_01_{}.VOB read at block {block}", vob_index + 1),
         command_rx,
         deferred_commands,
         av,
         report,
         audio_return_tx,
         decoder_waiting,
-        false,
     )?;
-    #[cfg(any(feature = "playback-profile", feature = "playback-timing"))]
-    record_profile_elapsed(&MMC_FINISH_MICROS, finish_started);
     #[cfg(feature = "playback-profile")]
     {
         let elapsed = u32::try_from(read_started.elapsed().as_micros()).unwrap_or(u32::MAX);

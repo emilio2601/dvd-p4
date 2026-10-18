@@ -2677,3 +2677,71 @@ fn changed_cell_format_drains_old_output_and_rebases_only_pcm_sample_indices() {
     assert_eq!(output.pcm.len(), 3 * 80 * 4);
     assert!(!output.finished, "format change must not end the session");
 }
+
+#[test]
+fn playback_read_services_audio_with_credit_before_completion_and_otherwise_after() {
+    for (credit, samples_during_read) in [(79, 0), (80, 80)] {
+        let observed = Arc::new(std::sync::Mutex::new(SessionOutput {
+            audio_credit: Some(credit),
+            audio_at_read_completion: Some(Vec::new()),
+            ..SessionOutput::default()
+        }));
+        let backend = IsoBackend::new(vec![0x5a; 2048], Arc::clone(&observed));
+        let mut control =
+            PlaybackControl::new(dvd_p4_companion_protocol::ChapterSelection::BEGINNING);
+        control.install_route(&[true]).unwrap();
+        let mut transport = PlaybackSession::new(backend, control);
+        let mut av = AvState::default();
+        let mut report = LinkReport::default();
+        let (returned, _) = mpsc::channel();
+        let (sender, receiver) = mpsc::channel();
+        let selected = Some(AudioStream {
+            codec: AudioCodec::Lpcm,
+            stream_number: 0,
+            channels: 2,
+            lpcm: None,
+        });
+        let ps = playback_fixture::gray_lpcm(playback_fixture::CASES[1]);
+        let (_, events) = decode_batches([sector_batch(&ps, selected)], None).unwrap();
+        for event in events {
+            match event {
+                LinkCommand::NewFormat(_, _) => {
+                    handle_command(&mut transport, event, &mut av, &mut report, &returned).unwrap();
+                }
+                LinkCommand::Audio(_) => sender.send(event).unwrap(),
+                _ => {}
+            }
+        }
+        assert_ne!(av.epoch, 0);
+        let mut scratch = [0; 2048];
+        let completion = read_playback_mmc(
+            &mut transport,
+            MmcRequest::new(
+                commands::read_12(0, 1),
+                DataDirection::FromDrive,
+                2048,
+                30_000,
+            ),
+            &mut scratch,
+            "synthetic NAV read",
+            &receiver,
+            &mut VecDeque::new(),
+            &mut av,
+            &mut report,
+            &returned,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert!(completion.is_good());
+        assert_eq!(scratch, [0x5a; 2048]);
+        let output = observed.lock().unwrap();
+        assert_eq!(
+            output.audio_at_read_completion.as_deref(),
+            Some([samples_during_read].as_slice())
+        );
+        assert_eq!(
+            output.samples, 80,
+            "audio must run after the read when credit was insufficient"
+        );
+    }
+}

@@ -160,8 +160,64 @@ impl AudioReserve {
     }
 }
 
+/// A receive attempt must not wait for bytes. The idle hook gives the USB task
+/// time to run, but must return within one RTOS tick so audio can be serviced.
+trait ReceiveLink: Read {
+    fn read_available(&mut self, destination: &mut [u8]) -> io::Result<usize>;
+    fn wait_readable(&mut self) {}
+}
+
+impl ReceiveLink for UsbCdc {
+    fn read_available(&mut self, destination: &mut [u8]) -> io::Result<usize> {
+        self.try_read(destination)
+    }
+    fn wait_readable(&mut self) {
+        self.wait_readable_tick();
+    }
+}
+
+impl ReceiveLink for PumpingLink<'_> {
+    fn read_available(&mut self, destination: &mut [u8]) -> io::Result<usize> {
+        self.read(destination)
+    }
+}
+
+/// Partial protocol state only. MMC bytes go directly to the caller's storage.
+#[derive(Default)]
+struct MmcReceive {
+    header_bytes: [u8; HEADER_LEN],
+    header_used: usize,
+    header: Option<FrameHeader>,
+    prefix: [u8; 4],
+    prefix_used: usize,
+    payload: Vec<u8>,
+    payload_used: usize,
+}
+
+fn receive_available(
+    link: &mut impl ReceiveLink,
+    destination: &mut [u8],
+    used: &mut usize,
+) -> io::Result<bool> {
+    while *used < destination.len() {
+        match link.read_available(&mut destination[*used..]) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(count) if count <= destination.len() - *used => *used += count,
+            Ok(_) => return Err(io::Error::other("invalid receive count")),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                link.wait_readable();
+                return Ok(false);
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => return Ok(false),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(true)
+}
+
 struct RemoteMmcTransport<L> {
     link: L,
+    mmc_receive: MmcReceive,
     video_sender: Option<VideoSender>,
     next_mmc_id: u32,
     next_audio_id: u32,
@@ -511,10 +567,11 @@ fn receive_writer_completion(
     }
 }
 
-impl<L: Read + Write> RemoteMmcTransport<L> {
+impl<L: ReceiveLink + Write> RemoteMmcTransport<L> {
     fn new(link: L) -> Self {
         Self {
             link,
+            mmc_receive: MmcReceive::default(),
             video_sender: None,
             next_mmc_id: 1,
             next_audio_id: 1,
@@ -629,7 +686,7 @@ impl<L> std::ops::DerefMut for RemotePorts<'_, L> {
         self.remote
     }
 }
-impl<L: Read + Write> SessionAdapter for RemoteMmcTransport<L> {
+impl<L: ReceiveLink + Write> SessionAdapter for RemoteMmcTransport<L> {
     fn supports_surround(&self, sample_rate: u32, bits: u8) -> bool {
         self.surround_formats & Capabilities::surround_format_bit(sample_rate, bits) != 0
     }
@@ -694,7 +751,7 @@ impl<L: Read + Write> SessionAdapter for RemoteMmcTransport<L> {
         (MAX_FRAME_PAYLOAD as usize - dvd_p4_companion_protocol::AUDIO_DATA_PREFIX_LEN) / bytes
     }
 }
-impl<L: Read + Write> RemotePorts<'_, L> {
+impl<L: ReceiveLink + Write> RemotePorts<'_, L> {
     fn wait_video_sender(&mut self) -> Result<(), RemoteError> {
         if let Some(sender) = self.video_sender.as_mut() {
             if sender.pending || sender.audio_pending {
@@ -757,12 +814,19 @@ impl<L: Read + Write> RemotePorts<'_, L> {
         data: &mut [u8],
         progress: &mut MmcReadProgress,
     ) -> Result<Option<MmcCompletion>, RemoteError> {
-        let header = read_frame_header(&mut self.link).inspect_err(|_| {
-            log::warn!(
-                "playback_proxy mmc_receive_failed id={id} received={} request={request:?}",
-                progress.received
-            );
-        })?;
+        let remote = &mut *self.remote;
+        let state = &mut remote.mmc_receive;
+        if state.header.is_none() {
+            if !receive_available(
+                &mut remote.link,
+                &mut state.header_bytes,
+                &mut state.header_used,
+            )? {
+                return Ok(None);
+            }
+            state.header = Some(FrameHeader::decode(&state.header_bytes)?);
+        }
+        let header = state.header.expect("complete header");
         if header.kind == FrameKind::MmcData && request.direction == DataDirection::FromDrive {
             if header.id != id {
                 return Err(RemoteError::InvalidState("response identifier mismatch"));
@@ -781,20 +845,42 @@ impl<L: Read + Write> RemotePorts<'_, L> {
             {
                 return Err(RemoteError::InvalidState("invalid MMC data chunk length"));
             }
-            let mut prefix = [0_u8; 4];
-            self.link.read_exact(&mut prefix)?;
-            if usize::try_from(u32::from_le_bytes(prefix)).ok() != Some(progress.received) {
+            if !receive_available(&mut remote.link, &mut state.prefix, &mut state.prefix_used)? {
+                return Ok(None);
+            }
+            if usize::try_from(u32::from_le_bytes(state.prefix)).ok() != Some(progress.received) {
                 return Err(RemoteError::InvalidState(
                     "MMC data offset is not contiguous",
                 ));
             }
             let next = progress.received + chunk_len;
-            self.link.read_exact(&mut data[progress.received..next])?;
+            if !receive_available(
+                &mut remote.link,
+                &mut data[progress.received..next],
+                &mut state.payload_used,
+            )? {
+                return Ok(None);
+            }
             progress.received = next;
             progress.saw_data_end = header.flags == FLAG_END;
+            *state = MmcReceive::default();
             return Ok(None);
         }
-        let frame = read_frame_payload(&mut self.link, header)?;
+        // Non-media messages retain the same one-frame allocation as the
+        // blocking reader. A partial payload must survive a pending receive.
+        state.payload.resize(header.payload_len as usize, 0);
+        if !receive_available(
+            &mut remote.link,
+            &mut state.payload,
+            &mut state.payload_used,
+        )? {
+            return Ok(None);
+        }
+        let frame = IncomingFrame {
+            header,
+            payload: std::mem::take(&mut state.payload),
+        };
+        *state = MmcReceive::default();
         if self.accept_async(&frame)? {
             return Ok(None);
         }
@@ -1573,7 +1659,7 @@ impl<L: Read + Write> RemotePorts<'_, L> {
     }
 }
 
-impl<L: Read + Write> MmcTransport for RemotePorts<'_, L> {
+impl<L: ReceiveLink + Write> MmcTransport for RemotePorts<'_, L> {
     type Error = RemoteError;
 
     fn execute(
@@ -1908,7 +1994,7 @@ fn remote_host_error(payload: &[u8]) -> Result<RemoteError, RemoteError> {
     )))
 }
 
-impl<L: Read + Write> DriveBackend for RemotePorts<'_, L> {
+impl<L: ReceiveLink + Write> DriveBackend for RemotePorts<'_, L> {
     fn advance_mmc(
         &mut self,
         token: u32,
@@ -1931,7 +2017,7 @@ impl<L: Read + Write> DriveBackend for RemotePorts<'_, L> {
         Self::finish_mmc(self, token, request, data)
     }
 }
-impl<L: Read + Write> OutputBackend for RemotePorts<'_, L> {
+impl<L: ReceiveLink + Write> OutputBackend for RemotePorts<'_, L> {
     fn supports_surround(&self, sample_rate: u32, bits: u8) -> bool {
         self.remote.surround_formats & Capabilities::surround_format_bit(sample_rate, bits) != 0
     }
@@ -2071,7 +2157,7 @@ impl<L: Read + Write> OutputBackend for RemotePorts<'_, L> {
 #[path = "playback_proxy_tests.rs"]
 mod tests;
 
-impl<L: Read + Write> ControlBackend for RemotePorts<'_, L> {
+impl<L: ReceiveLink + Write> ControlBackend for RemotePorts<'_, L> {
     fn control(&self) -> &PlaybackControl {
         self.control
     }

@@ -155,6 +155,32 @@ impl UsbCdc {
         unsafe { dvd_p4_tinyusb_connection_generation() }
     }
 
+    /// Reads only bytes already in the existing CDC FIFO.
+    #[cfg(feature = "playback-proxy")]
+    pub(crate) fn try_read(&mut self, destination: &mut [u8]) -> io::Result<usize> {
+        if destination.is_empty() {
+            return Ok(0);
+        }
+        let count = Self::read_once(destination)?;
+        if count != 0 {
+            return Ok(count);
+        }
+        if !Self::connected() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "USB host disconnected",
+            ));
+        }
+        Err(io::ErrorKind::WouldBlock.into())
+    }
+
+    /// Bounds an idle receive wait so the playback task can service audio.
+    #[cfg(feature = "playback-proxy")]
+    pub(crate) fn wait_readable_tick(&self) {
+        // SAFETY: The shim owns the receive semaphore. No buffer is borrowed.
+        let _ = unsafe { dvd_p4_tinyusb_wait_readable(1) };
+    }
+
     fn read_once(destination: &mut [u8]) -> io::Result<usize> {
         let mut count = 0_usize;
         // SAFETY: `destination` covers its reported writable length and

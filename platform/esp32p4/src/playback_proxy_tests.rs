@@ -24,6 +24,11 @@ impl Read for MemoryLink {
         self.input.read(dst)
     }
 }
+impl ReceiveLink for MemoryLink {
+    fn read_available(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+        self.read(dst)
+    }
+}
 impl Write for MemoryLink {
     fn write(&mut self, src: &[u8]) -> io::Result<usize> {
         self.output.extend_from_slice(src);
@@ -1214,4 +1219,211 @@ fn mmc_chunk_service_preserves_response_state_while_audio_is_sent() {
         peer.advance_mmc(7, request, &mut data, &mut progress)
             .is_err()
     );
+}
+
+/// Models a USB packet boundary at every possible byte, including headers,
+/// MMC offsets, data and async control payloads. Blocking reads are forbidden.
+struct FragmentedLink {
+    input: Cursor<Vec<u8>>,
+    available: usize,
+    pending: bool,
+    disconnected: bool,
+    output: Vec<u8>,
+}
+impl Read for FragmentedLink {
+    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+        panic!("MMC progress must not use a blocking read")
+    }
+}
+impl ReceiveLink for FragmentedLink {
+    fn read_available(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+        let left = self
+            .available
+            .saturating_sub(self.input.position() as usize);
+        if left == 0 {
+            self.pending = true;
+            return Err(if self.disconnected {
+                io::ErrorKind::NotConnected
+            } else {
+                io::ErrorKind::WouldBlock
+            }
+            .into());
+        }
+        // Short reads must not restart a header, offset or destination slice.
+        let length = left.min(dst.len()).min(3);
+        self.input.read(&mut dst[..length])
+    }
+}
+impl Write for FragmentedLink {
+    fn write(&mut self, src: &[u8]) -> io::Result<usize> {
+        self.output.extend_from_slice(src);
+        Ok(src.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn mmc_receive_resumes_at_every_byte_boundary_and_allows_audio() {
+    let mut wire = Vec::new();
+    let credit = Credit {
+        epoch: 1,
+        stream: CreditStream::Audio,
+        units: 1,
+    };
+    write_frame(
+        &mut wire,
+        FrameHeader {
+            kind: FrameKind::Credit,
+            flags: FLAG_END,
+            id: 0,
+            payload_len: Credit::LEN as u32,
+        },
+        &credit.encode(),
+    )
+    .unwrap();
+    let mut payload = 0_u32.to_le_bytes().to_vec();
+    payload.extend_from_slice(&[0x31, 0x52, 0x73, 0x94]);
+    write_frame(
+        &mut wire,
+        FrameHeader {
+            kind: FrameKind::MmcData,
+            flags: FLAG_END,
+            id: 7,
+            payload_len: 8,
+        },
+        &payload,
+    )
+    .unwrap();
+    let completion = MmcCompletion {
+        scsi_status: 0,
+        host_status: 0,
+        driver_status: 0,
+        residual: 0,
+        duration_ms: 0,
+        sense: dvd_p4_mmc::SenseData::EMPTY,
+    };
+    let mut payload = [0; 128];
+    let length =
+        dvd_p4_companion_protocol::encode_mmc_completion(&completion, &mut payload).unwrap();
+    write_frame(
+        &mut wire,
+        FrameHeader {
+            kind: FrameKind::MmcComplete,
+            flags: FLAG_END,
+            id: 7,
+            payload_len: length as u32,
+        },
+        &payload[..length],
+    )
+    .unwrap();
+    let request = MmcRequest::new(
+        dvd_p4_mmc::commands::read_12(10, 1),
+        DataDirection::FromDrive,
+        4,
+        1000,
+    );
+    for split in 0..wire.len() {
+        let link = FragmentedLink {
+            input: Cursor::new(wire.clone()),
+            available: split,
+            pending: false,
+            disconnected: false,
+            output: Vec::new(),
+        };
+        let mut remote = RemoteMmcTransport::new(link);
+        remote.audio_epoch = Some(1);
+        remote.audio_credit = 1;
+        remote.audio_window = 2;
+        remote.audio_config = Some(AudioConfig {
+            epoch: 1,
+            sample_rate: 48_000,
+            channels: 2,
+            format: dvd_p4_player_core::presentation::SampleFormat::Signed16LittleEndian,
+        });
+        let mut control = PlaybackControl::new(ChapterSelection::BEGINNING);
+        let mut peer = RemotePorts {
+            remote: &mut remote,
+            control: &mut control,
+        };
+        let mut data = [0; 4];
+        let mut progress = MmcReadProgress::default();
+        while !peer.link.pending {
+            assert_eq!(
+                peer.advance_mmc(7, request, &mut data, &mut progress)
+                    .unwrap(),
+                None
+            );
+        }
+        // The partial receive is retained while independent output is serviced.
+        peer.send_audio(0, 0, &[0; 4]).unwrap();
+        assert!(!peer.link.output.is_empty());
+        peer.link.available = wire.len();
+        let mut done = None;
+        for _ in 0..4 {
+            done = peer
+                .advance_mmc(7, request, &mut data, &mut progress)
+                .unwrap();
+            if done.is_some() {
+                break;
+            }
+        }
+        assert_eq!(done, Some(completion), "split {split}");
+        assert_eq!(data, [0x31, 0x52, 0x73, 0x94]);
+        assert_eq!(progress.received, 4);
+        assert_eq!(peer.audio_credit, 1);
+        assert!(peer.mmc_receive.header.is_none());
+    }
+}
+
+#[test]
+fn mmc_receive_reports_disconnect_with_partial_header_or_payload() {
+    let mut wire = Vec::new();
+    let mut payload = 0_u32.to_le_bytes().to_vec();
+    payload.extend_from_slice(&[0x31; 4]);
+    write_frame(
+        &mut wire,
+        FrameHeader {
+            kind: FrameKind::MmcData,
+            flags: FLAG_END,
+            id: 7,
+            payload_len: 8,
+        },
+        &payload,
+    )
+    .unwrap();
+    for split in [0, 5, HEADER_LEN + 2, HEADER_LEN + 6] {
+        let mut remote = RemoteMmcTransport::new(FragmentedLink {
+            input: Cursor::new(wire.clone()),
+            available: split,
+            pending: false,
+            disconnected: false,
+            output: Vec::new(),
+        });
+        let mut control = PlaybackControl::new(ChapterSelection::BEGINNING);
+        let mut peer = RemotePorts {
+            remote: &mut remote,
+            control: &mut control,
+        };
+        let request = MmcRequest::new(
+            dvd_p4_mmc::commands::read_12(10, 1),
+            DataDirection::FromDrive,
+            4,
+            1000,
+        );
+        let mut progress = MmcReadProgress::default();
+        let mut data = [0; 4];
+        assert_eq!(
+            peer.advance_mmc(7, request, &mut data, &mut progress)
+                .unwrap(),
+            None
+        );
+        peer.link.disconnected = true;
+        assert!(
+            matches!(peer.advance_mmc(7, request, &mut data, &mut progress),
+            Err(RemoteError::Io(error)) if error.kind() == io::ErrorKind::NotConnected)
+        );
+        assert_eq!(progress.received, 0);
+    }
 }
