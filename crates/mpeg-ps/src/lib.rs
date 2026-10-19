@@ -134,6 +134,7 @@ pub struct VideoPtsAssociator<const CAPACITY: usize> {
     start_code_window: u32,
     window_bytes: u8,
     pending_pts: Option<u64>,
+    pending_packet_start: u64,
     opened_pts: Option<u64>,
     entries: [Option<PictureTimestamp>; CAPACITY],
 }
@@ -153,6 +154,7 @@ impl<const CAPACITY: usize> VideoPtsAssociator<CAPACITY> {
             start_code_window: 0,
             window_bytes: 0,
             pending_pts: None,
+            pending_packet_start: 0,
             opened_pts: None,
             entries: [None; CAPACITY],
         }
@@ -218,6 +220,7 @@ impl<const CAPACITY: usize> VideoPtsAssociator<CAPACITY> {
                 return Err(TimestampAssociationError::TimestampWithoutPicture);
             }
             self.pending_pts = Some(pts);
+            self.pending_packet_start = self.elementary_offset;
         }
         Ok(())
     }
@@ -227,11 +230,14 @@ impl<const CAPACITY: usize> VideoPtsAssociator<CAPACITY> {
         match code {
             0xb3 | 0xb8 => {
                 if self.opened_pts.is_none() {
-                    self.opened_pts = self.pending_pts.take();
+                    self.opened_pts = self.take_pending(prefix_offset);
                 }
             }
             0x00 => {
-                if let Some(pts_90khz) = self.opened_pts.take().or_else(|| self.pending_pts.take())
+                if let Some(pts_90khz) = self
+                    .opened_pts
+                    .take()
+                    .or_else(|| self.take_pending(prefix_offset))
                 {
                     self.record(PictureTimestamp {
                         picture_start: prefix_offset,
@@ -241,6 +247,15 @@ impl<const CAPACITY: usize> VideoPtsAssociator<CAPACITY> {
             }
             _ => {}
         }
+    }
+
+    fn take_pending(&mut self, prefix_offset: u64) -> Option<u64> {
+        // H.222.0 (10/2014), 2.4.3.7: the first byte owns the picture
+        // start code. A prefix completed here can belong to an earlier PES.
+        if prefix_offset < self.pending_packet_start {
+            return None;
+        }
+        self.pending_pts.take()
     }
 
     /// Finishes the packet and retains its trailing bytes for a later
@@ -914,6 +929,33 @@ mod tests {
     }
 
     #[test]
+    fn a_split_picture_prefix_does_not_take_the_next_packets_pts() {
+        for split in 1..=3 {
+            // Literal picture bytes: the first prefix starts in the old PES;
+            // only the second picture starts in the timestamped PES.
+            let pictures = [0, 0, 1, 0, 0x11, 0, 0, 1, 0, 0x22];
+            let mut timestamps = VideoPtsAssociator::<4>::new();
+            timestamps.push_packet(None, &pictures[..split]).unwrap();
+            timestamps
+                .push_packet(Some(93_003), &pictures[split..])
+                .unwrap();
+            assert_eq!(timestamps.take(0), None, "split={split}");
+            assert_eq!(timestamps.take(5), Some(93_003), "split={split}");
+
+            // The externally supplied scanner uses the same packet ownership.
+            let mut supplied = VideoPtsAssociator::<4>::new();
+            supplied.begin_packet(None).unwrap();
+            supplied.end_packet(&pictures[..split]).unwrap();
+            supplied.begin_packet(Some(93_003)).unwrap();
+            supplied.observe_start_code(0, 0);
+            supplied.observe_start_code(5, 0);
+            supplied.end_packet(&pictures[split..]).unwrap();
+            assert_eq!(supplied.take(0), None);
+            assert_eq!(supplied.take(5), Some(93_003));
+        }
+    }
+
+    #[test]
     fn reordered_lookup_does_not_reassign_timestamps() {
         let mut timestamps = VideoPtsAssociator::<3>::new();
         timestamps
@@ -974,6 +1016,7 @@ mod tests {
         window: u32,
         window_bytes: u8,
         pending: Option<u64>,
+        pending_from: u64,
         opened: Option<u64>,
         found: [(u64, u64); 64],
         count: usize,
@@ -983,6 +1026,7 @@ mod tests {
         fn push(&mut self, pts: Option<u64>, payload: &[u8]) {
             if let Some(pts) = pts {
                 self.pending = Some(pts);
+                self.pending_from = self.offset;
             }
             for (index, &byte) in payload.iter().enumerate() {
                 self.window = (self.window << 8) | u32::from(byte);
@@ -990,14 +1034,19 @@ mod tests {
                 if self.window_bytes < 4 {
                     continue;
                 }
+                let belongs = self.offset + index as u64 >= self.pending_from + 3;
                 match self.window {
                     0x0000_01b3 | 0x0000_01b8 => {
-                        if self.opened.is_none() {
+                        if self.opened.is_none() && belongs {
                             self.opened = self.pending.take();
                         }
                     }
                     0x0000_0100 => {
-                        if let Some(pts) = self.opened.take().or_else(|| self.pending.take()) {
+                        if let Some(pts) = self
+                            .opened
+                            .take()
+                            .or_else(|| if belongs { self.pending.take() } else { None })
+                        {
                             self.found[self.count] = (self.offset + index as u64 - 3, pts);
                             self.count += 1;
                         }
@@ -1035,6 +1084,7 @@ mod tests {
             window: 0,
             window_bytes: 0,
             pending: None,
+            pending_from: 0,
             opened: None,
             found: [(0, 0); 64],
             count: 0,
