@@ -83,6 +83,8 @@ pub struct GliumVideoSink {
     program: Program,
     blit_program: Program,
     raster: Option<Texture2d>,
+    held_image: Option<Texture2d>,
+    preroll_cadence: Option<cadence::CadenceState>,
     raster_dimensions: (u32, u32),
     probe_dimensions: Option<(u32, u32)>,
     output_info: output::OutputInfo,
@@ -354,9 +356,23 @@ impl GliumVideoSink {
         self.cadence.and_then(cadence::CadenceState::next)
     }
 
+    /// Keeps the complete visible picture during local route preparation.
+    /// # Errors
+    /// Returns a graphics backend error.
+    pub fn hold_picture(&mut self) -> Result<(), VideoSinkError> {
+        if self.held_image.is_none() && self.raster.is_some() {
+            let (width, height) = self.display.get_framebuffer_dimensions();
+            let image = Texture2d::empty(&self.display, width, height).map_err(backend)?;
+            self.draw_scene(&mut image.as_surface())?;
+            self.held_image = Some(image);
+        }
+        Ok(())
+    }
+
     /// Drops cadence and retained fields at a discontinuity.
     pub fn flush_cadence(&mut self) {
         self.prepared_frame = None;
+        self.preroll_cadence = None;
         self.cadence = None;
         self.raster = None;
     }
@@ -429,6 +445,8 @@ impl GliumVideoSink {
             program,
             blit_program,
             raster: None,
+            held_image: None,
+            preroll_cadence: None,
             raster_dimensions: (0, 0),
             probe_dimensions: None,
             output_info: output::OutputInfo::default(),
@@ -484,6 +502,7 @@ impl GliumVideoSink {
         self.config = config;
         self.spare_planes = None;
         self.prepared_frame = None;
+        self.preroll_cadence = None;
         self.cadence = None;
         self.raster = None;
         Ok(())
@@ -537,6 +556,48 @@ impl GliumVideoSink {
         pixels: &[u8],
         cadence: dvd_p4_mpeg2::PresentationCadence,
     ) -> Result<(), VideoSinkError> {
+        if let Some(state) = self.preroll_cadence.take()
+            && state.frame == frame
+            && state.cadence == cadence
+        {
+            self.cadence = Some(state);
+            self.held_image = None;
+            return self.redraw();
+        }
+        self.stage_picture(frame, pixels, cadence, true)?;
+        self.held_image = None;
+        self.redraw()
+    }
+
+    /// Prepares the first timed field without replacing the visible picture.
+    /// A paused preview prepares both fields.
+    /// # Errors
+    /// Returns a graphics backend or frame validation error.
+    pub fn preroll(
+        &mut self,
+        frame: VideoFrame,
+        pixels: &[u8],
+        cadence: dvd_p4_mpeg2::PresentationCadence,
+        paused: bool,
+    ) -> Result<(), VideoSinkError> {
+        self.ensure_raster()?;
+        if let (Some(held), Some(raster)) = (&self.held_image, &self.raster) {
+            self.copy_image(held, &mut raster.as_surface())?;
+        }
+        self.stage_picture(frame, pixels, cadence, paused)?;
+        // Finish allocation, uploads, and shader work before releasing audio.
+        self.display.finish();
+        self.preroll_cadence = self.cadence.take();
+        Ok(())
+    }
+
+    fn stage_picture(
+        &mut self,
+        frame: VideoFrame,
+        pixels: &[u8],
+        cadence: dvd_p4_mpeg2::PresentationCadence,
+        preview: bool,
+    ) -> Result<(), VideoSinkError> {
         let state = cadence::CadenceState {
             frame,
             cadence,
@@ -585,7 +646,7 @@ impl GliumVideoSink {
         }
         self.prepared_frame = None;
 
-        let initialize = self.cadence.is_none();
+        let initialize = preview && self.cadence.is_none();
         if initialize {
             eprintln!(
                 "video source cadence={cadence:?} output_scan={:?} render_fields={} field_phase=unverified",
@@ -600,8 +661,7 @@ impl GliumVideoSink {
         if self.raster_dimensions == (0, 0) {
             return Err(VideoSinkError::InvalidConfiguration);
         }
-        self.render_unit(initialize)?;
-        self.redraw()
+        self.render_unit(initialize)
     }
 }
 
@@ -610,22 +670,57 @@ impl GliumVideoSink {
     ///
     /// # Errors
     /// Returns a graphics backend error.
-    #[allow(clippy::cast_precision_loss)]
     pub fn redraw(&self) -> Result<(), VideoSinkError> {
+        let mut target = self.display.draw();
+        if let Some(held) = &self.held_image {
+            self.copy_image(held, &mut target)?;
+        } else if self.preroll_cadence.is_some() {
+            target.clear_color(0.0, 0.0, 0.0, 1.0);
+        } else {
+            self.draw_scene(&mut target)?;
+        }
+        target.finish().map_err(backend)
+    }
+
+    fn copy_image(
+        &self,
+        image: &Texture2d,
+        target: &mut impl Surface,
+    ) -> Result<(), VideoSinkError> {
+        // Use the GLES 2 shader path; framebuffer blits are not portable there.
+        target
+            .draw(
+                &self.vertices,
+                self.indices,
+                &self.blit_program,
+                &uniform! {
+                    raster: plane_sampler(image, self.sampler_objects),
+                    dvd_overlay: plane_sampler(&self.dvd_overlay, self.sampler_objects),
+                    composite_overlay: false,
+                    output_size: [1.0_f32, 1.0], source_size: [1.0_f32, 1.0],
+                    viewport: [0.0_f32, 0.0, 1.0, 1.0],
+                },
+                &DrawParameters::default(),
+            )
+            .map_err(backend)
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    fn draw_scene(&self, target: &mut impl Surface) -> Result<(), VideoSinkError> {
         let dimensions = self.display.get_framebuffer_dimensions();
+        target.clear_color(0.0, 0.0, 0.0, 1.0);
         let Some(raster) = &self.raster else {
-            return self.clear();
+            return Ok(());
         };
         let viewport = self.viewport(dimensions);
         let uniforms = uniform! {
             raster: plane_sampler(raster, self.sampler_objects),
+            composite_overlay: true,
             dvd_overlay: plane_sampler(&self.dvd_overlay, self.sampler_objects),
             output_size: [dimensions.0 as f32, dimensions.1 as f32],
             source_size: [f32::from(self.config.width), f32::from(self.config.height)],
             viewport: viewport,
         };
-        let mut target = self.display.draw();
-        target.clear_color(0.0, 0.0, 0.0, 1.0);
         target
             .draw(
                 &self.vertices,
@@ -636,9 +731,9 @@ impl GliumVideoSink {
             )
             .map_err(backend)?;
         if let Some(overlay) = &self.overlay {
-            overlay.draw(&mut target, dimensions)?;
+            overlay.draw(target, dimensions)?;
         }
-        target.finish().map_err(backend)
+        Ok(())
     }
 
     /// Uploads a DVD-coordinate RGBA overlay. It shares the video viewport.

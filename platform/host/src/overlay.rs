@@ -77,7 +77,7 @@ impl Overlay {
     #[allow(clippy::cast_precision_loss)]
     pub(crate) fn draw(
         &self,
-        target: &mut glium::Frame,
+        target: &mut impl Surface,
         dimensions: (u32, u32),
     ) -> Result<(), VideoSinkError> {
         target

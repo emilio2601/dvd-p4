@@ -30,6 +30,52 @@ fn check_warm_up(
     check(sink, [[0, 0, 0]; 2], "startup warm-up stays black")
 }
 
+fn check_transition(
+    sink: &mut GliumVideoSink,
+    mut frame: VideoFrame,
+    fields: PresentationCadence,
+) -> Result<(), VideoSinkError> {
+    let menu = pattern(sink.config, [235, 235], [128, 128]);
+    sink.flush_cadence();
+    sink.present_cadenced(frame, &menu, fields)?;
+    sink.hold_picture()?;
+    let held: Vec<Vec<(u8, u8, u8, u8)>> = sink.held_image.as_ref().unwrap().read();
+    sink.flush_cadence();
+    let mut config = sink.config;
+    config.epoch += 1;
+    sink.reconfigure(config)?;
+    frame.epoch = config.epoch;
+    let title = pattern(config, [16, 16], [128, 128]);
+    sink.preroll(frame, &title, fields, false)?;
+    sink.redraw()?;
+    let retained: Vec<Vec<(u8, u8, u8, u8)>> = sink.held_image.as_ref().unwrap().read();
+    if held != retained || sink.cadence.is_some() {
+        return Err(super::backend(
+            "preroll changed the held menu or started cadence",
+        ));
+    }
+    check(
+        sink,
+        [[0, 0, 0], [255, 255, 255]],
+        "preroll first field only",
+    )?;
+    sink.present_cadenced(frame, &title, fields)?;
+    if sink.held_image.is_some() {
+        return Err(super::backend("title did not release the held menu"));
+    }
+    check(
+        sink,
+        [[0, 0, 0], [255, 255, 255]],
+        "title retains last menu field",
+    )?;
+    sink.advance_field(frame.pts_90khz + u64::from(frame.duration_90khz) / 2)?;
+    check(sink, [[0, 0, 0]; 2], "title second field")?;
+    sink.flush_cadence();
+    sink.preroll(frame, &menu, fields, true)?;
+    sink.present_cadenced(frame, &menu, fields)?;
+    check(sink, [[255, 255, 255]; 2], "paused preview has both fields")
+}
+
 #[allow(clippy::too_many_lines)] // Keep the GPU cadence checks in presentation order.
 fn checks(sink: &mut GliumVideoSink, mut frame: VideoFrame) -> Result<(), VideoSinkError> {
     sink.output_pixel_aspect = (1, 1);
@@ -124,6 +170,8 @@ fn checks(sink: &mut GliumVideoSink, mut frame: VideoFrame) -> Result<(), VideoS
         "bottom first replaces top",
     )?;
 
+    check_transition(sink, frame, fields)?;
+    frame.epoch = sink.config.epoch;
     let colour = pattern(sink.config, [128, 128], [16, 235]);
     sink.flush_cadence();
     sink.present_cadenced(frame, &colour, fields)?;

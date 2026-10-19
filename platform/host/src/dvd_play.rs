@@ -580,6 +580,7 @@ struct Player {
     output_preference: dvd_p4_host::audio::OutputPreference,
     timeline: AudioTimeline,
     anchored: bool,
+    video_prepared: bool,
     tracks: Vec<AudioTrack>,
     selected_audio: u16,
     position_tick: Option<u64>,
@@ -855,6 +856,8 @@ impl Player {
         } else {
             self.audio.start_epoch(self.audio.config(epoch))?;
         }
+        self.audio.hold_start(true)?;
+        self.video_prepared = false;
         self.worker_channels
             .store(self.audio.channels(), Ordering::Release);
         self.control.seek(Request {
@@ -867,6 +870,7 @@ impl Player {
         self.selected_audio = target.audio_track;
         self.buffers.reset(epoch);
         if let Some(renderer) = &mut self.renderer {
+            renderer.hold_picture()?;
             renderer.flush_cadence();
         }
         self.audio.set_paused(self.paused_at.is_some())?;
@@ -885,11 +889,6 @@ impl Player {
         self.presented = 0;
         self.dropped = 0;
         self.last_progress = Instant::now();
-        if resume_tick.is_none()
-            && let Some(renderer) = &self.renderer
-        {
-            renderer.clear()?;
-        }
         local_log(
             self.started,
             format_args!("seek epoch={epoch} chapter={chapter}"),
@@ -965,17 +964,8 @@ impl Player {
                             ),
                         );
                     }
-                    if self.renderer.is_none() {
-                        self.configure_renderer(&picture, window)?;
-                        self.renderer
-                            .as_mut()
-                            .ok_or("renderer unavailable")?
-                            .warm_up(picture.frame, picture.cadence)?;
-                        local_log(
-                            self.started,
-                            format_args!("video renderer warmed before audio start"),
-                        );
-                        self.audio.hold_start(false)?;
+                    if !self.video_prepared {
+                        self.prepare_video(&picture, window)?;
                     }
                     // A sparse audio mux can fill video before the normal audio prefill.
                     if self.buffers.video.len() == VIDEO_QUEUE {
@@ -1086,8 +1076,9 @@ impl Player {
             self.menu_tick(tick / 8)?;
         }
         // The shared sink distinguishes PCM queued for the device from PCM
-        // actually playing. Keep the prepared black frame during that hold.
+        // actually playing. Keep the previous picture during that hold.
         if self.anchored && dvd_p4_player_core::output::VideoTiming::is_buffering(&self.audio) {
+            self.redraw_preroll()?;
             return Ok(());
         }
         self.audio.take_released_frames();
@@ -1215,6 +1206,9 @@ impl Player {
             // A swap can block. Obtain a fresh media clock on the next turn.
             break;
         }
+        if !presented {
+            self.redraw_preroll()?;
+        }
         let progress_limit = if video_clock { 10 } else { progress_limit };
         if !self.finished && self.last_motion.elapsed() > Duration::from_secs(progress_limit) {
             return Err(if video_clock {
@@ -1287,6 +1281,56 @@ impl Player {
                 ),
             );
         }
+        Ok(())
+    }
+
+    fn redraw_preroll(&self) -> Result<()> {
+        if !self.has_picture
+            && self.video_prepared
+            && let Some(renderer) = &self.renderer
+            && renderer.field_lead_90khz() != 0
+        {
+            // Keep the native swap queue running during the audio hold. The
+            // first timed field must have the same swap latency as later fields.
+            renderer.redraw()?;
+        }
+        Ok(())
+    }
+
+    fn prepare_video(
+        &mut self,
+        picture: &Picture,
+        window: &glium::winit::window::Window,
+    ) -> Result<()> {
+        let cold = self.renderer.is_none();
+        self.configure_renderer(picture, window)?;
+        if cold {
+            self.renderer
+                .as_mut()
+                .ok_or("renderer unavailable")?
+                .warm_up(picture.frame, picture.cadence)?;
+        }
+        // Build the first overlay before the timed field, without drawing it.
+        self.overlays.update(picture.frame.pts_90khz, 1);
+        let position = self.position_tick;
+        self.position_tick = Some(picture.frame.pts_90khz.saturating_mul(8));
+        self.redraw_menu()?;
+        self.position_tick = position;
+        self.renderer
+            .as_mut()
+            .ok_or("renderer unavailable")?
+            .preroll(
+                picture.frame,
+                &picture.pixels,
+                picture.cadence,
+                self.paused_at.is_some(),
+            )?;
+        self.video_prepared = true;
+        local_log(
+            self.started,
+            format_args!("video preroll ready epoch={}", self.buffers.epoch),
+        );
+        self.audio.hold_start(false)?;
         Ok(())
     }
 
@@ -1477,6 +1521,7 @@ fn run_mode(options: &Options, menus: bool) -> Result<()> {
         output_preference: options.output,
         timeline: AudioTimeline::new(initial_audio_config),
         anchored: false,
+        video_prepared: false,
         tracks: Vec::new(),
         selected_audio: options.audio,
         position_tick: None,
@@ -1609,9 +1654,7 @@ fn run_mode(options: &Options, menus: bool) -> Result<()> {
                     event: WindowEvent::RedrawRequested,
                     ..
                 } => {
-                    if player.has_picture
-                        && let Some(renderer) = &player.renderer
-                    {
+                    if let Some(renderer) = &player.renderer {
                         renderer.redraw()?;
                     }
                 }

@@ -68,6 +68,8 @@ impl Player {
         } else {
             self.audio.start_epoch(self.audio.config(epoch))?;
         }
+        self.audio.hold_start(true)?;
+        self.video_prepared = false;
         self.worker_channels
             .store(self.audio.channels(), Ordering::Release);
         self.control.seek(Request {
@@ -79,6 +81,7 @@ impl Player {
         });
         self.buffers.reset(epoch);
         if let Some(renderer) = &mut self.renderer {
+            renderer.hold_picture()?;
             renderer.flush_cadence();
         }
         self.audio.set_paused(self.paused_at.is_some())?;

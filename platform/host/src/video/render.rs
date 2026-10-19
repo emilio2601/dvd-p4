@@ -92,13 +92,14 @@ const BLIT: &str = r"
     FRAGMENT_IN vec2 v_tex_coord;
     uniform sampler2D raster;
     uniform sampler2D dvd_overlay;
+    uniform bool composite_overlay;
     uniform vec2 output_size;
     uniform vec2 source_size;
     uniform vec4 viewport;
     void main() {
         vec3 rgb = SAMPLE(raster, vec2(v_tex_coord.x, 1.0 - v_tex_coord.y)).rgb;
         vec2 uv = (v_tex_coord * output_size - viewport.xy) / viewport.zw;
-        if (uv.x >= 0.0 && uv.x < 1.0 && uv.y >= 0.0 && uv.y < 1.0) {
+        if (composite_overlay && uv.x >= 0.0 && uv.x < 1.0 && uv.y >= 0.0 && uv.y < 1.0) {
             uv = clamp(uv, 0.5 / source_size, vec2(1.0) - 0.5 / source_size);
             vec4 overlay = SAMPLE(dvd_overlay, uv);
             rgb = mix(rgb, overlay.rgb, overlay.a);
