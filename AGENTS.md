@@ -55,9 +55,11 @@ Use the `dvd-p4-docs` skill for cleanup passes when it is available.
 
 ## Checks
 
-Use focused checks during iteration. Run the listed full checks once at
-final handoff for code changes. Repeat only when later changes invalidate
-results or a failure needs investigation.
+Use targeted checks by default, including at final handoff. Choose tests,
+lint, and build checks for the affected code and its direct consumers.
+Run the listed full checks only for broad changes or when Emilio asks.
+Repeat checks only when later changes invalidate results or a failure
+needs investigation.
 
 Root:
 
