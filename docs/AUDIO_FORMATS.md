@@ -1,18 +1,15 @@
 # Audio formats
 
-Portable `dvd-lpcm`, `ac3`, `mp2`, and `dts` crates use `no_std`.
-Platforms own I/O, allocation, clocks, and gain. P4 sends 48 kHz S16LE
-for AC-3, DTS Core, and MP2; LPCM keeps its source rate and width.
-A six-channel AC-3, DTS Core, or LPCM source uses six-channel output with
-a compatible host format and speaker map; other P4 routes use stereo.
-Local playback also maps AC-3 and DTS Core to six channels.
+`dvd-lpcm`, `ac3`, `mp2`, and `dts` are `no_std`; platforms own I/O,
+allocation, clocks, and gain. P4 emits 48 kHz S16LE for AC-3/DTS/MP2;
+LPCM retains source rate/width. Six-channel AC-3/DTS/LPCM uses a compatible
+host format and speaker map; other P4 routes use stereo. Local playback
+also maps AC-3/DTS to six channels.
 
-The [PCM link](COMPANION.md) accepts 44.1, 48, or 96 kHz, one to eight
-channels, and S16LE or S24LE. The host opens the exact rate and channel
-count and preserves S24 precision in 32-bit or floating-point output.
-A 20-bit source uses S24LE with four zero low bits. Stereo LPCM output
-folds center and LFE to both sides and surrounds to their side with
-fixed-point weights.
+[PCM wire formats](COMPANION.md): 44.1/48/96 kHz, 1–8 channels, S16LE/S24LE.
+Host devices must match rate/count. S24 precision survives 32-bit or float
+output; 20-bit samples use four zero low bits. Stereo LPCM folds center/LFE
+to both sides and surrounds to their side with fixed-point weights.
 
 ## DTS Core
 
@@ -37,8 +34,10 @@ and D129 symbol +37 use [V1.2.1 (2002-12)](https://multimedia.cx/mirror/dts2.pdf
 D.5.11–D.5.12. `tools/dts/generate-fixtures.sh` and
 `tools/dts/generate-feature-frames.py` create test frames. Commands and
 versions are in `testdata/dts/manifest.json` and
-`testdata/dts/feature-manifest.json`. `sh tools/dts/compare-pcm.sh` compares
-PCM with FFmpeg. `python3 tools/dts/generate-dvd.py` creates
+`testdata/dts/feature-manifest.json`. Routine tests compare per-channel PCM
+in both synthesis precisions. `python3 tools/dts/pcm-oracle.py` reproduces
+the sample oracle with FFmpeg 9.0.2; `sh tools/dts/compare-pcm.sh` checks full
+waveforms. `python3 tools/dts/generate-dvd.py` creates
 `work/dts-dvd/dts.iso`; test with `target/release/dvd-p4-host decode-dvd
 work/dts-dvd/dts.iso` or `play iso:work/dts-dvd/dts.iso`.
 

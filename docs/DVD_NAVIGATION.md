@@ -1,7 +1,6 @@
 # DVD formats and navigation
 
-Portable `udf`, `mpeg-ps`, `dvd-ifo`, `dvd-menu`, and `cea608` read a bounded
-DVD-Video subset; platforms own I/O, buffers, clocks, input, and rendering.
+Portable crates read a bounded DVD-Video subset; platforms own I/O and output.
 The [DVD-Book exception](PROVENANCE.md) applies to DVD Specifications for
 Read-Only Disc, Part 3: Video Specifications, Version 1.14.
 
@@ -26,16 +25,17 @@ Part 3 7.1–7.2, 8.4.2, 10.2, 10.5–10.6 and Part 4 7.1–7.3,
 8.5–8.6, 14.1, 14.4, 14.6, 14.9, 14.14. ECMA TR/71, first edition
 (1998-02), names the DVD UDF Bridge basis.
 
-`dvd-p4-mpeg-ps` reads MPEG-2 packs, system/packet units, program end, PES
-headers, 33-bit PTS/DTS, video IDs, `private_stream_1`, and MPEG audio
-IDs `0xc0..=0xdf`. It skips bounded `private_stream_2`, padding, maps, and
-directories. Zero PES length and units above 65,541 bytes fail. Arbitrary
-input chunks yield borrowed events. `VideoPtsAssociator` binds PES PTS to
-picture-start offset across I/P/B reordering. A sequence or GOP header can
-open the unit. A second PTS before picture start fails; a full table evicts
-its lowest-offset entry and infers that picture's time. Source:
-[ITU-T H.222.0 (2014-10)](https://www.itu.int/rec/T-REC-H.222.0-201410-S/en),
-2.4.3.6–2.4.3.7 and 2.5.3.1–2.5.3.7.
+`mpeg-ps` reads MPEG-2 packs, system units, PES, program end, video,
+`private_stream_1`, audio 0xc0–0xdf and 33-bit PTS/DTS. It skips
+`private_stream_2`, padding, maps, directories. Zero PES length or units
+above 65,541 bytes fail. Chunks yield borrowed events. `VideoPtsAssociator`
+binds PTS by picture offset and the PES with its first prefix byte.
+Two PTS before a picture fail. Full tables evict the lowest
+offset and infer its time. [H.222.0 (2014-10)](https://www.itu.int/rec/T-REC-H.222.0-201410-S/en),
+2.4.3.6–2.4.3.7, 2.5.3.1–2.5.3.7.
+
+P4 sets startup PTS from NAV PTM (DVDInfo PCI_GI 0x0c,
+PCI link, accessed 2026-10-12). PES PTS has priority; seek/resync clears it.
 
 ## IFO sources and direct titles
 
@@ -73,100 +73,243 @@ packet formats.
 
 ## Menus and commands
 
-`play iso:IMAGE.iso` and `play DRIVE` follow first-play; `--first-play`
-requests it explicitly. `--title`, `--chapter`, and `--end-chapter` select
-direct entry. [Microsoft DVD Basics](https://learn.microsoft.com/en-us/windows/win32/directshow/dvd-basics)
-(accessed 2026-09-29) describes menu/title domains. Controls are arrows, pointer, Enter, M root-menu call with title resume,
-and Escape. A title-set menu call keeps playback if the menu is absent.
-The navigator runs first-play, buttons, stream selection, and menu/title
-returns. VM types 0–3 include NOP, Goto, Break, Exit, title/menu jumps and
-calls, PGC/program/cell/chapter links, resume, stream/highlight selection,
-register moves, arithmetic, and comparisons. It rejects swap, random, counter mode, timers, parental
-operations, and combined types 4–6. Each table has a 1,024-instruction
-budget; command-only navigation has 128 transitions. On failure, registers
-keep their values.
+`play iso:IMAGE.iso` and `play DRIVE` follow first-play. `--title`,
+`--chapter`, and `--end-chapter` select direct entry. The host selects
+English or the first disc language. Routes support sequential cells,
+video-only cells, silent menus, stills, and loops. Missing audio packets do
+not imply incomplete audio frames. Selected packets must remain valid.
+[Microsoft DVD Basics](https://learn.microsoft.com/en-us/windows/win32/directshow/dvd-basics)
+(accessed 2026-09-29) describes menu and title domains.
 
-The host selects English or the first disc language. Routes support
-sequential cells, silent menus, stills, loops. Menu video is 720x480 or
-720x576; 4:3/16:9 viewports transform video, overlays, button bounds.
-Menus use native NAV groups and full overlay coordinates. NAV sector,
-VOB/cell IDs must match IFO; highlight times precede NAV timestamp wrap.
-Transitions advance the epoch.
+VM types 0–3 support NOP, Goto, Break, Exit, jumps/calls, PGC/program/cell/
+chapter links, resume, stream/highlight selection, register moves,
+arithmetic, RND, and comparisons. Swap, counter mode, timers, and combined
+types 4–6 fail. Each table permits 1,024 instructions; command-only
+navigation permits 128 transitions. Rejection restores registers, position,
+and resume state. Unsupported actions report the feature, PGC, and command
+number. The window shows `Unsupported DVD action`; P4 retains the picture
+and accepts input. Metadata and I/O errors remain errors.
 
-SourceForge PGC labels still time at `0xA2` and playback mode at `0xA3`;
-dvdauthor 0.7.2 places infinite still `0xFF` at `0xA3`. The project infers
-still time at `0xA3` and mode at `0xA2`. Still zero ends at once; 255 holds.
-P4 accepts arrows, pointer hover/click, Enter, `button N` (1–36), and
-M or `menu` for root-menu calls. It follows active NAV links and bounds;
-[menu messages](COMPANION.md) carry state and highlight changes. Activation
-waits 120 ms unpaused. Root-menu calls interrupt title read-ahead and keep
-the resume position. Host IFO cache holds 32 MiB. P4 uses 2 MiB
-sector-rounded PSRAM allocations, least-recent eviction, and 32 MiB
-retained handles; failed reads or drive changes clear the cache.
-Host decode holds 16 events; the window holds 32 pictures and 64 NAV/SPU
-events of each kind.
+### Button numbering
+
+Apple, *DVD Studio Pro 4.1 User Manual*, chapter 7 p.248, “Number Pad” and
+“Btn Offset,” and chapter 9 p.329 define numeric selection
+([manual](https://www.spectacle.co.uk/uploads/other%20media/Manual_DVD_Studio_Pro_4.pdf),
+accessed 2026-10-09). DVDInfo PCI/HLI, HLI_GI and BTN_IT (no revision,
+accessed 2026-10-09), calls the offset `btn_sn`. Apple resolves that
+ambiguous label.
+Numeric selection requires `1 <= user_number - offset <= numeric_count`
+and a local ID within the button count. Offsets are 0–255; local IDs are
+1–36; user numbers are 1–291 (`u16`). Invalid input leaves selection intact.
+Arrow links, pointer hits, VM highlights, and forced selections use local
+IDs. Highlight status 1 installs a mapping, 2 keeps it, and 3 changes only
+commands. A numeric count above the button count fails parsing.
+
+Enter digits and press Enter to select/activate. Navigation, pointer input,
+and route changes clear the entry. Proxy input `number N` uses the offset;
+`button N` selects local ID 1–36. Input obeys time, pause, pending-action,
+and UOP checks. Activation highlights for 120 ms of unpaused time.
+M/`menu` calls the root menu and keeps title resume position. An absent
+menu leaves title playback active. Active title buttons take priority over
+chapter arrow keys. Escape closes playback.
+
+`tools/menus/button-fixtures.py --check` verifies independent sectors in
+`testdata/generated/nav/buttons.bin` (Python 3.10+). The optional read-only
+check needs CSS plus `DVDP4_BUTTON_DEVICE`, `DVDP4_BUTTON_SET`, and
+comma-separated `DVDP4_BUTTON_PGCS`. Limits: 64 routes, 60 pictures and
+60 seconds per route; no decoded output is saved.
+
+```sh
+cargo test --locked -p dvd-p4-host --bin dvd-p4-host \
+  local_drive_numeric_menu_pages -- --ignored --nocapture
+```
+
+`tools/dvd/check-button-numbering.py` checks its diagnostic log.
+See [audit](DVD_AUDIT.md) for inventory and bounded route probes.
+
+### Navigation operands and sources
+
+RND operation 8 follows DVDInfo `vmi.html`, SET table, and Apple manual
+chapter 14, “Creating Scripts,” “Randomly Playing Tracks” (accessed
+2026-10-09). For positive source N, the result is 1–N. Zero fails without
+state changes. DVD-lab Pro 2
+[Operators](https://www.mediachance.com/dvdlab/helppro2/vm_operators.htm)
+describes 0–N instead; Apple and checked nonzero disc choices support the
+selected range. The platform supplies a seed; the VM owns no clock or I/O.
+
+DVDInfo `vmi.html` Types 0/2 and `sprm.html` registers 1–3/13 (no revision,
+accessed 2026-10-09) define stream and parental operands. `SetTmpPML`
+accepts levels 1–8, raises SPRM 13 when needed, and jumps to the table line.
+Policy retains higher access, including 15 (unrestricted), without prompts.
+Conditions still apply. Supporting sources:
+[Microsoft AcceptParentalLevelChange, Remarks](https://learn.microsoft.com/en-us/windows/win32/api/strmif/nf-strmif-idvdcontrol2-acceptparentallevelchange)
+(2023-07-27, accessed 2026-10-09), and
+[US20050047756A1](https://patents.google.com/patent/US20050047756A1/en)
+(2005-03-03), “Mechanism for Coordinating Minimum Parental Level Branching,”
+which cites DVD-Video Book §4.6.4.1.
+
+MMC-4 rev.5 §§6.27.3.2/6.33.3.6 define prohibited-region masks. DVDInfo
+`ifo.html` VMG category and `sprm.html` SPRM 20 (accessed 2026-10-09)
+define the IFO mask and enabled-player bits. Before first-play the platform
+selects one compatible region, constrained by an enforcing drive. It never
+writes the drive region. Region-free discs retain a valid player default.
+
+Read-only VM probes allow 16 manager completions and 1,024 table steps:
+
+```sh
+cargo run -p dvd-p4-host --release --locked --example vm_diagnose -- /dev/sr0 menu:6 7 0
+```
+
+Arguments are domain (`manager`, `menu:N`, `title:N`), PGC, and table
+(0 pre, 1 post, 2 cell). Overrides such as `14=2,s13=8` affect only probes.
+Pre-table probes check rollback; they do not prove interactive reachability.
+With `DVDP4_MENU_ISO`, test rejection recovery with:
+
+```sh
+cargo test -p dvd-p4-host --test p4_engine generated_p4_unsupported_action_accepts_the_next_button_without_replay -- --ignored
+```
+
+### Angles, stills, and storage
+
+Fixed angles follow DVDInfo `pgc.html` cell playback and `dsi_pkt.html`
+SML_PBI (no revision, accessed 2026-10-09). `SetSTN` selects angle 1–9;
+an absent angle fails. The planner follows same-angle DSI ILVU pointers
+in playback and pre-roll. Each pointer must advance within the VOB extent;
+VOB/cell IDs, VOBU ends, and ILVU ends must agree. Live angle switching is
+unsupported. The cache holds 8,192 units, drops entries when full, and
+clears on disc-generation or extent changes. A traversal allows 65,536
+NAV visits, including hits. `tools/menus/angle-fixtures.py` generates
+independent NAV fixtures.
+
+An ILVU can cross an IFO cell boundary: this is an inference from SML_PBI
+and a disc check. Unit_End without Unit_Start can begin a cell. The planner
+validates the full ILVU against the VOB extent, clips reads to the cell end,
+and starts the next cell at its IFO first sector. The fixture covers this.
+
+DVDInfo DSI_GI `vobu_1stref_ea`, `vobu_2ndref_ea`, `vobu_3rdref_ea`
+(accessed 2026-10-10) are relative to the NAV sector; zero means absent.
+The first identifies the last I-picture sector. One reference is a still
+candidate. At that boundary the decoder can release a complete frame
+I-picture with temporal reference zero, keeping references and byte offsets.
+Other pictures retain normal ordering. H.262 (02/2000), 6.3.9 and 7.12,
+define temporal reference and output. No player source was used.
+`tools/menus/still-fixtures.py --check` reproduces the synthetic boundaries.
+
+DVDInfo PGC labels still time at `0xA2` and mode at `0xA3`; dvdauthor 0.7.2
+emits infinite still `0xFF` at `0xA3`. The project uses still at `0xA3` and
+mode at `0xA2`. Still 0 ends; 255 holds. `LinkTopCell` restarts the cell
+without PGC pre-commands. `LinkNextPG`/`LinkPrevPG` use the program map;
+the disc supplies wraparound. Missing relative programs fail. Title links
+update chapter and SPRM 6/7 before commands. Source: DVDInfo
+[VM Link subset](https://dvd.sourceforge.net/dvdinfo/vmi.html), no edition,
+accessed 2026-10-16. These operations add no playback buffers.
+
+`--end-chapter` limits the title after pre-commands and ends before the
+next chapter's completion commands. Leaving the title ends playback;
+invalid limits fail. Chapter labels follow the PGC map after angle skips.
+P4 keeps one epoch for same-PGC AC-3/silent cells and fixed angles when
+output formats match. NAV PTM (`0x0c`/`0x10`) maps clock resets. AC-3 clips
+overlaps under 32 ms; other PTS jumps fail. Commands and stills end routes.
+
+Menu video is 720x480/576. Video, overlays, and pointer coordinates share
+4:3/16:9 viewports. H.262 (02/2000), second edition, §§6.3.3/6.3.6 define
+display rectangles and exact sample aspect. NAV addresses and VOB/cell IDs
+must match IFO; highlight times precede wrap.
+
+Host IFO cache: 32 MiB. P4: 2 MiB sector-rounded PSRAM allocations,
+least-recent eviction, 32 MiB retained handles. Read errors/drive changes
+clear caches. Host decode holds 16 events; the window holds 32 pictures and
+64 NAV/SPU events each. Wire messages are in [Companion](COMPANION.md).
 
 ## Subpictures and captions
 
-SPU bitmap overlays hold SPUH, four-colour runs, controls, palette/alpha,
-and field offsets. Assembly limits: 53,220 bytes, 256 control blocks;
-command 07 regional colour fails. Coordinate ends are inclusive.
-SourceForge's “small endian” description puts the least-significant byte
-last; generated streams confirm big-endian words.
-SPRM 2 bit 6 controls normal visibility. Forced SPU stays visible; this
-agrees with `spumux` 0.7.2 [options](https://dvdauthor.sourceforge.net/doc/spumux.html)
-(`force`, `start`/`end`, accessed 2026-09-18). SPRM 2 value 62 means no
-stream; 63 is rejected. On a local menu, S cycles mapped tracks and T toggles
-normal visibility. A track change restarts at the played position and
-rebuilds active overlays during pre-roll.
+SPU overlays contain SPUH, four-colour runs, controls, palette/alpha, and
+field offsets. Limits: 53,220 bytes and 256 control blocks. Command 07
+regional colour fails. Coordinate ends are inclusive. DVDInfo's “small
+endian” wording puts the least-significant byte last; generated streams
+confirm big-endian words.
 
-GOP caption display, commands, and parity use FCC
-[47 CFR 15.119 (2011)](https://www.govinfo.gov/content/pkg/CFR-2011-title47-vol1/pdf/CFR-2011-title47-vol1-sec15-119.pdf),
-(d)–(j). DVD wrapper substitutes (accessed 2026-09-18) are McPoodle,
+SPRM 2 bit 6 controls normal visibility; forced SPU remains visible.
+This agrees with spumux 0.7.2 [force/start/end options](https://dvdauthor.sourceforge.net/doc/spumux.html)
+(accessed 2026-09-18). SPRM 2 value 62 means no stream; 63 fails. S cycles
+mapped tracks; T toggles normal visibility. Track changes restart at the
+played position and restore overlays during pre-roll.
+
+Caption display, commands, and parity follow
+[FCC 47 CFR 15.119 (2011)](https://www.govinfo.gov/content/pkg/CFR-2011-title47-vol1/pdf/CFR-2011-title47-vol1-sec15-119.pdf),
+(d)–(j). DVD wrapper substitutes are McPoodle
 [SCC Format](https://www.geocities.ws/mcpoodle43/SCC_TOOLS/DOCS/SCC_FORMAT.HTML),
 “Placement and Format of DVD Closed Caption User Data Packets,” and
-PixelTools, [Closed Captioning Insertion](https://www.pixeltools.com/tech-tip-closed-captioning-existing.html),
-“DVD Field 1 and DVD Field 2.” McPoodle prose says 16 rows, but its table
-and FCC give 15; the project uses 15x32. Wrapper accepts `43 43 01 F8`,
-ordered field tags, count, a truncated final segment, and zero padding; it
-rejects both fields tagged `FF`. Unknown user data is ignored; malformed
-recognized packets fail local decode.
+PixelTools [DVD Field 1 and DVD Field 2](https://www.pixeltools.com/tech-tip-closed-captioning-existing.html)
+(accessed 2026-09-18). McPoodle prose says 16 rows; its table and FCC say
+15. The project uses 15x32.
 
-The core holds CC1–CC4 memories, PAC/tab positions, duplicate controls,
-pop-on, paint-on, roll-up, erase, backspace, and attributes. Bad parity is
-dropped; text/XDS is suppressed. Picture-offset segments run in display
-order before picture drops. Caption timing is 29.97 fps; each field is displayed once. Other timing
-clears memories while A/V continues. C cycles off/CC1–CC4.
-Restart keeps selection and clears memories. `DVDP4_CC_FONT` sets a TrueType
-font. Host renders 15x32; P4 sends complete snapshots. Captions and
-subpictures can coexist.
+McPoodle's [alternate published copy](https://www.theneitherworld.com/mcpoodle/SCC_TOOLS/DOCS/SCC_FORMAT.HTML),
+same section (no revision, accessed 2026-10-09), defines five-bit pair count
+in bits 1–5, extra field in bit 0, reserved bit 6, and starting field bit 7.
+It also permits all-`FF` capture tags. The Geocities copy instead describes
+a four-bit count and truncated final field. Checked disc metadata agrees
+with the alternate copy; publication order is unknown. A discovery search
+returned prohibited implementation snippets; they were excluded. No
+implementation page was opened. These are syntax/authoring inputs.
+
+The parser accepts `43 43 01 F8`, at most 63 field entries, alternating
+`FF`/`FE` tags or all `FF`, and zero padding. Reserved bits, other tags,
+short packets, and nonzero padding fail. Unknown user data is ignored.
+Malformed recognized captions clear memories and disable captions for the
+route; A/V continues. The portable parser still returns its checked error.
+
+The scheduler records display-field counts by temporal reference and
+consumes words in display order, including repeated fields and commands
+before skipped leading pictures. H.262 (02/2000), second edition,
+§§6.3.12/7.12 define cadence. Exact rational 59.94 Hz field timing avoids
+90 kHz rounding errors for three-field pictures. Missing earlier timing
+in a partial seek GOP waits for the next complete GOP. Pre-roll updates
+memories before the presentation gate; trailing excess entries are discarded.
+Other field timebases clear memories while A/V continues.
+
+CC1–CC4 support PAC/tab, duplicate controls, pop-on, paint-on, roll-up,
+erase, backspace, and attributes. Drop bad parity; suppress text/XDS.
+Process each word once before picture dropping. Render one final snapshot
+per picture, not intra-picture changes. C selects off/CC1–CC4;
+`DVDP4_CC_FONT` selects a TrueType font. Restart keeps selection and clears
+memories. P4 sends complete snapshots; SPU can coexist.
+
+`tools/menus/caption-fixtures.py` (Python 3.10+) independently generates
+`testdata/generated/captions/`. [Testing](TESTING.md) gives syntax,
+repeated-field, display-order, and generated-disc/pre-roll checks.
+
+`platform/host/examples/caption_diagnose.rs` reads at most 8,192 sectors
+from one VOB and prints wrapper/timing metadata without caption words.
+Optional libdvdcss/ffprobe binaries are black-box oracles; media stays in
+memory. With a privately supplied player key:
+
+```sh
+DVDCSS_CACHE=off DVD_P4_CSS_ORACLE_LIB=/path/to/libdvdcss.so.2 DVD_P4_DVD_FFPROBE=/path/to/ffprobe cargo run -p dvd-p4-host --release --locked --example caption_diagnose -- /dev/sr0 VTS_06_1.VOB 9095 949
+```
 
 ## Pause, seek, and tracks
 
-[Controls](../README.md#controls) keep queued media and epoch on pause;
-paused seek shows one frame. Title search follows PGC/NAV masks; menu time
-search fails. UOP pause and
-chapter/time masks are `0x80000` and `0x20` from
+[Controls](../README.md#controls) retain queued media and epoch on pause.
+Paused seek shows one frame. PGC/NAV masks govern title searches; menu time
+search fails. UOP pause/chapter-time masks `0x80000`/`0x20` follow
 [Microsoft VALID_UOP_FLAG](https://learn.microsoft.com/en-us/windows/win32/api/strmif/ne-strmif-valid_uop_flag)
-(updated 2024-02-22). NAV uses PCI/DSI sources above; closed GOP uses
-H.262 (02/2000) 6.2.2.4, 6.3.8.
+(2024-02-22). Closed GOP follows H.262 (02/2000), 6.2.2.4/6.3.8.
+[Seeking](SEEKING.md) defines scans, pre-roll, time maps, fallback, and cancellation.
 
-[DVD time search](SEEKING.md) covers safe-GOP scans, pre-roll, time maps,
-scan windows, fallback, and cancellation. Pre-roll drops early pictures and
-trims PCM at the selected rate's sample boundary. Live seek starts with
-empty overlays; exact seek restores earlier captions and subpictures. Host storage permits 65,536 NAV
-entries, 16 MiB subtitle units, and 4 MiB video units. P4 permits 65,536
-NAV entries, 1 MiB selected subtitle bytes, 4,096 subtitle records, and
-64 KiB video units. Host and P4 VOB reads use 32 sectors per request; P4
-NAV scans use 16. P4 keys its PSRAM index by drive generation, VOB extents, cells, physical
-subtitle stream. Failed reads clear the generation; selection restarts
-keep the index.
+Pre-roll drops early pictures and trims PCM at the selected sample rate.
+Live seek starts with empty overlays; exact seek restores captions and SPU.
+Host limits: 65,536 NAV entries, 16 MiB subtitle units, 4 MiB video units.
+P4 limits: 65,536 NAV entries, 1 MiB selected subtitle bytes, 4,096 subtitle
+records, 64 KiB video units. Host/P4 VOB reads use 32 sectors; P4 NAV scans
+use 16. P4 keys its PSRAM index by drive generation, VOB extents, cells,
+and physical subtitle stream. Read failure clears the generation; track
+restarts retain the index.
 
-Audio and subtitle switches use the played position from a fresh host
-clock. Audio restarts through route-clamped seek and keeps pause state;
-before an audio anchor it starts at route beginning. Clock correlation uses
-90 kHz PTS; trimming uses the selected PCM rate. The optional
-`generated_time_seeks_match_linear_video_audio_and_subtitles` test with
-`DVDP4_SEEK_ISO` compares video/subtitle hashes and PCM count to linear
-decode. AC-3 permits at most eight S16 levels peak difference from restarted
-dither (ETSI TS 102 366 V1.4.1, 6.3.4); LPCM permits none.
+Track changes use a fresh host clock's played position, route-clamped seek,
+and the existing pause state. Before an audio anchor they start at the route
+beginning. Correlation uses 90 kHz PTS; trimming uses PCM rate. With
+`DVDP4_SEEK_ISO`, `generated_time_seeks_match_linear_video_audio_and_subtitles`
+compares video/subtitle hashes and PCM counts against linear decode. AC-3
+allows eight S16 levels of restarted-dither peak error (ETSI TS 102 366
+V1.4.1, 6.3.4); LPCM allows none.

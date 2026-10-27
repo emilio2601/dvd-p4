@@ -6,6 +6,16 @@ with empty overlays. Exact decode restores selected subpictures from the
 route prefix and starts at title beginning for declared or found captions.
 Caption flags are bits 7/6 of VTS video-attribute byte `0x201`.
 
+For a fixed angle, time probes ignore NAV packets from other angle cells.
+The planner resolves selected spans within the local restart window before
+the seek scan, with at most 8,192 spans. Exact subtitle history and the
+fallback index can require a full prefix or route scan. Playback and pre-roll resolve one unit at a time.
+The audio-end scan parses only selected VOBUs. Its byte offsets count the
+physical cell ranges, including other-angle gaps and repeated cells.
+See [angle syntax, cache, and limits](DVD_NAVIGATION.md). Live angle changes are
+unsupported. P4 navigation routes retain their existing menu and resume
+controls; user time-seek controls for those routes remain unsupported.
+
 ## Sources and time map
 
 The [DVD-Book exception](PROVENANCE.md) applies to the unavailable DVD

@@ -25,7 +25,7 @@ and observed behavior. DVD, player, and codec implementation source is prohibite
 - Each format module cites specification, edition, and clauses in its design
   note: `docs/MPEG2.md`, `docs/AUDIO_FORMATS.md`,
   `docs/DVD_NAVIGATION.md`, and `docs/COMPANION.md`.
-- Test manifests tag manual/tool-generated sources with applicable fields.
+- Fixture catalogs or manifests identify manual and tool-generated sources.
 - Records identify implementation sources and reproducible fixture generators.
   Generated fixtures name generator, required tool versions, and command.
   Automated checks must verify stored digests. Prose and manual test records

@@ -22,6 +22,15 @@ Clause 8 takes precedence; 3.24 defines a coded picture.
 Visible 4:2:0 traversal uses 6.1.1.2, 6.1.1.8, and 6.1.3. SHA-256 follows
 NIST FIPS 180-4.
 
+Presentation aspect follows §6.3.3, Table 6-3, and §6.3.6. For a declared
+display rectangle, the full-frame aspect is the header display aspect times
+`coded_width / display_width` times `display_height / coded_height`.
+The shared platform calculation uses reduced exact fractions. Square samples
+use the coded dimensions. Without a display rectangle, the header aspect
+applies. For example, a 720×480 coded frame with 4:3 display aspect and a
+540×480 display rectangle has full-frame aspect 16:9. Independent numeric
+tests cover these cases and invalid dimensions.
+
 ## Streaming and transaction boundary
 
 The decoder accepts arbitrary chunks and reports the consumed prefix.
@@ -35,6 +44,11 @@ from the next uncovered macroblock; Table 8-5 requires complete coverage.
 Decode validates drafts before commit. A picture ends at a non-slice start
 code or clean EOF after complete syntax/coverage. Clean EOF ends the
 sequence; early EOF fails.
+
+`release_intra_picture` accepts a container-confirmed picture end. It checks
+full slice coverage and releases only a frame I-picture with temporal reference
+zero. References and byte offsets survive; EOF does not repeat the picture.
+See [DVD still boundaries](DVD_NAVIGATION.md#menus-and-commands).
 
 ## Quantization and coefficients
 

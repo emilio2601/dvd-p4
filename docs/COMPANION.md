@@ -1,11 +1,9 @@
 # Host companion
 
-`dvd-p4-host` supplies drive I/O, clocks, A/V output, and USB CDC recovery
-for P4 DVD decoding. `MmcTransport` accesses the drive; `AudioSink` and
-`VideoSink` deliver output. `iso:PATH` contains a positive whole number of
-2,048-byte sectors. Host and P4 releases must match. See
-[navigation](DVD_NAVIGATION.md) for routes and [audio formats](AUDIO_FORMATS.md)
-for tracks.
+`dvd-p4-host` supplies drive I/O, clocks, A/V output, and CDC recovery.
+`iso:PATH` must contain a positive whole number of 2,048-byte sectors.
+Host/P4 releases must match. See [navigation](DVD_NAVIGATION.md) and
+[audio formats](AUDIO_FORMATS.md).
 
 ## Wire protocol
 
@@ -41,7 +39,7 @@ The 16-byte header is:
 | `40h` | CREDIT | Receiver returns storage capacity |
 | `41h` | CLOCK | Audio epoch, sample rate, rendered sample position, monotonic ns, queued frames, underruns |
 | `42h` | END_STREAM | Drains a normal epoch |
-| `43h` | VIDEO_CLOCK | Host to P4. END, id zero. 20 bytes: epoch u32 at 0, PTS u64 at 4 (90 kHz), monotonic ns u64 at 12. Supplies time before an audio anchor; pause holds PTS. Stale epoch ignored; future epoch or regression fails |
+| `43h` | VIDEO_CLOCK | Host to P4. END, id zero. 20 bytes: epoch u32 at 0, PTS u64 at 4 (90 kHz), monotonic ns u64 at 12. Supplies time before an audio anchor and during an empty PCM interval with video backpressure; pause holds PTS. Stale epoch ignored; future epoch or regression fails |
 | `50h` | SELECT_CHAPTER | END set, strictly increasing nonzero request id. Title u16, chapter u16; both one-based |
 | `51h` | SELECTION_RESULT | END. Matching id, zero at setup. Epoch u32, title/chapter/count u16, applied u8 (0 rejected, 1 applied), reserved u8 zero. With first-play, count zero identifies a navigator route |
 | `52h` | SET_PAUSED | END set, increasing nonzero control id. Current epoch u32, paused u8 (0 resume, 1 pause), three zero bytes |
@@ -54,8 +52,8 @@ The 16-byte header is:
 | `59h` | SUBTITLE_SELECTION_RESULT | END. Matching id, zero at setup. Epoch u32, track u16, applied u8, zero u8, mask u32, four zero bytes. Track zero requires mask zero |
 | `5ah` | SET_OVERLAY_STATE | END set, nonzero control id. Epoch u32, caption channel u8 (0=off, 1..4=CC1..CC4), normal subtitles u8 (0 or 1), two zero bytes |
 | `5bh` | OVERLAY_STATE | END set. Matching control id, or zero after configuration. Same eight-byte payload as SET_OVERLAY_STATE |
-| `5ch` | NAV_INPUT | Host to P4. END, increasing nonzero control id. 12 bytes: epoch u32, action/button u8, source x/y u16, two reserved zero bytes. Actions: 1–4 up/down/left/right, 5 activate selection, 6 select/activate button 1–36, 7 point, 8 point/activate, 9 root menu. Button applies to 6, coordinates to 7–8; unused fields zero |
-| `5dh` | MENU_STATE | P4 to host. END, id zero. Eight bytes: epoch u32, menu domain/waiting/NAV count/selection u8. Sent at setup, selection change, and still entry; waiting suspends the host silence watchdog |
+| `5ch` | NAV_INPUT | Host to P4. END, increasing nonzero control id. 12 bytes: epoch u32, action/button u8, source x/y u16, two reserved zero bytes. Actions: 1–4 up/down/left/right, 5 activate selection, 6 select/activate local button 1–36, 7 point, 8 point/activate, 9 root menu, 10 numeric select/activate. For action 10, x holds user number 1–291 as little-endian u16; button and y are zero. The receiver applies the active menu offset and numeric limit. Unused fields are zero. Update host and firmware together |
+| `5dh` | MENU_STATE | P4 to host. END, id zero. Eight bytes: epoch u32, domain flags/waiting/NAV count/selection u8. Domain flags: bit 0 menu input (includes title buttons), bit 1 unsupported action; other bits zero. Sent at setup, selection change, still entry, and rejected action. Waiting suspends the host silence watchdog. Rejected actions retain the picture and input session. Update both peers |
 | `5eh` | MENU_OVERLAY | P4 to host, id zero. Chunk prefix: epoch u32, rectangle x/y/width/height u16, offset u32, forced-display u8, three reserved zero bytes; then cropped straight-alpha RGBA. Contiguous offsets, final END. Zero rectangle with END clears overlay. Host updates the last displayed picture after queued pictures drain |
 | `7fh` | ERROR | END set. code u16, reserved u16, optional UTF-8 text |
 
@@ -78,7 +76,8 @@ in two seconds end the session. Bad OVERLAY_REUSE drops the picture;
 OVERLAY_REFRESH precedes credit return and requests the next full rectangle.
 A blank overlay clears the base.
 
-NAV_INPUT uses the video epoch. P4 checks NAV links, bounds, and UOPs;
+NAV_INPUT uses the video epoch. Old-epoch input consumes its control ID
+but does not act; future epochs and repeated IDs fail. P4 checks NAV links, bounds, and UOPs;
 updates the selection VM register; highlights activation for 120 ms; then
 runs the button command. Root-menu calls interrupt title read-ahead and
 keep resume position. First-play negotiates feature bits 4 and 5 together.
@@ -100,7 +99,9 @@ BENCH times CPU0 with at most 1 MiB. Input is an MPEG-2
 
 `dvd-p4-mmc` uses `no_std` for CDBs, completions, drive probes, and
 2,048-byte reads. Commands: INQUIRY, TEST UNIT READY, REQUEST SENSE, READ
-CAPACITY, READ (12). `MmcTransport` allows one live call with CDBs up to
+CAPACITY, READ (12), CSS REPORT KEY, SEND KEY, and READ DISC STRUCTURE.
+[CSS.md](CSS.md) defines key supply, authentication, and encrypted-ISO limits.
+CSS uses the existing MMC data directions and frames. `MmcTransport` allows one live call with CDBs up to
 16 bytes. Probe permits four consecutive UNIT ATTENTION reports, then
 requires type 5, removable media, 2,048-byte blocks. Reads use at most
 32 sectors (64 KiB), below Linux usb-storage's 240-sector limit. Nonzero
@@ -123,7 +124,8 @@ The backend checks sense length, status, and residual. macOS uses IOKit;
 
 One reader accepts frames, one writer sends, one worker runs SCSI.
 Rendered audio times video; silent routes use a pause-aware video clock.
-Underruns hold media time. Video timing covers queue/display. Session
+Queued PCM underruns hold media time. Empty PCM with blocked video uses
+a provisional video clock. Video timing covers queue/display. Session
 limits: 15 seconds of media silence, 10 seconds awaiting an owed frame,
 eight resynchronizations in ten seconds. Recovery resets parsers/codecs at
 the next sequence header. Fatal errors end the DTR generation; P4 drains
@@ -150,12 +152,7 @@ One video credit covers pixels, captions, overlay. Captions render above
 DVD overlays; forced overlays stay visible with normal subtitles hidden.
 SET_OVERLAY_STATE/OVERLAY_STATE keep preferences across restarts.
 
-## P4 status and provenance
-
-Physical LPCM checks covered pause, seek, selection rejection, and title
-end. Generated AC-3, silent, caption, and subtitle routes have host/board
-checks. [Testing](TESTING.md) covers early-audio-end credit. AC-3 starvation
-and upstream framing need further checks.
+## Platform sources
 
 CDC follows ESP-IDF v6.1 `tusb_serial_device`, pinned `esp_tinyusb` 2.2.1
 (`platform/esp32p4/components_esp32p4.lock`), and USB CDC PSTN 1.2

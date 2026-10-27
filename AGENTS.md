@@ -31,6 +31,28 @@ Read `docs/PROVENANCE.md` before media, codec, filesystem, or DVD work.
 - Document current behavior, commands, limits, and non-obvious
   decisions. Remove duplicate explanations and project history.
 
+## Documentation budget
+
+The maintained guides have a combined limit of 106,496 UTF-8 bytes (104 KiB).
+The existing set has an allowance of 88,718 bytes. This includes an additional 8,192 bytes
+for `docs/DVD_NAVIGATION.md` and 8,192 bytes for `docs/TESTING.md`, for
+navigation source references and reproducible display/playback commands.
+Historical run narratives and repeated descriptions are removed first.
+`docs/CSS.md` has 9,586 bytes. `docs/DVD_AUDIT.md` has 8,192 bytes for the
+read-only audit commands, report format, and limits. The total increase is
+24,576 bytes over the prior 81,920-byte limit. Other allowances do not change.
+
+The existing set is `README.md`, `platform/esp32p4/README.md`, and these
+files under `docs/`: `ARCHITECTURE.md`, `AUDIO_FORMATS.md`, `COMPANION.md`,
+`DVD_NAVIGATION.md`, `MPEG2.md`, `PROVENANCE.md`, `SEEKING.md`, `TESTING.md`.
+Agent instructions, skills, and the uncommitted `docs/USB_PLAYBACK_THROUGHPUT.md`
+experiment notes are outside this count.
+
+A distinct topic can have a new guide. Choose its allowance before drafting
+and record the corresponding total increase here. Existing guides keep their
+budget. Remove repeated content and history before increasing an allowance.
+Use the `dvd-p4-docs` skill for cleanup passes when it is available.
+
 ## Checks
 
 Use focused checks during iteration. Run the listed full checks once at

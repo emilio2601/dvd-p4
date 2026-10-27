@@ -10,8 +10,8 @@ This Rust `std` package targets `riscv32imafc-esp-espidf`. Run Cargo from
 `.cargo/config.toml` sets `build-std = ["std", "panic_abort"]`, ESP-IDF
 v6.1, `ldproxy`, and the target. `sdkconfig.defaults` sets board options.
 The rev-3.1 module has a 400 MHz CPU, 16 MiB flash, and 32 MiB x16
-Hex-PSRAM at 250 MHz. The main stack is 64 KiB; the factory partition is
-1,500 KiB at `0x10000`. Decode runs on CPU0, USB on CPU1. Frame and stream
+Hex-PSRAM at 250 MHz. Main and link stacks are 64 KiB; the factory partition is
+2 MiB at `0x10000`. Decode runs on CPU0, USB on CPU1. Frame and stream
 buffers request `MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT`. UART0 carries console
 and logs. Its worker uses a 4 KiB PSRAM stack and four 512-byte records.
 Progress appears every 300 pictures; `AV_COMPLETE` and memory totals appear
@@ -65,13 +65,13 @@ sudo /tmp/dvd-p4-host serve \
   /dev/bsg/1:0:0:0
 ```
 
-`playback-proxy` mounts UDF, checks IFO routes, maps VOB addresses, and
-plays LPCM, AC-3, MPEG-1 Layer II, or DTS Core with search, pause, tracks,
-captions, and overlays. Routes stop at cell/VOB bounds; limits are 2 MiB per
-IFO and 1,024 chapters. Video is visible YUV420 under credit. Below queued
-audio levels of 6,000/12,000/24,000 frames, the link sends one picture in
-four/three/two; above that or on silent routes it sends all. Disc reads and
-PCM have priority. Rendered audio times video.
+`playback-proxy` resolves UDF/IFO/VOB routes and decodes LPCM, AC-3, MP2,
+and DTS with pause, search, tracks, captions, and overlays. Limits: cell/VOB
+bounds, 2 MiB per IFO, 1,024 chapters. Video uses credited visible YUV420.
+Before PCM, after audio EOF, with empty audio queues, or on silent routes,
+send all pictures. Otherwise, below 6,000/12,000/24,000 queued audio frames,
+send one picture in four/three/two; above these levels send all. Reads and
+PCM have priority; rendered audio times video.
 
 ```sh
 cargo build --release --locked --features playback-proxy
@@ -81,12 +81,16 @@ XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=wayland-kiosk \
   --title 1 --chapter 9
 ```
 
-The host follows first-play by default. Standard input accepts `chapter N`,
-`audio N`, `subtitle N`, `seek SECONDS`, `pause`, `resume`, `cc N`,
-`subtitles on/off`, `up`, `down`, `left`, `right`, `menu`, `point X Y`,
-`click X Y`, `enter`, and `button N`. Window arrows/pointer select menu
-buttons, Enter activates selection, and M calls the root menu. See
-[navigation](../../docs/DVD_NAVIGATION.md). Rejected selections keep the route.
+The host follows first-play. Controls and numeric/local button semantics
+are in [navigation](../../docs/DVD_NAVIGATION.md). Rejected selections retain
+the route. Direct-title mode rejects PGC commands (`NavigationCommands`);
+use menus for them. Time seeks require linear routes. Live angle switching
+is unsupported. `play iso:/path/to/test.iso --p4 usb` tests owned media.
+
+Video/overlay scratch, CSS state, and AC-3 packet storage use PSRAM.
+Default allocations below 16 KiB prefer internal RAM; PSRAM is the fallback.
+A 32 KiB internal/DMA reserve supports system allocations.
+The menu queue holds 64 NAV packets, including updates after a still picture.
 Media failure retries after two seconds; stalled writes end after ten.
 The firmware accepts another session after completion or link failure;
 CDC session-end waits are bounded at three seconds. Update host and firmware
@@ -119,11 +123,26 @@ H.262 (02/2000) clauses 4.1, 6.1.3, 6.2.5–6.2.6, 6.3.10–6.3.11,
 B.3–B.4, B.9–B.10, B.12–B.16 govern those kernels.
 
 Q15 IDCT and quantization follow the [decoder equations](../../docs/MPEG2.md).
-128-bit loads require 16-byte alignment. Oracle checks cover
-8,707 IDCT blocks, 3,968 quantization cases, and 123 motion cases. Tested two-tap interpolation is
+128-bit loads require 16-byte alignment. Two-tap interpolation is
 `ceil((a+b)/2) = (a|b)-((a^b)>>1)`; diagonal is `(a+b+c+d+2)>>2`.
 Primary VLC uses eight DC/ten AC bits, then scalar reads for long codes.
-Tests cover every two-byte value at eight alignments. USB reads 10,000-byte
-chunks with assembly storage for crossing start codes. Hot PIE helpers use
-internal memory. At 400 MHz CPU/250 MHz PSRAM, targets are about 35 buffered
-frames/s and 30 frames/s over USB.
+USB reads 10,000-byte
+chunks with assembly storage for crossing start codes. Hot PIE helpers use internal memory.
+
+## CSS playback
+
+[CSS.md](../../docs/CSS.md) defines key supply and supported acquisition.
+Firmware accepts `DVD_P4_CSS_TITLE_KEYS`, `DVD_P4_CSS_DISC_KEY`, and
+`DVD_P4_CSS_PLAYER_KEY` at build time. Host runtime variables do not set
+firmware keys. Encrypted ISOs require supplied title-key sector intervals.
+Use a private player-key file without key values in command arguments:
+
+```sh
+python3 scripts/build-css.py --player-key-file ~/Documents/css.txt -- \
+  --release --locked --features playback-proxy,css-benchmark
+```
+
+The file has one key per nonempty line: ten hex digits or five hex bytes.
+`--player-index N` selects a zero-based entry; the default is 0.
+The image contains that credential. Keep the image outside Git.
+[Testing](../../docs/TESTING.md) defines playback checks and limits.
