@@ -161,6 +161,7 @@ impl CodedSubframe {
                     let transition = side.transitions[ch][band];
                     let scale_slot =
                         usize::from(transition != 0 && subsubframe >= usize::from(transition));
+                    #[allow(clippy::cast_precision_loss)] // D.1 scales are below 2^23.
                     let factor = if allocation == 0 {
                         0.0
                     } else {
@@ -177,7 +178,10 @@ impl CodedSubframe {
                                 .iter(),
                         )
                     {
-                        *out = (index as Sample) * factor;
+                        // Parsed direct indexes use at most 23 bits.
+                        #[allow(clippy::cast_precision_loss)]
+                        let sample = index as Sample;
+                        *out = sample * factor;
                     }
                 }
                 let predictor = if side.predictor_modes[ch][band] {
@@ -211,6 +215,7 @@ impl CodedSubframe {
                     usize::from(self.vq_indices[ch][band].ok_or(QuantError::MissingVectorIndex)?);
                 let scale_index =
                     side.scale_indices[ch][band][0].ok_or(QuantError::MissingScale)?;
+                #[allow(clippy::cast_precision_loss)] // D.1 scales are below 2^23.
                 let scale = quant_tables::scale(channel.scale_codebook, scale_index)
                     .ok_or(QuantError::InvalidScale)? as Sample
                     / 16.0;

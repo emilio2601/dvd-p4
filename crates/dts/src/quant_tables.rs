@@ -47,6 +47,7 @@ const JOINT_SCALE: [f64; 129] = [
     39.8107,
 ];
 
+#[allow(clippy::cast_possible_truncation)] // D.3 coefficients use the synthesis precision.
 pub(crate) fn joint_scale(index: u8) -> Option<Sample> {
     JOINT_SCALE
         .get(usize::from(index))
@@ -61,6 +62,7 @@ pub(crate) fn scale(codebook: u8, index: u8) -> Option<u32> {
     }
 }
 
+#[allow(clippy::cast_precision_loss)] // D.2 integers are below 2^23; conversion is exact.
 pub(crate) fn step(allocation: u8) -> Option<Sample> {
     LOSSY_STEP_Q22
         .get(usize::from(allocation))

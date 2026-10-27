@@ -38,8 +38,8 @@ fn inverse_reference(
     }
 }
 
-// Both precisions use the same transform order. The scalar f64 path remains
-// the default and the independent direct-sum oracle remains below cfg(test).
+// Both precisions use the same transform order. The f64 kernel and independent
+// direct-sum oracle compile only in tests.
 macro_rules! synthesis_kernel {
     ($scalar:ty) => {
         // Unnormalized radix-2 inverse DFT with positive-angle roots.
@@ -231,13 +231,12 @@ macro_rules! synthesis_kernel {
     };
 }
 
-#[cfg(any(not(feature = "f32-synthesis"), test))]
+#[cfg(test)]
 mod scalar {
     use crate::numeric::{LONG_COS, LONG_SIN, ROOT_COS, ROOT_SIN, SHORT_COS, SHORT_SIN, WINDOW};
     synthesis_kernel!(f64);
 }
 
-#[cfg(any(feature = "f32-synthesis", test))]
 mod single {
     #[allow(clippy::cast_possible_truncation)]
     const fn narrow<const N: usize>(source: &[f64; N]) -> [f32; N] {
@@ -259,10 +258,7 @@ mod single {
     synthesis_kernel!(f32);
 }
 
-#[cfg(feature = "f32-synthesis")]
 type DelaySample = f32;
-#[cfg(not(feature = "f32-synthesis"))]
-type DelaySample = f64;
 
 #[allow(clippy::cast_possible_truncation)]
 pub(crate) fn transform(
@@ -271,10 +267,7 @@ pub(crate) fn transform(
     delay: &mut [DelaySample; 256],
     output: &mut [f32; 256],
 ) {
-    #[cfg(feature = "f32-synthesis")]
     single::transform_with(coeff, short, delay, output, single::inverse);
-    #[cfg(not(feature = "f32-synthesis"))]
-    scalar::transform_with(coeff, short, delay, output, scalar::inverse);
 }
 
 #[cfg(test)]

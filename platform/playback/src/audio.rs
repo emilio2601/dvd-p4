@@ -1222,14 +1222,7 @@ where
             let convert = if self.output_channels == 6 {
                 surround
             } else {
-                #[cfg(feature = "f32-downmix")]
-                {
-                    downmix_f32
-                }
-                #[cfg(not(feature = "f32-downmix"))]
-                {
-                    downmix
-                }
+                downmix_f32
             };
             #[cfg(feature = "ac3-profile")]
             let convert_started = Instant::now();
@@ -1390,7 +1383,7 @@ fn downmix_weights(format: AudioFormat, mix: MixMetadata) -> [[f64; 6]; 2] {
     weights
 }
 
-#[cfg(any(not(feature = "f32-downmix"), test))]
+#[cfg(test)]
 fn downmix(format: AudioFormat, mix: MixMetadata, native: &[f32], output: &mut [u8]) {
     let weights = downmix_weights(format, mix);
     for (index, frame) in native.chunks_exact(format.channels()).enumerate() {
@@ -1409,7 +1402,6 @@ fn downmix(format: AudioFormat, mix: MixMetadata, native: &[f32], output: &mut [
     }
 }
 
-#[cfg(any(feature = "f32-downmix", test))]
 #[allow(clippy::cast_possible_truncation)]
 fn downmix_f32(format: AudioFormat, mix: MixMetadata, native: &[f32], output: &mut [u8]) {
     let weights = downmix_weights(format, mix).map(|row| row.map(|weight| weight as f32));

@@ -13,10 +13,7 @@ mod bits;
 mod decoder;
 mod mantissa;
 mod synthesis;
-#[cfg(feature = "f32-synthesis")]
 pub(crate) type Coefficient = f32;
-#[cfg(not(feature = "f32-synthesis"))]
-pub(crate) type Coefficient = f64;
 // Generated trigonometric samples retain the generator's numeric precision.
 #[allow(
     clippy::unreadable_literal,

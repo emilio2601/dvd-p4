@@ -1,12 +1,6 @@
 //! Scalar 32-band QMF from ETSI TS 102 114 V1.4.1, C.2.5 and D.8.
 
-#[cfg(not(feature = "f32-synthesis"))]
-use crate::cosine_tables::COSINE_MODULATION;
-#[cfg(feature = "f32-synthesis")]
 use crate::cosine_tables::COSINE_MODULATION_F32 as COSINE_MODULATION;
-#[cfg(not(feature = "f32-synthesis"))]
-use crate::filter_tables;
-#[cfg(feature = "f32-synthesis")]
 use crate::filter_tables_f32 as filter_tables;
 use crate::{CodedSubframe, CoreHeader, MAX_PRIMARY_CHANNELS, Sample, quant_tables};
 
@@ -119,6 +113,7 @@ impl Synthesis {
         let index = coded
             .lfe_scale_index
             .ok_or(SynthesisError::InvalidLfeScale)?;
+        #[allow(clippy::cast_precision_loss)] // D.1 scales are below 2^23.
         let scale =
             quant_tables::scale(6, index).ok_or(SynthesisError::InvalidLfeScale)? as Sample * 0.035;
         for (n, &sample) in coded.lfe_samples[..count].iter().enumerate() {

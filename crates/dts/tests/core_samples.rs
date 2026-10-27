@@ -14,7 +14,6 @@ fn sha256(bytes: &[u8]) -> String {
 }
 
 #[test]
-#[allow(clippy::useless_conversion)] // Sample is f64 or f32, depending on the feature.
 #[allow(clippy::large_stack_arrays, clippy::too_many_lines)] // Fixed Core workspaces and three direct cases.
 fn generated_streams_match_independent_per_channel_pcm() {
     let reference = include_bytes!("../../../testdata/dts/pcm-oracle.f32le");
@@ -27,13 +26,8 @@ fn generated_streams_match_independent_per_channel_pcm() {
         .0
         .iter()
         .map(|&bytes| f64::from(f32::from_le_bytes(bytes)));
-    // Both paths use the same independent samples. The f32 path has extra
-    // rounding from its narrower coefficients and synthesis accumulation.
-    let tolerance = if cfg!(feature = "f32-synthesis") {
-        5e-6
-    } else {
-        4e-6
-    };
+    // Retain the existing f32 bound against independent PCM samples.
+    let tolerance = 5e-6;
     for (name, bytes, digest, channels, frame_count) in [
         (
             "stereo48",

@@ -13,10 +13,7 @@ pub const SAMPLES_PER_FRAME: usize = 1536;
 pub const MAX_CHANNELS: usize = 6;
 const LFE: usize = 5;
 const COUPLING: usize = 6;
-#[cfg(feature = "f32-synthesis")]
 type DelaySample = f32;
-#[cfg(not(feature = "f32-synthesis"))]
-type DelaySample = f64;
 
 /// A deterministic decoding failure. Output and persistent state are unchanged.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -542,17 +539,10 @@ impl FrameState {
                     for band in 0..self.bands {
                         let exp = small(bits, 4)?;
                         let mantissa = bits.read(4)?;
-                        #[cfg(feature = "f32-synthesis")]
                         let fraction = if exp == 15 {
                             f32::from(mantissa) / 16.0
                         } else {
                             f32::from(mantissa + 16) / 32.0
-                        };
-                        #[cfg(not(feature = "f32-synthesis"))]
-                        let fraction = if exp == 15 {
-                            f64::from(mantissa) / 16.0
-                        } else {
-                            f64::from(mantissa + 16) / 32.0
                         };
                         self.coordinates[ch][band] = fraction * mantissa::scale(exp + master) * 8.0;
                     }

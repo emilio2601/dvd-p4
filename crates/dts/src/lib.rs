@@ -11,7 +11,6 @@ mod coding;
 pub use coding::{ChannelHeader, CoreHeader, HeaderError, MAX_PRIMARY_CHANNELS};
 mod cosine_tables;
 mod filter_tables;
-#[cfg(feature = "f32-synthesis")]
 mod filter_tables_f32 {
     pub(crate) use crate::filter_tables::{
         LFE_64_F32 as LFE_64, LFE_128_F32 as LFE_128, NONPERFECT_QMF_F32 as NONPERFECT_QMF,
@@ -32,14 +31,9 @@ mod synthesis;
 pub use synthesis::{Synthesis, SynthesisError};
 
 /// Scalar sample type used by Core reconstruction and synthesis.
-#[cfg(feature = "f32-synthesis")]
 pub type Sample = f32;
-/// Double-precision reference sample type.
-#[cfg(not(feature = "f32-synthesis"))]
-pub type Sample = f64;
 
-#[cfg(feature = "f32-synthesis")]
-#[allow(clippy::cast_possible_truncation)] // The P4 deliberately narrows reference coefficients.
+#[allow(clippy::cast_possible_truncation)] // Synthesis uses narrowed reference coefficients.
 pub(crate) const fn narrow<const N: usize>(source: &[f64; N]) -> [f32; N] {
     let mut result = [0.0; N];
     let mut index = 0;

@@ -7,7 +7,6 @@ publish.workspace = true
 
 [features]
 ac3-profile = ["dvd-p4-ac3/profile"]
-f32-downmix = []
 
 [dependencies]
 dvd-p4-ac3 = { path = "../../crates/ac3" }

@@ -552,5 +552,4 @@ pub(crate) const COSINE_MODULATION: [f64; 544] = [
     -1.8128013059429965e-1,
 ];
 
-#[cfg(feature = "f32-synthesis")]
 pub(crate) const COSINE_MODULATION_F32: [f32; 544] = crate::narrow(&COSINE_MODULATION);

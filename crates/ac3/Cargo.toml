@@ -9,6 +9,4 @@ publish.workspace = true
 workspace = true
 
 [features]
-default = []
-f32-synthesis = []
 profile = []

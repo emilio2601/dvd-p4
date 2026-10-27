@@ -17,7 +17,7 @@ coded picture order, and header/pixel/error expectations. Comments name
 recipes or versioned generator commands. Tests verify the catalog and stream
 partitions; a host bytewise case checks the `Read` adapter.
 
-DTS tests check digests and per-channel PCM in both precisions.
+DTS tests check digests and per-channel PCM against the independent oracle.
 `tools/dts/pcm-oracle.py --write` replaces sampled oracle files; reproduction
 commands are in [audio formats](AUDIO_FORMATS.md).
 
@@ -175,7 +175,7 @@ Check early audio EOF under video-credit backpressure:
 
 ```sh
 python3 tools/menus/generate.py /private/tmp/dvd-p4-session-tail --linear --audio-seconds 0.25
-DVDP4_TAIL_ISO=/private/tmp/dvd-p4-session-tail/menus.iso cargo test -p dvd-p4-host --release --test p4_engine --features dvd-p4-ac3/f32-synthesis --locked generated_p4_audio_end_releases_long_video_tail -- --ignored --nocapture
+DVDP4_TAIL_ISO=/private/tmp/dvd-p4-session-tail/menus.iso cargo test -p dvd-p4-host --release --test p4_engine --locked generated_p4_audio_end_releases_long_video_tail -- --ignored --nocapture
 ```
 
 Require 180 pictures and 12,288 audio frames within 60 seconds. One run
@@ -184,7 +184,7 @@ clear/encrypted pixels and PCM across two device borrows:
 
 ```sh
 python3 tools/css/generate.py --encrypt-iso /private/tmp/dvd-p4-session-tail/menus.iso /private/tmp/dvd-p4-session-tail/encrypted.iso
-DVDP4_TAIL_ISO=/private/tmp/dvd-p4-session-tail/menus.iso DVDP4_CSS_ISO=/private/tmp/dvd-p4-session-tail/encrypted.iso cargo test -p dvd-p4-host --release --test p4_engine --features dvd-p4-ac3/f32-synthesis --locked generated_p4_supplied_key_playback_matches_clear_route_across_restarts -- --ignored
+DVDP4_TAIL_ISO=/private/tmp/dvd-p4-session-tail/menus.iso DVDP4_CSS_ISO=/private/tmp/dvd-p4-session-tail/encrypted.iso cargo test -p dvd-p4-host --release --test p4_engine --locked generated_p4_supplied_key_playback_matches_clear_route_across_restarts -- --ignored
 ```
 
 `python3 tools/menus/still-fixtures.py --check` verifies synthetic DSI

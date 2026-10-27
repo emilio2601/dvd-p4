@@ -1,18 +1,6 @@
 //! Mantissa reconstruction, ETSI TS 102 366 V1.4.1, 6.3.
 use crate::{Coefficient, DecodeError, bits::Bits};
 
-#[cfg(not(feature = "f32-synthesis"))]
-#[allow(clippy::cast_precision_loss)] // All call sites use N <= 15.
-const fn quantizer<const N: usize>() -> [Coefficient; N] {
-    let mut values = [0.0; N];
-    let mut code = 0;
-    while code < N {
-        values[code] = (2.0 * code as f64 - (N - 1) as f64) / N as f64;
-        code += 1;
-    }
-    values
-}
-#[cfg(feature = "f32-synthesis")]
 #[allow(clippy::cast_precision_loss)] // All call sites use N <= 15.
 const fn quantizer<const N: usize>() -> [Coefficient; N] {
     let mut values = [0.0; N];
@@ -38,14 +26,7 @@ pub(crate) struct Groups {
 
 pub(crate) fn scale(exponent: u8) -> Coefficient {
     // Exact for the bounded exponents of coefficients and coordinates.
-    #[cfg(feature = "f32-synthesis")]
-    {
-        f32::from_bits(u32::from(127 - u16::from(exponent)) << 23)
-    }
-    #[cfg(not(feature = "f32-synthesis"))]
-    {
-        f64::from_bits(u64::from(1023 - u16::from(exponent)) << 52)
-    }
+    f32::from_bits(u32::from(127 - u16::from(exponent)) << 23)
 }
 
 pub(crate) fn noise(state: &mut u32) -> Coefficient {
@@ -54,16 +35,9 @@ pub(crate) fn noise(state: &mut u32) -> Coefficient {
     *state ^= *state << 13;
     *state ^= *state >> 17;
     *state ^= *state << 5;
-    #[cfg(feature = "f32-synthesis")]
-    {
-        #[allow(clippy::cast_precision_loss)]
-        let value = *state as f32;
-        (value * (1.0 / 2_147_483_648.0) - 1.0) * core::f32::consts::FRAC_1_SQRT_2
-    }
-    #[cfg(not(feature = "f32-synthesis"))]
-    {
-        (f64::from(*state) / 4_294_967_296.0 * 2.0 - 1.0) * core::f64::consts::FRAC_1_SQRT_2
-    }
+    #[allow(clippy::cast_precision_loss)]
+    let value = *state as f32;
+    (value * (1.0 / 2_147_483_648.0) - 1.0) * core::f32::consts::FRAC_1_SQRT_2
 }
 
 impl Groups {
@@ -118,18 +92,10 @@ impl Groups {
                     code
                 };
                 // A power-of-two scale is exact in binary floating point.
-                #[cfg(feature = "f32-synthesis")]
-                {
-                    #[allow(clippy::cast_precision_loss)]
-                    let value = signed as f32;
-                    let scale = f32::from_bits((128 - u32::try_from(width).unwrap()) << 23);
-                    return Ok(value * scale);
-                }
-                #[cfg(not(feature = "f32-synthesis"))]
-                {
-                    let scale = f64::from_bits((1024 - width as u64) << 52);
-                    return Ok(f64::from(signed) * scale);
-                }
+                #[allow(clippy::cast_precision_loss)]
+                let value = signed as f32;
+                let scale = f32::from_bits((128 - u32::try_from(width).unwrap()) << 23);
+                return Ok(value * scale);
             }
         };
         if code >= levels {
@@ -164,16 +130,11 @@ mod tests {
             (15, &QUANT15[..]),
         ] {
             for (code, &value) in values.iter().enumerate() {
-                #[cfg(feature = "f32-synthesis")]
                 let reference = {
                     let code = f32::from(u16::try_from(code).unwrap());
                     let levels = f32::from(u16::try_from(levels).unwrap());
                     (2.0 * code - (levels - 1.0)) / levels
                 };
-                #[cfg(not(feature = "f32-synthesis"))]
-                let reference = (2.0 * f64::from(u32::try_from(code).unwrap())
-                    - f64::from(levels - 1))
-                    / f64::from(levels);
                 assert_eq!(value.to_bits(), reference.to_bits());
             }
         }
@@ -212,12 +173,7 @@ mod tests {
             (2, 2.0 / 5.0),
         ] {
             let value = groups.read(&mut bits, bap).unwrap();
-            let tolerance = if cfg!(feature = "f32-synthesis") {
-                1e-7
-            } else {
-                1e-12
-            };
-            assert!((value - expected).abs() < tolerance);
+            assert!((value - expected).abs() < 1e-7);
         }
         assert_eq!(bits.position, 19);
     }

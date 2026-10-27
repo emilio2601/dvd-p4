@@ -19,9 +19,8 @@ hold fewer. The packet reader joins PES fragments and keeps first-frame
 PTS. IFO mode 6 maps to `0x88..=0x8f`. Scalar decode handles direct, block,
 and Huffman codes; ADPCM, VQ, joint and sum/difference subbands; 32-band
 synthesis; and LFE. The host emits S16LE for arrangements 0–15 with matching
-IFO count and removes termination deficit samples. `f32-synthesis` selects
-`f32` synthesis on host and P4; the crate default is `f64`.
-P4 uses PSRAM and gives PCM priority.
+IFO count and removes termination deficit samples. All targets use `f32`
+synthesis. P4 uses PSRAM and gives PCM priority.
 
 IFO accepts one to eight speakers (ETSI Table 5-4). Six-channel mapping
 splits speakers across two positions at −3 dB each. Dialogue/primary gains
@@ -36,7 +35,7 @@ D.5.11–D.5.12. `tools/dts/generate-fixtures.sh` and
 `tools/dts/generate-feature-frames.py` create test frames. Commands and
 versions are in `testdata/dts/manifest.json` and
 `testdata/dts/feature-manifest.json`. Routine tests compare per-channel PCM
-in both synthesis precisions. `python3 tools/dts/pcm-oracle.py` reproduces
+with the independent oracle. `python3 tools/dts/pcm-oracle.py` reproduces
 the sample oracle with FFmpeg 9.0.2; `sh tools/dts/compare-pcm.sh` checks full
 waveforms. `python3 tools/dts/generate-dvd.py` creates
 `work/dts-dvd/dts.iso`; test with `target/release/dvd-p4-host decode-dvd
@@ -127,12 +126,13 @@ order: 0 Ch1/Ch2; 1 C; 2 L/R; 3 L/C/R; 4 L/R/S; 5 L/C/R/S; 6 L/R/Ls/Rs;
 7 L/C/R/Ls/Rs; LFE last. Workspace <80 KiB, state <13 KiB, output at most
 9,216 `f32` values.
 
-The scalar radix-2 inverse FFT uses `f64` on host and `f32-synthesis` on
-P4. An independent direct `f64` sum checks coefficients and overlap:
+The scalar radix-2 inverse FFT uses `f32` on all targets. An independent
+direct `f64` sum checks coefficients and overlap:
 2,048 blocks, peak PCM error at most 1/131072, overlap error 4e-6.
 Allocation reuse requires matching prior-block inputs and resets each frame.
-`testdata/ac3/manifest.json` records fixtures. `f32-downmix` differs from
-`f64` by at most two S16 levels across channel modes and LFE states.
+`testdata/ac3/manifest.json` records fixtures. All targets use `f32` downmix.
+Tests permit at most two S16 levels of difference from the `f64` reference
+across channel modes and LFE states. PCM need not be bit-identical.
 
 DVD AC-3 substreams start with four private-stream bytes. Sources (accessed
 2026-09-18) are Courtier-Dutton's
