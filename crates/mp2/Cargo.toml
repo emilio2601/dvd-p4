@@ -6,9 +6,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [features]
-fast-synthesis = []
 profile = []
-ring-history = []
 
 [lints]
 workspace = true

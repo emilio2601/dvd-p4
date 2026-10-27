@@ -25,7 +25,6 @@ pub struct DecodedFrame {
 /// Persistent synthesis history. The caller selects its storage location.
 pub struct Decoder {
     history: [[f32; 1024]; MAX_CHANNELS],
-    #[cfg(feature = "ring-history")]
     history_head: [usize; MAX_CHANNELS],
     format: Option<(u32, usize)>,
     #[cfg(feature = "profile")]
@@ -63,7 +62,6 @@ impl Decoder {
     pub const fn new() -> Self {
         Self {
             history: [[0.0; 1024]; MAX_CHANNELS],
-            #[cfg(feature = "ring-history")]
             history_head: [0; MAX_CHANNELS],
             format: None,
             #[cfg(feature = "profile")]
@@ -94,7 +92,6 @@ impl Decoder {
     /// Clear the filter history after a seek or format change.
     pub fn reset(&mut self) {
         self.history.fill([0.0; 1024]);
-        #[cfg(feature = "ring-history")]
         self.history_head.fill(0);
         self.format = None;
         #[cfg(feature = "profile")]
@@ -146,7 +143,6 @@ impl Decoder {
                     input,
                     &mut self.history[channel],
                     &mut pcm,
-                    #[cfg(feature = "ring-history")]
                     &mut self.history_head[channel],
                     #[cfg(feature = "profile")]
                     clock,
