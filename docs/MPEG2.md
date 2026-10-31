@@ -78,10 +78,12 @@ round halves away from zero, clamp to `[-256,255]`. Absolute row sum is at
 most 22,161,411; `[-2048,2047]` coefficients bound the accumulator at
 `1,005,830,425,622,366,208`, with `i64` rounding room.
 `B[7-x][u]=(-1)^u*B[x][u]` gives mirrored `even±odd` outputs in the same
-accumulator order. `InverseDctKernel` must match all 64 scalar samples;
-P4 PIE stays in the platform crate.
+accumulator order. `InverseDctKernel` must match all 64 scalar samples.
+AArch64 playback uses NEON Q15 IDCT, motion prediction, and residual
+addition. Other host targets use scalar Q22. Platform crates own architecture
+code; tests compare each kernel with its scalar contract.
 
-Opt-in Q15 shifts horizontally by 14 to signed Q1 `i16`, vertically by 18;
+Q15 shifts horizontally by 14 to signed Q1 `i16`, vertically by 18;
 rounds halves away from zero; clamps to `[-256,255]`. Row sum 173,136 bounds
 the horizontal pass at 354,582,528 before shift, 21,642 after. Vertical bound:
 3,747,009,312; SIMD uses 64-bit lanes. Tests compare 1,024 dense blocks with

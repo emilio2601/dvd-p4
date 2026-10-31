@@ -12,6 +12,8 @@ pub mod drive;
 pub mod image_drive;
 mod io_retry;
 pub mod link;
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+mod neon;
 pub mod playback;
 mod presentation_clock;
 pub mod usb;

@@ -14,6 +14,11 @@ use dvd_p4_player_core::decode_budget::{DecodeBudgetSummary, DecodeBudgetWindow,
 
 use crate::{HostFrame, HostFrameStore, io_retry::read_retrying_interrupted};
 
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+use crate::neon::{NeonMotionCompensation as HostMotion, NeonQ15InverseDct as HostIdct};
+#[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+use dvd_p4_mpeg2::{ScalarInverseDct as HostIdct, ScalarMotionCompensation as HostMotion};
+
 /// One owned decoded picture produced by the host frame store.
 pub type HostDecodedFrame = DecodedFrame<HostFrame>;
 /// One ordered decoder event produced with host-owned frame handles.
@@ -32,17 +37,26 @@ pub struct DecodeReport {
 
 /// Host video decoder driven by elementary-stream payloads from a demuxer.
 pub struct IncrementalVideoDecoder {
-    decoder: Mpeg2Decoder<HostFrameStore, HostFrameBudgetProfiler>,
+    decoder: Mpeg2Decoder<
+        HostFrameStore,
+        HostFrameBudgetProfiler,
+        HostIdct,
+        dvd_p4_mpeg2::ScalarInverseQuantization,
+        HostMotion,
+    >,
     report: DecodeReport,
 }
 
 impl Default for IncrementalVideoDecoder {
     fn default() -> Self {
         Self {
-            decoder: Mpeg2Decoder::new_profiled(
+            decoder: Mpeg2Decoder::new_profiled_with_all_kernels(
                 DecodeLimits::default(),
                 HostFrameStore,
                 HostFrameBudgetProfiler::default(),
+                HostIdct,
+                dvd_p4_mpeg2::ScalarInverseQuantization,
+                HostMotion,
             ),
             report: DecodeReport::default(),
         }
@@ -406,8 +420,18 @@ pub(crate) fn visible_sample_count(layout: FrameLayout) -> u64 {
     luma + 2 * chroma
 }
 
-fn push_and_emit<Profiler: DecodeProfiler>(
-    decoder: &mut Mpeg2Decoder<HostFrameStore, Profiler>,
+fn push_and_emit<
+    Profiler: DecodeProfiler,
+    Idct: dvd_p4_mpeg2::InverseDctKernel,
+    Motion: dvd_p4_mpeg2::MotionCompensationKernel,
+>(
+    decoder: &mut Mpeg2Decoder<
+        HostFrameStore,
+        Profiler,
+        Idct,
+        dvd_p4_mpeg2::ScalarInverseQuantization,
+        Motion,
+    >,
     bytes: &[u8],
     report: &mut DecodeReport,
     emit: &mut impl FnMut(HostVideoEvent) -> io::Result<()>,
@@ -429,8 +453,18 @@ fn push_and_emit<Profiler: DecodeProfiler>(
     }
 }
 
-fn finish_and_emit<Profiler: DecodeProfiler>(
-    decoder: &mut Mpeg2Decoder<HostFrameStore, Profiler>,
+fn finish_and_emit<
+    Profiler: DecodeProfiler,
+    Idct: dvd_p4_mpeg2::InverseDctKernel,
+    Motion: dvd_p4_mpeg2::MotionCompensationKernel,
+>(
+    decoder: &mut Mpeg2Decoder<
+        HostFrameStore,
+        Profiler,
+        Idct,
+        dvd_p4_mpeg2::ScalarInverseQuantization,
+        Motion,
+    >,
     report: &mut DecodeReport,
     emit: &mut impl FnMut(HostVideoEvent) -> io::Result<()>,
 ) -> Result<(), HostDecodeError> {
