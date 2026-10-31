@@ -1363,6 +1363,8 @@ impl Player {
 
     fn present(&mut self, picture: &Picture, window: &glium::winit::window::Window) -> Result<()> {
         self.configure_renderer(picture, window)?;
+        // Include this picture's caption changes in its first scheduled field.
+        self.redraw_menu()?;
         let renderer = self.renderer.as_mut().ok_or("renderer unavailable")?;
         renderer.present_cadenced(picture.frame, &picture.pixels, picture.cadence)?;
         self.chapter = picture.chapter;

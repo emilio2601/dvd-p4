@@ -173,7 +173,10 @@ impl Player {
                 )?;
             }
             renderer.set_dvd_overlay(&pixels)?;
-            if self.has_picture {
+            // Moving video composites this upload in its next scheduled swap.
+            // An extra swap here consumes a native field slot and delays video.
+            // Paused pictures and completed still menus have no scheduled swap.
+            if self.has_picture && (self.paused_at.is_some() || self.finished) {
                 renderer.redraw()?;
             }
         }
