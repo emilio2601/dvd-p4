@@ -342,7 +342,7 @@ pub(crate) fn decode_cached(
             if hash {
                 ps_digest.update(&input[..bytes]);
             }
-            streams.push_to(&mut parser, &input[..bytes], observer)?;
+            streams.push_dvd_blocks(&mut parser, &input[..bytes], observer)?;
             sector += u64::from(count);
             sectors += u64::from(count);
         }
@@ -526,7 +526,7 @@ pub(crate) fn decode_route_cached_udf(
                         };
                     observer.nav(nav)?;
                 }
-                streams.push_to(&mut parser, block, observer)?;
+                streams.push_dvd_blocks(&mut parser, block, observer)?;
                 if single_reference_end.is_some_and(|last| u64::from(last) == sector + n as u64) {
                     streams
                         .video
@@ -692,6 +692,30 @@ impl Streams {
     #[cfg(test)]
     fn push(&mut self, parser: &mut ProgramStreamParser<'_>, bytes: &[u8]) -> Result<()> {
         self.push_to(parser, bytes, &mut ())
+    }
+
+    // DVDInfo PCI_GI 0x0c supplies the first presentation time when leading
+    // pictures have no PES PTS. Read NAV in stream order, before video starts.
+    fn push_dvd_blocks(
+        &mut self,
+        parser: &mut ProgramStreamParser<'_>,
+        bytes: &[u8],
+        observer: &mut dyn Observer,
+    ) -> Result<()> {
+        if self.video_bytes != 0 {
+            return self.push_to(parser, bytes, observer);
+        }
+        for block in bytes.chunks(2048) {
+            if self.video_bytes == 0
+                && block.len() == 2048
+                && let Some(nav) = dvd_p4_dvd_menu::nav::Nav::sector(block).map_err(invalid)?
+            {
+                self.output.timeline =
+                    VideoTimeline::with_initial_pts(u64::from(nav.start)).map_err(invalid)?;
+            }
+            self.push_to(parser, block, observer)?;
+        }
+        Ok(())
     }
 
     fn push_to(
@@ -1014,6 +1038,62 @@ mod stream_tests {
             fixture::gray_lpcm(fixture::CASES[1]),
             fixture::expected_pcm(fixture::CASES[1]),
         )
+    }
+
+    fn startup_frame_pts(batches: impl IntoIterator<Item = Vec<u8>>) -> super::Result<Vec<u64>> {
+        #[derive(Default)]
+        struct Capture(Vec<u64>);
+        impl Observer for Capture {
+            fn video(
+                &mut self,
+                frame: HostDecodedFrame,
+                pts: VideoTimestamp,
+                _: u16,
+            ) -> io::Result<()> {
+                assert_eq!(pts.duration_90khz, 3600);
+                let mut pixels = Vec::new();
+                write_visible_frame(&mut pixels, frame.layout, frame.frame.as_ref())?;
+                assert!(pixels.iter().all(|&sample| sample == 128));
+                self.0.push(pts.pts_90khz);
+                Ok(())
+            }
+        }
+        let mut streams = Streams::with_output(None, false, 2)?;
+        let mut storage = vec![0; MAX_UNIT_BYTES];
+        let mut parser = ProgramStreamParser::new(&mut storage);
+        let mut capture = Capture::default();
+        for bytes in batches {
+            streams.push_dvd_blocks(&mut parser, &bytes, &mut capture)?;
+        }
+        parser.finish().map_err(super::invalid)?;
+        streams.finish_to(&mut capture)?;
+        Ok(capture.0)
+    }
+
+    #[test]
+    fn nav_start_anchors_leading_b_pictures_without_replacing_explicit_pts() {
+        for nav_pts in [90_000, 180_000] {
+            for first_b_pts in [None, Some(u64::from(nav_pts) + 90)] {
+                let ps = fixture::leading_b_startup_stream(nav_pts, first_b_pts);
+                for split in [2048, ps.len()] {
+                    let frames = startup_frame_pts(ps.chunks(split).map(<[u8]>::to_vec)).unwrap();
+                    let first = first_b_pts.unwrap_or(u64::from(nav_pts));
+                    assert_eq!(frames, [first, first + 3600, u64::from(nav_pts) + 7200]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nav_hint_is_not_reused_by_a_new_route() {
+        let ps = fixture::leading_b_startup_stream(90_000, None);
+        assert_eq!(startup_frame_pts([ps.clone()]).unwrap()[0], 90_000);
+        assert!(
+            startup_frame_pts([ps[2048..].to_vec()])
+                .unwrap_err()
+                .to_string()
+                .contains("MissingVideoAnchor")
+        );
     }
 
     #[test]

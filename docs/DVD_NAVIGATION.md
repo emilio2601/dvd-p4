@@ -34,7 +34,7 @@ Two PTS before a picture fail. Full tables evict the lowest
 offset and infer its time. [H.222.0 (2014-10)](https://www.itu.int/rec/T-REC-H.222.0-201410-S/en),
 2.4.3.6–2.4.3.7, 2.5.3.1–2.5.3.7.
 
-P4 sets startup PTS from NAV PTM (DVDInfo PCI_GI 0x0c,
+Host and P4 set startup PTS from NAV PTM (DVDInfo PCI_GI 0x0c,
 PCI link, accessed 2026-10-12). PES PTS has priority; seek/resync clears it.
 
 ## IFO sources and direct titles
