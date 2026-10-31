@@ -217,6 +217,17 @@ fn nav_start_anchors_leading_b_pictures_without_replacing_explicit_pts() {
 }
 
 #[test]
+fn video_stream_selection_matches_host_and_ignores_other_payloads() {
+    for id in [0xe0, 0xe3, 0xef] {
+        let ps = playback_fixture::selected_video_startup_stream(id);
+        assert_eq!(
+            startup_frame_pts([(ps, false)]).unwrap(),
+            [90_000, 93_600, 97_200]
+        );
+    }
+}
+
+#[test]
 fn startup_hint_follows_seek_sequence_and_is_cleared_on_read_gap() {
     let first = leading_b_startup_stream(90_000, None);
     let next = leading_b_startup_stream(180_000, None);

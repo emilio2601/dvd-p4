@@ -644,6 +644,7 @@ struct Streams {
     end_audio_tick: Option<u64>,
     header_disagreements: u64,
     video_bytes: u64,
+    selected_video_stream: Option<u8>,
 }
 impl Streams {
     #[cfg(test)]
@@ -686,6 +687,7 @@ impl Streams {
             end_audio_tick: None,
             header_disagreements: 0,
             video_bytes: 0,
+            selected_video_stream: None,
         })
     }
 
@@ -738,8 +740,8 @@ impl Streams {
                     payload,
                     ..
                 }) => {
-                    if stream_id != 0xe0 {
-                        return Err("only video stream 0 is supported".into());
+                    if stream_id != *self.selected_video_stream.get_or_insert(stream_id) {
+                        continue;
                     }
                     self.output
                         .timestamps
@@ -1081,6 +1083,14 @@ mod stream_tests {
                     assert_eq!(frames, [first, first + 3600, u64::from(nav_pts) + 7200]);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn video_stream_selection_matches_p4_and_ignores_other_payloads() {
+        for id in [0xe0, 0xe3, 0xef] {
+            let ps = fixture::selected_video_startup_stream(id);
+            assert_eq!(startup_frame_pts([ps]).unwrap(), [90_000, 93_600, 97_200]);
         }
     }
 

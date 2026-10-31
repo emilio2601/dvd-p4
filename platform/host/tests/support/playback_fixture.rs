@@ -113,3 +113,21 @@ pub fn leading_b_startup_stream(nav_pts: u32, first_b_pts: Option<u64>) -> Vec<u
     packet(&mut ps, &backward, None);
     ps
 }
+
+// Keep one selected video stream. A different stream carries a truncated
+// sequence header and a conflicting PTS; neither may reach the decoder.
+pub fn selected_video_startup_stream(id: u8) -> Vec<u8> {
+    let mut ps = leading_b_startup_stream(90_000, None);
+    let first_end = 2048 + 6 + usize::from(u16::from_be_bytes([ps[2052], ps[2053]]));
+    let headers: Vec<_> = ps
+        .windows(4)
+        .enumerate()
+        .filter_map(|(offset, bytes)| (bytes == [0, 0, 1, 0xe0]).then_some(offset))
+        .collect();
+    for offset in headers {
+        ps[offset + 3] = id;
+    }
+    let other = if id == 0xe0 { 0xe1 } else { 0xe0 };
+    ps.splice(first_end..first_end, pes(other, 0, &[0, 0, 1, 0xb3, 0]));
+    ps
+}
