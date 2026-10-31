@@ -1546,10 +1546,12 @@ fn run_mode(options: &Options, menus: bool) -> Result<()> {
     let loop_failure = std::rc::Rc::clone(&failure);
     let mut closing = false;
     let mut caption = String::new();
+    let mut cursor_visibility = dvd_p4_host::video::CursorVisibility::default();
     let outcome = event_loop.run(move |event, target| {
         if closing {
             return;
         }
+        cursor_visibility.handle_event(&window, &event);
         target.set_control_flow(ControlFlow::WaitUntil(
             Instant::now() + Duration::from_millis(5),
         ));

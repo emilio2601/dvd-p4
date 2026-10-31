@@ -1,6 +1,8 @@
 //! Cross-platform Wayland/EGL-first YUV420 video presentation.
 
 mod cadence;
+mod cursor;
+pub use cursor::CursorVisibility;
 pub mod output;
 mod probe_fields;
 mod render;
@@ -1059,6 +1061,7 @@ pub fn run_video_session(
     let mut last_overlay_forced = false;
     let mut pending_menu_overlay: Option<(u32, Vec<u8>, bool)> = None;
     let mut cursor = None;
+    let mut cursor_visibility = CursorVisibility::default();
     let mut number_entry = MenuNumberEntry::default();
     let mut pending_controls = VecDeque::with_capacity(8);
     let mut subtitles_enabled = true;
@@ -1069,6 +1072,7 @@ pub fn run_video_session(
     #[allow(deprecated)]
     event_loop
         .run(move |event, target| {
+            cursor_visibility.handle_event(&window, &event);
             target.set_control_flow(ControlFlow::WaitUntil(
                 std::time::Instant::now() + Duration::from_millis(10),
             ));
