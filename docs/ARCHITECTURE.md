@@ -1,9 +1,8 @@
 # Architecture
 
-Portable format, codec, and player crates use `no_std`; platforms own
-I/O, allocation, tasks, clocks, and rendering. The host plays an ISO or
-optical drive. Proxy playback uses P4 decoding with host drive I/O and
-A/V sinks. `MmcTransport` separates drive access from output.
+Portable crates use `no_std`; platforms own I/O, allocation, tasks, clocks,
+and rendering. Proxy playback uses P4 decoding and host drive/A/V I/O.
+`MmcTransport` separates drive access from output.
 
 | Component | Owns |
 | --- | --- |
@@ -25,12 +24,21 @@ decode lifecycle, and cancellation. `DriveBackend`, `ControlBackend`, and
 `OutputBackend` separate control from USB framing. Restart joins old decode,
 sets up output, then publishes the epoch. Consumed samples time presentation.
 
-`FrameStore::try_allocate` supplies a writable frame; `freeze` makes its
-handle immutable. `step` consumes an exact prefix and returns one event,
-`NeedInput`, or `NeedFrame` for storage. The decoder holds at most two I/P
-anchors and one candidate; queues need further slots. Errors name absolute
-byte/bit positions; unsupported syntax returns `DecodeError::Unsupported`.
-`visible-hash` enables SHA-256 on host builds.
+`FrameStore::try_allocate` supplies writable storage; `freeze` makes it
+immutable. Two I/P anchors, one candidate, and queues need storage.
+Errors give absolute byte/bit positions; unsupported syntax returns
+`DecodeError::Unsupported`. `visible-hash` enables host SHA-256.
+
+## Planned P4 presentation
+
+P4 will own kiosk state and compose video, subtitles, menu highlights,
+captions, and UI into complete frames for USB host and future DSI output.
+The host will forward inputs and supply drive I/O, audio, and timing.
+
+Today the host composites P4 overlays and caption snapshots and runs the
+[kiosk](KIOSK.md). Migration needs a compositor before output, embedded fonts,
+and updates while paused or without a disc. Keep decoder reference pictures
+unchanged. DSI output is not implemented.
 
 ## MPEG-2 subset
 
@@ -43,9 +51,5 @@ byte/bit positions; unsupported syntax returns `DecodeError::Unsupported`.
 | Motion | forward/backward/bidirectional frame/field, 16x8 field, dual-prime, skips, syntax-only concealment vectors |
 | Output | legal field-order/repeat-first-field cadence, immutable planar 8-bit YUV420 |
 
-GOP headers and user data are accepted. Sequence-display, picture-display,
-copyright, and quant-matrix extensions are reported; bounded camera and
-ITU-T extensions are skipped. The parser rejects MPEG-1 (H.262 8.1), scalable
-profiles, reserved extension IDs, 4:2:2, 4:4:4, oversized pictures, and
-4:2:0 `load_chroma_*_quantiser_matrix`. Corrupt syntax returns an error.
-See [MPEG-2 decoder](MPEG2.md).
+See [MPEG-2 decoder](MPEG2.md) for extension handling, rejected syntax,
+error behavior, and specification clauses.
