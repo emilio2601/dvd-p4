@@ -7,7 +7,7 @@ pub mod output;
 mod probe_fields;
 mod render;
 mod window;
-pub use window::create_window;
+pub use window::{create_window, create_window_with_visibility};
 
 pub use crate::caption_text::paint_captions;
 use dvd_p4_companion_protocol::NavAction;
@@ -100,6 +100,8 @@ pub struct GliumVideoSink {
     prepared_frame: Option<VideoFrame>,
     dvd_overlay: Texture2d,
     overlay: Option<crate::overlay::Overlay>,
+    player_osd: Option<crate::kiosk_ui::KioskUi>,
+    player_osd_text: Option<String>,
 }
 
 impl GliumVideoSink {
@@ -463,6 +465,8 @@ impl GliumVideoSink {
             cb,
             cr,
             overlay: None,
+            player_osd: None,
+            player_osd_text: None,
         })
     }
 
@@ -732,6 +736,11 @@ impl GliumVideoSink {
                 &DrawParameters::default(),
             )
             .map_err(backend)?;
+        if self.player_osd_text.is_some()
+            && let Some(osd) = &self.player_osd
+        {
+            osd.draw(target, 0.0, self.output_pixel_aspect)?;
+        }
         if let Some(overlay) = &self.overlay {
             overlay.draw(target, dimensions)?;
         }
@@ -744,6 +753,25 @@ impl GliumVideoSink {
     pub fn set_dvd_overlay(&mut self, pixels: &[u8]) -> Result<(), VideoSinkError> {
         self.dvd_overlay = rgba_texture(&self.display, self.config, pixels)?;
         Ok(())
+    }
+
+    /// Updates kiosk transport text without an extra video swap.
+    /// # Errors
+    /// Returns a font or graphics error.
+    pub fn set_player_osd(&mut self, text: Option<&str>) -> Result<bool, VideoSinkError> {
+        if self.player_osd_text.as_deref() == text {
+            return Ok(false);
+        }
+        if let Some(text) = text {
+            if self.player_osd.is_none() {
+                self.player_osd = Some(crate::kiosk_ui::KioskUi::new(&self.display)?);
+            }
+            if let Some(osd) = &mut self.player_osd {
+                osd.update(&self.display, crate::kiosk_ui::Screen::Playback, text, 0)?;
+            }
+        }
+        self.player_osd_text = text.map(str::to_owned);
+        Ok(true)
     }
 
     /// Sets a short ASCII playback notice. Empty text removes the notice.

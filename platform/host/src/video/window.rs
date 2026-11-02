@@ -36,7 +36,22 @@ pub fn create_window(
     title: &str,
     size: (u32, u32),
 ) -> Result<(Window, WindowDisplay, (u32, u32)), VideoSinkError> {
+    create_window_with_visibility(event_loop, title, size, true)
+}
+
+/// Creates a video window that can remain hidden until the first picture.
+/// # Errors
+/// Returns a window or graphics error.
+/// # Panics
+/// Panics if the driver reports no framebuffer configuration.
+pub fn create_window_with_visibility(
+    event_loop: &EventLoop<()>,
+    title: &str,
+    size: (u32, u32),
+    visible: bool,
+) -> Result<(Window, WindowDisplay, (u32, u32)), VideoSinkError> {
     let attributes = WindowAttributes::default()
+        .with_visible(visible)
         .with_title(title)
         .with_inner_size(PhysicalSize::new(size.0, size.1));
     let preference = if cfg!(target_os = "linux") {
