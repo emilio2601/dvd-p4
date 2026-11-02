@@ -19,6 +19,8 @@ mod dvd_probe;
 mod dvd_seek;
 mod dvd_source;
 mod io_retry;
+#[cfg(target_os = "linux")]
+mod kiosk;
 mod ps_probe;
 mod scsi_probe;
 
@@ -45,6 +47,8 @@ fn run() -> Result<(), Box<dyn Error>> {
     let program = args.next().unwrap_or_default();
     let command = args.next();
     match command.as_deref().and_then(|value| value.to_str()) {
+        #[cfg(target_os = "linux")]
+        Some("kiosk") => kiosk::run(&mut args),
         Some("m2v") => run_m2v(&mut args),
         Some("audit-dvd") => dvd_audit::run(&mut args),
         Some("probe") => run_probe(&mut args),
@@ -246,7 +250,7 @@ fn benchmark_arguments(
 fn print_usage(program: &Path) {
     let program = program.file_name().unwrap_or_default().to_string_lossy();
     eprintln!(
-        "usage:\n  {program} audit-dvd SOURCE --report PATH [--resume] [--metadata-only] [--max-sectors N] [--decode-frames N] [--decode-budget N] [--seek-probes]\n  {program} play [SOURCE] [--p4 LINK | --null [--null-seconds N]] [--first-play] [--title N] [--chapter N] [--end-chapter N] [--audio N] [--stereo | --speaker-map FL,FR,FC,LFE,SL,SR]\n  {program} inspect-dvd IMAGE.iso\n  {program} decode-dvd IMAGE.iso [--title N] [--chapter N] [--end-chapter N] [--audio N]\n  {program} inspect-ps INPUT.mpg\n  {program} serve LINK DRIVE\n  {program} m2v {{inspect|decode|compare|benchmark}} ...\n  {program} probe {{audio|video|link|throughput|drive}} ...\n\nWithout SOURCE, play selects one optical /dev/diskN drive on macOS or one /dev/srN drive on Linux. Playback checks that it is an optical drive. SOURCE can be an ISO path, iso:PATH, a Linux SCSI node (/dev/bsg/*, /dev/sg*, /dev/sr*), or a macOS optical drive (/dev/diskN). Without --p4, decoding runs on the host.\nplay follows the disc's first-play commands by default. --title, --chapter, or --end-chapter selects direct title playback. --first-play explicitly requests disc startup.\n--null decodes one navigation route without audio or video devices. Select a title and chapter to test title content. --null-seconds N stops after N seconds of video and reports decode headroom. --null cannot use --p4, --end-chapter, or speaker options.\n--p4 selects P4 decoding and needs a CDC ACM tty path or usb[:VVVV:PPPP[:SERIAL]] link (default 303a:4001). --end-chapter needs host decoding. --speaker-map enables 5.1 when the device supports it; --stereo selects stereo.\n--first-play cannot be combined with title or chapter selection."
+        "usage:\n  {program} kiosk [/dev/sr0] (Linux, host decoding)\n  {program} audit-dvd SOURCE --report PATH [--resume] [--metadata-only] [--max-sectors N] [--decode-frames N] [--decode-budget N] [--seek-probes]\n  {program} play [SOURCE] [--p4 LINK | --null [--null-seconds N]] [--first-play] [--title N] [--chapter N] [--end-chapter N] [--audio N] [--stereo | --speaker-map FL,FR,FC,LFE,SL,SR]\n  {program} inspect-dvd IMAGE.iso\n  {program} decode-dvd IMAGE.iso [--title N] [--chapter N] [--end-chapter N] [--audio N]\n  {program} inspect-ps INPUT.mpg\n  {program} serve LINK DRIVE\n  {program} m2v {{inspect|decode|compare|benchmark}} ...\n  {program} probe {{audio|video|link|throughput|drive}} ...\n\nWithout SOURCE, play selects one optical /dev/diskN drive on macOS or one /dev/srN drive on Linux. Playback checks that it is an optical drive. SOURCE can be an ISO path, iso:PATH, a Linux SCSI node (/dev/bsg/*, /dev/sg*, /dev/sr*), or a macOS optical drive (/dev/diskN). Without --p4, decoding runs on the host.\nplay follows the disc's first-play commands by default. --title, --chapter, or --end-chapter selects direct title playback. --first-play explicitly requests disc startup.\n--null decodes one navigation route without audio or video devices. Select a title and chapter to test title content. --null-seconds N stops after N seconds of video and reports decode headroom. --null cannot use --p4, --end-chapter, or speaker options.\n--p4 selects P4 decoding and needs a CDC ACM tty path or usb[:VVVV:PPPP[:SERIAL]] link (default 303a:4001). --end-chapter needs host decoding. --speaker-map enables 5.1 when the device supports it; --stereo selects stereo.\n--first-play cannot be combined with title or chapter selection."
     );
 }
 

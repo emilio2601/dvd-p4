@@ -1,4 +1,6 @@
 //! Local ISO presentation. The P4 transport is not involved.
+#[path = "kiosk_child.rs"]
+mod kiosk_child;
 #[path = "dvd_menu_player.rs"]
 mod menu;
 use std::{
@@ -628,6 +630,10 @@ impl Player {
         if self.paused_at.is_none() && self.user_prohibited() & (1 << 19) != 0 {
             return Ok(());
         }
+        self.change_pause()
+    }
+
+    fn change_pause(&mut self) -> Result<()> {
         if let Some(since) = self.paused_at.take() {
             let elapsed = since.elapsed();
             if let Some(time) = &mut self.notice_until {
@@ -1393,6 +1399,7 @@ pub(crate) fn run(options: &Options) -> Result<()> {
 }
 #[allow(deprecated, clippy::too_many_lines)]
 fn run_mode(options: &Options, menus: bool) -> Result<()> {
+    let kiosk = std::env::var_os("DVDP4_KIOSK_CHILD").is_some();
     let started = Instant::now();
     local_log(
         started,
@@ -1462,8 +1469,18 @@ fn run_mode(options: &Options, menus: bool) -> Result<()> {
         ),
     );
     let event_loop = EventLoop::builder().build()?;
-    let (window, display, output_pixel_aspect) =
-        dvd_p4_host::video::create_window(&event_loop, "dvd-p4 · Loading ISO…", (960, 720))?;
+    let (window, display, output_pixel_aspect) = dvd_p4_host::video::create_window_with_visibility(
+        &event_loop,
+        "dvd-p4 · Loading ISO…",
+        (960, 720),
+        !kiosk,
+    )?;
+    if kiosk {
+        window.set_fullscreen(Some(glium::winit::window::Fullscreen::Borderless(
+            window.current_monitor(),
+        )));
+        window.set_cursor_visible(false);
+    }
     let mut initial = display.draw();
     initial.clear_color(0.0, 0.0, 0.0, 1.0);
     initial.finish()?;
@@ -1548,6 +1565,8 @@ fn run_mode(options: &Options, menus: bool) -> Result<()> {
     let loop_failure = std::rc::Rc::clone(&failure);
     let mut closing = false;
     let mut caption = String::new();
+    let mut kiosk_controls = kiosk.then(kiosk_child::Controls::new);
+    let mut kiosk_shown = false;
     let mut cursor_visibility = dvd_p4_host::video::CursorVisibility::default();
     let outcome = event_loop.run(move |event, target| {
         if closing {
@@ -1563,6 +1582,10 @@ fn run_mode(options: &Options, menus: bool) -> Result<()> {
                     event: WindowEvent::CloseRequested,
                     ..
                 } => {
+                    if kiosk {
+                        println!("kiosk:quit");
+                        return Ok(());
+                    }
                     player.control.stop();
                     player.audio.reset();
                     closing = true;
@@ -1572,6 +1595,18 @@ fn run_mode(options: &Options, menus: bool) -> Result<()> {
                     event: WindowEvent::KeyboardInput { event, .. },
                     ..
                 } if event.state == ElementState::Pressed && !event.repeat => {
+                    if let Some(controls) = &mut kiosk_controls
+                        && let Some(exit) =
+                            controls.key(&event.logical_key, &mut player, &window)?
+                    {
+                        if exit {
+                            player.control.stop();
+                            player.audio.reset();
+                            closing = true;
+                            target.exit();
+                        }
+                        return Ok(());
+                    }
                     if event.logical_key == Key::Named(NamedKey::Space) {
                         player.toggle_pause()?;
                         return Ok(());
@@ -1666,7 +1701,22 @@ fn run_mode(options: &Options, menus: bool) -> Result<()> {
                     if let Some(renderer) = &mut player.renderer {
                         player.output_pixel_aspect = renderer.refresh_output(&window)?;
                     }
+                    if let Some(controls) = &mut kiosk_controls
+                        && controls.tick(&mut player, &window)?
+                    {
+                        player.control.stop();
+                        player.audio.reset();
+                        closing = true;
+                        target.exit();
+                        return Ok(());
+                    }
                     player.pump(&window)?;
+                    if kiosk && player.first_frame_presented && !kiosk_shown {
+                        kiosk_shown = true;
+                        window.set_visible(true);
+                        window.focus_window();
+                        println!("kiosk:ready");
+                    }
                     if let Some(wake) = player.next_video_wake {
                         target.set_control_flow(ControlFlow::WaitUntil(
                             wake.min(Instant::now() + Duration::from_millis(5)),

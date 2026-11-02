@@ -36,6 +36,11 @@ devices. Select one title/chapter route. It runs at decode speed.
 decode headroom (time left after decoding and disc reads). `--p4`,
 `--end-chapter`, and speaker options need device playback.
 
+## Kiosk
+
+Linux: `./target/release/dvd-p4-host kiosk /dev/sr0`.
+See [controls and limits](docs/KIOSK.md).
+
 ## Controls
 
 Space pauses; J/L seek 10 seconds; Shift+J/L seek 60; Escape quits.

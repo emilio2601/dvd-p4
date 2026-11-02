@@ -33,7 +33,9 @@ Read `docs/PROVENANCE.md` before media, codec, filesystem, or DVD work.
 
 ## Documentation budget
 
-The maintained guides have a combined limit of 106,496 UTF-8 bytes (104 KiB).
+The maintained guides have a combined limit of 108,544 UTF-8 bytes (106 KiB).
+`docs/KIOSK.md` has 2,048 bytes for native kiosk commands, controls, and limits.
+This adds 2,048 bytes to the prior 106,496-byte total.
 The existing set has an allowance of 88,718 bytes. This includes an additional 8,192 bytes
 for `docs/DVD_NAVIGATION.md` and 8,192 bytes for `docs/TESTING.md`, for
 navigation source references and reproducible display/playback commands.
