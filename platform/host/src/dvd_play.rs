@@ -315,12 +315,17 @@ impl Observer for Output<'_> {
     }
     fn format(&mut self, format: VideoFormat) -> io::Result<()> {
         if let Some(route) = &self.route {
-            let expected = route.video;
             let actual = video_config(self.epoch, format)?;
-            if (actual.width, actual.height) != (expected.width, expected.height)
-                || (actual.display_aspect_num, actual.display_aspect_den) != expected.aspect.ratio()
-            {
-                return Err(invalid("IFO/MPEG video attributes disagree"));
+            if route_aspect_differs(route.video, &actual)? {
+                local_log(
+                    self.started,
+                    format_args!(
+                        "IFO/MPEG display aspect disagree ifo={:?} mpeg={}:{}; using MPEG",
+                        route.video.aspect.ratio(),
+                        actual.display_aspect_num,
+                        actual.display_aspect_den
+                    ),
+                );
             }
         }
         self.format = Some(format);
@@ -501,6 +506,16 @@ fn source_audio_config(epoch: u32, selected: Option<AudioStream>) -> AudioConfig
 
 fn video_config(epoch: u32, format: VideoFormat) -> io::Result<VideoConfig> {
     video_format::video_config(epoch, format).map_err(invalid)
+}
+
+fn route_aspect_differs(
+    expected: dvd_p4_dvd_ifo::VideoAttributes,
+    actual: &VideoConfig,
+) -> io::Result<bool> {
+    if (actual.width, actual.height) != (expected.width, expected.height) {
+        return Err(invalid("IFO/MPEG video sizes disagree"));
+    }
+    Ok((actual.display_aspect_num, actual.display_aspect_den) != expected.aspect.ratio())
 }
 
 /// All queued local media is owned by one discontinuity epoch.
@@ -1758,6 +1773,34 @@ fn run_mode(options: &Options, menus: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn route_video_check_tolerates_aspect_but_not_size() {
+        use dvd_p4_dvd_ifo::{Aspect, VideoAttributes};
+        use dvd_p4_player_core::presentation::{ColourMatrix, PixelFormat, VideoRange};
+        let ifo = VideoAttributes {
+            aspect: Aspect::Wide,
+            width: 720,
+            height: 480,
+            pan_scan_allowed: false,
+            letterbox_allowed: true,
+        };
+        let mpeg = |width, height, display_aspect_num, display_aspect_den| VideoConfig {
+            epoch: 1,
+            width,
+            height,
+            pixel_format: PixelFormat::Yuv420Planar,
+            range: VideoRange::Limited,
+            matrix: ColourMatrix::Bt601,
+            frame_rate_num: 30_000,
+            frame_rate_den: 1_001,
+            display_aspect_num,
+            display_aspect_den,
+        };
+        assert!(!route_aspect_differs(ifo, &mpeg(720, 480, 16, 9)).unwrap());
+        assert!(route_aspect_differs(ifo, &mpeg(720, 480, 4, 3)).unwrap());
+        assert!(route_aspect_differs(ifo, &mpeg(352, 480, 16, 9)).is_err());
+    }
 
     #[test]
     #[ignore = "requires generated 20-second video / 0.25-second audio: DVDP4_HOST_TAIL_ISO"]
