@@ -320,7 +320,7 @@ impl Observer for Output<'_> {
                 local_log(
                     self.started,
                     format_args!(
-                        "IFO/MPEG display aspect disagree ifo={:?} mpeg={}:{}; using MPEG",
+                        "IFO/MPEG display aspect disagree ifo={:?} mpeg={}:{}; using IFO",
                         route.video.aspect.ratio(),
                         actual.display_aspect_num,
                         actual.display_aspect_den
@@ -344,7 +344,10 @@ impl Observer for Output<'_> {
             return Ok(());
         }
         let format = self.format.ok_or_else(|| invalid("frame before format"))?;
-        let config = video_config(self.epoch, format)?;
+        let mut config = video_config(self.epoch, format)?;
+        if let Some(route) = &self.route {
+            (config.display_aspect_num, config.display_aspect_den) = route.video.aspect.ratio();
+        }
         let mut pixels = Vec::with_capacity(
             usize::try_from(
                 config
