@@ -250,7 +250,10 @@ impl HeaderState {
         unit: StartCodeUnit<'_>,
     ) -> Result<HeaderTraceEvent, DecodeError> {
         if self.ended {
-            return Err(unexpected_unit(unit, StreamExpectation::EndOfStream));
+            if unit.start_code.code != 0xb3 {
+                return Err(unexpected_unit(unit, StreamExpectation::EndOfStream));
+            }
+            self.ended = false;
         }
         if self.pending_sequence.is_some() && unit.start_code.code != 0xb5 {
             return Err(self.missing_sequence_extension());

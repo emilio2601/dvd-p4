@@ -154,6 +154,61 @@ fn false_container_boundary_followed_by_more_slices_returns_an_error() {
     assert!(decoder.push(&continuation, |_| {}).is_err());
 }
 
+#[test]
+fn sequence_header_after_sequence_end_starts_a_new_sequence() {
+    let one = fixture_bytes(GRAY_16_HEX);
+    let mut bytes = one.clone();
+    bytes.extend_from_slice(&one);
+    let mut decoder = Mpeg2Decoder::new(DecodeLimits::default(), VecFrameStore);
+    let mut events = Vec::new();
+    decoder.push(&bytes, |event| events.push(event)).unwrap();
+    decoder.finish(|event| events.push(event)).unwrap();
+
+    let formats = events
+        .iter()
+        .filter(|e| matches!(e, VideoEvent::FormatChanged(_)))
+        .count();
+    let frames = events
+        .iter()
+        .filter(|e| matches!(e, VideoEvent::Frame(_)))
+        .count();
+    let ends: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            VideoEvent::StreamEnded { position, reason } => Some((*position, *reason)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!((formats, frames), (1, 2));
+    assert_eq!(
+        ends,
+        [
+            (
+                StreamPosition::byte(one.len() as u64 - 4),
+                StreamEndReason::SequenceEndCode
+            ),
+            (
+                StreamPosition::byte(bytes.len() as u64 - 4),
+                StreamEndReason::SequenceEndCode
+            ),
+        ]
+    );
+}
+
+#[test]
+fn picture_after_sequence_end_without_sequence_header_returns_an_error() {
+    let one = fixture_bytes(GRAY_16_HEX);
+    let picture = start_code_offsets(&one)
+        .into_iter()
+        .find(|&at| one[at + 3] == 0)
+        .unwrap();
+    let mut bytes = one.clone();
+    bytes.extend_from_slice(&one[picture..]);
+    let mut decoder = Mpeg2Decoder::new(DecodeLimits::default(), VecFrameStore);
+    let result = decoder.push(&bytes, |_| {});
+    assert!(result.is_err(), "{result:?}");
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct OwnedPicture {
     temporal_reference: u16,

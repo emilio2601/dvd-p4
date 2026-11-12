@@ -182,7 +182,9 @@ References are checked before `freeze` and anchor rotation.
 
 `FormatChanged` gives layout, aspect, chroma, exact frame rate, display
 metadata. `Frame` owns immutable pixels, syntax, diagnostics, duration.
-`StreamEnded` gives sequence end or clean EOF position.
+`StreamEnded` gives sequence end or clean EOF position. A sequence header
+after `sequence_end_code` starts a new `video_sequence()` (6.2.2); other
+units after it are errors.
 
 P uses the latest I/P anchor; B uses `past`/`future` and emits immediately.
 A leading backward-only or intra B can use past alone. The next I/P emits
