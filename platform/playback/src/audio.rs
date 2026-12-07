@@ -143,6 +143,20 @@ impl Audio {
         self.selected
     }
 
+    /// Preserves AC-3 packet and decoder history across a declared DVD clock reset.
+    /// The caller rebases subsequent PES timestamps to the continuous output clock.
+    /// # Errors
+    /// Other codecs require a drained playback boundary.
+    pub fn begin_clock_segment(&mut self) -> io::Result<()> {
+        match &mut self.codec {
+            Codec::Ac3(decoder) => {
+                decoder.begin_clock_segment();
+                Ok(())
+            }
+            _ => Err(invalid("continuous clock segment requires AC-3")),
+        }
+    }
+
     /// Sample rate of the selected PCM output.
     #[must_use]
     pub fn sample_rate_hz(&self) -> u32 {

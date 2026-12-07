@@ -29,6 +29,11 @@ impl Player {
     }
 
     pub(super) fn transition(&mut self, mut route: Route) -> Result<()> {
+        route = self
+            .navigation
+            .as_ref()
+            .ok_or("navigator absent")?
+            .continuous_title_route(route)?;
         if let Some((title, end)) = self.chapter_limit {
             if !matches!(
                 route.position.domain,
@@ -91,6 +96,7 @@ impl Player {
         self.chapters = chapters;
         self.route = Some(route);
         self.overlays = Overlays::default();
+        self.clock_segments.clear();
         *self.cc_screens = [[dvd_p4_cea608::Cell::EMPTY; 480]; 4];
         self.menu_timing.reset_route();
         self.menu_number.clear();
@@ -130,6 +136,26 @@ impl Player {
         let route = nav.route()?;
         self.transition(route)
     }
+    pub(super) fn native_navigation_tick(&mut self, tick: u64) -> Result<u64> {
+        let segment = self
+            .clock_segments
+            .iter()
+            .rev()
+            .find(|s| tick / 8 >= s.output_start)
+            .copied();
+        let sector = segment
+            .map(|s| s.sector)
+            .or_else(|| self.route.as_ref()?.cells.first().map(|c| c.first_sector.0));
+        if let (Some(nav), Some(sector)) = (&mut self.navigation, sector)
+            && self.route.as_ref().is_some_and(|r| {
+                matches!(r.position.domain, crate::dvd_navigation::Domain::Title(_))
+            })
+        {
+            nav.position_at_sector(sector)?;
+        }
+        Ok(segment.map_or(tick, |s| s.native_tick(tick)))
+    }
+
     fn menu_pts(&self) -> u64 {
         let pts = self.position_tick.unwrap_or(0) / 8;
         if self.finished {
@@ -315,7 +341,7 @@ impl Player {
                     .as_ref()
                     .map_or(0, |h| h.prohibited);
             if prohibited & (1 << 21) == 0 {
-                let tick = self.menu_pts().saturating_mul(8);
+                let tick = self.native_navigation_tick(self.menu_pts().saturating_mul(8))?;
                 if let Some(nav) = &mut self.navigation
                     && let Some(route) = nav.subtitles(text.eq_ignore_ascii_case("t"), tick)?
                 {
@@ -346,7 +372,7 @@ impl Player {
                 return Ok(());
             }
             let pts = self.menu_pts();
-            let tick = pts.saturating_mul(8);
+            let tick = self.native_navigation_tick(pts.saturating_mul(8))?;
             if let Some(route) = self.navigation_step(|nav| nav.menu(tick))? {
                 self.transition(route)?;
             }

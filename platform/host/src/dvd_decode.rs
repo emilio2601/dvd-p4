@@ -1,4 +1,6 @@
 //! Local headless decoding of an IFO-selected chapter range.
+#[path = "dvd_clock.rs"]
+mod clock;
 use std::{
     collections::VecDeque,
     error::Error,
@@ -25,6 +27,22 @@ use crate::{
     dvd_probe::{read_ifo, vob_files},
     dvd_source::DvdBlockDevice,
 };
+
+const PTS_MASK: u64 = (1 << 33) - 1;
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ClockSegment {
+    pub(crate) output_start: u64,
+    pub(crate) offset: u64,
+    pub(crate) sector: u32,
+}
+impl ClockSegment {
+    pub(crate) fn native_tick(self, tick: u64) -> u64 {
+        tick.wrapping_sub(self.offset * 8) & ((1 << 36) - 1)
+    }
+}
+fn shift_pts(pts: u64, offset: u64) -> u64 {
+    pts.wrapping_add(offset) & PTS_MASK
+}
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -131,6 +149,9 @@ pub(crate) trait Observer {
         None
     }
     fn seek_ready(&mut self, _tick: u64) -> io::Result<()> {
+        Ok(())
+    }
+    fn clock_segment(&mut self, _segment: ClockSegment) -> io::Result<()> {
         Ok(())
     }
     fn reset_captions(&mut self) {}
@@ -437,9 +458,37 @@ pub(crate) fn decode_route_cached_udf(
             .iter()
             .map(|file| (u64::from(file.first_lba.0), file.information_length)),
     );
-    let cells = &route.cells;
+    let mut cells = route.cells.as_slice();
+    let (first, segment) = if let Some(tick) = observer.seek_target() {
+        clock::seek_segment(cells, tick, |cell, sector| {
+            observer.poll()?;
+            let (file, offset, _) = locate(&files, u64::from(sector), 1)?;
+            let mut bytes = [0; 2048];
+            udf.read_file_blocks(files[file], offset, &mut bytes)
+                .map_err(invalid)?;
+            let nav = dvd_p4_dvd_menu::nav::Nav::sector(&bytes)
+                .map_err(invalid)?
+                .ok_or_else(|| invalid("clock boundary has no NAV"))?;
+            if nav.sector != sector
+                || nav.end_sector > cell.last_sector.0
+                || nav.vob != cell.vob_id
+                || nav.cell != cell.cell_id
+                || nav.end <= nav.start
+            {
+                return Err(invalid("clock boundary NAV/IFO mismatch"));
+            }
+            Ok((nav.start, nav.end))
+        })?
+    } else {
+        (0, None)
+    };
+    cells = &cells[first..];
     let mut streams = Streams::with_output(route.audio, true, observer.output_channels())?;
     streams.allow_silent = true;
+    if let Some(segment) = segment {
+        streams.output.pts_offset = segment.offset;
+        observer.clock_segment(segment)?;
+    }
     streams.output.hash = false;
     streams.output.chapter_boundary(0, route.position.chapter);
     let mut storage = vec![0; MAX_UNIT_BYTES];
@@ -452,18 +501,28 @@ pub(crate) fn decode_route_cached_udf(
     let allow_local =
         title_set.is_some_and(|set| !set.has_declared_captions() || cache.allows_caption_restart());
     let time_map = title_set.and_then(|set| {
-        (route.position.first_cell == 1)
+        (route.position.first_cell == 1 && first == 0)
             .then(|| set.time_map(route.position.pgc).ok().flatten())
             .flatten()
     });
+    // Native seek indexes cannot compare PTS across declared resets. Index only
+    // this clock segment; subsequent segments remain in the sequential route.
+    let clock_end = cells
+        .iter()
+        .skip(1)
+        .position(|c| c.category & 0x0200 != 0)
+        .map_or(cells.len(), |n| n + 1);
     let anchor = cache.prepare_with_map(
         udf,
         &files,
-        cells,
+        &cells[..clock_end],
         allow_local,
         time_map,
         route.subpicture,
-        observer,
+        &mut clock::NativeSeek {
+            output: observer,
+            offset: streams.output.pts_offset,
+        },
     )?;
     observer.startup_stage("seek cache ready");
     let mut input = vec![0; 32 * 2048];
@@ -473,6 +532,7 @@ pub(crate) fn decode_route_cached_udf(
     }
     let mut first_span = true;
     let mut single_reference_end = None;
+    let mut nav_end = None;
     while let Some(cell) = cursor.next(&mut cache.angles, |sector, bytes| {
         observer.poll()?;
         let (file, offset, _) = locate(&files, u64::from(sector), 1)?;
@@ -508,7 +568,7 @@ pub(crate) fn decode_route_cached_udf(
             udf.read_file_blocks(files[file], offset, &mut input[..bytes])
                 .map_err(invalid)?;
             for (n, block) in input[..bytes].as_chunks::<2048>().0.iter().enumerate() {
-                if let Some(nav) = dvd_p4_dvd_menu::nav::Nav::sector(block).map_err(invalid)? {
+                if let Some(mut nav) = dvd_p4_dvd_menu::nav::Nav::sector(block).map_err(invalid)? {
                     if u64::from(nav.sector) != sector + n as u64
                         || nav.end_sector > cell.last_sector.0
                         || nav.vob != cell.vob_id
@@ -516,12 +576,43 @@ pub(crate) fn decode_route_cached_udf(
                     {
                         return Err("NAV/IFO cell address mismatch".into());
                     }
+                    if cells.iter().skip(1).any(|original| {
+                        u64::from(original.first_sector.0) == sector + n as u64
+                            && original.category & 0x0200 != 0
+                    }) && streams.video_bytes != 0
+                    {
+                        parser.finish().map_err(invalid)?;
+                        streams.begin_clock_segment(
+                            nav.start,
+                            nav_end.ok_or("clock reset without previous NAV end")?,
+                            nav.sector,
+                            observer,
+                        )?;
+                        parser.reset();
+                    }
+                    nav_end = Some(nav.end);
                     single_reference_end =
                         if matches!(route.position.domain, Domain::Manager | Domain::Menu(_)) {
                             nav.single_reference_end
                         } else {
                             None
                         };
+                    // NAV uses 32-bit clocks. Keep sentinel highlight ends intact.
+                    let offset = streams.output.pts_offset;
+                    let shifted = |value: u32| {
+                        u32::try_from(shift_pts(u64::from(value), offset)).map_err(invalid)
+                    };
+                    nav.start = shifted(nav.start)?;
+                    nav.end = shifted(nav.end)?;
+                    if nav.highlights.status != 0 {
+                        nav.highlights.start = shifted(nav.highlights.start)?;
+                        if nav.highlights.end != u32::MAX {
+                            nav.highlights.end = shifted(nav.highlights.end)?;
+                        }
+                        if nav.highlights.selection_end != u32::MAX {
+                            nav.highlights.selection_end = shifted(nav.highlights.selection_end)?;
+                        }
+                    }
                     observer.nav(nav)?;
                 }
                 streams.push_dvd_blocks(&mut parser, block, observer)?;
@@ -576,6 +667,7 @@ struct VideoOutput {
     digest: HashWriter,
     timestamps: VideoPtsAssociator<256>,
     timeline: VideoTimeline,
+    pts_offset: u64,
     first_pts: Option<u64>,
     end_pts: Option<u64>,
     hash: bool,
@@ -597,10 +689,11 @@ impl VideoOutput {
                 .timestamps
                 .take(frame.syntax.first_picture().source_range.start);
             let duration = frame.presentation.duration;
-            let pts = self
+            let mut pts = self
                 .timeline
                 .resolve(raw, duration.numerator, duration.denominator)
                 .map_err(invalid)?;
+            pts.pts_90khz = shift_pts(pts.pts_90khz, self.pts_offset);
             self.first_pts.get_or_insert(pts.pts_90khz);
             self.end_pts = Some(pts.pts_90khz + u64::from(pts.duration_90khz));
             if self.hash {
@@ -643,6 +736,7 @@ struct Streams {
     header_disagreements: u64,
     video_bytes: u64,
     selected_video_stream: Option<u8>,
+    seek_sequence_header: bool,
 }
 impl Streams {
     #[cfg(test)]
@@ -686,7 +780,40 @@ impl Streams {
             header_disagreements: 0,
             video_bytes: 0,
             selected_video_stream: None,
+            seek_sequence_header: false,
         })
+    }
+
+    fn begin_clock_segment(
+        &mut self,
+        start: u32,
+        previous_end: u32,
+        sector: u32,
+        observer: &mut dyn Observer,
+    ) -> Result<()> {
+        self.video
+            .finish(|event| self.output.event(event, observer))?;
+        let output_start = shift_pts(u64::from(previous_end), self.output.pts_offset);
+        let offset = output_start.wrapping_sub(u64::from(start)) & PTS_MASK;
+        if let Some(audio) = &mut self.audio {
+            audio.begin_clock_segment()?;
+        }
+        self.video.restart_segment();
+        self.seek_sequence_header = true;
+        self.output.timestamps = VideoPtsAssociator::new();
+        self.output.timeline = VideoTimeline::new();
+        self.output.captions = crate::dvd_captions::Extractor::default();
+        let chapter = self.output.chapters.back().map_or(0, |entry| entry.1);
+        self.output.chapters.clear();
+        self.output.chapter_boundary(0, chapter);
+        self.output.pts_offset = offset;
+        self.video_bytes = 0;
+        observer.clock_segment(ClockSegment {
+            output_start,
+            offset,
+            sector,
+        })?;
+        Ok(())
     }
 
     #[cfg(test)]
@@ -718,6 +845,33 @@ impl Streams {
         Ok(())
     }
 
+    fn push_video(
+        &mut self,
+        mut payload: &[u8],
+        pts: Option<u64>,
+        observer: &mut dyn Observer,
+    ) -> Result<()> {
+        if self.seek_sequence_header {
+            let Some(at) = payload.windows(4).position(|b| b == [0, 0, 1, 0xb3]) else {
+                return Ok(());
+            };
+            payload = &payload[at..];
+            self.seek_sequence_header = false;
+        }
+        self.output
+            .timestamps
+            .push_packet(pts, payload)
+            .map_err(invalid)?;
+        if let Err(error) = self.output.captions.push(payload) {
+            eprintln!("DVD captions disabled for this route: {error}");
+            observer.reset_captions();
+        }
+        self.video
+            .push(payload, |event| self.output.event(event, observer))?;
+        self.video_bytes += u64::try_from(payload.len())?;
+        Ok(())
+    }
+
     fn push_to(
         &mut self,
         parser: &mut ProgramStreamParser<'_>,
@@ -741,21 +895,12 @@ impl Streams {
                     if stream_id != *self.selected_video_stream.get_or_insert(stream_id) {
                         continue;
                     }
-                    self.output
-                        .timestamps
-                        .push_packet(pts_90khz, payload)
-                        .map_err(invalid)?;
-                    if let Err(error) = self.output.captions.push(payload) {
-                        eprintln!("DVD captions disabled for this route: {error}");
-                        observer.reset_captions();
-                    }
-                    self.video
-                        .push(payload, |event| self.output.event(event, observer))?;
-                    self.video_bytes += u64::try_from(payload.len())?;
+                    self.push_video(payload, pts_90khz, observer)?;
                 }
                 Status::Event(Event::PrivateStream1 {
                     pts_90khz, payload, ..
                 }) => {
+                    let pts_90khz = pts_90khz.map(|pts| shift_pts(pts, self.output.pts_offset));
                     if dvd_p4_playback::demux::private_stream_1_kind(payload)
                         == dvd_p4_playback::demux::PrivateStream1Kind::Subpicture
                     {
@@ -1068,6 +1213,108 @@ mod stream_tests {
         parser.finish().map_err(super::invalid)?;
         streams.finish_to(&mut capture)?;
         Ok(capture.0)
+    }
+
+    #[test]
+    fn continuous_clock_segments_drain_reordered_video_and_rebase_spu() {
+        #[derive(Default)]
+        struct Capture {
+            frames: Vec<(u64, u16)>,
+            spu: Vec<u64>,
+            segments: Vec<super::ClockSegment>,
+            formats: Vec<usize>,
+            eof: usize,
+        }
+        impl Observer for Capture {
+            fn video(
+                &mut self,
+                _: HostDecodedFrame,
+                pts: VideoTimestamp,
+                chapter: u16,
+            ) -> io::Result<()> {
+                self.frames.push((pts.pts_90khz, chapter));
+                Ok(())
+            }
+            fn format(&mut self, _: VideoFormat) -> io::Result<()> {
+                self.formats.push(self.frames.len());
+                Ok(())
+            }
+            fn clock_segment(&mut self, segment: super::ClockSegment) -> io::Result<()> {
+                assert_eq!(self.frames.len(), 3);
+                self.segments.push(segment);
+                Ok(())
+            }
+            fn subpicture(&mut self, pts: Option<u64>, _: &[u8]) -> io::Result<()> {
+                self.spu.push(pts.unwrap());
+                Ok(())
+            }
+            fn audio_finished(&mut self) -> io::Result<()> {
+                self.eof += 1;
+                Ok(())
+            }
+        }
+        for origin in [90_000_u32, 0xffff_0000] {
+            let mut streams = Streams::with_output(None, true, 2).unwrap();
+            let mut storage = vec![0; MAX_UNIT_BYTES];
+            let mut parser = ProgramStreamParser::new(&mut storage);
+            let mut capture = Capture::default();
+            streams.output.chapter_boundary(0, 1);
+            streams
+                .push_dvd_blocks(
+                    &mut parser,
+                    &fixture::leading_b_startup_stream(origin, None),
+                    &mut capture,
+                )
+                .unwrap();
+            parser.finish().unwrap();
+            streams.output.chapter_boundary(streams.video_bytes, 2);
+            streams
+                .begin_clock_segment(7_606, origin + 10_800, 102, &mut capture)
+                .unwrap();
+            assert_eq!(capture.eof, 0, "input reset must not finish output audio");
+            parser.reset();
+            streams
+                .push_to(
+                    &mut parser,
+                    &pes(0xe0, 7_606, &[0, 0, 1, 1, 0xff]),
+                    &mut capture,
+                )
+                .unwrap();
+            assert_eq!(
+                streams.video_bytes, 0,
+                "leading partial elementary input must not precede the sequence header"
+            );
+            streams
+                .push_dvd_blocks(
+                    &mut parser,
+                    &fixture::leading_b_startup_stream(7_606, None),
+                    &mut capture,
+                )
+                .unwrap();
+            streams
+                .push_to(&mut parser, &pes(0xbd, 7_606, &[0x20, 0, 0]), &mut capture)
+                .unwrap();
+            parser.finish().unwrap();
+            streams.finish_to(&mut capture).unwrap();
+            assert_eq!(
+                capture.frames,
+                (0..6)
+                    .map(|n| (u64::from(origin) + n * 3600, if n < 3 { 1 } else { 2 }))
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                capture.formats,
+                [0, 3],
+                "old pictures drain before new format"
+            );
+            assert_eq!(capture.spu, [u64::from(origin) + 10_800]);
+            assert_eq!(
+                capture.segments[0].native_tick((u64::from(origin) + 10_800) * 8),
+                7_606 * 8
+            );
+            assert_eq!(capture.eof, 1);
+            assert_eq!(streams.video.report().frames, 6);
+        }
     }
 
     #[test]

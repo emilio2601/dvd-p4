@@ -81,6 +81,7 @@ pub struct Overlays {
     pub highlights: Option<Highlights>,
     pub selected: u8,
     current: Option<(u64, Vec<u8>)>,
+    resets: VecDeque<(u64, usize, usize)>,
     revision: u64,
     forced_fired: bool,
     last_key: Option<RenderKey>,
@@ -198,9 +199,44 @@ impl Overlays {
     pub fn invalidate(&mut self) {
         self.last_key = None;
     }
+    fn pop_nav(&mut self) -> Option<Nav> {
+        let nav = self.nav.pop_front()?;
+        for (_, count, _) in &mut self.resets {
+            *count = count.saturating_sub(1);
+        }
+        Some(nav)
+    }
+    fn pop_spu(&mut self) -> Option<(u64, Vec<u8>)> {
+        let spu = self.spu.pop_front()?;
+        for (_, _, count) in &mut self.resets {
+            *count = count.saturating_sub(1);
+        }
+        Some(spu)
+    }
+    /// Clears the old clock segment when presentation reaches this boundary.
+    /// New-segment NAV and SPU may already be queued by the decoder.
+    pub fn reset_at(&mut self, pts: u64) {
+        self.resets.push_back((pts, self.nav.len(), self.spu.len()));
+    }
     pub fn update(&mut self, pts: u64, preferred: u8) -> Option<[u8; 8]> {
-        while self.nav.front().is_some_and(|n| u64::from(n.start) <= pts) {
-            let nav = self.nav.pop_front()?;
+        while self.resets.front().is_some_and(|(at, _, _)| *at <= pts) {
+            let (_, navs, spus) = self.resets.pop_front()?;
+            for _ in 0..navs {
+                self.pop_nav();
+            }
+            for _ in 0..spus {
+                self.pop_spu();
+            }
+            self.current = None;
+            self.highlights = None;
+            self.forced_fired = false;
+            self.revision = self.revision.wrapping_add(1);
+            self.invalidate();
+        }
+        while self.nav.front().is_some_and(|n| u64::from(n.start) <= pts)
+            && self.resets.front().is_none_or(|(_, count, _)| *count != 0)
+        {
+            let nav = self.pop_nav()?;
             let h = nav.highlights;
             let previous_appearance = self.highlight_appearance(pts);
             let previous_selection = self.selected;
@@ -235,8 +271,10 @@ impl Overlays {
                 self.revision = self.revision.wrapping_add(1);
             }
         }
-        while self.spu.front().is_some_and(|(start, _)| *start <= pts) {
-            let next = self.spu.pop_front();
+        while self.spu.front().is_some_and(|(start, _)| *start <= pts)
+            && self.resets.front().is_none_or(|(_, _, count)| *count != 0)
+        {
+            let next = self.pop_spu();
             let same_unit = self.current.as_ref().map(|(_, bytes)| bytes.as_slice())
                 == next.as_ref().map(|(_, bytes)| bytes.as_slice());
             self.current = next;
@@ -492,6 +530,23 @@ impl Overlays {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn clock_reset_preserves_new_segment_packets_and_clears_future_old_cues() {
+        let mut overlays = super::Overlays::default();
+        overlays.spu.push_back((10, vec![1]));
+        overlays.spu.push_back((150, vec![2])); // Old segment's future cue.
+        overlays.reset_at(100);
+        overlays.spu.push_back((90, vec![3])); // New cue overlaps boundary.
+        overlays.update(95, 1);
+        assert_eq!(overlays.current, Some((10, vec![1])));
+        overlays.update(100, 1);
+        assert_eq!(overlays.current, Some((90, vec![3])));
+        assert!(overlays.spu.is_empty());
+        overlays.reset_at(200);
+        overlays.update(200, 1);
+        assert!(overlays.current.is_none());
+    }
+
     use super::*;
     #[test]
     fn subtitle_visibility_timing_and_cached_toggle() {

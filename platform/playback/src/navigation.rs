@@ -436,6 +436,38 @@ impl<B: AsRef<[u8]>> Navigator<B> {
         };
         Ok(())
     }
+    /// Sets the resume origin to a selected physical cell in the current title.
+    /// Does not execute commands. Call only for a cell in the active route.
+    /// # Errors
+    /// Rejects a sector that is not a selected cell origin in this PGC.
+    pub fn position_at_sector(&mut self, sector: u32) -> Result<()> {
+        if !matches!(self.position.domain, Domain::Title(_)) {
+            return Err("clock segment outside title".into());
+        }
+        let pgc = self.pgc()?;
+        let mut n = 1;
+        let mut found = None;
+        while n <= u16::from(pgc.cell_count()) {
+            let (selected, next) = angle_cell(pgc, n, self.machine.system[3])?;
+            if pgc.cell(selected).map_err(invalid)?.first_sector.0 == sector {
+                found = Some(n);
+                break;
+            }
+            n = next;
+        }
+        let first_cell = u8::try_from(found.ok_or("clock segment cell absent")?)?;
+        let chapter = self
+            .chapter_sectors()?
+            .into_iter()
+            .filter(|(at, _)| *at <= sector)
+            .max_by_key(|(at, _)| *at)
+            .map_or(self.position.chapter, |(_, chapter)| chapter);
+        self.position.first_cell = first_cell;
+        self.position.chapter = chapter;
+        self.machine.system[7] = chapter;
+        Ok(())
+    }
+
     /// Returns the chapter count for the current title.
     /// # Errors
     /// Rejects a position outside a title or invalid title metadata.
@@ -1263,6 +1295,15 @@ mod tests {
                 [vob, 5]
             );
             assert_eq!(continuous.next_cell, 6);
+            nav.position_at_sector(26).unwrap();
+            assert_eq!(nav.position.first_cell, 5);
+            assert_eq!(nav.position.chapter, 3);
+            nav.position_at_sector(sector).unwrap();
+            assert_eq!(
+                nav.position.first_cell, 2,
+                "resume uses angle block origin, not selected-angle index"
+            );
+            assert_eq!(nav.position.chapter, 2);
             let bounded = nav.through_chapter(continuous, 2).unwrap();
             assert_eq!(bounded.cells.len(), 1);
             assert!(bounded.stop_after);

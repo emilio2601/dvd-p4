@@ -166,6 +166,7 @@ struct Picture {
 
 enum Media {
     SeekReady(u64),
+    ClockSegment(dvd_decode::ClockSegment),
     Nav(Box<dvd_p4_dvd_menu::nav::Nav>),
     Spu(u64, Vec<u8>),
     Opened(u16),
@@ -250,6 +251,19 @@ impl Observer for Output<'_> {
     fn seek_ready(&mut self, tick: u64) -> io::Result<()> {
         self.resume_tick = Some(tick);
         self.emit(Media::SeekReady(tick))
+    }
+    fn clock_segment(&mut self, segment: dvd_decode::ClockSegment) -> io::Result<()> {
+        // An incomplete SPU cannot cross a declared clock boundary.
+        self.assembly.finish()?;
+        self.assembly = Assembly::default();
+        local_log(
+            self.started,
+            format_args!(
+                "clock segment epoch={} sector={} output_start={} offset={}",
+                self.epoch, segment.sector, segment.output_start, segment.offset
+            ),
+        );
+        self.emit(Media::ClockSegment(segment))
     }
     fn reset_captions(&mut self) {
         self.captions = dvd_p4_cea608::Decoder::default();
@@ -605,6 +619,7 @@ struct Player {
     video_prepared: bool,
     tracks: Vec<AudioTrack>,
     selected_audio: u16,
+    clock_segments: Vec<dvd_decode::ClockSegment>,
     position_tick: Option<u64>,
     notice_until: Option<Instant>,
     renderer: Option<GliumVideoSink>,
@@ -824,10 +839,11 @@ impl Player {
             .position_tick
             .unwrap_or(0)
             .saturating_add_signed(seconds.saturating_mul(720_000));
-        if let Some(route) = self.route.as_ref().map(|r| (**r).clone()) {
-            if let Some(nav) = &mut self.navigation {
-                nav.resume_tick = Some(tick);
-            }
+        if self.route.is_some() {
+            let tick = self.native_navigation_tick(tick)?;
+            let nav = self.navigation.as_mut().ok_or("navigator absent")?;
+            nav.resume_tick = Some(tick);
+            let route = nav.route()?;
             self.transition(route)?;
         } else {
             if self.chapters == 0 || self.first_chapter > self.chapters {
@@ -944,6 +960,10 @@ impl Player {
                 break;
             };
             match media {
+                Media::ClockSegment(segment) => {
+                    self.overlays.reset_at(segment.output_start);
+                    self.clock_segments.push(segment);
+                }
                 Media::SeekReady(tick) => {
                     self.position_tick = Some(tick);
                 }
@@ -1449,6 +1469,10 @@ fn run_mode(options: &Options, menus: bool) -> Result<()> {
         .transpose()?
         .flatten()
         .map(|route| {
+            let route = navigation
+                .as_ref()
+                .ok_or("navigator absent")?
+                .continuous_title_route(route)?;
             if let Some(end) = options.end_chapter {
                 navigation
                     .as_ref()
@@ -1569,6 +1593,7 @@ fn run_mode(options: &Options, menus: bool) -> Result<()> {
         video_prepared: false,
         tracks: Vec::new(),
         selected_audio: options.audio,
+        clock_segments: Vec::new(),
         position_tick: None,
         notice_until: None,
         renderer: None,
@@ -2111,7 +2136,10 @@ mod tests {
                         }
                         Media::Finished => break,
                         Media::Failed(error) => panic!("{error}"),
-                        Media::Opened(_) | Media::SeekReady(_) | Media::AudioFinished(_) => (),
+                        Media::Opened(_)
+                        | Media::SeekReady(_)
+                        | Media::AudioFinished(_)
+                        | Media::ClockSegment(_) => (),
                         Media::Nav(_) | Media::Spu(_, _) => {
                             panic!("unexpected menu data on direct route")
                         }

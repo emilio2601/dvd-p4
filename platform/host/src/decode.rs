@@ -112,6 +112,12 @@ impl IncrementalVideoDecoder {
         finish_and_emit(&mut self.decoder, &mut self.report, &mut emit)
     }
 
+    /// Starts a new elementary clock segment after `finish` drained its references.
+    /// Keeps cumulative decode diagnostics and the configured kernels.
+    pub fn restart_segment(&mut self) {
+        self.decoder.reset();
+    }
+
     /// Prints a final partial coded-frame work window, if enabled.
     pub fn finish_picture_budget(&mut self) {
         self.decoder.profiler_mut().finish();
