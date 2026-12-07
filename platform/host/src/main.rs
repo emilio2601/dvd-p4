@@ -11,6 +11,7 @@ mod dvd_audio;
 mod dvd_audit;
 mod dvd_captions;
 mod dvd_decode;
+mod dvd_metadata;
 mod dvd_navigation;
 mod dvd_null;
 mod dvd_overlay;

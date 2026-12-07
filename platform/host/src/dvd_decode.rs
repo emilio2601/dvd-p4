@@ -399,6 +399,7 @@ pub(crate) fn decode_route_cached_source(
     observer.startup_stage("drive open");
     let mut udf = UdfReader::mount(device).map_err(invalid)?;
     observer.startup_stage("source mounted");
+    cache.metadata = crate::dvd_metadata::Shared::default();
     decode_route_cached_udf(&mut udf, route, observer, cache)
 }
 
@@ -411,16 +412,17 @@ pub(crate) fn decode_route_cached_udf(
 ) -> Result<()> {
     use crate::dvd_navigation::Domain;
     observer.poll()?;
-    let files = match route.position.domain {
-        Domain::Title(n) => vob_files(udf, n)?,
-        domain => {
-            let name = vob_route::menu_vob_name(domain).expect("menu domain has one VOB");
-            let file = udf.find(&["VIDEO_TS", &name]).map_err(invalid)?;
-            if !vob_route::valid_file(file.information_length, file.is_directory()) {
-                return Err("invalid menu VOB file".into());
-            }
-            vec![file]
-        }
+    let (files, title_ifo) = {
+        let mut metadata = cache
+            .metadata
+            .lock()
+            .map_err(|_| invalid("metadata lock poisoned"))?;
+        let files = metadata.files(udf, route.position.domain)?;
+        let ifo = match route.position.domain {
+            Domain::Title(n) => Some(metadata.load(udf, n)?),
+            _ => None,
+        };
+        (files, ifo)
     };
     let scope = match route.position.domain {
         Domain::Manager => 0,
@@ -442,10 +444,6 @@ pub(crate) fn decode_route_cached_udf(
     streams.output.chapter_boundary(0, route.position.chapter);
     let mut storage = vec![0; MAX_UNIT_BYTES];
     let mut parser = ProgramStreamParser::new(&mut storage);
-    let title_ifo = match route.position.domain {
-        Domain::Title(n) => Some(read_ifo(udf, &format!("VTS_{n:02}_0.IFO"))?),
-        _ => None,
-    };
     let title_set = title_ifo
         .as_deref()
         .map(TitleSet::parse)

@@ -12,6 +12,7 @@ fn invalid(e: impl std::fmt::Debug) -> io::Error {
 }
 #[derive(Default)]
 pub(crate) struct Cache {
+    pub(crate) metadata: crate::dvd_metadata::Shared,
     pub(crate) angles: dvd_p4_playback::angle::Cache,
     key: Vec<(u64, u64)>,
     index: Option<Index>,

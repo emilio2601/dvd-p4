@@ -408,8 +408,10 @@ fn worker(
     worker_channels: &AtomicU8,
     started: Instant,
     mut initial_udf: Option<UdfReader<DvdBlockDevice>>,
+    metadata: crate::dvd_metadata::Shared,
 ) {
     let mut cache = crate::dvd_seek::Cache::for_live_playback();
+    cache.metadata = metadata;
     while let Some(request) = control.next() {
         let output_channels = worker_channels.load(Ordering::Acquire);
         options.chapter = request.chapter;
@@ -1517,6 +1519,11 @@ fn run_mode(options: &Options, menus: bool) -> Result<()> {
     let worker_control = Arc::clone(&control);
     let worker_options = options.clone();
     let decode_channels = Arc::clone(&worker_channels);
+    let metadata = navigation
+        .as_ref()
+        .map_or_else(crate::dvd_metadata::Shared::default, |nav| {
+            Arc::clone(&nav.metadata)
+        });
     let decode = thread::spawn(move || {
         worker(
             worker_options,
@@ -1525,6 +1532,7 @@ fn run_mode(options: &Options, menus: bool) -> Result<()> {
             &decode_channels,
             started,
             initial_udf,
+            metadata,
         );
     });
     let mut player = Player {
@@ -1929,6 +1937,7 @@ mod tests {
                 &AtomicU8::new(channels),
                 Instant::now(),
                 None,
+                crate::dvd_metadata::Shared::default(),
             );
         });
         (receiver, worker)

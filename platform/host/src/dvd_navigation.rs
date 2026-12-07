@@ -1,29 +1,34 @@
-//! Host metadata loader for shared DVD navigation.
-use crate::{dvd_probe::read_ifo, dvd_source::DvdBlockDevice};
-use dvd_p4_dvd_ifo::VideoManager;
-#[cfg(test)]
+//! Host loader for shared DVD navigation; title-set IFOs load on demand.
+use crate::{dvd_metadata, dvd_source::DvdBlockDevice};
 use dvd_p4_dvd_menu::vm::Action;
 use dvd_p4_host::drive::DriveSpec;
 pub(crate) use dvd_p4_playback::navigation::{Domain, Route};
-use dvd_p4_udf::UdfReader;
+use dvd_p4_udf::{MountMetadata, UdfReader};
 #[cfg(test)]
 use std::path::Path;
-use std::{error::Error, io};
+use std::{error::Error, io, sync::Arc};
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
+type Inner = dvd_p4_playback::navigation::Navigator<Arc<[u8]>>;
 fn invalid(e: impl std::fmt::Debug) -> io::Error {
     io::Error::other(format!("{e:?}"))
 }
 
-pub(crate) struct Navigator(dvd_p4_playback::navigation::Navigator<Vec<u8>>);
+pub(crate) struct Navigator {
+    inner: Inner,
+    pub(crate) metadata: dvd_metadata::Shared,
+    source: DriveSpec,
+    mount: MountMetadata,
+    loader: Option<UdfReader<DvdBlockDevice>>,
+}
 impl std::ops::Deref for Navigator {
-    type Target = dvd_p4_playback::navigation::Navigator<Vec<u8>>;
-    fn deref(&self) -> &Self::Target {
-        &self.0
+    type Target = Inner;
+    fn deref(&self) -> &Inner {
+        &self.inner
     }
 }
 impl std::ops::DerefMut for Navigator {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
+    fn deref_mut(&mut self) -> &mut Inner {
+        &mut self.inner
     }
 }
 impl Navigator {
@@ -31,12 +36,10 @@ impl Navigator {
     pub fn open(path: &Path) -> Result<Self> {
         Self::open_source(&DriveSpec::Image(path.to_path_buf()))
     }
-
     #[cfg(test)]
     pub fn open_source(source: &DriveSpec) -> Result<Self> {
-        Self::open_source_with_progress(source, |_| {}).map(|(navigation, _)| navigation)
+        Self::open_source_with_progress(source, |_| {}).map(|(nav, _)| nav)
     }
-
     pub fn open_source_with_progress(
         source: &DriveSpec,
         mut progress: impl FnMut(&'static str),
@@ -45,31 +48,74 @@ impl Navigator {
         progress("drive open");
         let mut udf = UdfReader::mount(device).map_err(invalid)?;
         progress("UDF mounted");
-        let manager = read_ifo(&mut udf, "VIDEO_TS.IFO")?;
-        let count = VideoManager::parse(&manager)
-            .map_err(invalid)?
-            .title_set_count();
-        let mut sets = Vec::new();
-        let mut total = manager.len();
-        for n in 1..=count {
-            let bytes = read_ifo(&mut udf, &format!("VTS_{n:02}_0.IFO"))?;
-            total += bytes.len();
-            if total > 32 * 1024 * 1024 {
-                return Err("menu IFO cache exceeds 32 MiB".into());
-            }
-            sets.push(bytes);
-        }
-        progress("IFO metadata read");
-        let mut navigator =
-            dvd_p4_playback::navigation::Navigator::from_metadata(manager, sets, 32 * 1024 * 1024)?;
+        let metadata = dvd_metadata::Shared::default();
+        let manager = metadata.lock().map_err(invalid)?.load(&mut udf, 0)?;
+        let mut inner = Inner::from_manager(manager, 32 * 1024 * 1024)?;
         let region = udf
             .device_mut()
-            .player_region(u8::try_from(navigator.machine.system[20]).map_err(invalid)?)?;
-        navigator.set_player_region(region)?;
-        let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
-        navigator.machine.seed_random(seed.subsec_nanos());
-        progress("player region selected");
-        Ok((Self(navigator), udf))
+            .player_region(u8::try_from(inner.machine.system[20]).map_err(invalid)?)?;
+        inner.set_player_region(region)?;
+        inner.machine.seed_random(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .subsec_nanos(),
+        );
+        progress("manager IFO ready; title sets load on demand");
+        let mount = udf.mount_metadata();
+        Ok((
+            Self {
+                inner,
+                metadata,
+                source: source.clone(),
+                mount,
+                loader: None,
+            },
+            udf,
+        ))
+    }
+    fn step<T>(&mut self, operation: impl FnMut(&mut Inner) -> Result<T>) -> Result<T> {
+        let Self {
+            inner,
+            metadata,
+            source,
+            mount,
+            loader,
+        } = self;
+        inner.resolve(operation, |set| {
+            // Independent read handle: a menu action must not wait for the bounded
+            // decode worker to finish a route. CSS/authentication stays handle-local.
+            if loader.is_none() {
+                *loader = Some(
+                    UdfReader::from_mount_metadata(DvdBlockDevice::open(source)?, *mount)
+                        .map_err(invalid)?,
+                );
+            }
+            metadata
+                .lock()
+                .map_err(invalid)?
+                .load(loader.as_mut().expect("loader installed"), set)
+        })
+    }
+    pub fn start(&mut self) -> Result<Option<Route>> {
+        self.step(Inner::start)
+    }
+    pub fn title(&mut self, local: bool, number: u8, chapter: u16) -> Result<()> {
+        self.step(|nav| nav.title(local, number, chapter))
+    }
+    pub fn follow(&mut self, action: Action, pre: bool) -> Result<Option<Route>> {
+        self.step(|nav| nav.follow(action, pre))
+    }
+    pub fn activate(&mut self, command: [u8; 8]) -> Result<Option<Route>> {
+        self.step(|nav| nav.activate(command))
+    }
+    pub fn menu(&mut self, tick: u64) -> Result<Option<Route>> {
+        self.step(|nav| nav.menu(tick))
+    }
+    pub fn subtitles(&mut self, toggle: bool, tick: u64) -> Result<Option<Route>> {
+        self.step(|nav| nav.subtitles(toggle, tick))
+    }
+    pub fn end(&mut self, route: &Route) -> Result<Option<Route>> {
+        self.step(|nav| nav.end(route))
     }
 }
 
