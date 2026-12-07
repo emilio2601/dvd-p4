@@ -149,7 +149,7 @@ mod tests {
         assert!(!state.advance_to(9000));
     }
     #[test]
-    fn native_swaps_preserve_each_pending_field_when_the_clock_passes_the_picture() {
+    fn native_swaps_preserve_each_pending_field_without_a_successor() {
         for first in [FieldParity::Top, FieldParity::Bottom] {
             let mut state = CadenceState {
                 frame: VideoFrame {
@@ -178,6 +178,41 @@ mod tests {
             assert_eq!(state.unit, 2);
             assert!(!state.advance_one(52_508));
             assert_eq!(state.next(), None);
+        }
+    }
+
+    #[test]
+    fn late_native_picture_keeps_both_parities_for_either_scan_phase() {
+        for first in [FieldParity::Top, FieldParity::Bottom] {
+            for scan_first in 0..2 {
+                let mut state = CadenceState {
+                    frame: VideoFrame {
+                        epoch: 1,
+                        pts_90khz: 90_000,
+                        duration_90khz: 4505,
+                        picture_flags: 0,
+                        data_len: 0,
+                    },
+                    cadence: PresentationCadence::InterlacedFields {
+                        first,
+                        count: 3,
+                        progressive_frame: true,
+                    },
+                    unit: 0,
+                };
+                let mut raster = [false; 2];
+                let mut seen = [false; 2];
+                for refresh in 0..3 {
+                    raster[usize::from(state.parity().unwrap())] = true;
+                    let scan = (scan_first + refresh) % 2;
+                    seen[scan] |= raster[scan];
+                    if refresh < 2 {
+                        assert!(state.advance_one(100_000));
+                    }
+                }
+                assert_eq!(seen, [true, true]);
+                assert_eq!(state.next(), None);
+            }
         }
     }
 }
