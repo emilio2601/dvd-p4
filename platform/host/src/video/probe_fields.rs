@@ -265,7 +265,7 @@ fn checks(sink: &mut GliumVideoSink, mut frame: VideoFrame) -> Result<(), VideoS
     sink.flush_cadence();
     sink.present_cadenced(frame, &pixels, fields)?;
     check(sink, [[0, 0, 0], [255, 255, 255]], "field letterbox scale")?;
-    eprintln!(
+    crate::diagnostic_log!(
         "video field probe passed: bob, row parity, retained opposite field, chroma, letterbox"
     );
     Ok(())

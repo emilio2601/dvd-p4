@@ -97,7 +97,7 @@ pub(super) fn current(window: &Window) -> Option<super::OutputInfo> {
     match query() {
         Ok(info) => Some(info),
         Err(error) => {
-            eprintln!("video active mode unavailable: {error}");
+            crate::diagnostic_log!("video active mode unavailable: {error}");
             None
         }
     }
@@ -114,7 +114,7 @@ pub(super) fn composite_monitor(
         return None;
     }
     let metadata = connector_metadata().unwrap_or_else(|error| {
-        eprintln!("video connector metadata unavailable: {error}");
+        crate::diagnostic_log!("video connector metadata unavailable: {error}");
         Metadata::new()
     });
     // Select a typed composite connector before any name fallback.
@@ -128,7 +128,9 @@ pub(super) fn composite_monitor(
             metadata.get(&monitor.native_id()).copied(),
             monitor.name().as_deref(),
         )?;
-        eprintln!("video composite detection uses name fallback: connector type is unavailable");
+        crate::diagnostic_log!(
+            "video composite detection uses name fallback: connector type is unavailable"
+        );
         Some((monitor, source))
     })
 }
@@ -199,7 +201,9 @@ fn connector_metadata() -> Result<Metadata, Box<dyn Error>> {
                 }
             }
             Ok(None) => {}
-            Err(error) => eprintln!("video connector type unavailable output={output}: {error}"),
+            Err(error) => {
+                crate::diagnostic_log!("video connector type unavailable output={output}: {error}");
+            }
         }
     }
     Ok(result)

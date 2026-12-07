@@ -54,16 +54,16 @@ pub(crate) fn promote_audio() {
         Policy::current()
     });
     match result {
-        Ok(active) => eprintln!(
+        Ok(active) => crate::diagnostic_log!(
             "scheduling audio policy={} priority={} tid={}",
             active.kind,
             active.param.sched_priority,
             // SAFETY: gettid has no pointer arguments or preconditions.
             unsafe { libc::gettid() }
         ),
-        Err(error) => {
-            eprintln!("scheduling audio unavailable: {error}; retaining current scheduling")
-        }
+        Err(error) => crate::diagnostic_log!(
+            "scheduling audio unavailable: {error}; retaining current scheduling"
+        ),
     }
 }
 
@@ -86,7 +86,7 @@ impl PresentationGuard {
             Ok(old) => Self(old, PhantomData),
             Err(error) => {
                 PRESENTATION_DENIED.set(true);
-                eprintln!(
+                crate::diagnostic_log!(
                     "scheduling presentation unavailable: {error}; retaining ordinary scheduling"
                 );
                 Self(None, PhantomData)
@@ -102,9 +102,10 @@ impl Drop for PresentationGuard {
                 std::process::abort();
             }
             if !PRESENTATION_REPORTED.replace(true) {
-                eprintln!(
+                crate::diagnostic_log!(
                     "scheduling presentation scoped_policy=RR priority={PRESENTATION_PRIORITY} restore_policy={} restore_priority={}",
-                    old.kind, old.param.sched_priority
+                    old.kind,
+                    old.param.sched_priority
                 );
             }
         }

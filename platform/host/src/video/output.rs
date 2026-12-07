@@ -91,7 +91,9 @@ pub(super) fn composite_monitor(window: &Window) -> Option<(MonitorHandle, &'sta
             .into_iter()
             .find(|monitor| monitor.name().as_deref() == Some(&name));
         if selected.is_none() {
-            eprintln!("video composite override {name:?} does not name an active monitor");
+            crate::diagnostic_log!(
+                "video composite override {name:?} does not name an active monitor"
+            );
         }
         return selected.map(|monitor| (monitor, "override"));
     }

@@ -58,7 +58,10 @@ const AUDIO_CAPACITY: u32 = 48_000;
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 fn local_log(started: Instant, message: std::fmt::Arguments<'_>) {
-    eprintln!("local +{:.3}s {message}", started.elapsed().as_secs_f64());
+    dvd_p4_host::diagnostics::log(format_args!(
+        "local +{:.3}s {message}",
+        started.elapsed().as_secs_f64()
+    ));
 }
 
 fn log_selected_audio(started: Instant, stream: AudioStream, output_channels: u8) {

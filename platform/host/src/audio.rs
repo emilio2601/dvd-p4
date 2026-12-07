@@ -736,7 +736,7 @@ where
             },
             move |error| {
                 underrun_events.fetch_add(1, Ordering::Relaxed);
-                eprintln!("audio output error: {error}");
+                crate::diagnostic_log!("audio output error: {error}");
             },
             None,
         )

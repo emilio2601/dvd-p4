@@ -8,6 +8,7 @@ mod caption_text;
 pub mod companion;
 mod compare;
 mod decode;
+pub mod diagnostics;
 pub mod drive;
 pub mod image_drive;
 mod io_retry;

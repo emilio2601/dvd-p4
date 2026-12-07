@@ -37,8 +37,10 @@ use dvd_p4_mpeg2::{
 };
 
 fn main() {
+    let diagnostics = dvd_p4_host::diagnostics::start().expect("start diagnostic writer");
     if let Err(error) = run() {
-        eprintln!("error: {error}");
+        dvd_p4_host::diagnostics::log(format_args!("error: {error}"));
+        drop(diagnostics);
         #[cfg(target_os = "linux")]
         if env::var_os("DVDP4_KIOSK_CHILD").is_some() {
             std::process::exit(kiosk::playback_exit_code(&error.to_string()));

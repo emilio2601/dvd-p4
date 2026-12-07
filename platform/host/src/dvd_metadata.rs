@@ -50,7 +50,7 @@ impl Cache {
     ) -> Result<Arc<[u8]>> {
         self.check(udf)?;
         if let Some((_, bytes)) = self.ifos.iter().find(|(key, _)| *key == set) {
-            eprintln!("metadata IFO hit set={set}");
+            dvd_p4_host::diagnostics::log(format_args!("metadata IFO hit set={set}"));
             return Ok(Arc::clone(bytes));
         }
         let name = if set == 0 {
@@ -72,7 +72,10 @@ impl Cache {
         }
         self.retained += bytes.len();
         self.ifos.push((set, Arc::clone(&bytes)));
-        eprintln!("metadata IFO miss set={set} bytes={}", bytes.len());
+        dvd_p4_host::diagnostics::log(format_args!(
+            "metadata IFO miss set={set} bytes={}",
+            bytes.len()
+        ));
         Ok(bytes)
     }
     pub(crate) fn files(
@@ -82,7 +85,7 @@ impl Cache {
     ) -> Result<Vec<UdfFile>> {
         self.check(udf)?;
         if let Some((_, files)) = self.vobs.iter().find(|(key, _)| *key == domain) {
-            eprintln!("metadata VOB hit domain={domain:?}");
+            dvd_p4_host::diagnostics::log(format_args!("metadata VOB hit domain={domain:?}"));
             return Ok(files.clone());
         }
         let result = (|| {
@@ -108,7 +111,7 @@ impl Cache {
         };
         self.check(udf)?;
         self.vobs.push((domain, files.clone()));
-        eprintln!("metadata VOB miss domain={domain:?}");
+        dvd_p4_host::diagnostics::log(format_args!("metadata VOB miss domain={domain:?}"));
         Ok(files)
     }
 }

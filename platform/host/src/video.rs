@@ -136,7 +136,7 @@ impl GliumVideoSink {
         self.last_output_poll = std::time::Instant::now();
         let info = output::current(window);
         if info != self.output_info {
-            eprintln!(
+            crate::diagnostic_log!(
                 "video active output={:?} connector={:?} raster={:?} scan={:?} frame_hz={:?} field_hz={:?} native_fullscreen={} field_phase=unverified",
                 info.name,
                 info.composite,
@@ -759,7 +759,7 @@ impl GliumVideoSink {
 
         let initialize = preview && self.cadence.is_none();
         if initialize {
-            eprintln!(
+            crate::diagnostic_log!(
                 "video source cadence={cadence:?} output_scan={:?} render_fields={} field_phase=unverified",
                 self.output_info.scan,
                 self.field_output()
@@ -982,7 +982,7 @@ pub fn run_video_probe(duration: Duration) -> Result<(), VideoSinkError> {
                             .and_then(|_| probe_fields::verify(&mut sink, frame))
                             .and_then(|()| sink.present(frame, &pixels))
                         {
-                            eprintln!("video probe presentation failed: {error}");
+                            crate::diagnostic_log!("video probe presentation failed: {error}");
                             *loop_failure.borrow_mut() = Some(error);
                             target.exit();
                         }
@@ -1341,7 +1341,7 @@ pub fn run_video_session(
                         };
                         match command {
                             VideoCommand::Flush(epoch) => {
-                                eprintln!(
+                                crate::diagnostic_log!(
                                     "video flush next_epoch={epoch} queued={} presented={presented_frames} dropped={dropped_frames}",
                                     queued.len()
                                 );
@@ -1591,7 +1591,7 @@ pub fn run_video_session(
                             display_window_dropped = display_window_dropped.saturating_add(1);
                             if !late_streak {
                                 late_streak = true;
-                                eprintln!(
+                                crate::diagnostic_log!(
                                     "video late streak begins epoch={} pts_90khz={} queued={}",
                                     scheduled.frame.epoch,
                                     scheduled.frame.pts_90khz,
@@ -1643,7 +1643,7 @@ pub fn run_video_session(
                         });
                         let took = started.elapsed();
                         if took >= Duration::from_millis(100) {
-                            eprintln!("video present took {}ms", took.as_millis());
+                            crate::diagnostic_log!("video present took {}ms", took.as_millis());
                         }
                         match outcome {
                             Ok(()) => {
@@ -1660,7 +1660,7 @@ pub fn run_video_session(
                                 }
                                 if late_streak {
                                     late_streak = false;
-                                    eprintln!(
+                                    crate::diagnostic_log!(
                                         "video late streak ends epoch={} pts_90khz={}",
                                         scheduled.frame.epoch, scheduled.frame.pts_90khz
                                     );
@@ -1747,7 +1747,7 @@ pub fn run_video_session(
             }
             let elapsed = display_window_start.elapsed();
             if elapsed >= Duration::from_secs(5) {
-                eprintln!(
+                crate::diagnostic_log!(
                     "video display window presented={} dropped={} elapsed_ms={} fps={:.3}",
                     display_window_presented,
                     display_window_dropped,
@@ -1768,7 +1768,7 @@ pub fn run_video_session(
 fn log_video_outcomes(presented_frames: u64, dropped_frames: u64) {
     let total = presented_frames.saturating_add(dropped_frames);
     if total != 0 && total.is_multiple_of(300) {
-        eprintln!(
+        crate::diagnostic_log!(
             "video outcomes total={total} presented={presented_frames} dropped={dropped_frames}"
         );
     }
@@ -1895,7 +1895,7 @@ impl HeadroomWindow {
             self.ready.summary();
         let (start_n, start_min, start_p01, _, _, start_late, _) = self.render_start.summary();
         let (done_n, done_min, done_p01, _, _, done_late, done_pts) = self.render_done.summary();
-        eprintln!(
+        crate::diagnostic_log!(
             "video headroom ready_n={ready_n} ready_min_us={ready_min} \
              ready_p01_us={ready_p01} ready_p50_us={ready_p50} \
              ready_lt_frame={ready_lt_frame} ready_late={ready_late} \

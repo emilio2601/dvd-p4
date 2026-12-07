@@ -76,7 +76,7 @@ pub fn create_window_with_visibility(
         window.set_outer_position(monitor.position());
         let _ = window.request_inner_size(size);
         window.set_fullscreen(Some(Fullscreen::Borderless(Some(monitor.clone()))));
-        eprintln!(
+        crate::diagnostic_log!(
             "video output={:?} detection={} raster={}x{} fullscreen=true tv_aspect=4:3(default) pixel_aspect={}:{}",
             monitor.name(),
             detection,
@@ -122,7 +122,7 @@ pub fn create_window_with_visibility(
         .set_swap_interval(&context, SwapInterval::Wait(NonZeroU32::new(1).unwrap()))
         .map_err(backend)?;
     let display = Display::from_context_surface(context, surface).map_err(backend)?;
-    eprintln!(
+    crate::diagnostic_log!(
         "video renderer={:?} version={:?}",
         display.get_opengl_renderer_string(),
         display.get_opengl_version()
