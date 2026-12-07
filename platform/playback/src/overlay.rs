@@ -199,6 +199,19 @@ impl Overlays {
     pub fn invalidate(&mut self) {
         self.last_key = None;
     }
+    /// Reports whether composition changed without allocating a canvas.
+    /// # Errors
+    /// Rejects invalid dimensions or malformed control sequences.
+    pub fn needs_render(
+        &self,
+        pts: u64,
+        size: (u16, u16),
+        palette: &[u32; 16],
+        action: bool,
+        enabled: bool,
+    ) -> io::Result<bool> {
+        Ok(self.last_key != Some(self.render_key(pts, size, palette, action, enabled)?))
+    }
     fn pop_nav(&mut self) -> Option<Nav> {
         let nav = self.nav.pop_front()?;
         for (_, count, _) in &mut self.resets {
@@ -317,6 +330,11 @@ impl Overlays {
             })
             .transpose()
             .map_err(invalid)?;
+        // Without a visible SPU the DVD canvas is transparent. NAV input
+        // and VM actions still use the current selection and highlight data.
+        if state.is_none_or(|s| !s.visible || !(enabled || s.forced)) {
+            return Ok((0, None, 0, false, false, false, size, [0; 16]));
+        }
         Ok((
             self.revision,
             state,
@@ -340,17 +358,28 @@ impl Overlays {
         action: bool,
         enabled: bool,
     ) -> io::Result<Option<Vec<u8>>> {
-        if self.last_key == Some(self.render_key(pts, size, palette, action, enabled)?) {
+        let key = self.render_key(pts, size, palette, action, enabled)?;
+        if self.last_key == Some(key) {
             return Ok(None);
         }
         let mut rgba = Vec::new();
         let count = usize::from(size.0) * usize::from(size.1) * 4;
         rgba.try_reserve_exact(count).map_err(invalid)?;
         rgba.resize(count, 0);
-        let mut codes = Vec::new();
-        codes.try_reserve_exact(720 * 576).map_err(invalid)?;
-        codes.resize(720 * 576, 0);
-        self.render_into(pts, size, palette, action, enabled, &mut rgba, &mut codes)?;
+        if key.1.is_some() {
+            let mut codes = Vec::new();
+            codes.try_reserve_exact(720 * 576).map_err(invalid)?;
+            codes.resize(720 * 576, 0);
+            self.draw(
+                pts,
+                key,
+                (0, 0),
+                usize::from(size.0),
+                &mut rgba,
+                &mut SpuCodeCache::new(codes),
+            )?;
+        }
+        self.last_key = Some(key);
         Ok(Some(rgba))
     }
 
@@ -407,8 +436,9 @@ impl Overlays {
 
     /// Writes every RGBA pixel in the authored rectangle. No canvas clear is needed.
     /// The code cache belongs to this pipeline and survives opacity changes.
+    /// A hidden overlay accepts an empty buffer and records the cleared state.
     /// # Errors
-    /// Rejects hidden overlays, wrong buffer lengths, or malformed SPU data.
+    /// Rejects wrong buffer lengths or malformed SPU data.
     #[allow(clippy::too_many_arguments)]
     pub fn render_cropped_into<B: AsMut<[u8]>>(
         &mut self,
@@ -420,15 +450,19 @@ impl Overlays {
         rgba: &mut [u8],
         codes: &mut SpuCodeCache<B>,
     ) -> io::Result<()> {
-        let area = self
-            .render_area(pts, size, enabled)?
-            .ok_or_else(|| invalid("hidden SPU"))?;
+        let key = self.render_key(pts, size, palette, action, enabled)?;
+        let Some(area) = self.render_area(pts, size, enabled)? else {
+            if !rgba.is_empty() {
+                return Err(invalid("hidden SPU buffer length"));
+            }
+            self.last_key = Some(key);
+            return Ok(());
+        };
         let width = usize::from(area.right - area.left) + 1;
         let height = usize::from(area.bottom - area.top) + 1;
         if rgba.len() != width * height * 4 {
             return Err(invalid("cropped overlay buffer length"));
         }
-        let key = self.render_key(pts, size, palette, action, enabled)?;
         self.draw(pts, key, (area.left, area.top), width, rgba, codes)?;
         self.last_key = Some(key);
         Ok(())
@@ -520,8 +554,10 @@ impl Overlays {
                         ((v >> 16) as u16, v as u16)
                     });
                 let index = usize::from((colours >> (code * 4)) & 15);
-                pixel[..3].copy_from_slice(&rgb[index]);
                 pixel[3] = ((alpha >> (code * 4)) & 15) as u8 * 17;
+                // Transparent pixels have one representation in the RGBA canvas.
+                let colour = if pixel[3] == 0 { [0; 3] } else { rgb[index] };
+                pixel[..3].copy_from_slice(&colour);
             }
         }
         Ok(())
@@ -588,6 +624,50 @@ mod tests {
         let mut cleared = Overlays::default();
         assert!(!visible(&mut cleared, 92_000, true));
     }
+    #[test]
+    fn hidden_subtitle_and_menu_changes_do_not_rebuild_a_transparent_canvas() {
+        // Normal 2x2 subtitle. A changed unit and palette are invisible with subtitles off.
+        let mut unit = vec![
+            0, 36, 0, 6, 0x90, 0xa0, 0, 0, 0, 30, 1, 3, 0x32, 0x10, 4, 0xff, 0xff, 5, 0, 0, 1, 0,
+            0, 1, 6, 0, 4, 0, 5, 0xff, 0, 1, 0, 30, 2, 0xff,
+        ];
+        let mut o = Overlays::default();
+        assert_eq!(
+            o.render(0, (2, 2), &[0; 16], false, false)
+                .unwrap()
+                .unwrap(),
+            [0; 16]
+        );
+        o.spu.push_back((10, unit.clone()));
+        o.update(10, 1);
+        o.selected = 2;
+        assert!(
+            o.render(10, (2, 2), &[123; 16], true, false)
+                .unwrap()
+                .is_none()
+        );
+        unit[10] = 0; // Forced start is visible even with subtitles off.
+        o.spu.push_back((20, unit));
+        o.update(20, 1);
+        assert!(
+            o.render(20, (2, 2), &[0; 16], false, false)
+                .unwrap()
+                .unwrap()[3]
+                > 0
+        );
+        assert_eq!(
+            o.render(1044, (2, 2), &[0; 16], false, false)
+                .unwrap()
+                .unwrap(),
+            [0; 16]
+        );
+        assert!(
+            o.render(1045, (2, 2), &[123; 16], true, false)
+                .unwrap()
+                .is_none()
+        );
+    }
+
     #[test]
     fn repeated_spu_and_control_only_nav_keep_the_cached_canvas() {
         let bytes = vec![
@@ -1043,11 +1123,8 @@ impl SubtitlePipeline {
         action: bool,
         enabled: bool,
     ) -> io::Result<bool> {
-        Ok(self.overlays.last_key
-            != Some(
-                self.overlays
-                    .render_key(pts, size, palette, action, enabled)?,
-            ))
+        self.overlays
+            .needs_render(pts, size, palette, action, enabled)
     }
 
     /// Reports the selected unit's forced-display state at this picture time.

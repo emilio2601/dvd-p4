@@ -137,8 +137,8 @@ impl Controls {
                 }
             });
             let changed = renderer.set_player_osd(text.as_deref())?;
-            if changed && player.paused_at.is_some() && !self.stopped {
-                renderer.redraw()?;
+            if changed && !self.stopped {
+                player.redraw_overlay_if_idle()?;
             }
         }
         Ok(false)

@@ -31,14 +31,37 @@ pub enum RenderError<E> {
     Glyph(E),
 }
 
+/// Target for caption composition. Offsets and ranges count RGBA pixels.
+/// A recorder can retain these operations without changing the visible overlay.
+pub trait CaptionCanvas {
+    fn pixel_count(&self) -> usize;
+    fn fill(&mut self, range: core::ops::Range<usize>, rgba: [u8; 4]);
+    fn blend(&mut self, at: usize, rgb: [u8; 3], coverage: f32);
+}
+
+impl CaptionCanvas for [u8] {
+    fn pixel_count(&self) -> usize {
+        self.len() / 4
+    }
+    fn fill(&mut self, range: core::ops::Range<usize>, rgba: [u8; 4]) {
+        for pixel in self[range.start * 4..range.end * 4].as_chunks_mut::<4>().0 {
+            pixel.copy_from_slice(&rgba);
+        }
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    fn blend(&mut self, at: usize, rgb: [u8; 3], coverage: f32) {
+        let pixel = &mut self[at * 4..at * 4 + 4];
+        for n in 0..3 {
+            pixel[n] = (f32::from(rgb[n]) * coverage + f32::from(pixel[n]) * (1.0 - coverage))
+                .round() as u8;
+        }
+        pixel[3] = 255;
+    }
+}
+
 /// Composites captions into the same picture-coordinate canvas as DVD subtitles.
 /// # Errors
 /// Rejects invalid canvas dimensions or a glyph renderer failure.
-#[allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    clippy::cast_precision_loss
-)] // Bounded picture coordinates; clipped before indexing.
 pub fn paint_captions<R: GlyphRasterizer>(
     pixels: &mut [u8],
     size: (u16, u16),
@@ -46,8 +69,29 @@ pub fn paint_captions<R: GlyphRasterizer>(
     flash_on: bool,
     rasterizer: &mut R,
 ) -> Result<(), RenderError<R::Error>> {
+    if !pixels.len().is_multiple_of(4) {
+        return Err(RenderError::InvalidCanvas);
+    }
+    compose_captions(pixels, size, screen, flash_on, rasterizer)
+}
+
+/// Composes or records a caption screen with the same clipping and blend order.
+/// # Errors
+/// Rejects invalid canvas dimensions or a glyph renderer failure.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss
+)] // Bounded picture coordinates; clipped before indexing.
+pub fn compose_captions<R: GlyphRasterizer, C: CaptionCanvas + ?Sized>(
+    canvas: &mut C,
+    size: (u16, u16),
+    screen: &Screen,
+    flash_on: bool,
+    rasterizer: &mut R,
+) -> Result<(), RenderError<R::Error>> {
     let (w, h) = (usize::from(size.0), usize::from(size.1));
-    if w == 0 || h == 0 || w.checked_mul(h).and_then(|n| n.checked_mul(4)) != Some(pixels.len()) {
+    if w == 0 || h == 0 || w.checked_mul(h) != Some(canvas.pixel_count()) {
         return Err(RenderError::InvalidCanvas);
     }
     if screen.iter().all(|c| c.glyph == '\0') {
@@ -61,9 +105,10 @@ pub fn paint_captions<R: GlyphRasterizer>(
         let x0 = left + (i % 32) as f32 * cw;
         let y0 = top + (i / 32) as f32 * ch;
         for y in y0 as usize..((y0 + ch).ceil() as usize).min(h) {
-            for x in x0 as usize..((x0 + cw).ceil() as usize).min(w) {
-                pixels[(y * w + x) * 4..(y * w + x) * 4 + 4].copy_from_slice(&[0, 0, 0, 255]);
-            }
+            canvas.fill(
+                y * w + x0 as usize..y * w + ((x0 + cw).ceil() as usize).min(w),
+                [0, 0, 0, 255],
+            );
         }
     }
     for (i, cell) in screen.iter().enumerate().filter(|(_, c)| c.glyph != '\0') {
@@ -101,22 +146,16 @@ pub fn paint_captions<R: GlyphRasterizer>(
                 if xf < 0.0 || yf < 0.0 || xf >= w as f32 || yf >= h as f32 {
                     return;
                 }
-                let at = (yf as usize * w + xf as usize) * 4;
-                for n in 0..3 {
-                    pixels[at + n] = (f32::from(rgb[n]) * coverage
-                        + f32::from(pixels[at + n]) * (1.0 - coverage))
-                        .round() as u8;
-                }
-                pixels[at + 3] = 255;
+                canvas.blend(yf as usize * w + xf as usize, rgb, coverage);
             })
             .map_err(RenderError::Glyph)?;
         if cell.underline {
             let y = (y0 + ch * 0.9) as usize;
             if y < h {
-                for x in x0 as usize..((x0 + cw) as usize).min(w) {
-                    pixels[(y * w + x) * 4..(y * w + x) * 4 + 4]
-                        .copy_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
-                }
+                canvas.fill(
+                    y * w + x0 as usize..y * w + ((x0 + cw) as usize).min(w),
+                    [rgb[0], rgb[1], rgb[2], 255],
+                );
             }
         }
     }

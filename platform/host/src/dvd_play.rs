@@ -598,9 +598,11 @@ struct Player {
     cc_channel: usize,
     cc_screens: Box<[dvd_p4_cea608::Screen; 4]>,
     cc_phase: bool,
+    caption_painter: dvd_p4_host::video::CaptionPainter,
     navigation: Option<Navigator>,
     route: Option<Arc<Route>>,
     overlays: Overlays,
+    subtitle_raster: dvd_p4_host::video::SubtitleRaster,
     handoff: dvd_p4_player_core::video_clock::Handoff,
     menu_timing: dvd_p4_player_core::menu_timing::MenuTiming,
     menu_number: dvd_p4_host::video::MenuNumberEntry,
@@ -1108,9 +1110,8 @@ impl Player {
                 self.position_tick = Some(picture.frame.pts_90khz.saturating_mul(8));
                 self.last_end_pts =
                     picture.frame.pts_90khz + u64::from(picture.frame.duration_90khz);
-                self.present(&picture, window)?;
                 self.overlays.update(picture.frame.pts_90khz, 1);
-                self.redraw_menu()?;
+                self.present(&picture, window)?;
             }
             return Ok(());
         }
@@ -1207,6 +1208,8 @@ impl Player {
             monotonic_ns: clock.monotonic_ns,
         };
         self.position_tick = Some(presentation.pts_90khz.saturating_mul(8));
+        // Combine due DVD changes with this picture's captions before its swap.
+        self.update_menu_overlays(presentation.pts_90khz);
         let lead = self
             .renderer
             .as_ref()
@@ -1215,12 +1218,18 @@ impl Player {
             early_tolerance_90khz: lead.max(PresentationPolicy::default().early_tolerance_90khz),
             ..PresentationPolicy::default()
         };
+        // A native repeat also keeps the other parity alive for another scan.
+        // Media lateness alone cannot prove that parity was displayed. Submit
+        // every native unit; the whole-picture late-drop policy bounds catch-up.
+        let field_pts = self
+            .renderer
+            .as_ref()
+            .and_then(GliumVideoSink::next_unit_pts);
         if lead != 0
-            && let Some(renderer) = &mut self.renderer
-            && renderer.next_unit_pts().is_some()
-            && let Some(picture) = self.buffers.video.front()
+            && field_pts
+                .is_some_and(|pts| pts <= presentation.pts_90khz.saturating_add(u64::from(lead)))
         {
-            renderer.prepare_frame(picture.config, picture.frame, &picture.pixels)?;
+            self.update_menu_texture()?;
         }
         let mut presented = if let Some(renderer) = &mut self.renderer {
             renderer.advance_field(presentation.pts_90khz.saturating_add(u64::from(lead)))?
@@ -1264,13 +1273,15 @@ impl Player {
             }
             .into());
         }
-        // Progressive outputs may coalesce overdue repeats. Native fields
-        // were submitted one at a time above, before replacing their picture.
-        if !presented
-            && lead == 0
-            && let Some(renderer) = &mut self.renderer
-        {
-            renderer.advance(presentation.pts_90khz)?;
+        // Progressive outputs may coalesce overdue repeats here.
+        if !presented && lead == 0 {
+            let due = field_pts.is_some_and(|pts| pts <= presentation.pts_90khz);
+            if due {
+                self.update_menu_texture()?;
+            }
+            if let Some(renderer) = &mut self.renderer {
+                renderer.advance(presentation.pts_90khz)?;
+            }
         }
         if lead != 0 {
             let next = self
@@ -1310,7 +1321,11 @@ impl Player {
                 ),
             );
         }
-        self.menu_tick(presentation.pts_90khz)?;
+        if self.finished {
+            self.menu_tick(presentation.pts_90khz)?;
+        } else {
+            self.finish_menu_tick()?;
+        }
         if !self.finished && self.last_progress.elapsed() >= Duration::from_secs(5) {
             self.last_progress = Instant::now();
             local_log(
@@ -1328,6 +1343,13 @@ impl Player {
             );
         }
         Ok(())
+    }
+
+    fn refresh_period(&self) -> Duration {
+        self.renderer
+            .as_ref()
+            .and_then(GliumVideoSink::refresh_period)
+            .unwrap_or(Duration::from_millis(20))
     }
 
     fn redraw_preroll(&self) -> Result<()> {
@@ -1360,7 +1382,7 @@ impl Player {
         self.overlays.update(picture.frame.pts_90khz, 1);
         let position = self.position_tick;
         self.position_tick = Some(picture.frame.pts_90khz.saturating_mul(8));
-        self.redraw_menu()?;
+        self.update_menu_texture()?;
         self.position_tick = position;
         self.renderer
             .as_mut()
@@ -1386,8 +1408,13 @@ impl Player {
         window: &glium::winit::window::Window,
     ) -> Result<()> {
         if self.cc_screens != picture.captions {
+            let selected = self.title_caption_index(self.cc_channel);
+            if selected.is_some_and(|i| {
+                menu::captions_differ(Some(&self.cc_screens[i]), Some(&picture.captions[i]))
+            }) {
+                self.overlays.invalidate();
+            }
             self.cc_screens.clone_from(&picture.captions);
-            self.overlays.invalidate();
         }
         if self.config != Some(picture.config) {
             if let Some(renderer) = &mut self.renderer {
@@ -1410,7 +1437,7 @@ impl Player {
     fn present(&mut self, picture: &Picture, window: &glium::winit::window::Window) -> Result<()> {
         self.configure_renderer(picture, window)?;
         // Include this picture's caption changes in its first scheduled field.
-        self.redraw_menu()?;
+        self.update_menu_texture()?;
         let renderer = self.renderer.as_mut().ok_or("renderer unavailable")?;
         renderer.present_cadenced(picture.frame, &picture.pixels, picture.cadence)?;
         self.chapter = picture.chapter;
@@ -1572,9 +1599,11 @@ fn run_mode(options: &Options, menus: bool) -> Result<()> {
         cc_channel: 0,
         cc_screens: Box::new([[dvd_p4_cea608::Cell::EMPTY; 480]; 4]),
         cc_phase: false,
+        caption_painter: dvd_p4_host::video::CaptionPainter::default(),
         navigation,
         route,
         overlays: Overlays::default(),
+        subtitle_raster: dvd_p4_host::video::SubtitleRaster::default(),
         handoff: dvd_p4_player_core::video_clock::Handoff::default(),
         menu_timing: dvd_p4_player_core::menu_timing::MenuTiming::default(),
         menu_number: dvd_p4_host::video::MenuNumberEntry::default(),

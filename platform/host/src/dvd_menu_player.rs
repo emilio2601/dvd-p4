@@ -9,7 +9,50 @@ use dvd_p4_playback::overlay::{
     BUTTON_ACTION_DELAY_MS, MenuDirection, MenuInput, MenuInputContext,
 };
 use std::sync::atomic::Ordering;
+
+pub(super) fn captions_differ(
+    a: Option<&dvd_p4_cea608::Screen>,
+    b: Option<&dvd_p4_cea608::Screen>,
+) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a
+            .iter()
+            .zip(b)
+            .any(|(a, b)| a != b && (a.glyph != '\0' || b.glyph != '\0')),
+        (Some(s), None) | (None, Some(s)) => s.iter().any(|c| c.glyph != '\0'),
+        (None, None) => false,
+    }
+}
+
+// A still DVD menu can keep playing audio after its only picture. Defer an
+// overlay swap only if the scheduler will submit a picture or field soon.
+fn video_swap_due(
+    pts: u64,
+    refresh: Duration,
+    field_lead: u32,
+    picture: Option<u64>,
+    field: Option<u64>,
+) -> bool {
+    let ticks =
+        u64::try_from((refresh.as_nanos() * 90_000).div_ceil(1_000_000_000)).unwrap_or(u64::MAX);
+    let deadline = pts
+        .saturating_add(ticks)
+        .saturating_add(u64::from(field_lead));
+    [picture, field]
+        .into_iter()
+        .flatten()
+        .any(|next| next <= deadline)
+}
+
 impl Player {
+    pub(super) fn title_caption_index(&self, channel: usize) -> Option<usize> {
+        channel.checked_sub(1).filter(|_| {
+            self.route.as_ref().is_some_and(|r| {
+                matches!(r.position.domain, crate::dvd_navigation::Domain::Title(_))
+            })
+        })
+    }
+
     fn navigation_step(
         &mut self,
         step: impl FnOnce(&mut super::Navigator) -> Result<Option<Route>>,
@@ -96,6 +139,7 @@ impl Player {
         self.chapters = chapters;
         self.route = Some(route);
         self.overlays = Overlays::default();
+        self.subtitle_raster.reset_pipeline();
         self.clock_segments.clear();
         *self.cc_screens = [[dvd_p4_cea608::Cell::EMPTY; 480]; 4];
         self.menu_timing.reset_route();
@@ -164,20 +208,27 @@ impl Player {
             pts
         }
     }
-    pub(super) fn redraw_menu(&mut self) -> Result<()> {
+    pub(super) fn update_menu_texture(&mut self) -> Result<bool> {
         let Some(route) = &self.route else {
-            return Ok(());
+            return Ok(false);
         };
         let Some(config) = self.config else {
-            return Ok(());
+            return Ok(false);
         };
         let pts = self.menu_pts();
         let phase = (pts / 45_000).is_multiple_of(2);
-        if self.cc_channel != 0 && self.cc_phase != phase {
+        let cc = self.title_caption_index(self.cc_channel);
+        if let Some(index) = cc
+            && self.cc_phase != phase
+            && self.cc_screens[index]
+                .iter()
+                .any(|c| c.flash && c.glyph != '\0')
+        {
             self.overlays.invalidate();
         }
         self.cc_phase = phase;
-        if let Some(mut pixels) = self.overlays.render(
+        if self.subtitle_raster.render(
+            &mut self.overlays,
             pts,
             (config.width, config.height),
             &route.palette,
@@ -185,32 +236,64 @@ impl Player {
             route.subtitles_enabled,
         )? && let Some(renderer) = &mut self.renderer
         {
-            if self.cc_channel != 0
-                && matches!(
-                    route.position.domain,
-                    crate::dvd_navigation::Domain::Title(_)
-                )
-            {
-                dvd_p4_host::video::paint_captions(
-                    &mut pixels,
+            if let Some(index) = cc {
+                self.caption_painter.paint(
+                    self.subtitle_raster.pixels_mut(),
                     (config.width, config.height),
-                    &self.cc_screens[self.cc_channel - 1],
+                    &self.cc_screens[index],
                     phase,
                 )?;
+                self.subtitle_raster
+                    .include_captions(self.caption_painter.painted_bounds());
             }
-            renderer.set_dvd_overlay(&pixels)?;
-            // Moving video composites this upload in its next scheduled swap.
-            // An extra swap here consumes a native field slot and delays video.
-            // Paused pictures and completed still menus have no scheduled swap.
-            if self.has_picture && (self.paused_at.is_some() || self.finished) {
-                renderer.redraw()?;
+            let (pixels, damage) = self.subtitle_raster.update();
+            let bytes = renderer.update_dvd_overlay_region(pixels, damage)?;
+            if bytes == 0 {
+                return Ok(false);
             }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    pub(super) fn redraw_menu(&mut self) -> Result<()> {
+        if self.update_menu_texture()? {
+            self.redraw_overlay_if_idle()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn redraw_overlay_if_idle(&self) -> Result<()> {
+        let Some(renderer) = &self.renderer else {
+            return Ok(());
+        };
+        if !self.has_picture {
+            return Ok(());
+        }
+        let picture = self.buffers.video.front().map(|p| p.frame.pts_90khz);
+        if self.paused_at.is_some()
+            || self.finished
+            || !video_swap_due(
+                self.position_tick.unwrap_or(0) / 8,
+                self.refresh_period(),
+                renderer.field_lead_90khz(),
+                picture,
+                renderer.next_unit_pts(),
+            )
+        {
+            renderer.redraw()?;
         }
         Ok(())
     }
     pub(super) fn menu_tick(&mut self, pts: u64) -> Result<()> {
+        self.update_menu_overlays(pts);
+        self.redraw_menu()?;
+        self.finish_menu_tick()
+    }
+
+    pub(super) fn update_menu_overlays(&mut self, pts: u64) {
         if self.navigation.is_none() {
-            return Ok(());
+            return;
         }
         self.position_tick = Some(pts.saturating_mul(8));
         let time = self.menu_pts();
@@ -225,7 +308,12 @@ impl Player {
         if let Some(nav) = &mut self.navigation {
             nav.machine.system[8] = u16::from(self.overlays.selected) << 10;
         }
-        self.redraw_menu()?;
+    }
+
+    pub(super) fn finish_menu_tick(&mut self) -> Result<()> {
+        if self.navigation.is_none() {
+            return Ok(());
+        }
         if let Some(command) = self
             .menu_timing
             .take_action(self.menu_time_origin.elapsed())
@@ -321,8 +409,15 @@ impl Player {
         if let Key::Character(text) = key
             && text.eq_ignore_ascii_case("c")
         {
+            let previous = self.title_caption_index(self.cc_channel);
             self.cc_channel = (self.cc_channel + 1) % 5;
-            self.overlays.invalidate();
+            let next = self.title_caption_index(self.cc_channel);
+            if captions_differ(
+                previous.map(|i| &self.cc_screens[i]),
+                next.map(|i| &self.cc_screens[i]),
+            ) {
+                self.overlays.invalidate();
+            }
             return self.redraw_menu();
         }
         if self.menu_timing.action_pending() {
@@ -409,5 +504,40 @@ impl Player {
         };
         self.select_button(MenuInput::Point { x, y, activate })?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod overlay_tests {
+    use super::captions_differ;
+    use dvd_p4_cea608::Cell;
+
+    #[test]
+    fn caption_selection_compares_visible_cells_and_clears_old_text() {
+        let mut screen = [Cell::EMPTY; 480];
+        screen[4].flash = true;
+        assert!(!captions_differ(None, Some(&screen)));
+        assert!(!captions_differ(Some(&[Cell::EMPTY; 480]), Some(&screen)));
+        screen[4].glyph = 'A';
+        assert!(captions_differ(None, Some(&screen)));
+        assert!(captions_differ(Some(&screen), None));
+        assert!(!captions_differ(Some(&screen), Some(&screen)));
+    }
+}
+
+#[cfg(test)]
+mod redraw_tests {
+    use super::{Duration, video_swap_due};
+
+    #[test]
+    fn still_menu_redraws_unless_a_picture_or_field_will_carry_the_highlight() {
+        let due = |picture, field, lead| {
+            video_swap_due(90_000, Duration::from_millis(20), lead, picture, field)
+        };
+        assert!(!due(None, None, 0)); // Single picture with continuing audio.
+        assert!(!due(Some(180_000), None, 0)); // One second until the next picture.
+        assert!(due(Some(91_800), None, 0));
+        assert!(due(Some(180_000), Some(93_300), 1_500));
+        assert!(!due(None, Some(93_301), 1_500));
     }
 }

@@ -2,14 +2,17 @@
 
 mod cadence;
 mod cursor;
+mod dvd_overlay;
+pub(crate) mod subtitle_raster;
 pub use cursor::CursorVisibility;
+pub use subtitle_raster::SubtitleRaster;
 pub mod output;
 mod probe_fields;
 mod render;
 mod window;
 pub use window::{create_window, create_window_with_visibility};
 
-pub use crate::caption_text::paint_captions;
+pub use crate::caption_text::{CaptionPainter, paint_captions};
 use dvd_p4_companion_protocol::NavAction;
 use dvd_p4_playback::captions::CaptionScreens;
 use dvd_p4_player_core::output::{VideoGate, VideoPermit};
@@ -98,7 +101,7 @@ pub struct GliumVideoSink {
     cr: PlaneTexture,
     spare_planes: Option<[PlaneTexture; 3]>,
     prepared_frame: Option<VideoFrame>,
-    dvd_overlay: Texture2d,
+    dvd_overlay: dvd_overlay::OverlayTexture,
     overlay: Option<crate::overlay::Overlay>,
     player_osd: Option<crate::kiosk_ui::KioskUi>,
     player_osd_text: Option<String>,
@@ -299,6 +302,17 @@ impl GliumVideoSink {
             .unwrap_or(0)
     }
 
+    /// Active refresh interval, independent of the source picture cadence.
+    #[must_use]
+    pub fn refresh_period(&self) -> Option<Duration> {
+        let (num, den) = self
+            .output_info
+            .field_rate
+            .or(self.output_info.frame_rate)?;
+        (num != 0 && den != 0)
+            .then(|| Duration::from_nanos(den.saturating_mul(1_000_000_000) / num))
+    }
+
     /// Uploads the next luma plane while the retained field is pending.
     /// Chroma uploads share the next picture's first-field interval.
     /// A different configuration waits for reconfiguration at presentation.
@@ -432,11 +446,7 @@ impl GliumVideoSink {
             u32::from(config.width / 2),
             u32::from(config.height / 2),
         )?;
-        let dvd_overlay = rgba_texture(
-            &display,
-            config,
-            &vec![0; usize::from(config.width) * usize::from(config.height) * 4],
-        )?;
+        let dvd_overlay = dvd_overlay::OverlayTexture::new(&display, config)?;
         let sampler_objects = display.get_opengl_version() >= &glium::Version(glium::Api::Gl, 3, 3)
             || display.get_opengl_version() >= &glium::Version(glium::Api::GlEs, 3, 0);
         Ok(Self {
@@ -500,11 +510,7 @@ impl GliumVideoSink {
             u32::from(config.width / 2),
             u32::from(config.height / 2),
         )?;
-        self.dvd_overlay = rgba_texture(
-            &self.display,
-            config,
-            &vec![0; usize::from(config.width) * usize::from(config.height) * 4],
-        )?;
+        self.dvd_overlay = dvd_overlay::OverlayTexture::new(&self.display, config)?;
         self.config = config;
         self.spare_planes = None;
         self.prepared_frame = None;
@@ -701,7 +707,7 @@ impl GliumVideoSink {
                 &self.blit_program,
                 &uniform! {
                     raster: plane_sampler(image, self.sampler_objects),
-                    dvd_overlay: plane_sampler(&self.dvd_overlay, self.sampler_objects),
+                    dvd_overlay: plane_sampler(&self.dvd_overlay.texture, self.sampler_objects),
                     composite_overlay: false,
                     output_size: [1.0_f32, 1.0], source_size: [1.0_f32, 1.0],
                     viewport: [0.0_f32, 0.0, 1.0, 1.0],
@@ -722,7 +728,7 @@ impl GliumVideoSink {
         let uniforms = uniform! {
             raster: plane_sampler(raster, self.sampler_objects),
             composite_overlay: true,
-            dvd_overlay: plane_sampler(&self.dvd_overlay, self.sampler_objects),
+            dvd_overlay: plane_sampler(&self.dvd_overlay.texture, self.sampler_objects),
             output_size: [dimensions.0 as f32, dimensions.1 as f32],
             source_size: [f32::from(self.config.width), f32::from(self.config.height)],
             viewport: viewport,
@@ -751,8 +757,26 @@ impl GliumVideoSink {
     /// # Errors
     /// Returns an error for invalid dimensions or failed texture allocation.
     pub fn set_dvd_overlay(&mut self, pixels: &[u8]) -> Result<(), VideoSinkError> {
-        self.dvd_overlay = rgba_texture(&self.display, self.config, pixels)?;
-        Ok(())
+        self.update_dvd_overlay(pixels).map(|_| ())
+    }
+
+    /// Writes the bounds of changed pixels and returns the RGBA payload size.
+    /// # Errors
+    /// Returns an error when the canvas size differs from the texture size.
+    pub fn update_dvd_overlay(&mut self, pixels: &[u8]) -> Result<usize, VideoSinkError> {
+        self.dvd_overlay.update(pixels)
+    }
+
+    /// Compares and uploads only the supplied damage bounds in a native canvas.
+    /// The caller must include both erased and newly painted pixels.
+    /// # Errors
+    /// Rejects invalid dimensions or damage outside the texture.
+    pub fn update_dvd_overlay_region(
+        &mut self,
+        pixels: &[u8],
+        damage: Option<dvd_p4_companion_protocol::overlay::OverlayRect>,
+    ) -> Result<usize, VideoSinkError> {
+        self.dvd_overlay.update_region(pixels, damage)
     }
 
     /// Updates kiosk transport text without an extra video swap.
@@ -1910,7 +1934,7 @@ fn rgba_texture(
     if pixels.len() != usize::from(config.width) * usize::from(config.height) * 4 {
         return Err(VideoSinkError::InvalidConfiguration);
     }
-    Texture2d::new(
+    Texture2d::with_mipmaps(
         display,
         RawImage2d {
             data: Cow::Borrowed(pixels),
@@ -1918,6 +1942,7 @@ fn rgba_texture(
             height: u32::from(config.height),
             format: ClientFormat::U8U8U8U8,
         },
+        MipmapsOption::NoMipmap,
     )
     .map_err(backend)
 }
