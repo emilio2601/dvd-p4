@@ -38,6 +38,10 @@ use dvd_p4_mpeg2::{
 fn main() {
     if let Err(error) = run() {
         eprintln!("error: {error}");
+        #[cfg(target_os = "linux")]
+        if env::var_os("DVDP4_KIOSK_CHILD").is_some() {
+            std::process::exit(kiosk::playback_exit_code(&error.to_string()));
+        }
         std::process::exit(1);
     }
 }

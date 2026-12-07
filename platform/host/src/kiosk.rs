@@ -23,6 +23,18 @@ use std::{
 };
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
+// Playback workers pass nested I/O errors back as text. Carry the final
+// failure to the shell in the exit status so it arrives with child reaping.
+const CSS_KEY_EXIT: i32 = 2;
+
+pub(super) fn playback_exit_code(error: &str) -> i32 {
+    if error.contains(crate::dvd_source::CSS_DISC_KEY_ERROR) {
+        CSS_KEY_EXIT
+    } else {
+        1
+    }
+}
+
 #[derive(Debug)]
 enum Message {
     Drive(std::result::Result<Status, String>),
@@ -256,10 +268,10 @@ impl Shell {
             self.session = None;
             self.exit_deadline = None;
             if self.pending.is_none() {
-                self.show(if status.is_some_and(|s| s.success()) {
-                    Screen::Stopped
-                } else {
-                    Screen::Error
+                self.show(match status.and_then(|s| s.code()) {
+                    Some(0) => Screen::Stopped,
+                    Some(CSS_KEY_EXIT) => Screen::CssKeyRequired,
+                    _ => Screen::Error,
                 });
             }
         }
@@ -440,6 +452,9 @@ pub(crate) fn run(args: &mut impl Iterator<Item = OsString>) -> Result<()> {
                                 Screen::Open => "INSERT A DISC AND CLOSE THE TRAY",
                                 Screen::Reading => "STARTS AUTOMATICALLY  ·  E  EJECT",
                                 Screen::Error => "ENTER  RETRY  ·  E  EJECT",
+                                Screen::CssKeyRequired => {
+                                    "SET A VALID CSS KEY AND RESTART THE KIOSK"
+                                }
                                 Screen::Ejecting => "PLEASE WAIT",
                                 _ => "",
                             };
@@ -512,7 +527,7 @@ mod tests {
     }
     #[test]
     fn stopped_or_failed_disc_waits_for_input_instead_of_restarting() {
-        for state in [Screen::Stopped, Screen::Error] {
+        for state in [Screen::Stopped, Screen::Error, Screen::CssKeyRequired] {
             let (mut shell, _) = shell(state);
             for _ in 0..4 {
                 shell.message(Message::Drive(Ok(Status::Ready))).unwrap();
@@ -523,6 +538,37 @@ mod tests {
             shell.message(Message::Drive(Ok(Status::Open))).unwrap();
             assert!(!shell.inhibited);
             assert_eq!(shell.screen, Screen::Open);
+        }
+    }
+    #[test]
+    fn reaped_child_reports_a_css_key_failure_separately_from_other_errors() {
+        for (error, expected) in [
+            (
+                r#"Device(Custom { kind: Other, error: "drive read: CssDiscKey. This DVD requires a valid CSS key." })"#,
+                Screen::CssKeyRequired,
+            ),
+            ("drive read: CssAuthentication", Screen::Error),
+        ] {
+            let (mut shell, _) = shell(Screen::Playback);
+            let mut process = Command::new("sh")
+                .args([
+                    "-c",
+                    r#"exit "$1""#,
+                    "sh",
+                    &playback_exit_code(error).to_string(),
+                ])
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let input = process.stdin.take().unwrap();
+            process.wait().unwrap();
+            shell.session = Some(Session {
+                process,
+                input,
+                id: 1,
+            });
+            shell.tick().unwrap();
+            assert_eq!(shell.screen, expected);
         }
     }
     #[test]

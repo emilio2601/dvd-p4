@@ -8,6 +8,7 @@ use dvd_p4_host::drive::{DriveSpec, DriveTransport};
 use dvd_p4_media_io::{BlockDevice, DVD_SECTOR_SIZE};
 use dvd_p4_mmc::{DvdMmcDevice, MmcTransport};
 
+pub(crate) const CSS_DISC_KEY_ERROR: &str = "drive read: CssDiscKey";
 const SECTOR_BYTES: usize = 2_048;
 
 pub(crate) enum DvdBlockDevice {
@@ -118,7 +119,14 @@ impl BlockDevice for DvdBlockDevice {
                 if Some(device.transport_mut().css_media_generation()) != *generation {
                     return Err(io::Error::other("DVD disc changed; reopen playback"));
                 }
-                result.map_err(|error| io::Error::other(format!("drive read: {error:?}")))
+                result.map_err(|error| match error {
+                    dvd_p4_mmc::MmcDeviceError::CssDiscKey => io::Error::other(format!(
+                        "{CSS_DISC_KEY_ERROR}. This DVD requires a valid CSS key. Configure \
+                         DVD_P4_CSS_PLAYER_KEY, DVD_P4_CSS_DISC_KEY, or matching \
+                         DVD_P4_CSS_TITLE_KEYS in the player environment and restart playback."
+                    )),
+                    other => io::Error::other(format!("drive read: {other:?}")),
+                })
             }
         }
     }

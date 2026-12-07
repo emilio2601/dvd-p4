@@ -25,6 +25,7 @@ pub enum Screen {
     Open,
     Ejecting,
     Error,
+    CssKeyRequired,
     Saver,
     Playback,
 }
@@ -143,6 +144,7 @@ impl KioskUi {
                 Screen::Open => ("OPEN", "INSERT NEXT DISC"),
                 Screen::Ejecting => ("EJECT", "EJECTING DISC"),
                 Screen::Error => ("CHECK DISC", "UNABLE TO PLAY"),
+                Screen::CssKeyRequired => ("ENCRYPTED DVD", "CSS KEY REQUIRED"),
                 _ => unreachable!(),
             };
             let width = text.width(label, 23.);
