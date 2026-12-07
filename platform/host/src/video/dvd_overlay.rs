@@ -54,6 +54,7 @@ impl OverlayTexture {
         };
         let bytes = packed(&mut self.scratch, pixels, self.size.0, rect);
         // The original RawImage2d maps the first canvas row to texture row zero.
+        let priority = crate::realtime::PresentationGuard::enter();
         self.texture.write(
             glium::Rect {
                 left: u32::from(rect.x),
@@ -68,6 +69,7 @@ impl OverlayTexture {
                 format: ClientFormat::U8U8U8U8,
             },
         );
+        drop(priority);
         for row in rows(self.size.0, rect) {
             self.uploaded[row.clone()].copy_from_slice(&pixels[row]);
         }

@@ -238,6 +238,7 @@ impl GliumVideoSink {
         let Some(raster) = &self.raster else {
             return Ok(());
         };
+        let _priority = crate::realtime::PresentationGuard::enter();
         let dimensions = self.raster_dimensions;
         let fields = self.field_output();
         let parity = state.parity();
@@ -412,6 +413,7 @@ impl GliumVideoSink {
         let w = u32::from(config.width);
         let h = u32::from(config.height);
         if let Some([y, cb, cr]) = &mut self.prepared_planes[slot] {
+            let _priority = crate::realtime::PresentationGuard::enter();
             match phase {
                 0..=3 => {
                     let first = h * u32::from(phase) / 4;
@@ -781,6 +783,7 @@ impl GliumVideoSink {
     /// Returns a graphics backend error.
     pub fn redraw(&self) -> Result<(), VideoSinkError> {
         let estimate_start = std::time::Instant::now();
+        let _priority = crate::realtime::PresentationGuard::enter();
         let mut target = self.backbuffer();
         if let Some(held) = &self.held_image {
             self.copy_image(held, &mut target)?;

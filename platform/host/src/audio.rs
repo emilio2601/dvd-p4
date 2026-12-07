@@ -21,7 +21,9 @@ use dvd_p4_player_core::presentation::{
 };
 
 mod layout;
+mod shared;
 pub use layout::{OutputPreference, SurroundMap};
+use shared::Shared;
 #[cfg(target_os = "linux")]
 mod linux_layout;
 #[cfg(target_os = "macos")]
@@ -78,7 +80,7 @@ pub struct AudioDiagnostics {
 /// CPAL-backed interleaved PCM sink.
 pub struct CpalAudioSink {
     stream: Stream,
-    shared: Arc<Mutex<CallbackState>>,
+    shared: Arc<Shared<CallbackState>>,
     underrun_events: Arc<AtomicU32>,
     started: Arc<AtomicBool>,
     device_running: AtomicBool,
@@ -152,7 +154,7 @@ impl CpalAudioSink {
             None
         };
         let sink = Self::open_device(&device, config, capacity_frames, map)?;
-        lock_recover(&sink.shared).use_proxy_prefill();
+        sink.shared.lock().use_proxy_prefill();
         Ok(sink)
     }
 
@@ -278,15 +280,18 @@ impl CpalAudioSink {
         let mut stream_config = supported.config();
         stream_config.buffer_size = BufferSize::Default;
 
-        let shared = Arc::new(Mutex::new(CallbackState::with_config(
-            config,
-            capacity_frames,
-            sample_capacity,
-            map,
-        )));
+        let shared = Arc::new(
+            Shared::new(CallbackState::with_config(
+                config,
+                capacity_frames,
+                sample_capacity,
+                map,
+            ))
+            .map_err(|error| AudioSinkError::Backend(format!("audio state mutex: {error}")))?,
+        );
         let underrun_events = Arc::new(AtomicU32::new(0));
         let monotonic_origin = Instant::now();
-        lock_recover(&shared).prefill_at = Some(StreamInstant::ZERO);
+        shared.lock().prefill_at = Some(StreamInstant::ZERO);
         let started = Arc::new(AtomicBool::new(false));
         let stream = build_stream(
             device,
@@ -324,7 +329,7 @@ impl CpalAudioSink {
     /// Returns a backend error if the device cannot start.
     pub fn play_pending(&self) -> Result<(), AudioSinkError> {
         let pending = {
-            let mut state = lock_recover(&self.shared);
+            let mut state = self.shared.lock();
             if state.paused_at.is_none() && state.samples.is_empty() {
                 // EOF or exhausted video credit can require silent video to
                 // advance before any PCM exists in this epoch.
@@ -348,7 +353,7 @@ impl CpalAudioSink {
     /// # Errors
     /// Returns a backend error if a deferred device start fails.
     pub fn hold_start(&self, held: bool) -> Result<(), AudioSinkError> {
-        lock_recover(&self.shared).start_held = held;
+        self.shared.lock().start_held = held;
         if !held && self.started.load(Ordering::Acquire) && !self.is_paused() {
             self.start_device()?;
         }
@@ -356,7 +361,7 @@ impl CpalAudioSink {
     }
 
     fn start_device(&self) -> Result<(), AudioSinkError> {
-        if lock_recover(&self.shared).start_held {
+        if self.shared.lock().start_held {
             return Ok(());
         }
         if !self.device_running.swap(true, Ordering::AcqRel)
@@ -386,7 +391,7 @@ impl CpalAudioSink {
     /// Marks the last media sample of this epoch. Device silence after it is
     /// not a media underrun.
     pub fn finish_at(&self, end_sample: u64) {
-        lock_recover(&self.shared).finish_at(end_sample);
+        self.shared.lock().finish_at(end_sample);
     }
 
     /// Holds queued samples and the media clock during a local user pause.
@@ -394,17 +399,17 @@ impl CpalAudioSink {
     /// # Errors
     /// Returns a backend error if the device cannot pause or resume.
     pub fn set_paused(&self, paused: bool) -> Result<(), AudioSinkError> {
-        let was_paused = lock_recover(&self.shared).paused_at.is_some();
+        let was_paused = self.shared.lock().paused_at.is_some();
         if paused == was_paused {
             return Ok(());
         }
         if paused {
-            lock_recover(&self.shared).paused_at = Some(self.stream_instant());
+            self.shared.lock().paused_at = Some(self.stream_instant());
             if self.started.load(Ordering::Acquire) {
                 self.pause_device()?;
             }
         } else {
-            lock_recover(&self.shared).resume_clock(self.stream_instant());
+            self.shared.lock().resume_clock(self.stream_instant());
             if self.started.load(Ordering::Acquire) {
                 self.start_device()?;
             } else {
@@ -431,7 +436,7 @@ impl CpalAudioSink {
             self.pause_device()?;
         }
         self.underrun_events.store(0, Ordering::Relaxed);
-        let mut state = lock_recover(&self.shared);
+        let mut state = self.shared.lock();
         let (clock, _) = state.clock_with_pause(self.stream_instant(), StreamInstant::ZERO, 0);
         eprintln!(
             "audio epoch end epoch={} queued={} media={} silence={} stalls={}",
@@ -459,14 +464,14 @@ impl CpalAudioSink {
     /// Whether playback is currently held by a user pause.
     #[must_use]
     pub fn is_paused(&self) -> bool {
-        lock_recover(&self.shared).paused_at.is_some()
+        self.shared.lock().paused_at.is_some()
     }
 
     /// Total pause and prefill time in this epoch, including an active hold. Presentation
     /// queues use the difference from their scheduling snapshot to shift deadlines.
     #[must_use]
     pub fn pause_offset_ns(&self) -> u64 {
-        let state = lock_recover(&self.shared);
+        let state = self.shared.lock();
         state.pause_offset_ns(self.stream_instant())
     }
 
@@ -474,7 +479,7 @@ impl CpalAudioSink {
     /// This keeps silent-video position fixed during an active pause.
     #[must_use]
     pub fn clock_with_pause(&self) -> (Clock, u64) {
-        let mut state = lock_recover(&self.shared);
+        let mut state = self.shared.lock();
         let now = self.stream_instant();
         let underruns = self.underrun_events.load(Ordering::Relaxed);
         state.clock_with_pause(now, StreamInstant::ZERO, underruns)
@@ -513,14 +518,15 @@ impl CpalAudioSink {
     /// Returns cumulative media, late-discard, silence, and stall counts.
     #[must_use]
     pub fn diagnostics(&self) -> AudioDiagnostics {
-        lock_recover(&self.shared).diagnostics
+        self.shared.lock().diagnostics
     }
 
     /// How long the presentation clock has been paused on an empty queue, if
     /// it is paused now.
     #[must_use]
     pub fn stalled_for(&self) -> Option<Duration> {
-        lock_recover(&self.shared)
+        self.shared
+            .lock()
             .stalled_since
             .map(|since| since.elapsed())
     }
@@ -538,7 +544,7 @@ impl AudioSink for CpalAudioSink {
     }
 
     fn available_frames(&self) -> u32 {
-        let shared = lock_recover(&self.shared);
+        let shared = self.shared.lock();
         let queued = u32::try_from(shared.samples.len() / shared.channels).unwrap_or(u32::MAX);
         shared.capacity_frames.saturating_sub(queued)
     }
@@ -549,7 +555,7 @@ impl AudioSink for CpalAudioSink {
 
     fn enqueue(&self, packet: AudioData<'_>) -> Result<(), Self::Error> {
         let ready = {
-            let mut shared = lock_recover(&self.shared);
+            let mut shared = self.shared.lock();
             shared.enqueue(packet)?;
             shared.ready_to_start()
         };
@@ -561,7 +567,7 @@ impl AudioSink for CpalAudioSink {
             && let Err(error) = self.start_device()
         {
             self.started.store(false, Ordering::Release);
-            lock_recover(&self.shared).reset();
+            self.shared.lock().reset();
             *lock_recover(&self.presentation) = None;
             return Err(AudioSinkError::Backend(error.to_string()));
         }
@@ -573,7 +579,7 @@ impl AudioSink for CpalAudioSink {
     }
 
     fn take_released_frames(&self) -> u32 {
-        let mut shared = lock_recover(&self.shared);
+        let mut shared = self.shared.lock();
         let released = shared.released_frames;
         shared.released_frames = 0;
         released
@@ -584,7 +590,7 @@ impl AudioSink for CpalAudioSink {
             let _ = self.pause_device();
         }
         self.underrun_events.store(0, Ordering::Relaxed);
-        lock_recover(&self.shared).reset();
+        self.shared.lock().reset();
     }
 }
 
@@ -656,7 +662,7 @@ fn build_stream(
     device: &cpal::Device,
     config: StreamConfig,
     format: SampleFormat,
-    shared: Arc<Mutex<CallbackState>>,
+    shared: Arc<Shared<CallbackState>>,
     underrun_events: Arc<AtomicU32>,
     monotonic_origin: Instant,
     started: Arc<AtomicBool>,
@@ -709,7 +715,7 @@ fn build_stream(
 fn build_typed_stream<T>(
     device: &cpal::Device,
     config: StreamConfig,
-    shared: Arc<Mutex<CallbackState>>,
+    shared: Arc<Shared<CallbackState>>,
     underrun_events: Arc<AtomicU32>,
     monotonic_origin: Instant,
     started: Arc<AtomicBool>,
@@ -717,10 +723,15 @@ fn build_typed_stream<T>(
 where
     T: SizedSample + Sample + FromSample<i32>,
 {
+    let mut scheduling_initialized = false;
     device
         .build_output_stream(
             config,
             move |output: &mut [T], info| {
+                if !scheduling_initialized {
+                    scheduling_initialized = true;
+                    crate::realtime::promote_audio();
+                }
                 write_callback(output, info, &shared, monotonic_origin.elapsed(), &started);
             },
             move |error| {
@@ -735,7 +746,7 @@ where
 fn write_callback<T>(
     output: &mut [T],
     info: &OutputCallbackInfo,
-    shared: &Arc<Mutex<CallbackState>>,
+    shared: &Arc<Shared<CallbackState>>,
     elapsed: Duration,
     started: &AtomicBool,
 ) where
@@ -744,7 +755,7 @@ fn write_callback<T>(
     let silence = T::from_sample(0_i32);
     let timestamp = info.timestamp();
     let playback = callback_playback_instant(elapsed, timestamp.callback, timestamp.playback);
-    let mut state = lock_recover(shared);
+    let mut state = shared.lock();
     write_callback_buffer(
         &mut state,
         output,
@@ -1245,11 +1256,11 @@ impl dvd_p4_player_core::output::VideoTiming for CpalAudioSink {
     }
 
     fn is_buffering(&self) -> bool {
-        let state = lock_recover(&self.shared);
+        let state = self.shared.lock();
         state.is_buffering(self.stream_instant())
     }
     fn is_paused(&self) -> bool {
-        let state = lock_recover(&self.shared);
+        let state = self.shared.lock();
         state.prefill_at.is_some() || state.paused_at.is_some()
     }
     fn pause_offset_ns(&self) -> u64 {
