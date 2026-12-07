@@ -1,4 +1,6 @@
 //! Local ISO presentation. The P4 transport is not involved.
+#[path = "dvd_budget.rs"]
+mod budget;
 #[path = "kiosk_child.rs"]
 mod kiosk_child;
 #[path = "dvd_menu_player.rs"]
@@ -637,6 +639,7 @@ struct Player {
     dropped: u64,
     last_progress: Instant,
     next_video_wake: Option<Instant>,
+    background_deadline: Option<Instant>,
     last_motion: Instant,
     last_rendered: u64,
 }
@@ -932,6 +935,7 @@ impl Player {
         self.last_rendered = 0;
         self.presented = 0;
         self.dropped = 0;
+        self.background_deadline = None;
         self.last_progress = Instant::now();
         local_log(
             self.started,
@@ -956,8 +960,25 @@ impl Player {
 
     #[allow(clippy::too_many_lines)] // Keep bounded media dispatch and startup handling together.
     fn receive_media(&mut self, window: &glium::winit::window::Window) -> Result<()> {
-        // Limit each event-loop turn so controls remain responsive during decoding.
+        let period = self.refresh_period();
+        let deadline = budget::media_deadline(Instant::now(), self.background_deadline, period);
+        let reserve =
+            budget::audio_reserve(period, self.audio.config(self.buffers.epoch).sample_rate);
+        // Startup keeps its existing prefill. During playback, the item cap is
+        // also bounded by elapsed time and the next submission's work margin.
         for _ in 0..256 {
+            if self.has_picture && self.paused_at.is_none() && Instant::now() >= deadline {
+                let queued = self.audio.clock().queued_frames;
+                if budget::can_yield(
+                    !self.buffers.video.is_empty(),
+                    self.buffers.audio_ended
+                        || self.route.as_ref().is_some_and(|r| r.audio.is_none()),
+                    queued,
+                    reserve,
+                ) {
+                    break;
+                }
+            }
             let Some(media) = self.buffers.receive(&self.receiver)? else {
                 break;
             };
@@ -1113,6 +1134,7 @@ impl Player {
                 self.overlays.update(picture.frame.pts_90khz, 1);
                 self.present(&picture, window)?;
             }
+            self.refresh_output_if_room(window)?;
             return Ok(());
         }
         // Drain pre-roll overlays while audio/video before the resume point is skipped.
@@ -1261,6 +1283,12 @@ impl Player {
             // A swap can block. Obtain a fresh media clock on the next turn.
             break;
         }
+        if presented {
+            self.background_deadline = Some(budget::background_deadline(
+                Instant::now(),
+                self.refresh_period(),
+            ));
+        }
         if !presented {
             self.redraw_preroll()?;
         }
@@ -1282,8 +1310,14 @@ impl Player {
             if let Some(renderer) = &mut self.renderer {
                 renderer.advance(presentation.pts_90khz)?;
             }
+            if due {
+                self.background_deadline = Some(budget::background_deadline(
+                    Instant::now(),
+                    self.refresh_period(),
+                ));
+            }
         }
-        if lead != 0 {
+        {
             let next = self
                 .renderer
                 .as_ref()
@@ -1296,7 +1330,68 @@ impl Player {
                 let deadline = presentation
                     .monotonic_ns
                     .saturating_add(ticks.saturating_mul(1_000_000_000) / 90_000);
-                self.next_video_wake = Some(Instant::now() + self.audio.remaining_until(deadline));
+                let now = Instant::now();
+                let wake = now + self.audio.remaining_until(deadline);
+                self.next_video_wake = Some(wake);
+                self.background_deadline = budget::allow_idle_work(
+                    now,
+                    self.background_deadline,
+                    wake,
+                    self.refresh_period(),
+                );
+            }
+        }
+        self.refresh_output_if_room(window)?;
+        // Caption preparation is a disposable cache for the next picture only.
+        if self.background_deadline.is_some_and(|d| Instant::now() < d)
+            && let Some(picture) = self.buffers.video.front()
+            && let Some(index) = self.title_caption_index(self.cc_channel)
+        {
+            self.caption_painter.prepare(
+                (picture.config.width, picture.config.height),
+                &picture.captions[index],
+                (picture.frame.pts_90khz / 45_000).is_multiple_of(2),
+            )?;
+        }
+        // Keep at most two future pictures. No display submissions are queued.
+        let wanted: [_; 2] = std::array::from_fn(|i| self.buffers.video.get(i).map(|p| p.frame));
+        let period = self.refresh_period();
+        if let Some(renderer) = &mut self.renderer {
+            renderer.retain_prepared(&wanted);
+            if let Some(deadline) = self.background_deadline {
+                // background_deadline already subtracts a quarter-refresh.
+                // Restore that part, then reserve the measured draw cost below.
+                let deadline = deadline + period / 4;
+                // Bound one turn's upload work as well as the display deadline.
+                // A continuously due native cadence may only yield once per field,
+                // so one small upload per turn cannot keep up with six per picture.
+                let turn_end = Instant::now() + Duration::from_millis(4);
+                while Instant::now() < turn_end {
+                    let Some(picture) = self
+                        .buffers
+                        .video
+                        .iter()
+                        .take(2)
+                        .find(|p| !renderer.frame_prepared(p.config, p.frame))
+                    else {
+                        break;
+                    };
+                    let prepared = renderer.prepare_frame_if_room(
+                        picture.config,
+                        picture.frame,
+                        &picture.pixels,
+                        deadline,
+                        period / 4,
+                    )?;
+                    if prepared {
+                        // Return through Winit for controls after this bounded batch.
+                        let soon = Instant::now() + Duration::from_millis(1);
+                        self.next_video_wake =
+                            Some(self.next_video_wake.map_or(soon, |w| w.min(soon)));
+                    } else {
+                        break;
+                    }
+                }
             }
         }
         if self.buffers.ended
@@ -1350,6 +1445,22 @@ impl Player {
             .as_ref()
             .and_then(GliumVideoSink::refresh_period)
             .unwrap_or(Duration::from_millis(20))
+    }
+
+    fn refresh_output_if_room(&mut self, window: &glium::winit::window::Window) -> Result<()> {
+        // Query after the scheduled swap, only with half a refresh interval
+        // still free. Run before successor preparation to avoid starving polls.
+        // Paused/still playback must keep polling.
+        let idle = self.paused_at.is_some() || self.finished || !self.first_frame_presented;
+        let room = self.background_deadline.is_none_or(|deadline| {
+            deadline.saturating_duration_since(Instant::now()) >= self.refresh_period() / 2
+        });
+        if (idle || room)
+            && let Some(renderer) = &mut self.renderer
+        {
+            self.output_pixel_aspect = renderer.refresh_output(window)?;
+        }
+        Ok(())
     }
 
     fn redraw_preroll(&self) -> Result<()> {
@@ -1428,9 +1539,9 @@ impl Player {
             }
             self.config = Some(picture.config);
             self.overlays.invalidate();
+            let renderer = self.renderer.as_mut().ok_or("renderer unavailable")?;
+            self.output_pixel_aspect = renderer.refresh_output(window)?;
         }
-        let renderer = self.renderer.as_mut().ok_or("renderer unavailable")?;
-        self.output_pixel_aspect = renderer.refresh_output(window)?;
         Ok(())
     }
 
@@ -1638,6 +1749,7 @@ fn run_mode(options: &Options, menus: bool) -> Result<()> {
         dropped: 0,
         last_progress: Instant::now(),
         next_video_wake: None,
+        background_deadline: None,
         last_motion: Instant::now(),
         last_rendered: 0,
     };
@@ -1778,9 +1890,6 @@ fn run_mode(options: &Options, menus: bool) -> Result<()> {
                     }
                 }
                 Event::AboutToWait => {
-                    if let Some(renderer) = &mut player.renderer {
-                        player.output_pixel_aspect = renderer.refresh_output(&window)?;
-                    }
                     if let Some(controls) = &mut kiosk_controls
                         && controls.tick(&mut player, &window)?
                     {

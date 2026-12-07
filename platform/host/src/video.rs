@@ -7,6 +7,7 @@ pub(crate) mod subtitle_raster;
 pub use cursor::CursorVisibility;
 pub use subtitle_raster::SubtitleRaster;
 pub mod output;
+mod preparation;
 mod probe_fields;
 mod render;
 mod window;
@@ -22,6 +23,7 @@ use crate::playback::ProxyControl;
 
 use std::{
     borrow::Cow,
+    cell::Cell,
     collections::VecDeque,
     error::Error,
     fmt,
@@ -33,7 +35,9 @@ use dvd_p4_player_core::presentation::{
     ColourMatrix, PixelFormat, VideoConfig, VideoFrame, VideoRange,
 };
 use glium::{
-    Display, DrawParameters, Program, Surface, VertexBuffer, implement_vertex,
+    Display, DrawParameters, Frame, Program, Surface, VertexBuffer,
+    backend::Facade,
+    implement_vertex,
     index::{NoIndices, PrimitiveType},
     texture::{ClientFormat, MipmapsOption, RawImage2d, Texture2d, UncompressedFloatFormat},
     uniform,
@@ -81,6 +85,7 @@ type WindowDisplay = Display<glium::glutin::surface::WindowSurface>;
 /// OpenGL/OpenGL ES YUV renderer used with Winit's Wayland-first window.
 pub struct GliumVideoSink {
     display: WindowDisplay,
+    framebuffer_dimensions: Cell<(u32, u32)>,
     config: VideoConfig,
     output_pixel_aspect: (u32, u32),
     vertices: VertexBuffer<Vertex>,
@@ -99,8 +104,10 @@ pub struct GliumVideoSink {
     y: PlaneTexture,
     cb: PlaneTexture,
     cr: PlaneTexture,
-    spare_planes: Option<[PlaneTexture; 3]>,
-    prepared_frame: Option<VideoFrame>,
+    prepared_planes: [Option<[PlaneTexture; 3]>; 2],
+    preparation: preparation::Plan,
+    upload_cost: [preparation::Estimate; 6],
+    draw_cost: Cell<Duration>,
     dvd_overlay: dvd_overlay::OverlayTexture,
     overlay: Option<crate::overlay::Overlay>,
     player_osd: Option<crate::kiosk_ui::KioskUi>,
@@ -120,9 +127,9 @@ impl GliumVideoSink {
             || (elapsed < Duration::from_secs(2)
                 && self.field_output()
                 && self.cadence.is_some()
-                && self.prepared_frame.is_none())
+                && !self.preparation_has_ready())
         {
-            // Keep the display query out of the next luma upload's field
+            // Keep the display query out of the next plane upload's field
             // interval. Still poll output modes while idle or paused.
             return Ok(self.output_pixel_aspect);
         }
@@ -178,7 +185,7 @@ impl GliumVideoSink {
                 self.config.display_aspect_num,
                 self.config.display_aspect_den,
             ),
-            self.display.get_framebuffer_dimensions(),
+            self.framebuffer_dimensions.get(),
             self.output_pixel_aspect,
         )?;
         let viewport = if self.field_output() {
@@ -192,7 +199,7 @@ impl GliumVideoSink {
     fn ensure_raster(&mut self) -> Result<(), VideoSinkError> {
         let dimensions = self
             .probe_dimensions
-            .unwrap_or_else(|| self.display.get_framebuffer_dimensions());
+            .unwrap_or_else(|| self.framebuffer_dimensions.get());
         if self.raster.is_some() && self.raster_dimensions == dimensions {
             return Ok(());
         }
@@ -313,9 +320,49 @@ impl GliumVideoSink {
             .then(|| Duration::from_nanos(den.saturating_mul(1_000_000_000) / num))
     }
 
-    /// Uploads the next luma plane while the retained field is pending.
-    /// Chroma uploads share the next picture's first-field interval.
-    /// A different configuration waits for reconfiguration at presentation.
+    fn preparation_has_ready(&self) -> bool {
+        self.preparation.has_ready()
+    }
+
+    /// Discard obsolete uploads without submitting or draining them.
+    pub fn retain_prepared(&mut self, wanted: &[Option<VideoFrame>]) {
+        self.preparation.retain(wanted);
+    }
+
+    pub fn frame_prepared(&self, config: VideoConfig, frame: VideoFrame) -> bool {
+        config == self.config && self.preparation.ready(frame)
+    }
+
+    /// Admit one upload phase only if it leaves draw and dispatch margin.
+    /// Returns false when deferred. This never submits a future picture.
+    ///
+    /// # Errors
+    /// Returns a graphics error or rejects an invalid plane length.
+    pub fn prepare_frame_if_room(
+        &mut self,
+        config: VideoConfig,
+        frame: VideoFrame,
+        pixels: &[u8],
+        deadline: std::time::Instant,
+        minimum_draw: Duration,
+    ) -> Result<bool, VideoSinkError> {
+        if config != self.config || self.preparation.ready(frame) {
+            return Ok(false);
+        }
+        let phase = self.preparation.phase(frame);
+        if !preparation::fits(
+            deadline.saturating_duration_since(std::time::Instant::now()),
+            self.upload_cost[usize::from(phase)].duration(),
+            self.draw_cost.get().max(minimum_draw),
+        ) {
+            return Ok(false);
+        }
+        self.prepare_frame_step(config, frame, pixels)?;
+        Ok(true)
+    }
+
+    /// Foreground fallback completes a partial picture without mixing planes.
+    ///
     /// # Errors
     /// Returns a graphics error or rejects an invalid plane length.
     pub fn prepare_frame(
@@ -324,28 +371,73 @@ impl GliumVideoSink {
         frame: VideoFrame,
         pixels: &[u8],
     ) -> Result<(), VideoSinkError> {
-        if !self.field_output() || config != self.config || self.prepared_frame == Some(frame) {
+        if config != self.config {
             return Ok(());
         }
-        if self.spare_planes.is_none() {
-            let w = u32::from(config.width);
-            let h = u32::from(config.height);
-            self.spare_planes = Some([
-                plane_texture(&self.display, w, h)?,
-                plane_texture(&self.display, w / 2, h / 2)?,
-                plane_texture(&self.display, w / 2, h / 2)?,
-            ]);
+        while !self.preparation.ready(frame) {
+            self.prepare_frame_step(config, frame, pixels)?;
         }
-        let planes = plane_ranges(config, pixels.len())?;
-        if let Some([y, _, _]) = &mut self.spare_planes {
-            write_plane(
-                y,
-                &pixels[planes.y],
-                u32::from(config.width),
-                u32::from(config.height),
-            );
+        Ok(())
+    }
+
+    /// Four luma strips then one chroma plane per turn. Input runs between chunks.
+    ///
+    /// # Errors
+    /// Returns a graphics error or rejects an invalid plane length.
+    pub fn prepare_frame_step(
+        &mut self,
+        config: VideoConfig,
+        frame: VideoFrame,
+        pixels: &[u8],
+    ) -> Result<(), VideoSinkError> {
+        if config != self.config || self.preparation.ready(frame) {
+            return Ok(());
         }
-        self.prepared_frame = Some(frame);
+        let ranges = plane_ranges(config, pixels.len())?;
+        // Allocate both reusable sets during initial foreground/preroll setup.
+        for slot in &mut self.prepared_planes {
+            if slot.is_none() {
+                let w = u32::from(config.width);
+                let h = u32::from(config.height);
+                *slot = Some([
+                    plane_texture(&self.display, w, h)?,
+                    plane_texture(&self.display, w / 2, h / 2)?,
+                    plane_texture(&self.display, w / 2, h / 2)?,
+                ]);
+            }
+        }
+        let phase = self.preparation.phase(frame);
+        let slot = self.preparation.slot(frame);
+        let started = std::time::Instant::now();
+        let w = u32::from(config.width);
+        let h = u32::from(config.height);
+        if let Some([y, cb, cr]) = &mut self.prepared_planes[slot] {
+            match phase {
+                0..=3 => {
+                    let first = h * u32::from(phase) / 4;
+                    let end = h * u32::from(phase + 1) / 4;
+                    let bytes = &pixels[ranges.y];
+                    if first != end {
+                        write_plane_rows(
+                            y,
+                            &bytes[(first * w) as usize..(end * w) as usize],
+                            w,
+                            end - first,
+                            first,
+                        );
+                    }
+                }
+                4 => {
+                    write_plane(cb, &pixels[ranges.cb], w / 2, h / 2);
+                }
+                5 => {
+                    write_plane(cr, &pixels[ranges.cr], w / 2, h / 2);
+                }
+                _ => return Err(VideoSinkError::InvalidConfiguration),
+            }
+        }
+        self.upload_cost[usize::from(phase)].observe(started.elapsed());
+        self.preparation.finish_phase(slot);
         Ok(())
     }
 
@@ -379,7 +471,7 @@ impl GliumVideoSink {
     /// Returns a graphics backend error.
     pub fn hold_picture(&mut self) -> Result<(), VideoSinkError> {
         if self.held_image.is_none() && self.raster.is_some() {
-            let (width, height) = self.display.get_framebuffer_dimensions();
+            let (width, height) = self.framebuffer_dimensions.get();
             let image = Texture2d::empty(&self.display, width, height).map_err(backend)?;
             self.draw_scene(&mut image.as_surface())?;
             self.held_image = Some(image);
@@ -389,7 +481,7 @@ impl GliumVideoSink {
 
     /// Drops cadence and retained fields at a discontinuity.
     pub fn flush_cadence(&mut self) {
-        self.prepared_frame = None;
+        self.preparation = preparation::Plan::default();
         self.preroll_cadence = None;
         self.cadence = None;
         self.raster = None;
@@ -451,6 +543,7 @@ impl GliumVideoSink {
             || display.get_opengl_version() >= &glium::Version(glium::Api::GlEs, 3, 0);
         Ok(Self {
             dvd_overlay,
+            framebuffer_dimensions: Cell::new(display.get_framebuffer_dimensions()),
             display,
             config,
             output_pixel_aspect,
@@ -469,8 +562,12 @@ impl GliumVideoSink {
                 .unwrap_or_else(std::time::Instant::now),
             cadence: None,
             sampler_objects,
-            spare_planes: None,
-            prepared_frame: None,
+            prepared_planes: [None, None],
+            preparation: preparation::Plan::default(),
+            upload_cost: std::array::from_fn(|_| {
+                preparation::Estimate::new(Duration::from_millis(2))
+            }),
+            draw_cost: Cell::new(Duration::from_millis(3)),
             y,
             cb,
             cr,
@@ -484,7 +581,18 @@ impl GliumVideoSink {
     pub fn resize(&self, size: (u32, u32)) {
         if size.0 != 0 && size.1 != 0 {
             self.display.resize(size);
+            self.framebuffer_dimensions.set(size);
         }
+    }
+
+    fn backbuffer(&self) -> Frame {
+        // Display::draw queries EGL_WIDTH and EGL_HEIGHT on every frame.
+        // Mesa's X11 backend waits for Xorg for each query. The initial size
+        // and Winit resize events already supply these physical dimensions.
+        Frame::new(
+            self.display.get_context().clone(),
+            self.framebuffer_dimensions.get(),
+        )
     }
 
     /// Replaces fixed-size plane textures for a later discontinuity epoch.
@@ -512,8 +620,8 @@ impl GliumVideoSink {
         )?;
         self.dvd_overlay = dvd_overlay::OverlayTexture::new(&self.display, config)?;
         self.config = config;
-        self.spare_planes = None;
-        self.prepared_frame = None;
+        self.prepared_planes = [None, None];
+        self.preparation = preparation::Plan::default();
         self.preroll_cadence = None;
         self.cadence = None;
         self.raster = None;
@@ -637,26 +745,15 @@ impl GliumVideoSink {
                 actual: pixels.len(),
             });
         }
-        if self.field_output() {
+        if !self.preparation.ready(frame) {
             self.prepare_frame(self.config, frame, pixels)?;
-            if let Some([y, cb, cr]) = &mut self.spare_planes {
-                let planes = plane_ranges(self.config, pixels.len())?;
-                let width = u32::from(self.config.width) / 2;
-                let height = u32::from(self.config.height) / 2;
-                write_plane(cb, &pixels[planes.cb], width, height);
-                write_plane(cr, &pixels[planes.cr], width, height);
-                std::mem::swap(&mut self.y, y);
-                std::mem::swap(&mut self.cb, cb);
-                std::mem::swap(&mut self.cr, cr);
-            }
-        } else {
-            upload_planes(
-                [&mut self.y, &mut self.cb, &mut self.cr],
-                self.config,
-                pixels,
-            )?;
         }
-        self.prepared_frame = None;
+        let slot = self.preparation.consume(frame);
+        if let Some([y, cb, cr]) = &mut self.prepared_planes[slot] {
+            std::mem::swap(&mut self.y, y);
+            std::mem::swap(&mut self.cb, cb);
+            std::mem::swap(&mut self.cr, cr);
+        }
 
         let initialize = preview && self.cadence.is_none();
         if initialize {
@@ -683,7 +780,8 @@ impl GliumVideoSink {
     /// # Errors
     /// Returns a graphics backend error.
     pub fn redraw(&self) -> Result<(), VideoSinkError> {
-        let mut target = self.display.draw();
+        let estimate_start = std::time::Instant::now();
+        let mut target = self.backbuffer();
         if let Some(held) = &self.held_image {
             self.copy_image(held, &mut target)?;
         } else if self.preroll_cadence.is_some() {
@@ -691,6 +789,11 @@ impl GliumVideoSink {
         } else {
             self.draw_scene(&mut target)?;
         }
+        self.draw_cost.set(
+            estimate_start
+                .elapsed()
+                .max(self.draw_cost.get().mul_f64(0.98)),
+        );
         target.finish().map_err(backend)
     }
 
@@ -719,7 +822,7 @@ impl GliumVideoSink {
 
     #[allow(clippy::cast_precision_loss)]
     fn draw_scene(&self, target: &mut impl Surface) -> Result<(), VideoSinkError> {
-        let dimensions = self.display.get_framebuffer_dimensions();
+        let dimensions = target.get_dimensions();
         target.clear_color(0.0, 0.0, 0.0, 1.0);
         let Some(raster) = &self.raster else {
             return Ok(());
@@ -819,7 +922,7 @@ impl GliumVideoSink {
     /// # Errors
     /// Returns a graphics backend error.
     pub fn clear(&self) -> Result<(), VideoSinkError> {
-        let mut target = self.display.draw();
+        let mut target = self.backbuffer();
         target.clear_color(0.0, 0.0, 0.0, 1.0);
         target.finish().map_err(backend)
     }
@@ -1887,33 +1990,23 @@ fn plane_texture(
     }
 }
 
-fn upload_planes(
-    [y, cb, cr]: [&mut PlaneTexture; 3],
-    config: VideoConfig,
-    pixels: &[u8],
-) -> Result<(), VideoSinkError> {
-    let planes = plane_ranges(config, pixels.len())?;
-    let width = u32::from(config.width);
-    let height = u32::from(config.height);
-    write_plane(y, &pixels[planes.y], width, height);
-    write_plane(cb, &pixels[planes.cb], width / 2, height / 2);
-    write_plane(cr, &pixels[planes.cr], width / 2, height / 2);
-    Ok(())
+fn write_plane(plane: &mut PlaneTexture, bytes: &[u8], width: u32, height: u32) {
+    write_plane_rows(plane, bytes, width, height, 0);
 }
 
-fn write_plane(plane: &mut PlaneTexture, bytes: &[u8], width: u32, height: u32) {
+fn write_plane_rows(plane: &mut PlaneTexture, bytes: &[u8], width: u32, height: u32, bottom: u32) {
     let (bytes, format) = if let Some(rgba) = plane.rgba_upload.as_mut() {
         for (pixel, value) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(bytes) {
             pixel[0] = *value;
         }
-        (rgba.as_slice(), ClientFormat::U8U8U8U8)
+        (&rgba[..bytes.len() * 4], ClientFormat::U8U8U8U8)
     } else {
         (bytes, ClientFormat::U8)
     };
     plane.texture.write(
         glium::Rect {
             left: 0,
-            bottom: 0,
+            bottom,
             width,
             height,
         },

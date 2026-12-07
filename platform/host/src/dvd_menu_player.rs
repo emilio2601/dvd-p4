@@ -118,6 +118,7 @@ impl Player {
         }
         self.audio.hold_start(true)?;
         self.video_prepared = false;
+        self.background_deadline = None;
         self.worker_channels
             .store(self.audio.channels(), Ordering::Release);
         self.control.seek(Request {

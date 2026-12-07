@@ -76,6 +76,87 @@ fn check_transition(
     check(sink, [[255, 255, 255]; 2], "paused preview has both fields")
 }
 
+fn check_preparation(
+    sink: &mut GliumVideoSink,
+    mut frame: VideoFrame,
+) -> Result<(), VideoSinkError> {
+    let fields = PresentationCadence::InterlacedFields {
+        first: FieldParity::Top,
+        count: 2,
+        progressive_frame: false,
+    };
+    let sample = |plane: &super::PlaneTexture| {
+        let pixels: Vec<Vec<(u8, u8, u8, u8)>> = plane.texture.read();
+        pixels[0][0].0
+    };
+    for scan in [ScanMode::Progressive, ScanMode::Interlaced] {
+        sink.output_info.scan = scan;
+        sink.output_info.native_fullscreen = true;
+        sink.flush_cadence();
+        let old = pattern(sink.config, [16, 16], [128, 128]);
+        sink.present_cadenced(frame, &old, fields)?;
+        frame.pts_90khz += u64::from(frame.duration_90khz);
+        let mut next = pattern(sink.config, [235, 235], [80, 80]);
+        let chroma_end = usize::from(sink.config.width) * usize::from(sink.config.height) * 5 / 4;
+        next[chroma_end..].fill(170);
+        sink.prepare_frame_step(sink.config, frame, &next)?;
+        if sink.preparation.phase(frame) != 1 || sink.preparation.ready(frame) {
+            return Err(super::backend("partial preparation was marked complete"));
+        }
+        if [sample(&sink.y), sample(&sink.cb), sample(&sink.cr)] != [16, 128, 128] {
+            return Err(super::backend("partial preparation changed active planes"));
+        }
+        sink.prepare_frame(sink.config, frame, &next)?;
+        let active = [sample(&sink.y), sample(&sink.cb), sample(&sink.cr)];
+        let slot = sink.preparation.slot(frame);
+        let spare = sink.prepared_planes[slot]
+            .as_ref()
+            .unwrap()
+            .each_ref()
+            .map(sample);
+        if active != [16, 128, 128] || spare != [235, 80, 170] {
+            return Err(super::backend(
+                "preparation changed active planes or omitted chroma",
+            ));
+        }
+        let later = VideoFrame {
+            pts_90khz: frame.pts_90khz + u64::from(frame.duration_90khz),
+            ..frame
+        };
+        sink.prepare_frame(sink.config, later, &old)?;
+        if !sink.preparation.ready(frame) || !sink.preparation.ready(later) {
+            return Err(super::backend("two future pictures did not remain ready"));
+        }
+        sink.present_cadenced(frame, &next, fields)?;
+        if [sample(&sink.y), sample(&sink.cb), sample(&sink.cr)] != [235, 80, 170] {
+            return Err(super::backend(
+                "presentation did not activate prepared planes",
+            ));
+        }
+        if !sink.preparation.ready(later) {
+            return Err(super::backend(
+                "front presentation discarded the next prepared picture",
+            ));
+        }
+        // Invalidate the second slot and exercise partial foreground completion.
+        sink.retain_prepared(&[]);
+        frame.pts_90khz += u64::from(frame.duration_90khz);
+        sink.prepare_frame_step(sink.config, frame, &old)?;
+        // A due picture must finish a partial preparation before activating it.
+        sink.present_cadenced(frame, &old, fields)?;
+        if [sample(&sink.y), sample(&sink.cb), sample(&sink.cr)] != [16, 128, 128] {
+            return Err(super::backend("partial presentation mixed picture planes"));
+        }
+        frame.pts_90khz += u64::from(frame.duration_90khz);
+        sink.prepare_frame_step(sink.config, frame, &next)?;
+        sink.flush_cadence();
+        if sink.preparation.phase(frame) != 0 || sink.preparation.has_ready() {
+            return Err(super::backend("flush retained a prepared picture"));
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_lines)] // Keep the GPU cadence checks in presentation order.
 fn checks(sink: &mut GliumVideoSink, mut frame: VideoFrame) -> Result<(), VideoSinkError> {
     sink.output_pixel_aspect = (1, 1);
@@ -84,6 +165,7 @@ fn checks(sink: &mut GliumVideoSink, mut frame: VideoFrame) -> Result<(), VideoS
         count: 2,
         progressive_frame: false,
     };
+    check_preparation(sink, frame)?;
     let pixels = pattern(sink.config, [16, 235], [128, 128]);
     sink.output_info.scan = ScanMode::Progressive;
     sink.output_info.native_fullscreen = true;
