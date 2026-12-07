@@ -47,8 +47,7 @@ read-only audit commands, report format, and limits. The total increase is
 The existing set is `README.md`, `platform/esp32p4/README.md`, and these
 files under `docs/`: `ARCHITECTURE.md`, `AUDIO_FORMATS.md`, `COMPANION.md`,
 `DVD_NAVIGATION.md`, `MPEG2.md`, `PROVENANCE.md`, `SEEKING.md`, `TESTING.md`.
-Agent instructions, skills, and the uncommitted `docs/USB_PLAYBACK_THROUGHPUT.md`
-experiment notes are outside this count.
+Agent instructions and skills are outside this count.
 
 A distinct topic can have a new guide. Choose its allowance before drafting
 and record the corresponding total increase here. Existing guides keep their
