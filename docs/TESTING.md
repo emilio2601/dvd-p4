@@ -30,18 +30,19 @@ Record oracle version, command, input, layout, and result as required by
 
 ## Host and fuzz commands
 
+Run the workspace checks from the repository root.
+
 ```sh
-cargo run --release -p dvd-p4-host -- m2v inspect input.m2v
-cargo run --release -p dvd-p4-host -- m2v decode input.m2v decoded.yuv
+cargo fmt --all -- --check
+cargo test --workspace --all-targets --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+```
+
+The [CLI reference](CLI.md) lists playback, decode, and probe commands.
+Use a reference decode to check an MPEG-2 elementary stream.
+
+```sh
 cargo run --release -p dvd-p4-host -- m2v compare input.m2v reference.yuv
-cargo run --release -p dvd-p4-host -- m2v benchmark input.m2v 5
-cargo run --release -p dvd-p4-host -- decode-dvd disc.iso --title 1 --chapter 9 --end-chapter 10
-cargo run --release -p dvd-p4-host -- play disc.iso --null --title 1 --chapter 9 --audio 1
-cargo run --release -p dvd-p4-host -- play disc.iso --null --title 1 --chapter 1 --null-seconds 600
-cargo run --release -p dvd-p4-host -- probe audio
-cargo run --release -p dvd-p4-host -- probe video
-cargo run --release -p dvd-p4-host -- probe link LINK
-cargo run --release -p dvd-p4-host -- probe drive DRIVE
 ```
 
 On macOS, `diskutil list` finds optical disks such as `/dev/disk4`.

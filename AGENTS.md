@@ -33,7 +33,9 @@ Read `docs/PROVENANCE.md` before media, codec, filesystem, or DVD work.
 
 ## Documentation budget
 
-The maintained guides have a combined limit of 108,544 UTF-8 bytes (106 KiB).
+The maintained guides have a combined limit of 112,640 UTF-8 bytes (110 KiB).
+`docs/CLI.md` adds 4,096 bytes for the host command reference to the prior
+108,544-byte total.
 `docs/KIOSK.md` has 2,048 bytes for native kiosk commands, controls, and limits.
 This adds 2,048 bytes to the prior 106,496-byte total.
 The existing set has an allowance of 88,718 bytes. This includes an additional 8,192 bytes
