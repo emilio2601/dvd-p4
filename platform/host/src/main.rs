@@ -640,31 +640,18 @@ fn benchmark_path(path: &Path, iterations: u32) -> Result<(), Box<dyn Error>> {
         read_elapsed.as_secs_f64(),
         bytes.len() as f64 / (1024.0 * 1024.0) / read_elapsed.as_secs_f64()
     );
-    print_benchmark_run("decode", report.decode_only, bytes.len(), iterations);
-    print_benchmark_run(
-        "decode+hash",
-        report.decode_and_hash,
-        bytes.len(),
-        iterations,
-    );
-    Ok(())
-}
-
-#[allow(clippy::cast_precision_loss)]
-fn print_benchmark_run(
-    name: &str,
-    run: dvd_p4_host::BenchmarkRun,
-    input_bytes: usize,
-    iterations: u32,
-) {
+    let run = report.decode_only;
     println!(
-        "mode={name} iterations={iterations} frames={} seconds={:.6} frames_per_second={:.3} megapixels_per_second={:.3} input_mib_per_second={:.3}",
+        "mode=decode iterations={iterations} frames={} seconds={:.6} frames_per_second={:.3} megapixels_per_second={:.3} input_mib_per_second={:.3}",
         run.decode.frames,
         run.elapsed.as_secs_f64(),
         run.frames_per_second(),
         run.megapixels_per_second(),
-        input_bytes as f64 * f64::from(iterations) / (1024.0 * 1024.0) / run.elapsed.as_secs_f64()
+        report.input_bytes as f64 * f64::from(iterations)
+            / (1024.0 * 1024.0)
+            / run.elapsed.as_secs_f64()
     );
+    Ok(())
 }
 
 fn inspect_m2v(path: &Path) -> Result<(), Box<dyn Error>> {

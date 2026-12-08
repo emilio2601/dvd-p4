@@ -12,8 +12,6 @@ mod dc;
 mod decoder;
 mod error;
 mod field_slice;
-#[cfg(feature = "visible-hash")]
-mod frame_hash;
 mod idct;
 mod intra_macroblock;
 mod intra_options;
@@ -56,8 +54,6 @@ pub use error::{
     MalformedKind, StreamExpectation, StreamPosition, SyntaxContext, SyntaxField, UnsupportedError,
     UnsupportedKind,
 };
-#[cfg(feature = "visible-hash")]
-pub use frame_hash::{VisibleFrameHash, VisibleFrameHashError, hash_visible_frame};
 pub use idct::{
     IDCT_BASIS_Q15, IDCT_BASIS_Q22, InverseDctKernel, ScalarInverseDct, ScalarQ15InverseDct,
     SpatialBlock, inverse_dct, inverse_dct_dc_only, inverse_dct_non_intra, inverse_dct_q15,

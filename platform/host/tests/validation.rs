@@ -199,17 +199,15 @@ fn malformed_and_truncated_later_slices_emit_no_raw_frame() {
 }
 
 #[test]
-fn benchmark_separates_decode_and_hash_runs() {
+fn benchmark_counts_frames_and_samples_across_iterations() {
     let bytes = fixture_bytes(GRAY_16_HEX);
     let report = benchmark_m2v(&bytes, 2).expect("tiny stream benchmarks successfully");
     assert_eq!(report.iterations, 2);
     assert_eq!(report.input_bytes, bytes.len());
     assert_eq!(report.decode_only.decode.frames, 2);
-    assert_eq!(report.decode_and_hash.decode.frames, 2);
     assert_eq!(report.decode_only.decode.visible_luma_pixels, 2 * 16 * 16);
-    assert_eq!(report.decode_and_hash.decode.visible_samples, 2 * 384);
+    assert_eq!(report.decode_only.decode.visible_samples, 2 * 384);
     assert!(report.decode_only.elapsed.as_nanos() > 0);
-    assert!(report.decode_and_hash.elapsed.as_nanos() > 0);
 
     assert!(matches!(
         benchmark_m2v(&bytes, 0),
@@ -263,7 +261,7 @@ fn command_line_decodes_compares_and_benchmarks() {
     assert!(benchmark.status.success(), "{benchmark:?}");
     let benchmark_stdout = String::from_utf8(benchmark.stdout).expect("UTF-8 benchmark report");
     assert!(benchmark_stdout.contains("mode=decode iterations=1 frames=1"));
-    assert!(benchmark_stdout.contains("mode=decode+hash iterations=1 frames=1"));
+    assert_eq!(benchmark_stdout.matches("mode=").count(), 1);
 }
 
 struct TestDirectory {

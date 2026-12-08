@@ -5,7 +5,7 @@
 
 use sha2::{Digest, Sha256};
 
-use crate::{ChromaFormat, FrameLayout};
+use dvd_p4_mpeg2::{ChromaFormat, FrameLayout};
 
 /// SHA-256 metadata for one visible planar 8-bit 4:2:0 frame.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

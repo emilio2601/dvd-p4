@@ -1,9 +1,7 @@
 use crate::support;
 
-use dvd_p4_mpeg2::{
-    ChromaFormat, FrameLayout, VideoEvent, VisibleFrameHash, VisibleFrameHashError,
-    hash_visible_frame,
-};
+use crate::frame_hash::{VisibleFrameHash, VisibleFrameHashError, hash_visible_frame};
+use dvd_p4_mpeg2::{ChromaFormat, FrameLayout, VideoEvent};
 use support::fixture_bytes;
 
 const GRAY_16_HEX: &str =

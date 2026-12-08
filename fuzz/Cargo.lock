@@ -106,9 +106,6 @@ version = "0.1.0"
 [[package]]
 name = "dvd-p4-mpeg2"
 version = "0.1.0"
-dependencies = [
- "sha2",
-]
 
 [[package]]
 name = "dvd-p4-mpeg2-fuzz"
@@ -124,6 +121,7 @@ dependencies = [
  "dvd-p4-mp2",
  "dvd-p4-mpeg2",
  "libfuzzer-sys",
+ "sha2",
 ]
 
 [[package]]

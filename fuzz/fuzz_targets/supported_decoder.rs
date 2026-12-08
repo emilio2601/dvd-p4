@@ -1,5 +1,7 @@
 #![no_main]
 
+#[path = "../../crates/mpeg2/tests/support/frame_hash.rs"]
+mod frame_hash;
 mod support;
 
 use std::sync::{
@@ -10,8 +12,9 @@ use std::sync::{
 use dvd_p4_mpeg2::{
     CodedFrameSyntax, DecodeLimits, DecodeStatus, FinishProgress, FrameAllocation, FrameLayout,
     FrameStore, Mpeg2Decoder, PresentationInfo, StreamEndReason, StreamPosition, VideoEvent,
-    VideoFormat, hash_visible_frame,
+    VideoFormat,
 };
+use frame_hash::hash_visible_frame;
 use libfuzzer_sys::fuzz_target;
 
 use support::{ChunkPlan, chunks, plans};
