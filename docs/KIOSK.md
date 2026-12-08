@@ -11,9 +11,8 @@ Resume. Left/Right and Enter select Resume, Start over, DVD menu, or Eject.
 Start over runs first-play again. Space pauses. D toggles title, chapter,
 and elapsed time. Pause and resume show status and time for three seconds.
 E opens or closes the tray when the drive supports it. Close a manual tray
-by hand.
-Enter retries a failed disc. Q quits. Other playback controls follow
-the [controls](../README.md#controls) section. No mouse is needed.
+by hand. Enter retries a failed disc. Q quits. The kiosk accepts all input
+from the keyboard. See the [playback controls](CLI.md#playback-controls).
 
 After 60 idle seconds, the no-disc, open-tray, and stopped screens show a
 bouncing logo. The first key wakes the screen without selecting an action.

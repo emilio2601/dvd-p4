@@ -1,62 +1,75 @@
 # DVD time search
 
-A seek starts an epoch at a safe GOP. Host and P4 share the planner with
-separate I/O and scan storage. Live playback starts about ten seconds early
-with empty overlays. Exact decode restores selected subpictures from the
-route prefix and starts at title beginning for declared or found captions.
-Caption flags are bits 7/6 of VTS video-attribute byte `0x201`.
+A seek finds the sector where MPEG-2 decoding can restart.
+Host and P4 use the same planner. A new epoch discards queued output from
+before the seek. Live playback starts decoding about ten seconds early with
+empty overlays, drops early pictures, and trims PCM to the target sample.
+Exact decode also restores subtitle and caption state. The P4 accepts time
+seeks on linear routes and supports menus and resume on first-play routes.
 
-For a fixed angle, time probes ignore NAV packets from other angle cells.
-The planner resolves selected spans within the local restart window before
-the seek scan, with at most 8,192 spans. Exact subtitle history and the
-fallback index can require a full prefix or route scan. Playback and pre-roll resolve one unit at a time.
-The audio-end scan parses only selected VOBUs. Its byte offsets count the
-physical cell ranges, including other-angle gaps and repeated cells.
-See [angle syntax, cache, and limits](DVD_NAVIGATION.md). Live angle changes are
-unsupported. P4 navigation routes retain their existing menu and resume
-controls; user time-seek controls for those routes remain unsupported.
+## Host clock segments
 
-## Sources and time map
+When a cell sets the STC discontinuity flag (`0x0200`) on a continuous
+AC-3 or silent route, the host drains reordered pictures. It aligns the new
+cell's NAV start with the previous cell's NAV end on the output clock. The resulting offset applies
+to video, audio, subpictures, and highlights.
 
-The [DVD-Book exception](PROVENANCE.md) applies to the unavailable DVD
-Specifications for Read-Only Disc, Part 3: Video Specifications, Version
-1.14.
-The SourceForge DVD-Video Information pages (no revision, accessed
-2026-09-23) describe the [IFO header](https://dvd.sourceforge.net/dvdinfo/ifo.html)
-(`0xD4` VTS time-map pointer, `0x200` video attributes),
+If the old segment ends at output PTS 180,000 and the next cell starts at
+disc PTS 7,606, the offset is 172,394 ticks at 90 kHz. Seeking to output
+PTS 200,000 then means searching for disc PTS 27,606 in that segment.
+The host selects the segment from its boundary NAV packs and builds the
+seek index in native time. It adds the offset back to the seek result and
+cached subtitle PTS. For menu resume and subtitle changes it also restores
+the navigation cell from the segment's first sector.
+
+## Locating a restart point
+
+The PGC time map (`VTS_TMAPTI`) gives title-VOB sectors at fixed intervals.
+Entry bit 31 marks a NAV time-code discontinuity. The parser checks bounds,
+PGC references, counts, and address order.
+
+1. For a route starting at PGC cell 1 in the initial segment, try a map
+   entry at least one interval before the target minus two seconds. Validate
+   the candidate and the first/final NAV sectors. Allow up to 6,500 sectors
+   of estimated reads.
+2. For a missing or unusable map, probe up to 512 sectors per binary-search
+   step. Check the selected cell, VOB and cell IDs, VOBU end, and time.
+   Failed probes fall back to the complete index.
+3. Scan forward for a sequence header and valid first GOP in one VOBU.
+   Open GOPs drop leading B pictures with missing references. Aim at least
+   one second before the target. Fallback windows are four, eight, and
+   sixteen seconds, then the complete index.
+
+Targets span first NAV start to final NAV end minus 100 ms. Forward
+seeks use the retained NAV and time-map rate with the same 6,500-sector
+limit. The host caches 64 MiB of reads. The P4 keeps NAV records in PSRAM
+and rereads from about two seconds before the target.
+
+Fixed-angle probes use only the selected cells, with at most 8,192 spans
+in the restart window. Playback and pre-roll resolve one unit at a time.
+The audio-end scan reads selected VOBUs. Its offsets include sectors
+occupied by other angles and repeated cells. See [angle handling](DVD_NAVIGATION.md#angles-stills-and-storage).
+
+## Exact seek and verification
+
+Exact seek scans the route prefix for complete selected subpictures. An
+incomplete unit at the anchor or a failed scan requires the complete
+index. Declared captions (VTS video-attribute byte `0x201`, bits 7/6) or
+captions found in the stream require decoding from title start.
+
+`tools/dvd/make-no-time-map-iso.py` clears the time-map pointer in each IFO
+and BUP of a self-authored ISO. `--one-chapter` keeps cells and VOB bytes.
+Keep the ISO outside Git. The `DVDP4_NO_TMAP_ISO` tests compare one-hour
+and later ten-second seeks with linear decode, restore a pre-anchor subtitle,
+and require fewer than 400 decoded frames for the one-hour live seek.
+
+## Format sources
+
+The [DVD-Book exception](PROVENANCE.md#dvd-book-exception) applies to
+*DVD Specifications for Read-Only Disc, Part 3: Video Specifications*,
+Version 1.14. SourceForge DVD-Video Information (no revision, accessed
+2026-09-23) documents the [IFO header](https://dvd.sourceforge.net/dvdinfo/ifo.html)
+(`0xD4` VTS time-map pointer and `0x200` video attributes),
 [VTS_TMAPTI](https://dvd.sourceforge.net/dvdinfo/ifo_vts.html),
 [PCI_GI](https://dvd.sourceforge.net/dvdinfo/pci_pkt.html), and
-[DSI_GI](https://dvd.sourceforge.net/dvdinfo/dsi_pkt.html). A self-authored
-V1 ISO checks pointer and NAV address origins.
-
-`VTS_TMAPTI` has one map per PGC, with a time unit and title-VOB sectors;
-bit 31 marks NAV time-code discontinuity. The parser checks bounds, PGC
-references, counts, and address order. Zero pointers and empty/bad maps keep playback active. A map applies when the route starts at
-PGC cell 1 and estimated read is at most 6,500 sectors. The planner picks
-an entry at least one interval before target minus two seconds, validates
-it and the first/final NAV sectors, then reads forward.
-
-## Search and restart
-
-Binary probes find an earlier NAV when the map is unusable. Each reads at
-most 512 sectors in a selected cell and checks NAV, VOB, cell, VOBU end,
-and time; failure uses the complete index. A forward scan finds a sequence
-header and valid first GOP in one VOBU. Open GOPs drop leading B pictures
-with missing references. Anchors should be at least one second early.
-Fallback windows are four, eight, and sixteen seconds, then the complete
-index. Targets span first NAV start to final NAV end minus 100 ms.
-
-Forward seek estimates distance from retained NAV and time-map rate and
-reads at most 6,500 sectors. Five P4 measurements at three positions on one
-drive/DVD set this limit. Host read cache holds 64 MiB; P4 stores NAV in
-PSRAM and rereads from about two seconds early.
-
-Exact seek scans the route prefix for complete selected subpictures.
-Captions, an incomplete unit at anchor, or a failed scan use the complete
-index.
-`tools/dvd/make-no-time-map-iso.py` clears the time-map pointer in each IFO
-and BUP of a self-authored ISO; `--one-chapter` keeps cells and VOB bytes.
-Keep the generated ISO outside Git. Ignored tests use `DVDP4_NO_TMAP_ISO`
-for one-hour and later ten-second seeks, compare linear output, restore a
-pre-anchor subtitle, and require fewer than 400 decoded frames for the
-one-hour live seek.
+[DSI_GI](https://dvd.sourceforge.net/dvdinfo/dsi_pkt.html). A self-authored V1 ISO checks pointer and sector origins.
