@@ -30,7 +30,7 @@ The 16-byte header is:
 | `20h` | AUDIO_CONFIG | 12 bytes: epoch u32 at 0, rate u32 at 4 (44100/48000/96000), channels u8 at 8 (1–8), format u8 at 9 (1 signed 16-bit LE, 2 signed 24-bit LE), reserved u16 zero at 10. Silent output zeros bytes 4–11; audio device and PCM credit stay inactive |
 | `21h` | AUDIO_DATA | Epoch, unwrapped 90 kHz PTS, absolute first-sample index, frame count, then `frames × channels × bytes-per-sample` bytes; nonempty, contiguous. 20-bit sources use S24LE with four zero low bits |
 | `22h` | AUDIO_END | END, id zero. 12 bytes: epoch u32 at 0, exclusive final sample index u64 at 4. Index must match accepted PCM; later PCM in this epoch fails |
-| `30h` | VIDEO_CONFIG | Epoch, visible dimensions, planar YUV420, limited range, colour matrix (1 BT.601, 4 FCC), frame rate, display aspect |
+| `30h` | VIDEO_CONFIG | Epoch, visible dimensions, planar YUV420, limited range, colour matrix (1 BT.601, 2 BT.709, 4 FCC, 7 SMPTE 240M), frame rate, display aspect |
 | `31h` | VIDEO_FRAME | 24-byte timing/packed-length prefix; eight-byte rectangle for overlay flag bit 3; optional 11,520-byte caption snapshot. Absent snapshot clears memories |
 | `32h` | VIDEO_DATA | Offset-addressed contiguous visible Y, Cb, Cr chunks; END on the last |
 | `33h` | OVERLAY_DATA | VIDEO_FRAME id. Offset u32, contiguous rectangle RGBA; follows final video chunk; END on final overlay chunk |

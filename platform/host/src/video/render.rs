@@ -28,7 +28,9 @@ pub(super) fn viewport(
 pub(super) const fn chroma_gain(matrix: ColourMatrix) -> [f32; 4] {
     let (kr, kb) = match matrix {
         ColourMatrix::Bt601 => (0.299, 0.114),
+        ColourMatrix::Bt709 => (0.2126, 0.0722),
         ColourMatrix::Fcc => (0.30, 0.11),
+        ColourMatrix::Smpte240M => (0.212, 0.087),
     };
     let kg = 1.0 - kr - kb;
     let red = 2.0 * (1.0 - kr) * (255.0 / 224.0);
@@ -156,6 +158,8 @@ mod tests {
         for (matrix, expected) in [
             (ColourMatrix::Fcc, [0.111_416, 0.548_873, 1.401_416]),
             (ColourMatrix::Bt601, [0.110_844, 0.543_386, 1.397_416]),
+            (ColourMatrix::Bt709, [0.061_473, 0.551_503, 1.439_216]),
+            (ColourMatrix::Smpte240M, [0.061_130, 0.534_282, 1.424_416]),
         ] {
             let [r, gb, gr, b] = chroma_gain(matrix);
             let rgb = [y + r * cr, y - gb * cb - gr * cr, y + b * cb];

@@ -110,7 +110,9 @@ pub enum VideoRange {
 #[repr(u8)]
 pub enum ColourMatrix {
     Bt601 = 1,
+    Bt709 = 2,
     Fcc = 4,
+    Smpte240M = 7,
 }
 
 /// Video stream configuration.

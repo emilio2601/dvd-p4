@@ -7,7 +7,7 @@ use dvd_p4_player_core::presentation::{
 /// Builds the presentation format from one MPEG-2 sequence format.
 ///
 /// # Errors
-/// Rejects unsupported colour matrices or invalid display dimensions and aspect ratios.
+/// Rejects invalid display dimensions or an aspect ratio outside the presentation limits.
 pub fn video_config(epoch: u32, format: VideoFormat) -> Result<VideoConfig, &'static str> {
     let matrix = match format
         .sequence_display
@@ -18,9 +18,8 @@ pub fn video_config(epoch: u32, format: VideoFormat) -> Result<VideoConfig, &'st
         | MatrixCoefficients::Bt470SystemsBg
         | MatrixCoefficients::Smpte170M => ColourMatrix::Bt601,
         MatrixCoefficients::Fcc => ColourMatrix::Fcc,
-        MatrixCoefficients::Bt709 | MatrixCoefficients::Smpte240M => {
-            return Err("unsupported video colour matrix");
-        }
+        MatrixCoefficients::Bt709 => ColourMatrix::Bt709,
+        MatrixCoefficients::Smpte240M => ColourMatrix::Smpte240M,
     };
     let (display_aspect_num, display_aspect_den) = display_aspect(format)?;
     Ok(VideoConfig {

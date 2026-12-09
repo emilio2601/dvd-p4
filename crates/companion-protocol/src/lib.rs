@@ -1006,7 +1006,9 @@ impl PayloadCodec for VideoConfig {
             range: VideoRange::Limited,
             matrix: match bytes[10] {
                 1 => ColourMatrix::Bt601,
+                2 => ColourMatrix::Bt709,
                 4 => ColourMatrix::Fcc,
+                7 => ColourMatrix::Smpte240M,
                 _ => return Err(ProtocolError::InvalidValue("video format")),
             },
             frame_rate_num: numerator,
@@ -1717,7 +1719,12 @@ mod tests {
             display_aspect_num: 4,
             display_aspect_den: 3,
         };
-        for (matrix, wire) in [(ColourMatrix::Bt601, 1), (ColourMatrix::Fcc, 4)] {
+        for (matrix, wire) in [
+            (ColourMatrix::Bt601, 1),
+            (ColourMatrix::Bt709, 2),
+            (ColourMatrix::Fcc, 4),
+            (ColourMatrix::Smpte240M, 7),
+        ] {
             let config = VideoConfig { matrix, ..config };
             let encoded = config.encode();
             assert_eq!(encoded[10], wire);
