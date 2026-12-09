@@ -568,7 +568,18 @@ pub(crate) fn decode_route_cached_udf(
             udf.read_file_blocks(files[file], offset, &mut input[..bytes])
                 .map_err(invalid)?;
             for (n, block) in input[..bytes].as_chunks::<2048>().0.iter().enumerate() {
-                if let Some(mut nav) = dvd_p4_dvd_menu::nav::Nav::sector(block).map_err(invalid)? {
+                if let Some(mut nav) =
+                    dvd_p4_dvd_menu::nav::Nav::sector(block).map_err(|error| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "invalid DVD NAV in {:?} at sector {}: {error:?}",
+                                route.position.domain,
+                                sector + n as u64
+                            ),
+                        )
+                    })?
+                {
                     if u64::from(nav.sector) != sector + n as u64
                         || nav.end_sector > cell.last_sector.0
                         || nav.vob != cell.vob_id
