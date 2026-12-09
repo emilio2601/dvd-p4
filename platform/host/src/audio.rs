@@ -22,8 +22,10 @@ use dvd_p4_player_core::presentation::{
 
 mod layout;
 mod shared;
+mod video_lead;
 pub use layout::{OutputPreference, SurroundMap};
 use shared::Shared;
+use video_lead::VideoLead;
 #[cfg(target_os = "linux")]
 mod linux_layout;
 #[cfg(target_os = "macos")]
@@ -345,6 +347,28 @@ impl CpalAudioSink {
             return Err(error);
         }
         Ok(())
+    }
+
+    /// Earliest remaining video timestamp for local playback. Once the device
+    /// starts this epoch, later pictures cannot move its origin.
+    pub fn set_video_start(&self, pts: u64) {
+        let mut state = self.shared.lock();
+        if state.next_output_sample.is_none() && state.lead.start_pending() {
+            state.lead.video_pts = Some(pts);
+        }
+    }
+
+    /// During an authored video lead, prefill ends at the first silent device
+    /// sample and video advances up to the timestamp of the first real PCM.
+    #[must_use]
+    pub fn local_startup_clock(&self) -> (bool, Option<u64>) {
+        let state = self.shared.lock();
+        let now = self.stream_instant();
+        let position = state.lead.position(now);
+        (
+            state.lead.before_device_start(now) || (position.is_none() && state.is_buffering(now)),
+            position,
+        )
     }
 
     /// Holds initial device start while the local renderer prepares its first draw.
@@ -802,6 +826,7 @@ fn callback_playback_instant(
 
 #[derive(Debug)]
 struct CallbackState {
+    lead: VideoLead,
     start_held: bool,
     // Video waits for the first PCM callback, including its device latency.
     prefill_at: Option<StreamInstant>,
@@ -867,6 +892,7 @@ impl CallbackState {
         map: Option<SurroundMap>,
     ) -> Self {
         Self {
+            lead: VideoLead::default(),
             start_held: false,
             prefill_at: None,
             paused_at: None,
@@ -959,6 +985,7 @@ impl CallbackState {
                     .extend(decoded[..self.channels].iter().copied());
             }
         }
+        self.lead.audio_pts.get_or_insert(packet.pts_90khz);
         self.next_enqueue_sample = Some(next_enqueue_sample);
         // Returning PCM proves the previous empty interval was an underrun.
         self.pending_silence = None;
@@ -1015,6 +1042,19 @@ impl CallbackState {
             return;
         }
         self.finish_prefill(starts_at);
+        let (output, starts_at) = if self.next_output_sample.is_none() && !self.samples.is_empty() {
+            let prefix =
+                self.lead
+                    .prefix(starts_at, output.len() / self.channels, self.sample_rate);
+            let rest = &mut output[prefix * self.channels..];
+            if rest.is_empty() {
+                return;
+            }
+            let offset_ns = (prefix as u64 * 1_000_000_000) / u64::from(self.sample_rate);
+            (rest, starts_at + Duration::from_nanos(offset_ns))
+        } else {
+            (output, starts_at)
+        };
         let output_frames = output.len() / self.channels;
         let queued_frames = self.samples.len() / self.channels;
         let queue_first = self
@@ -1189,6 +1229,7 @@ impl CallbackState {
                 );
             }
             let elapsed = now.duration_since(paused);
+            self.lead.resume(elapsed);
             for segment in &mut self.segments {
                 segment.starts_at += elapsed;
             }
@@ -1199,6 +1240,7 @@ impl CallbackState {
     }
 
     fn reset(&mut self) {
+        self.lead = VideoLead::default();
         self.prefill_at = None;
         self.paused_at = None;
         self.paused_total_ns = 0;
@@ -1365,6 +1407,67 @@ mod tests {
         assert_eq!(state.released_frames, 2);
         assert_eq!(state.paused_total_ns, 1_000_000_000);
         assert_eq!(state.diagnostics.silence_frames, 0);
+    }
+
+    #[test]
+    fn video_lead_preserves_opening_pictures_and_pcm_until_the_authored_time() {
+        // Same 1.001-second separation as the opening of the 4:3 Blade Runner disc.
+        let mut state = CallbackState::new(1, 8, 16);
+        let mut pcm = packet(1, 0, 2, &[1, 0, 2, 0, 3, 0, 4, 0]);
+        pcm.pts_90khz = 94_185;
+        state.enqueue(pcm).unwrap();
+        state.lead.video_pts = Some(4_095); // Also works when PCM is queued first.
+        state.finish_at(2);
+        let start = StreamInstant::ZERO + Duration::from_millis(100);
+        let mut block = [99_i16; 960]; // 10 ms at 48 kHz, stereo.
+        for n in 0..100 {
+            let at = start + Duration::from_millis(n * 10);
+            state.write_output(&mut block, at, 0);
+            assert_eq!(state.lead.position(at), Some(4_095 + n * 900));
+            assert!(block.iter().all(|&x| x == 0));
+            assert_eq!(state.released_frames, 0);
+            assert_eq!(state.clock(at, 0, 0).rendered_frames, 0);
+        }
+        assert!(state.lead.before_device_start(StreamInstant::ZERO));
+        // The last millisecond and the first PCM share a single device buffer.
+        let at = start + Duration::from_secs(1);
+        state.write_output(&mut block, at, 0);
+        assert_eq!(&block[96..100], &[1, 2, 3, 4]);
+        assert!(block[..96].iter().all(|&x| x == 0));
+        assert_eq!(state.lead.position(at), Some(94_095));
+        let first_pcm = at + Duration::from_millis(1);
+        assert_eq!(state.lead.position(first_pcm), None);
+        assert_eq!(state.segments.front().unwrap().starts_at, first_pcm);
+        assert_eq!(state.clock(first_pcm, 0, 0).rendered_frames, 0);
+        assert_eq!(state.diagnostics.media_frames, 2);
+        assert_eq!(state.diagnostics.silence_frames, 0);
+        assert_eq!(state.diagnostics.stalls, 0);
+    }
+
+    #[test]
+    fn video_lead_pauses_and_is_discarded_on_epoch_change() {
+        let mut state = CallbackState::new(1, 8, 16);
+        let mut pcm = packet(1, 0, 2, &[1; 8]);
+        pcm.pts_90khz = 90_000;
+        state.lead.video_pts = Some(0);
+        state.enqueue(pcm).unwrap();
+        let t = StreamInstant::ZERO;
+        state.write_output(&mut [0_i16; 4], t, 0);
+        state.paused_at = Some(t + Duration::from_millis(250));
+        state.resume_clock(t + Duration::from_millis(1250));
+        assert_eq!(
+            state.lead.position(t + Duration::from_millis(1250)),
+            Some(22_500)
+        );
+        state.start_epoch(2);
+        assert_eq!(state.lead.position(t + Duration::from_millis(1250)), None);
+        state.lead.video_pts = Some(90_000); // Audio now starts before video.
+        state
+            .enqueue(packet(2, 0, 2, &[1, 0, 2, 0, 3, 0, 4, 0]))
+            .unwrap();
+        let mut output = [0_i16; 4];
+        state.write_output(&mut output, t, 0);
+        assert_eq!(output, [1, 2, 3, 4]);
     }
 
     #[test]

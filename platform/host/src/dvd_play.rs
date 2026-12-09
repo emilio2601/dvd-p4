@@ -1068,6 +1068,13 @@ impl Player {
                     let mut next = self.timeline;
                     next.accept_audio(&packet)
                         .map_err(|e| invalid(format!("{e:?}")))?;
+                    if !self.anchored
+                        && self.handoff.is_video_clock()
+                        && let Some(tick) = self.position_tick
+                    {
+                        // A full video queue may already have played part of the lead.
+                        self.audio.set_video_start(tick / 8);
+                    }
                     match self.audio.enqueue(packet) {
                         Ok(()) => {
                             self.timeline = next;
@@ -1149,7 +1156,8 @@ impl Player {
         }
         // The shared sink distinguishes PCM queued for the device from PCM
         // actually playing. Keep the previous picture during that hold.
-        if self.anchored && dvd_p4_player_core::output::VideoTiming::is_buffering(&self.audio) {
+        let (buffering, lead_pts) = self.audio.local_startup_clock();
+        if self.anchored && buffering {
             self.redraw_preroll()?;
             return Ok(());
         }
@@ -1165,7 +1173,9 @@ impl Player {
                 ),
             );
         }
-        if clock.rendered_frames != self.last_rendered {
+        // The device clock advances through an authored video lead before it
+        // consumes PCM. A long silent opening is still playback progress.
+        if clock.rendered_frames != self.last_rendered || lead_pts.is_some() {
             self.last_motion = Instant::now();
             self.last_rendered = clock.rendered_frames;
         }
@@ -1190,7 +1200,7 @@ impl Player {
             .handoff
             .observe(dvd_p4_player_core::video_clock::Input {
                 now: Duration::from_nanos(clock.monotonic_ns.saturating_sub(paused_ns)),
-                audio_pts,
+                audio_pts: lead_pts.or(audio_pts),
                 video_pts: self
                     .buffers
                     .video
@@ -1507,6 +1517,7 @@ impl Player {
                 picture.cadence,
                 self.paused_at.is_some(),
             )?;
+        self.audio.set_video_start(picture.frame.pts_90khz);
         self.video_prepared = true;
         local_log(
             self.started,
