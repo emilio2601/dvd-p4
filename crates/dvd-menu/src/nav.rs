@@ -81,10 +81,9 @@ impl Highlights {
                 ty == 0 || ty & 1 != 0
             })
             .ok_or(Error::Unsupported)?;
-        if result.numeric_count > result.count
-            || result.forced_select > result.count
-            || result.forced_action > result.count
-        {
+        // Some discs advertise more numeric choices than there are button records.
+        result.numeric_count = result.numeric_count.min(result.count);
+        if result.forced_select > result.count || result.forced_action > result.count {
             return Err(Error::Value);
         }
         for (n, colours) in result.colours.iter_mut().enumerate() {
@@ -283,7 +282,10 @@ mod tests {
         }
         let mut pci = data[0x2d..0x400].to_vec();
         pci[0x72] = 7;
-        assert_eq!(Highlights::parse(&pci), Err(Error::Value));
+        let h = Highlights::parse(&pci).unwrap();
+        assert_eq!(h.numeric_count, 6);
+        assert_eq!(h.numeric_button(11), Some(6));
+        assert_eq!(h.numeric_button(12), None);
         pci[0x72] = 0;
         assert_eq!(Highlights::parse(&pci).unwrap().numeric_button(6), None);
         pci[0x74] = 7;

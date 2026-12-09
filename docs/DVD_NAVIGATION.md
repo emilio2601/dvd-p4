@@ -61,7 +61,7 @@ names the offset `btn_sn`. Apple's [DVD Studio Pro 4.1 User Manual](https://www.
 ch. 7 p. 248 (“Number Pad” and “Btn Offset”) and ch. 9 p. 329 (accessed
 2026-10-09), explains its use. Subtract the offset (0–255) from the
 entered number (1–291, `u16`). The result must be a local button ID (1–36)
-within the numeric count. That count cannot exceed the button count.
+within the numeric count. Cap that count at the number of button records.
 
 Arrows, pointer hits, VM highlights, and forced selections use local IDs.
 Highlight status 1 installs a mapping, 2 retains it, and 3 replaces only
