@@ -107,10 +107,9 @@ fn both_loaders_reject_forbidden_weights_at_transmitted_positions() {
             (
                 true,
                 0,
-                9,
-                MalformedKind::ReservedValue {
+                0,
+                MalformedKind::ZeroValue {
                     field: SyntaxField::QuantizerMatrix,
-                    value: 9,
                 },
             ),
             (
@@ -151,6 +150,20 @@ fn both_loaders_reject_forbidden_weights_at_transmitted_positions() {
                 Err(malformed(position, context, kind))
             );
         }
+    }
+}
+
+#[test]
+fn both_loaders_normalize_the_unused_intra_dc_weight() {
+    let mut matrix = ordered_intra_matrix();
+    matrix[0] = 4;
+    for extension in [false, true] {
+        let updates = parse(
+            extension,
+            &payload(extension, &[Some(matrix), None, None, None]),
+        )
+        .unwrap();
+        assert_eq!(updates.intra.unwrap().raster_order(), &ORDERED_INTRA_RASTER);
     }
 }
 

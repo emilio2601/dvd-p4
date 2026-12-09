@@ -906,23 +906,15 @@ pub(crate) fn validate_intra_matrix_download(
     data_position: StreamPosition,
     context: SyntaxContext,
 ) -> Result<IntraQuantizerMatrix, DecodeError> {
-    if transmitted[0] != 8 {
-        return Err(MalformedError {
-            position: data_position,
-            context,
-            kind: MalformedKind::ReservedValue {
-                field: SyntaxField::QuantizerMatrix,
-                value: u32::from(transmitted[0]),
-            },
-        }
-        .into());
-    }
     validate_nonzero_matrix_download(transmitted, data_position, context)?;
 
     let mut raster = [0_u8; MATRIX_VALUE_COUNT];
     for (scan_index, &value) in transmitted.iter().enumerate() {
         raster[ZIGZAG_TO_RASTER[scan_index]] = value;
     }
+    // H.262 7.4.2.3 reconstructs intra DC from intra_dc_precision.
+    // Some DVD stills transmit a nonzero placeholder in this unused slot.
+    raster[0] = 8;
     IntraQuantizerMatrix::from_raster_order(raster)
         .map_err(|_| unreachable!("validated transmitted matrix must remain valid after scan"))
 }

@@ -52,8 +52,10 @@ See [DVD still boundaries](DVD_NAVIGATION.md#menus-and-commands).
 
 ## Quantization and coefficients
 
-Quantizer matrices hold 64 nonzero bytes in default zigzag order; first
-intra weight is eight. Sequence headers reset both matrices; picture updates
+Quantizer matrices hold 64 nonzero bytes in default zigzag order. H.262
+6.3.11 specifies eight for the first intra weight. Some DVD menus transmit
+a different nonzero value. Normalize it to eight because intra DC uses
+`intra_dc_precision` (7.4.2.3). Sequence headers reset both matrices; picture updates
 persist until replacement/reset. Separate 4:2:0 chroma downloads fail.
 
 The picture extension selects linear or Table 7-6 nonlinear scale for each
