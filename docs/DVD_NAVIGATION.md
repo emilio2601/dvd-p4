@@ -71,6 +71,12 @@ route changes clear the entry. Proxy `number N` uses the offset and
 operation masks gate input. Invalid numbers preserve selection. Activation
 highlights for 120 ms of unpaused time.
 
+At the button-selection deadline, FOAC_BTNN activates the specified button.
+Value 63 activates the current selection. An indefinite deadline leaves
+the menu interactive. See Toshiba, [US5963704A](https://patents.google.com/patent/US5963704A/en),
+Fig. 53 (1999), and Matsushita, [EP0830023A1](https://patents.google.com/patent/EP0830023A1/en),
+Fig. 31, steps 231–234 (1998), accessed 2026-12-09.
+
 M/`menu` calls the root menu and saves the title position. If the menu is
 absent, playback continues. Active buttons take priority over chapter arrows.
 

@@ -249,6 +249,12 @@ impl Overlays {
         while self.nav.front().is_some_and(|n| u64::from(n.start) <= pts)
             && self.resets.front().is_none_or(|(_, count, _)| *count != 0)
         {
+            let next = self.nav.front()?;
+            if next.highlights.status < 2
+                && let Some(command) = self.take_forced_action(u64::from(next.start))
+            {
+                return Some(command);
+            }
             let nav = self.pop_nav()?;
             let h = nav.highlights;
             let previous_appearance = self.highlight_appearance(pts);
@@ -295,15 +301,28 @@ impl Overlays {
                 self.revision = self.revision.wrapping_add(1);
             }
         }
-        if !self.forced_fired
-            && let Some(h) = self.highlights.as_ref().filter(|h| h.active(pts))
-            && h.forced_action != 0
+        self.take_forced_action(pts)
+    }
+
+    fn take_forced_action(&mut self, pts: u64) -> Option<[u8; 8]> {
+        let h = self.highlights.as_ref()?;
+        if self.forced_fired
+            || h.status == 0
+            || h.selection_end == u32::MAX
+            || !(h.start..=h.end).contains(&h.selection_end)
+            || pts < u64::from(h.selection_end)
         {
-            self.forced_fired = true;
-            self.selected = h.forced_action;
-            return h.button(h.forced_action).map(|b| b.command);
+            return None;
         }
-        None
+        let button = if h.forced_action == Highlights::CURRENT_BUTTON {
+            self.selected
+        } else {
+            h.forced_action
+        };
+        let command = h.button(button)?.command;
+        self.forced_fired = true;
+        self.selected = button;
+        Some(command)
     }
     #[must_use]
     pub fn active(&self, pts: u64) -> Option<&Highlights> {
@@ -770,31 +789,62 @@ mod tests {
         );
     }
     #[test]
-    fn forced_actions_wait_for_highlight_time_and_fire_once() {
+    fn forced_actions_wait_for_selection_end_and_fire_once() {
         let mut bytes = [0; 979];
         bytes[0x61] = 1;
         bytes[0x6e] = 0x10;
-        bytes[0x71] = 1;
+        bytes[0x71] = 2;
         bytes[0x75] = 1;
-        bytes[0x62..0x66].copy_from_slice(&90000_u32.to_be_bytes());
-        bytes[0x66..0x6e].fill(255);
+        bytes[0x62..0x66].copy_from_slice(&90_000_u32.to_be_bytes());
+        bytes[0x66..0x6a].copy_from_slice(&120_000_u32.to_be_bytes());
+        bytes[0x6a..0x6e].copy_from_slice(&120_000_u32.to_be_bytes());
         bytes[0x98..0xa0].copy_from_slice(&[0x30, 1, 0, 0, 0, 0, 0, 0]);
-        let h = Highlights::parse(&bytes).unwrap();
-        let mut overlays = Overlays::default();
-        overlays.nav.push_back(Nav {
+        bytes[0xaa..0xb2].copy_from_slice(&[0x30, 2, 0, 0, 0, 0, 0, 0]);
+        let mut nav = Nav {
             single_reference_end: None,
             interleave: None,
             sector: 0,
             end_sector: 1,
             vob: 1,
             cell: 1,
-            start: 45000,
+            start: 45_000,
             end: 180_000,
-            highlights: h,
-        });
-        assert_eq!(overlays.update(45000, 1), None);
-        assert_eq!(overlays.update(90000, 1), Some([0x30, 1, 0, 0, 0, 0, 0, 0]));
-        assert_eq!(overlays.update(90001, 1), None);
+            highlights: Highlights::parse(&bytes).unwrap(),
+        };
+        for (action, command) in [(1, 1), (63, 2)] {
+            let mut overlays = Overlays::default();
+            nav.highlights.forced_action = action;
+            overlays.nav.push_back(nav.clone());
+            assert_eq!(overlays.update(45_000, 1), None);
+            assert_eq!(overlays.update(90_000, 1), None);
+            let selected = overlays
+                .input(
+                    MenuInputContext {
+                        pts_90khz: 100_000,
+                        pgc_prohibited: 0,
+                        paused: false,
+                        action_pending: false,
+                    },
+                    MenuInput::Select {
+                        button: 2,
+                        activate: false,
+                    },
+                )
+                .unwrap();
+            assert_eq!(selected.button, 2);
+            assert_eq!(overlays.update(119_999, 2), None);
+            assert_eq!(
+                overlays.update(120_000, 2),
+                Some([0x30, command, 0, 0, 0, 0, 0, 0])
+            );
+            assert_eq!(overlays.update(120_001, 2), None);
+        }
+        let mut overlays = Overlays::default();
+        nav.highlights.end = u32::MAX;
+        nav.highlights.selection_end = u32::MAX;
+        overlays.nav.push_back(nav);
+        assert_eq!(overlays.update(u64::from(u32::MAX), 2), None);
+        assert_eq!(overlays.selected, 2);
     }
 }
 

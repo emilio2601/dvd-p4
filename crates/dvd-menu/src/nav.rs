@@ -42,6 +42,9 @@ pub struct Highlights {
     pub prohibited: u32,
 }
 impl Highlights {
+    /// `FOAC_BTNN` value that activates the button selected at the deadline.
+    pub const CURRENT_BUTTON: u8 = 63;
+
     /// Reads the PCI payload after its substream byte. Native group only.
     /// # Errors
     /// Rejects truncated PCI data, invalid rectangles, groups, and button references.
@@ -83,7 +86,9 @@ impl Highlights {
             .ok_or(Error::Unsupported)?;
         // Some discs advertise more numeric choices than there are button records.
         result.numeric_count = result.numeric_count.min(result.count);
-        if result.forced_select > result.count || result.forced_action > result.count {
+        if result.forced_select > result.count
+            || (result.forced_action > result.count && result.forced_action != Self::CURRENT_BUTTON)
+        {
             return Err(Error::Value);
         }
         for (n, colours) in result.colours.iter_mut().enumerate() {
@@ -286,6 +291,10 @@ mod tests {
         assert_eq!(h.numeric_count, 6);
         assert_eq!(h.numeric_button(11), Some(6));
         assert_eq!(h.numeric_button(12), None);
+        pci[0x75] = 7;
+        assert_eq!(Highlights::parse(&pci), Err(Error::Value));
+        pci[0x75] = 63;
+        assert_eq!(Highlights::parse(&pci).unwrap().forced_action, 63);
         pci[0x72] = 0;
         assert_eq!(Highlights::parse(&pci).unwrap().numeric_button(6), None);
         pci[0x74] = 7;

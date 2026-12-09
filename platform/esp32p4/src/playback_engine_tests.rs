@@ -982,6 +982,7 @@ fn menu_highlight_is_forced_output_without_forced_spu() {
     forced_nav.start = 2;
     forced_nav.highlights.start = 2;
     forced_nav.highlights.end = 3;
+    forced_nav.highlights.selection_end = 3;
     forced_nav.highlights.forced_action = 1;
     forced_nav.highlights.prohibited = 1 << 10;
     forced_nav.highlights.buttons[0].command = [0x30, 2, 0, 0, 0, 1, 0, 0];
@@ -993,6 +994,8 @@ fn menu_highlight_is_forced_output_without_forced_spu() {
         .unwrap();
     state.advance(2).unwrap();
     assert!(!root_menu_allowed.load(Ordering::Acquire));
+    assert!(state.forced_action.is_none());
+    state.advance(3).unwrap();
     assert_eq!(state.forced_action, Some([0x30, 2, 0, 0, 0, 1, 0, 0]));
 }
 
