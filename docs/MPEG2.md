@@ -31,6 +31,11 @@ applies. For example, a 720×480 coded frame with 4:3 display aspect and a
 540×480 display rectangle has full-frame aspect 16:9. Independent numeric
 tests cover these cases and invalid dimensions.
 
+MPEG matrix code 4 selects FCC.
+Codes 5 and 6 use BT.601, as do absent or unspecified matrix tags.
+The renderer converts limited-range samples with [ITU-T H.273 (07/2024)](https://www.itu.int/rec/T-REC-H.273-202407-I/en),
+Table 4 and equations 45–47. DVD subpicture palettes retain their own conversion.
+
 ## Streaming and transaction boundary
 
 The decoder accepts arbitrary chunks and reports the consumed prefix.

@@ -248,6 +248,7 @@ impl GliumVideoSink {
                 y_plane: plane_sampler(&self.y.texture, self.sampler_objects),
                 cb_plane: plane_sampler(&self.cb.texture, self.sampler_objects),
                 cr_plane: plane_sampler(&self.cr.texture, self.sampler_objects),
+                chroma_gain: render::chroma_gain(self.config.matrix),
                 source_size: [f32::from(self.config.width), f32::from(self.config.height)],
                 output_size: [dimensions.0 as f32, dimensions.1 as f32],
                 viewport: viewport,
@@ -1928,7 +1929,6 @@ fn validate_config(config: VideoConfig) -> Result<(), VideoSinkError> {
     if config.is_supported()
         && config.pixel_format == PixelFormat::Yuv420Planar
         && config.range == VideoRange::Limited
-        && config.matrix == ColourMatrix::Bt601
     {
         Ok(())
     } else {

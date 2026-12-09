@@ -990,7 +990,7 @@ impl PayloadCodec for VideoConfig {
             || height > 576
             || !width.is_multiple_of(2)
             || !height.is_multiple_of(2)
-            || bytes[8..11] != [1, 1, 1]
+            || bytes[8..10] != [1, 1]
             || numerator == 0
             || denominator == 0
             || display_aspect_num == 0
@@ -1004,7 +1004,11 @@ impl PayloadCodec for VideoConfig {
             height,
             pixel_format: PixelFormat::Yuv420Planar,
             range: VideoRange::Limited,
-            matrix: ColourMatrix::Bt601,
+            matrix: match bytes[10] {
+                1 => ColourMatrix::Bt601,
+                4 => ColourMatrix::Fcc,
+                _ => return Err(ProtocolError::InvalidValue("video format")),
+            },
             frame_rate_num: numerator,
             frame_rate_den: denominator,
             display_aspect_num,
@@ -1713,7 +1717,15 @@ mod tests {
             display_aspect_num: 4,
             display_aspect_den: 3,
         };
-        assert_eq!(VideoConfig::decode(&config.encode()), Ok(config));
+        for (matrix, wire) in [(ColourMatrix::Bt601, 1), (ColourMatrix::Fcc, 4)] {
+            let config = VideoConfig { matrix, ..config };
+            let encoded = config.encode();
+            assert_eq!(encoded[10], wire);
+            assert_eq!(VideoConfig::decode(&encoded), Ok(config));
+        }
+        let mut unknown = config.encode();
+        unknown[10] = 255;
+        assert!(VideoConfig::decode(&unknown).is_err());
         assert_eq!(config.frame_bytes(), Ok(518_400));
 
         let frame = VideoFrame {

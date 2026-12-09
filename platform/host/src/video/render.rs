@@ -2,7 +2,7 @@
 //! clause 6.1.1.8, Figures 6-1 through 6-4. Filtering is project policy.
 
 use super::{VideoSinkError, WindowDisplay, backend};
-use dvd_p4_player_core::presentation::VideoConfig;
+use dvd_p4_player_core::presentation::{ColourMatrix, VideoConfig};
 use glium::{Program, program};
 
 #[allow(clippy::cast_possible_truncation)] // Framebuffer coordinates fit in f32.
@@ -24,6 +24,18 @@ pub(super) fn viewport(
     [v.x as f32, v.y as f32, v.width as f32, v.height as f32]
 }
 
+// ITU-T H.273 (07/2024), Table 4 and equations 45–47; limited-range chroma.
+pub(super) const fn chroma_gain(matrix: ColourMatrix) -> [f32; 4] {
+    let (kr, kb) = match matrix {
+        ColourMatrix::Bt601 => (0.299, 0.114),
+        ColourMatrix::Fcc => (0.30, 0.11),
+    };
+    let kg = 1.0 - kr - kb;
+    let red = 2.0 * (1.0 - kr) * (255.0 / 224.0);
+    let blue = 2.0 * (1.0 - kb) * (255.0 / 224.0);
+    [red, blue * kb / kg, red * kr / kg, blue]
+}
+
 const VERTEX: &str = r"
     VERTEX_IN vec2 position;
     VERTEX_IN vec2 tex_coord;
@@ -36,6 +48,7 @@ const YUV: &str = r"
     uniform sampler2D y_plane;
     uniform sampler2D cb_plane;
     uniform sampler2D cr_plane;
+    uniform vec4 chroma_gain;
     uniform vec2 source_size;
     uniform vec2 output_size;
     uniform vec4 viewport;
@@ -83,8 +96,8 @@ const YUV: &str = r"
             cb = SAMPLE(cb_plane, vec2(cx, cy)).r;
             cr = SAMPLE(cr_plane, vec2(cx, cy)).r;
         }
-        y = 1.164383 * (y - 0.062745); cb -= 0.5; cr -= 0.5;
-        RESULT = vec4(clamp(vec3(y + 1.596027 * cr, y - 0.391762 * cb - 0.812968 * cr, y + 2.017232 * cb), 0.0, 1.0), 1.0);
+        y = 1.164383 * (y - 0.062745); cb -= 128.0 / 255.0; cr -= 128.0 / 255.0;
+        RESULT = vec4(clamp(vec3(y + chroma_gain.x * cr, y - chroma_gain.y * cb - chroma_gain.z * cr, y + chroma_gain.w * cb), 0.0, 1.0), 1.0);
     }
 ";
 
@@ -134,6 +147,24 @@ fn program(display: &WindowDisplay, fragment: &str) -> Result<Program, VideoSink
 #[allow(clippy::float_cmp)] // Exact integer row boundaries are the contract.
 mod tests {
     use super::*;
+    #[test]
+    fn limited_range_chroma_uses_the_signalled_matrix() {
+        // Y=128, Cb=240, Cr=64. Compare before display clipping.
+        let y = 112.0 / 219.0;
+        let cb = 112.0 / 255.0;
+        let cr = -64.0 / 255.0;
+        for (matrix, expected) in [
+            (ColourMatrix::Fcc, [0.111_416, 0.548_873, 1.401_416]),
+            (ColourMatrix::Bt601, [0.110_844, 0.543_386, 1.397_416]),
+        ] {
+            let [r, gb, gr, b] = chroma_gain(matrix);
+            let rgb = [y + r * cr, y - gb * cb - gr * cr, y + b * cb];
+            for (value, reference) in rgb.into_iter().zip(expected) {
+                assert!((value - reference).abs() < 0.00001);
+            }
+        }
+    }
+
     #[test]
     fn interlaced_letterbox_uses_even_row_boundaries() {
         let mut config = super::super::probe_config();

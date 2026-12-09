@@ -7,20 +7,21 @@ use dvd_p4_player_core::presentation::{
 /// Builds the presentation format from one MPEG-2 sequence format.
 ///
 /// # Errors
-/// Rejects a colour matrix that the DVD output path cannot display.
+/// Rejects unsupported colour matrices or invalid display dimensions and aspect ratios.
 pub fn video_config(epoch: u32, format: VideoFormat) -> Result<VideoConfig, &'static str> {
-    if format.sequence_display.is_some_and(|display| {
-        display.colour_description.is_some_and(|colour| {
-            !matches!(
-                colour.matrix_coefficients,
-                MatrixCoefficients::Unspecified
-                    | MatrixCoefficients::Bt470SystemsBg
-                    | MatrixCoefficients::Smpte170M
-            )
-        })
-    }) {
-        return Err("unsupported video colour matrix");
-    }
+    let matrix = match format
+        .sequence_display
+        .and_then(|d| d.colour_description)
+        .map_or(MatrixCoefficients::Unspecified, |c| c.matrix_coefficients)
+    {
+        MatrixCoefficients::Unspecified
+        | MatrixCoefficients::Bt470SystemsBg
+        | MatrixCoefficients::Smpte170M => ColourMatrix::Bt601,
+        MatrixCoefficients::Fcc => ColourMatrix::Fcc,
+        MatrixCoefficients::Bt709 | MatrixCoefficients::Smpte240M => {
+            return Err("unsupported video colour matrix");
+        }
+    };
     let (display_aspect_num, display_aspect_den) = display_aspect(format)?;
     Ok(VideoConfig {
         epoch,
@@ -28,7 +29,7 @@ pub fn video_config(epoch: u32, format: VideoFormat) -> Result<VideoConfig, &'st
         height: format.layout.visible_height,
         pixel_format: PixelFormat::Yuv420Planar,
         range: VideoRange::Limited,
-        matrix: ColourMatrix::Bt601,
+        matrix,
         frame_rate_num: format.frame_rate.numerator,
         frame_rate_den: format.frame_rate.denominator,
         display_aspect_num,
