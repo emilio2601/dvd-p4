@@ -654,13 +654,10 @@ impl<B: AsRef<[u8]>> Navigator<B> {
                         0 => return Err(self.unsupported("Jump/Call first-play after startup")),
                         1 => self.enter_menu(Domain::Manager, menu)?,
                         2 => {
-                            let set = if call {
-                                match self.position.domain {
-                                    Domain::Title(n) => n,
-                                    _ => return Err("CallSS outside title".into()),
-                                }
-                            } else {
-                                set
+                            let set = match self.position.domain {
+                                Domain::Title(current) if call => current,
+                                Domain::Menu(current) if set == 0 => current,
+                                _ => set,
                             };
                             self.enter_menu(Domain::Menu(set), menu)?;
                         }
@@ -1632,6 +1629,18 @@ mod tests {
             assert!(nav.resume.is_none());
             assert!(nav.sets[0].is_none());
             assert_eq!(nav.retained, manager.len());
+        }
+    }
+
+    #[test]
+    fn same_set_menu_jump_resolves_zero_to_the_active_menu_set() {
+        let mut manager = manager_fixture(1, 1);
+        manager[62..64].copy_from_slice(&2_u16.to_be_bytes());
+        let mut nav = Navigator::from_manager(manager, 16384).unwrap();
+        nav.position.domain = Domain::Menu(2);
+        for (set, expected) in [(0, 2), (1, 1)] {
+            let error = nav.activate([0x30, 6, 0, 1, set, 0x87, 0, 0]).unwrap_err();
+            assert_eq!(error.downcast_ref::<MissingTitleSet>().unwrap().0, expected);
         }
     }
 

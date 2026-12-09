@@ -79,6 +79,9 @@ Fig. 31, steps 231–234 (1998), accessed 2026-12-09.
 
 M/`menu` calls the root menu and saves the title position. If the menu is
 absent, playback continues. Active buttons take priority over chapter arrows.
+For a VTS menu-to-menu `JumpSS` with set zero, use the current title set.
+See DVDInfo, [VM jumps and calls](https://dvd.sourceforge.net/dvdinfo/vmi-jmp.html),
+VTS menu domain, accessed 2026-12-09.
 
 `tools/menus/button-fixtures.py --check` verifies `testdata/generated/nav/buttons.bin`
 (Python 3.10+). The read-only disc check uses CSS, `DVDP4_BUTTON_DEVICE`,
